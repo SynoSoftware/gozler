@@ -21,6 +21,12 @@ For the file-manager case (`-path <folder> <term> -n 200`), goz walks the folder
 
 Ryzen 7 7800X3D (8C/16T), 31 GB RAM, Windows 11 Pro 26200, NVMe SSD. 4 live NTFS volumes, ~3.97M entries (C: 3.77M, F: 176k, D: 24k, E: 2.7k). Counts agreed exactly on five of six queries; `e` differed by 0.03% (live churn between the interleaved runs). `WindowsApps` queries were excluded (Everything under-reports them here). Process spawn (~18-21 ms) is included in every number. Inside the daemon, a selective query is single-digit milliseconds (`cargo bench -p gozler-core`).
 
+## Query bench cases
+
+`cargo bench -p gozler-core --bench query` has two sets of search cases. `query_2M` searches 2.1 million entries whose names are all different and lie in name order, in match-anywhere mode with a limit of 100 and no sums. That keeps its results comparable across versions, but it is not what the window asks.
+
+`query_window_1M` sends the window's first-chunk request: Start of words, ordered terms, wildcards on names, sort by name, 16,384 rows and the sums. It searches about a million files in which about 30% of the names are unique, the other files repeat the names of a pool (a few of them very often), and each name's files lie in unrelated folders, as a real volume has them. The cases are the empty search (every entry), `report`, `doc rep`, `report` with Match case, and `ext:txt`. The bench prints the index's size and unique names and the matches of each case, and asserts that each case finds files. `doc rep` can find fewer files than a first chunk holds.
+
 ## Memory footprint
 
 The original goz v0.2.0, on the same box, each index warm at ~3.97M entries.

@@ -466,10 +466,11 @@ fn read_pages<V: IndexedVolume>(mut rows: ResultRows<V>) -> u64 {
     read
 }
 
-/// What a sort change asks of gozlerd while the list reads no result
-/// snapshot: a search for the first chunk in the new sort, with the sums.
+/// What the window asks of gozlerd for the first chunk, which a sort change
+/// asks again while the list reads no result snapshot: a search in `sort`
+/// with the sums.
 #[inline(never)]
-fn sort_by_search(volume: &Arc<BenchVolume>, query: &CompiledQuery, sort: SortSpec) -> u64 {
+fn first_chunk(volume: &Arc<BenchVolume>, query: &CompiledQuery, sort: SortSpec) -> u64 {
     let spec = RowsSpec {
         sort,
         offset: 0,
@@ -519,6 +520,144 @@ fn sort_snapshot_again(
     read
 }
 
+/// Files of the window's index: 3,072 leaf folders of 340 files.
+const WINDOW_LEAVES: u64 = 6 * 8 * 8 * 8;
+const WINDOW_FILES_PER_LEAF: u64 = 340;
+/// Names that many files share; the rest of the files each have a name of
+/// their own.
+const WINDOW_SHARED_NAMES: u64 = 90_000;
+
+const WORDS: [&str; 10] = [
+    "document", "report", "image", "config", "index", "kernel32", "readme", "data", "log", "setup",
+];
+const EXTENSIONS: [&str; 8] = ["txt", "dll", "log", "json", "png", "dat", "xml", "md"];
+
+fn mix(n: u64) -> u64 {
+    let mut z = n.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// The file name that `id` stands for: two words, mostly lowercase, and an
+/// extension, so a case-sensitive search skips a quarter of the names.
+fn window_name(id: u64) -> String {
+    let h = mix(id);
+    let first = WORDS[(h % 10) as usize];
+    let second = WORDS[((h >> 8) % 10) as usize];
+    let extension = EXTENSIONS[((h >> 16) % 8) as usize];
+    if (h >> 24).is_multiple_of(4) {
+        let (head, tail) = first.split_at(1);
+        format!("{}{tail}_{id}_{second}.{extension}", head.to_uppercase())
+    } else {
+        format!("{first}_{id}_{second}.{extension}")
+    }
+}
+
+/// An index of about a million files, as a real volume has them: about 30 %
+/// of the names are unique, the other files repeat the names of a pool, a few
+/// of them very often, and a name's files lie in unrelated folders, so their
+/// chain jumps through the index. Returns the index and its unique names.
+fn build_window_index() -> (VolumeIndex, usize) {
+    let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
+    let mut next: u64 = 1000;
+    let mut used = vec![false; WINDOW_SHARED_NAMES as usize];
+    let mut own = 0usize;
+    let mut leaf = 0u64;
+    let folder = |idx: &mut VolumeIndex, next: &mut u64, parent: Frn, name: String| {
+        let id = frn(*next);
+        *next += 1;
+        idx.insert_enum(&enum_rec(id, parent, &name, true));
+        id
+    };
+    for a in 0..6 {
+        let d1 = folder(
+            &mut idx,
+            &mut next,
+            NTFS_ROOT_FRN,
+            format!("component-{a:03}_31bf3856ad364e35"),
+        );
+        for b in 0..8 {
+            let d2 = folder(&mut idx, &mut next, d1, format!("subcomponent_{b:03}_none"));
+            for cc in 0..8 {
+                let d3 = folder(&mut idx, &mut next, d2, format!("module_group_{cc:03}"));
+                for e in 0..8 {
+                    let d4 = folder(&mut idx, &mut next, d3, format!("bin_x64_{e:02}"));
+                    leaf += 1;
+                    for _ in 0..WINDOW_FILES_PER_LEAF {
+                        let file = frn(next);
+                        let seq = next;
+                        next += 1;
+                        let h = mix(seq);
+                        let id = if h % 100 < 22 {
+                            own += 1;
+                            10_000_000 + seq
+                        } else {
+                            // Cubing the draw makes the low ids common.
+                            let draw = ((h >> 8) % 1_000_000) as f64 / 1e6;
+                            let shared = (draw.powi(3) * WINDOW_SHARED_NAMES as f64) as u64;
+                            used[shared as usize] = true;
+                            shared
+                        };
+                        idx.insert_enum(&enum_rec(file, d4, &window_name(id), false));
+                        let size = mix(!seq);
+                        idx.set_stat(file, size % 10_000_000, (size >> 24) as i64);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(leaf, WINDOW_LEAVES);
+    idx.rank_names();
+    (idx, own + used.iter().filter(|u| **u).count())
+}
+
+/// The window's searches over [`build_window_index`], each as the window asks
+/// for its first chunk: Start of words, ordered terms, wildcards on names, the
+/// sort by name, 16,384 rows and the sums. `query_2M` searches in another
+/// mode, with a limit of 100, over names that are all different and lie in
+/// name order.
+fn bench_window_search(c: &mut Criterion<measure::Measure>) {
+    let (idx, unique) = build_window_index();
+    eprintln!(
+        "built window index: {} live entries, {unique} unique names",
+        idx.len()
+    );
+    let volume = Arc::new(BenchVolume {
+        index: &idx,
+        mounts: [r"C:\".to_string()],
+    });
+    let mut group = c.benchmark_group("query_window_1M");
+    group.sample_size(20);
+    for (label, text, match_case) in [
+        ("empty", "", false),
+        ("report", "report", false),
+        ("doc rep", "doc rep", false),
+        ("report match case", "report", true),
+        ("ext:txt", "ext:txt", false),
+    ] {
+        let parsed = parse_query_with(
+            text,
+            ParseOptions {
+                match_case,
+                name_wildcards: true,
+                ordered_terms: true,
+                term_match: TermMatch::WordStart,
+                ..ParseOptions::default()
+            },
+        )
+        .unwrap();
+        let query = CompiledQuery::new(&parsed).unwrap();
+        let total = run_query(&idx, r"C:\", &query, None, SortSpec::default(), Some(100)).total;
+        assert!(total > 0, "{label} must find files");
+        eprintln!("query_window_1M/{label}: {total} matches");
+        group.bench_function(label, |b| {
+            b.iter(|| first_chunk(&volume, &query, SortSpec::default()))
+        });
+    }
+    group.finish();
+}
+
 /// The two requests of a sort change in the window, over the empty search,
 /// which matches every entry.
 fn bench_sort_change(c: &mut Criterion<measure::Measure>) {
@@ -552,7 +691,7 @@ fn bench_sort_change(c: &mut Criterion<measure::Measure>) {
     let mut group = c.benchmark_group("sort_change_2M");
     group.sample_size(10);
     group.bench_function("search by size", |b| {
-        b.iter(|| sort_by_search(&volume, &query, by_size))
+        b.iter(|| first_chunk(&volume, &query, by_size))
     });
     group.bench_function("result snapshot sorted by size", |b| {
         b.iter(|| sort_snapshot_again(&snapshot, &volume, by_size))
@@ -997,7 +1136,7 @@ fn commit_now() -> u64 {
 criterion_group! {
     name = benches;
     config = measure::criterion();
-    targets = bench_query, bench_linked_release, bench_folder_sizes, bench_sort_change,
+    targets = bench_query, bench_window_search, bench_linked_release, bench_folder_sizes, bench_sort_change,
         bench_folder_tree, bench_repeats, bench_journal_batch, bench_growth_hold
 }
 criterion_main!(benches);
