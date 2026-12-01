@@ -276,15 +276,19 @@ fn rows(
     let skipped = client.rows(
         ask.request(),
         |id| made.set(Some(id)),
-        |page, skipped| {
+        |mut page, skipped| {
             match &mut all {
                 None => {
                     if let Some(first) = first
                         && page.more
                     {
+                        // The whole chunk keeps a copy of the first page,
+                        // made after the page is sent, so the list shows it
+                        // sooner.
+                        let rows: Arc<[_]> = std::mem::take(&mut page.items).into();
                         first(Outcome::Rows(Chunk {
                             start: ask.start,
-                            rows: page.items.clone().into(),
+                            rows: Arc::clone(&rows),
                             total: page.total,
                             volumes_incomplete: page.volumes_incomplete,
                             metadata_pending: page.metadata_pending,
@@ -294,6 +298,7 @@ fn rows(
                             rest_follows: true,
                             made: made.get(),
                         }));
+                        page.items = rows.to_vec();
                     }
                     all = Some(page);
                 }
