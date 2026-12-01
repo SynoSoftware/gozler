@@ -83,14 +83,10 @@ impl MatchSums {
     }
 }
 
-/// The [`MatchSums`] of `records`. A folder inside another matching folder
-/// adds to the count only, because its size is in that folder's.
-fn match_sums(index: &VolumeIndex, records: &[SortRecord]) -> MatchSums {
-    let folders: FxHashSet<EntryIdx> = records
-        .iter()
-        .map(|r| r.idx())
-        .filter(|&idx| index.entry(idx).is_dir())
-        .collect();
+/// The [`MatchSums`] of the matches in `matched`, in one pass over them. A
+/// folder inside another matching folder adds to the count only, because its
+/// size is in that folder's.
+fn match_sums(index: &VolumeIndex, matched: &Slots) -> MatchSums {
     // A loop in the parent links, which a move can make until the next
     // journal record breaks it, never reaches the root; the walk stops after
     // more folders than a Windows path can hold.
@@ -101,7 +97,7 @@ fn match_sums(index: &VolumeIndex, records: &[SortRecord]) -> MatchSums {
             if parent == crate::types::NIL || parent == index.root() {
                 return false;
             }
-            if folders.contains(&parent) {
+            if matched.contains(parent) && index.entry(parent).is_dir() {
                 return true;
             }
             parent = index.entry(parent).parent();
@@ -112,11 +108,11 @@ fn match_sums(index: &VolumeIndex, records: &[SortRecord]) -> MatchSums {
         folder_bytes_at_least: index.folder_sizes_at_least(),
         ..MatchSums::default()
     };
-    for r in records {
-        let entry = index.entry(r.idx());
+    for idx in matched.iter() {
+        let entry = index.entry(idx);
         if entry.is_dir() {
             sums.folders += 1;
-            if !held(r.idx()) {
+            if !held(idx) {
                 // Only an index whose size pass has not ended lacks a
                 // folder's size, and the daemon searches none that holds a
                 // folder.
@@ -1950,7 +1946,8 @@ impl<'a> Compared<'a> {
 /// which keeps the hot path off per-query folding and off per-match path
 /// building. The matches sort by numbers, from the index's name ranks, so the
 /// sort compares no names but within the runs of matches whose keys are
-/// equal.
+/// equal. A limited search sorted by a key that the entry alone gives keeps
+/// only the matches that can be among its rows ([`Kept`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_matches(
     index: &VolumeIndex,
@@ -1963,16 +1960,23 @@ pub(crate) fn find_matches(
     seen_by: &SeenBy,
     stop: &AtomicBool,
 ) -> Matches {
+    let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
+    scan.kept = Some(Kept::new(sort, limit, index));
+    scan.run(mount_prefix, scope, SUBTREE_WALK_MAX);
     let Scan {
         mut records,
+        kept,
         folders,
         folder_names,
         scope,
         ..
-    } = scan(index, mount_prefix, query, scope, seen_by, stop);
+    } = scan;
+    let mut matched = kept.expect("the scan above keeps its matches").matched;
     if stop.load(Ordering::Relaxed) {
-        // No one reads a stopped search, so its matches are not ordered.
+        // No one reads a stopped search, so its matches are neither summed
+        // nor ordered.
         records.clear();
+        matched = Slots::default();
     }
     let origin = Origin {
         instance: index.instance(),
@@ -1980,11 +1984,21 @@ pub(crate) fn find_matches(
         changes: index.change_mark(),
         scope: scope.map(|s| (s, index.entry(s).frn())),
         sort,
-        sums: sums.then(|| match_sums(index, &records)),
+        sums: sums.then(|| match_sums(index, &matched)),
         mount_prefix: mount_prefix.to_string(),
     };
-    let folders = (folders, folder_names);
-    key_matches(index, records, folders, limit, origin, seen_by)
+    let end = limit.map_or(records.len(), |n| (n as usize).min(records.len()));
+    let path_folders = (end > 0)
+        .then(|| rank_records(index, &mut records, (folders, folder_names), sort))
+        .flatten();
+    Matches {
+        records,
+        matched,
+        found_at: origin.changes,
+        path_folders,
+        end,
+        origin,
+    }
 }
 
 /// Keys `records`, matches an earlier search found on `index`, as
@@ -1994,38 +2008,25 @@ pub(crate) fn find_matches(
 /// request sees.
 pub(super) fn key_found(
     index: &VolumeIndex,
-    records: Vec<SortRecord>,
+    mut records: Vec<SortRecord>,
     origin: Origin,
     seen_by: &SeenBy,
 ) -> Matches {
+    let mut kept = Kept::new(origin.sort, None, index);
+    for record in &mut records {
+        if let Some(keyed) = kept.found(index, seen_by, record.idx()) {
+            *record = keyed;
+        }
+    }
     let mut folder_names = ResultNames::default();
     let folders = FolderCopy::new(index, &origin.mount_prefix, None, &mut folder_names);
-    let folders = (folders, folder_names);
-    key_matches(index, records, folders, None, origin, seen_by)
-}
-
-/// Keys `records` under the origin's sort for [`Matches::order`], whose
-/// first `limit` become the rows; a path sort copies the records' folders
-/// into `folders`. A sort by writes reads them as `seen_by` may.
-fn key_matches(
-    index: &VolumeIndex,
-    mut records: Vec<SortRecord>,
-    folders: (FolderCopy, ResultNames),
-    limit: Option<u32>,
-    origin: Origin,
-    seen_by: &SeenBy,
-) -> Matches {
-    let end = match limit {
-        Some(n) => (n as usize).min(records.len()),
-        None => records.len(),
-    };
-    let path_folders = (end > 0)
-        .then(|| key_records(index, &mut records, folders, origin.sort, seen_by))
-        .flatten();
+    let path_folders = rank_records(index, &mut records, (folders, folder_names), origin.sort);
     Matches {
+        end: records.len(),
         records,
+        matched: kept.matched,
+        found_at: index.change_mark(),
         path_folders,
-        end,
         origin,
     }
 }
@@ -2033,7 +2034,14 @@ fn key_matches(
 /// The keyed matches of one search on one volume, after the first hold of
 /// the volume's index read lock (see [`find_matches`]).
 pub(crate) struct Matches {
+    /// Every match, or for a limited search those that [`Kept`] kept.
     records: Vec<SortRecord>,
+    /// The slot of every match.
+    matched: Slots,
+    /// [`VolumeIndex::change_mark`] when the matches were found: for a
+    /// result snapshot sorted again, at that sort, not at the search that
+    /// [`Origin::changes`] marks.
+    found_at: ChangeMark,
     /// For a path sort: the folders of the records, while each record's
     /// primary key holds its folder's place in this table.
     path_folders: Option<ResultNames>,
@@ -2049,6 +2057,8 @@ pub(crate) struct OrderedMatches {
     /// other records with the keys of the last row, unsorted, which
     /// [`Self::read_rows`] orders with the rows; the rest are in no order.
     records: Vec<SortRecord>,
+    matched: Slots,
+    found_at: ChangeMark,
     end: usize,
     ties_end: usize,
     origin: Origin,
@@ -2104,6 +2114,8 @@ impl Matches {
         };
         let Self {
             mut records,
+            matched,
+            found_at,
             path_folders,
             end,
             origin,
@@ -2135,6 +2147,8 @@ impl Matches {
         }
         OrderedMatches {
             records,
+            matched,
+            found_at,
             end,
             ties_end,
             origin,
@@ -2159,17 +2173,31 @@ impl OrderedMatches {
         if index.instance() != origin.instance {
             return Err(IndexChanged);
         }
-        let reused: FxHashSet<EntryIdx> = index
-            .reused_since(origin.reuse_mark)
-            .ok_or(IndexChanged)?
-            .collect();
+        let reused = index.reused_since(origin.reuse_mark).ok_or(IndexChanged)?;
+        // The matches whose entry died since they were found: a new entry
+        // took over the slot, or the entry was removed, which the index notes
+        // as a change of the slot. So only the changed slots are tested, and
+        // every match only when more changed than the index keeps a note of.
+        let died: FxHashSet<EntryIdx> = match index.changed_since(self.found_at) {
+            Some((changed, _)) => reused
+                .chain(changed.filter(|&idx| !index.is_live(idx)))
+                .filter(|&idx| self.matched.contains(idx))
+                .collect(),
+            None => {
+                let reused: FxHashSet<EntryIdx> = reused.collect();
+                self.matched
+                    .iter()
+                    .filter(|idx| !index.is_live(*idx) || reused.contains(idx))
+                    .collect()
+            }
+        };
+        let matches = self.matched.len();
+        self.records.truncate(self.ties_end);
         // A removed entry's slot names no name, which the tie runs read, and
         // a reused one names another file.
-        let kept = |r: &SortRecord| index.is_live(r.idx()) && !reused.contains(&r.idx());
-        let matches = self.records.len();
-        let removed = self.records.iter().filter(|r| !kept(r)).count();
-        self.records.truncate(self.ties_end);
-        self.records.retain(kept);
+        if !died.is_empty() {
+            self.records.retain(|r| !died.contains(&r.idx()));
+        }
         order_ties(index, origin.sort, &mut self.records);
         self.records.truncate(self.end);
         // Otherwise a limited search's few rows would keep the room of every
@@ -2179,7 +2207,7 @@ impl OrderedMatches {
         if self.records.len() < self.records.capacity() / 2 {
             self.records.shrink_to_fit();
         }
-        let past_cut = (matches - removed - self.records.len()) as u64;
+        let past_cut = (matches - died.len() - self.records.len()) as u64;
         Ok(VolumeRows::new(self.records, index, past_cut, origin))
     }
 }
@@ -2322,11 +2350,7 @@ fn scan_with<'q, 'i>(
     walk_floor: usize,
 ) -> Scan<'q, 'i> {
     let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
-    if scan.component_bits.is_some() || scan.query_paths.is_some() {
-        visit_candidates::<true>(&mut scan, mount_prefix, scope, walk_floor);
-    } else {
-        visit_candidates::<false>(&mut scan, mount_prefix, scope, walk_floor);
-    }
+    scan.run(mount_prefix, scope, walk_floor);
     scan
 }
 
@@ -2472,8 +2496,8 @@ fn visit_candidates<const READS_PATH: bool>(
     // search with no scope, as a full export runs, matches every entry, so
     // its records are reserved once: a list that grows holds its old and new
     // buffers together. Other scans grow the list, so a selective one does
-    // not commit a record for every entry.
-    if scope.is_none() && query.clauses.is_empty() {
+    // not commit a record for every entry, and neither does a limited one.
+    if scope.is_none() && query.clauses.is_empty() && scan.keeps_every_match() {
         scan.records.reserve_exact(index.len());
     }
     for idx in index.live_entries() {
@@ -2627,7 +2651,11 @@ struct Scan<'q, 'i> {
     folder_names: ResultNames,
     scope_memo: FxHashMap<EntryIdx, bool>,
     scratch: Scratch,
+    /// The matches, unkeyed, or as `kept` keeps them.
     records: Vec<SortRecord>,
+    /// How [`find_matches`] keeps its matches, which it sets before the
+    /// walk; `None` keeps every match unkeyed.
+    kept: Option<Kept>,
     /// The folder the matches are in, set by [`scan`]; `None` for the whole
     /// volume.
     scope: Option<EntryIdx>,
@@ -2703,10 +2731,27 @@ impl<'q, 'i> Scan<'q, 'i> {
             scope_memo: FxHashMap::default(),
             scratch,
             records: Vec::new(),
+            kept: None,
             scope: None,
             deepest: query.deepest(),
             stop,
         }
+    }
+
+    /// Visits the candidates of the query below `scope`, or of the whole
+    /// volume mounted at `mount_prefix`, as [`scan_with`] does.
+    fn run(&mut self, mount_prefix: &str, scope: Option<EntryIdx>, walk_floor: usize) {
+        if self.component_bits.is_some() || self.query_paths.is_some() {
+            visit_candidates::<true>(self, mount_prefix, scope, walk_floor);
+        } else {
+            visit_candidates::<false>(self, mount_prefix, scope, walk_floor);
+        }
+    }
+
+    /// Whether every match becomes a record, as for a search without a
+    /// limit.
+    fn keeps_every_match(&self) -> bool {
+        self.kept.as_ref().is_none_or(Kept::keeps_every_match)
     }
 
     /// Whether the request was stopped: a relaxed load, cheap enough for
@@ -2756,7 +2801,10 @@ impl<'q, 'i> Scan<'q, 'i> {
             return false;
         }
         if let Some(record) = self.evaluate::<READS_PATH>(idx, scope) {
-            self.records.push(record);
+            match &mut self.kept {
+                Some(kept) => kept.add(self.index, self.seen_by, idx, &mut self.records),
+                None => self.records.push(record),
+            }
         }
         true
     }
@@ -3132,54 +3180,209 @@ pub(super) fn in_scope(
     verdict
 }
 
-/// Sets the keys of every record under `sort` ([`primary_key`]), and returns
-/// the folders of a path sort's records, whose ranks [`Matches::order`]
-/// computes without the index: until then, each record's primary key holds
-/// its folder's place in that table. A path sort copies the folder of every
-/// record, because [`folder_ranks`] ranks every copied folder at once.
-fn key_records(
+/// How [`find_matches`] keeps the matches its scan finds: the slot of each,
+/// and its record, keyed at once when the entry alone gives its keys. A
+/// limited search keeps only the records that can be among its first
+/// `limit` rows. The slots count and sum every match, so the other matches
+/// need no record, no sort and no test that they still live.
+struct Kept {
+    /// The slot of every match. A walk that gives up visits its matches again
+    /// in the scan after it, which sets their bits again, so each counts once.
+    matched: Slots,
+    sort: SortSpec,
+    /// How many records the rows take, or `usize::MAX` for every one.
+    limit: usize,
+    /// One past the keys of the `limit`-th record kept so far: a match whose
+    /// keys are not below it is not among the rows.
+    cut: u128,
+    /// How many records are kept before the cut is lowered again.
+    room: usize,
+    /// The last match's name and its name key: the name scan finds the
+    /// entries of one name one after the other, so it reads each name's key
+    /// once.
+    name: Option<(NameId, u32)>,
+}
+
+impl Kept {
+    /// Keeps the matches on `index` for the first `limit` rows in the order
+    /// of `sort`, or for every row with no limit.
+    fn new(sort: SortSpec, limit: Option<u32>, index: &VolumeIndex) -> Self {
+        // A path's or an extension's keys rank each match among the others,
+        // so [`rank_records`] sets them once every match is found, and every
+        // match is kept.
+        let limit = match sort.key {
+            SortKey::Path | SortKey::Extension => None,
+            _ => limit.map(|n| n as usize),
+        };
+        Self {
+            matched: Slots::new(index.slot_count()),
+            sort,
+            limit: limit.unwrap_or(usize::MAX),
+            cut: if limit == Some(0) { 0 } else { u128::MAX },
+            room: limit.map_or(usize::MAX, |n| n.saturating_mul(2)),
+            name: None,
+        }
+    }
+
+    fn keeps_every_match(&self) -> bool {
+        self.room == usize::MAX
+    }
+
+    /// Keeps match `idx` in `records` when it can be among the rows.
+    #[inline]
+    fn add(
+        &mut self,
+        index: &VolumeIndex,
+        seen_by: &SeenBy,
+        idx: EntryIdx,
+        records: &mut Vec<SortRecord>,
+    ) {
+        let Some(record) = self.found(index, seen_by, idx) else {
+            records.push(SortRecord::new(idx));
+            return;
+        };
+        if record.keys() < self.cut {
+            records.push(record);
+            if records.len() == self.room {
+                self.lower_cut(records);
+            }
+        }
+    }
+
+    /// Notes match `idx`, and returns its record keyed under the sort, as
+    /// `seen_by` may read it, when the entry alone gives its keys; `None`
+    /// for a path or an extension sort.
+    #[inline]
+    fn found(
+        &mut self,
+        index: &VolumeIndex,
+        seen_by: &SeenBy,
+        idx: EntryIdx,
+    ) -> Option<SortRecord> {
+        self.matched.insert(idx);
+        let entry = index.entry(idx);
+        let writes = || index.writes().of_entry(index, idx, seen_by);
+        let value = match self.sort.key {
+            SortKey::Path | SortKey::Extension => return None,
+            SortKey::Name => KeyValue::Name(self.name_key(index, idx)),
+            SortKey::Size => KeyValue::Size(entry.size()),
+            SortKey::DateModified => KeyValue::DateModified(entry.mtime()),
+            SortKey::DateCreated => KeyValue::DateCreated(entry.created()),
+            SortKey::Writes => KeyValue::Writes(writes().map(|values| values.writes.into())),
+            SortKey::Written => KeyValue::Written(
+                writes().and_then(|values| Written::of(values.written, values.marks).known()),
+            ),
+        };
+        let name_key = self.name_key(index, idx);
+        Some(SortRecord::keyed(
+            primary_key(self.sort.dir, value),
+            name_key,
+            idx,
+        ))
+    }
+
+    /// [`VolumeIndex::name_key`] of `idx`.
+    #[inline]
+    fn name_key(&mut self, index: &VolumeIndex, idx: EntryIdx) -> u32 {
+        let id = index.name_id(idx);
+        match self.name {
+            Some((last, key)) if last == id => key,
+            _ => {
+                let key = index.name_key_of(id);
+                self.name = Some((id, key));
+                key
+            }
+        }
+    }
+
+    /// Lowers the cut to one past the keys of the `limit`-th record, and
+    /// keeps the records below it: the first `limit`, and every other with
+    /// the keys of the last, which only [`order_ties`] puts in order.
+    fn lower_cut(&mut self, records: &mut Vec<SortRecord>) {
+        let (_, last, _) = records.select_nth_unstable(self.limit - 1);
+        let cut = last.keys() + 1;
+        records.retain(|record| record.keys() < cut);
+        self.cut = cut;
+        // A run of equal keys stays whole however long it is; room for twice
+        // the records kept keeps the work per match constant.
+        self.room = self.room.max(2 * records.len());
+    }
+}
+
+/// A set of entry slots, one bit each.
+#[derive(Default)]
+struct Slots(Vec<u64>);
+
+impl Slots {
+    /// An empty set for an index of `count` slots.
+    fn new(count: usize) -> Self {
+        Self(vec![0; count.div_ceil(64)])
+    }
+
+    #[inline]
+    fn insert(&mut self, idx: EntryIdx) {
+        self.0[idx as usize / 64] |= 1u64 << (idx % 64);
+    }
+
+    /// Whether `idx` is in the set; `false` for a slot the index made after
+    /// the set.
+    fn contains(&self, idx: EntryIdx) -> bool {
+        self.0
+            .get(idx as usize / 64)
+            .is_some_and(|word| word & (1u64 << (idx % 64)) != 0)
+    }
+
+    fn len(&self) -> usize {
+        self.0.iter().map(|word| word.count_ones() as usize).sum()
+    }
+
+    /// The slots in the set, ascending.
+    fn iter(&self) -> impl Iterator<Item = EntryIdx> + '_ {
+        self.0.iter().enumerate().flat_map(|(at, &word)| {
+            let first = (at * 64) as EntryIdx;
+            let mut rest = word;
+            std::iter::from_fn(move || {
+                (rest != 0).then(|| {
+                    let bit = rest.trailing_zeros();
+                    rest &= rest - 1;
+                    first + bit
+                })
+            })
+        })
+    }
+}
+
+/// Sets the keys of `records` under a path or an extension sort, whose keys
+/// rank each match among the others ([`primary_key`]); [`Kept`] keys every
+/// other sort's records as they are found. Returns the folders of a path
+/// sort's records, whose ranks [`Matches::order`] computes without the
+/// index: until then, each record's primary key holds its folder's place in
+/// that table. A path sort copies the folder of every record, because
+/// [`folder_ranks`] ranks every copied folder at once.
+fn rank_records(
     index: &VolumeIndex,
     records: &mut [SortRecord],
     (mut folders, mut names): (FolderCopy, ResultNames),
     sort: SortSpec,
-    seen_by: &SeenBy,
 ) -> Option<ResultNames> {
     let extensions = match sort.key {
+        SortKey::Path => FxHashMap::default(),
         SortKey::Extension => extension_ranks(index, records),
-        _ => FxHashMap::default(),
+        _ => return None,
     };
     for record in records.iter_mut() {
         let idx = record.idx();
-        let entry = index.entry(idx);
         let name_key = index.name_key(idx);
-        let value = match sort.key {
-            SortKey::Name => KeyValue::Name(name_key),
-            SortKey::Path => {
-                // A record without a path is left out of the page, so any
-                // rank serves it: the first folder's.
-                let folder = folders.entry_folder(index, idx, &mut names);
-                let place = folder.map_or(0, |f| f.index() as u64);
-                *record = SortRecord::keyed(place, name_key, idx);
-                continue;
-            }
-            SortKey::Size => KeyValue::Size(entry.size()),
-            SortKey::DateModified => KeyValue::DateModified(entry.mtime()),
-            SortKey::DateCreated => KeyValue::DateCreated(entry.created()),
-            SortKey::Extension => KeyValue::Extension(extensions[&folded_extension(index, idx)]),
-            SortKey::Writes => KeyValue::Writes(
-                index
-                    .writes()
-                    .of_entry(index, idx, seen_by)
-                    .map(|values| values.writes.into()),
-            ),
-            SortKey::Written => KeyValue::Written(
-                index
-                    .writes()
-                    .of_entry(index, idx, seen_by)
-                    .and_then(|values| Written::of(values.written, values.marks).known()),
-            ),
-        };
-        *record = SortRecord::keyed(primary_key(sort.dir, value), name_key, idx);
+        if matches!(sort.key, SortKey::Path) {
+            // A record without a path is left out of the page, so any rank
+            // serves it: the first folder's.
+            let folder = folders.entry_folder(index, idx, &mut names);
+            let place = folder.map_or(0, |f| f.index() as u64);
+            *record = SortRecord::keyed(place, name_key, idx);
+        } else {
+            let value = KeyValue::Extension(extensions[&folded_extension(index, idx)]);
+            *record = SortRecord::keyed(primary_key(sort.dir, value), name_key, idx);
+        }
     }
     matches!(sort.key, SortKey::Path).then_some(names)
 }
@@ -5433,21 +5636,22 @@ mod tests {
     /// the folders' bytes, because its size is already in its parent's; the
     /// status bar would otherwise show `docs` and `docs\sub` as 8,392
     /// bytes. A file with no size is counted apart, and after a size pass
-    /// that stopped the folders' bytes are only a lower bound.
+    /// that stopped the folders' bytes are only a lower bound. A limit that
+    /// keeps one record still sums every match.
     #[test]
     fn a_nested_folder_adds_its_count_but_not_its_size() {
         let mut idx = sample_index();
         idx.insert_enum(&enum_rec(frn(105), frn(101), "unread.bin", false));
         idx.compute_folder_sizes();
         let parsed = compiled("");
-        let sums = |idx: &VolumeIndex| {
+        let sums = |idx: &VolumeIndex, limit: Option<u32>| {
             find_matches(
                 idx,
                 "",
                 &parsed,
                 None,
                 SortSpec::default(),
-                None,
+                limit,
                 true,
                 &SeenBy::Everything,
                 &AtomicBool::new(false),
@@ -5456,19 +5660,22 @@ mod tests {
             .sums
             .expect("the search asked for sums")
         };
-        assert_eq!(
-            sums(&idx),
-            MatchSums {
-                files: 4,
-                file_bytes: 4096 + 200 + 2 * 1024 * 1024,
-                files_without_size: 1,
-                folders: 2,
-                folder_bytes: 4096 + 200,
-                folder_bytes_at_least: false,
-            }
-        );
+        for limit in [None, Some(1)] {
+            assert_eq!(
+                sums(&idx, limit),
+                MatchSums {
+                    files: 4,
+                    file_bytes: 4096 + 200 + 2 * 1024 * 1024,
+                    files_without_size: 1,
+                    folders: 2,
+                    folder_bytes: 4096 + 200,
+                    folder_bytes_at_least: false,
+                },
+                "-n {limit:?}"
+            );
+        }
         idx.record_size_pass_stopped();
-        assert!(sums(&idx).folder_bytes_at_least);
+        assert!(sums(&idx, None).folder_bytes_at_least);
     }
 
     /// Matches whose index got new entry indexes between the two locks, as
@@ -5506,31 +5713,37 @@ mod tests {
     /// An entry removed between the two locks is left out, and out of the
     /// total, so `gozler` does not report the answer as cut short; the tie
     /// runs never read its slot, which names no name. The rows are then fewer
-    /// than the limit.
+    /// than the limit. With a limit of one, the scan keeps no record of the
+    /// removed entry, which still leaves the total.
     #[test]
     fn an_entry_removed_between_the_locks_is_left_out_of_the_rows_and_the_total() {
-        let mut idx = sample_index();
-        let parsed = compiled("");
         let sort = SortSpec::default_for(SortKey::Size);
-        let ordered = find_matches(
-            &idx,
-            "",
-            &parsed,
-            None,
-            sort,
-            Some(3),
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order();
-        idx.apply_batch(&Batch::of(&[delete(frn(103))]));
-        let answer = ordered
-            .read_rows(&idx)
-            .expect("the index kept its entry indexes");
-        let (paths, total) = read_all(answer, &mut idx);
-        assert_eq!(paths, ["photo.JPG", "docs\\sub\\Report.PDF"]);
-        assert_eq!(total, 4);
+        let parsed = compiled("");
+        for (limit, rows) in [
+            (3, &["photo.JPG", "docs\\sub\\Report.PDF"][..]),
+            (1, &["photo.JPG"][..]),
+        ] {
+            let mut idx = sample_index();
+            let ordered = find_matches(
+                &idx,
+                "",
+                &parsed,
+                None,
+                sort,
+                Some(limit),
+                false,
+                &SeenBy::Everything,
+                &AtomicBool::new(false),
+            )
+            .order();
+            idx.apply_batch(&Batch::of(&[delete(frn(103))]));
+            let answer = ordered
+                .read_rows(&idx)
+                .expect("the index kept its entry indexes");
+            let (paths, total) = read_all(answer, &mut idx);
+            assert_eq!(paths, rows, "-n {limit}");
+            assert_eq!(total, 4, "-n {limit}");
+        }
     }
 
     /// A slot that a new file took over between the two locks names a match
@@ -5602,6 +5815,36 @@ mod tests {
             last = next;
         }
         assert_eq!(ordered.read_rows(&idx).err(), Some(IndexChanged));
+    }
+
+    /// Past the changed slots the index keeps a note of, the second lock
+    /// tests every match's slot, so an entry removed between the locks still
+    /// leaves the total when the scan kept no record of it.
+    #[test]
+    fn an_entry_removed_past_the_note_of_changes_still_leaves_the_total() {
+        let mut idx = sample_index();
+        let parsed = compiled("");
+        let ordered = find_matches(
+            &idx,
+            "",
+            &parsed,
+            None,
+            SortSpec::default_for(SortKey::Size),
+            Some(1),
+            false,
+            &SeenBy::Everything,
+            &AtomicBool::new(false),
+        )
+        .order();
+        for i in 0..=crate::index::store::SLOTS_KEPT {
+            let name = if i % 2 == 0 { "a.PDF" } else { "Report.PDF" };
+            idx.apply_batch(&Batch::of(&[rename(frn(102), frn(101), name, false)]));
+        }
+        idx.apply_batch(&Batch::of(&[delete(frn(103))]));
+        let answer = ordered.read_rows(&idx).expect("no slot was reused");
+        let (paths, total) = read_all(answer, &mut idx);
+        assert_eq!(paths, ["photo.JPG"]);
+        assert_eq!(total, 4);
     }
 
     /// `docs` with `a.txt`, `b.txt`, `c.txt` and `sub\d.txt`.

@@ -616,6 +616,12 @@ impl VolumeIndex {
         self.len() == 0
     }
 
+    /// How many slots the entries take, live and free: every entry index is
+    /// below it.
+    pub(crate) fn slot_count(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Entries structurally mutated since the previous call. The
     /// directory-rename test asserts this is exactly 1.
     #[cfg(test)]
@@ -1553,7 +1559,6 @@ impl VolumeIndex {
         self.entries.set_parent(idx, parent);
     }
 
-    #[cfg(test)]
     pub(crate) fn name_id(&self, idx: EntryIdx) -> NameId {
         self.entries.name_id(idx)
     }
@@ -2365,6 +2370,12 @@ impl VolumeIndex {
     #[inline]
     pub(crate) fn name_key(&self, idx: EntryIdx) -> u32 {
         self.names.name_key(self.entries.name_id(idx))
+    }
+
+    /// The name key of every entry bearing name `id` ([`Self::name_key`]).
+    #[inline]
+    pub(crate) fn name_key_of(&self, id: NameId) -> u32 {
+        self.names.name_key(id)
     }
 
     /// The interned pairs, indexed by [`NameId`], `folded.off` ascending: the
