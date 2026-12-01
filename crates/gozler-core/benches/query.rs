@@ -23,8 +23,8 @@ use gozler_core::index::writes::Writes;
 use gozler_core::index::{NTFS_ROOT_FRN, VolumeIndex};
 use gozler_core::links::{FolderLink, Links};
 use gozler_core::query::{
-    CompiledQuery, HeldVolume, IndexedVolume, ParseOptions, ResultRows, ResultSnapshot, RowsSpec,
-    TermMatch, Viewer, parse_query, parse_query_with, run_query,
+    CompiledQuery, HeldVolume, IndexedVolume, ParseOptions, QueryStart, ResultRows, ResultSnapshot,
+    RowsSpec, TermMatch, Viewer, parse_query, parse_query_with, run_query,
 };
 use gozler_core::scope::VolumeMounts;
 use gozler_core::types::{Frn, SortDir, SortKey, SortSpec};
@@ -627,6 +627,13 @@ fn bench_window_search(c: &mut Criterion<measure::Measure>) {
         index: &idx,
         mounts: [r"C:\".to_string()],
     });
+    // The window's files were modified in the first 30 hours of 1601, at
+    // random, so the last hour before this start holds about 3 % of them.
+    let start = QueryStart {
+        now: "1601-01-02T00:00:00Z".parse().expect("an RFC 3339 instant"),
+        time_zone: jiff::tz::TimeZone::UTC,
+        week_start: jiff::civil::Weekday::Monday,
+    };
     let mut group = c.benchmark_group("query_window_1M");
     group.sample_size(20);
     for (label, text, match_case) in [
@@ -635,6 +642,10 @@ fn bench_window_search(c: &mut Criterion<measure::Measure>) {
         ("doc rep", "doc rep", false),
         ("report match case", "report", true),
         ("ext:txt", "ext:txt", false),
+        // Filters alone, as `size:>1gb` and `dm:today` are on a real
+        // volume: the files' sizes lie below 10 MB, so about 5 % pass.
+        ("size:>9mb", "size:>9mb", false),
+        ("dm:1h", "dm:1h", false),
     ] {
         let parsed = parse_query_with(
             text,
@@ -643,6 +654,7 @@ fn bench_window_search(c: &mut Criterion<measure::Measure>) {
                 name_wildcards: true,
                 ordered_terms: true,
                 term_match: TermMatch::WordStart,
+                query_start: Some(&start),
                 ..ParseOptions::default()
             },
         )

@@ -38,7 +38,7 @@ use crate::index::volume::SubtreeWalk;
 use crate::index::writes::{Low, Values, Written};
 use crate::index::{EntryView, SeenBy, VolumeIndex};
 use crate::links::{Links, Reached};
-use crate::types::{EntryIdx, Frn, SortKey, SortSpec};
+use crate::types::{EntryIdx, Frn, SortDir, SortKey, SortSpec};
 use memchr::memmem;
 use regex::bytes::{Regex, RegexBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -82,11 +82,6 @@ impl MatchSums {
         self.folder_bytes = self.folder_bytes.saturating_add(other.folder_bytes);
         self.folder_bytes_at_least |= other.folder_bytes_at_least;
     }
-}
-
-/// The [`MatchSums`] of the matches in `matched`, in one pass over them.
-fn match_sums(index: &VolumeIndex, matched: &Slots) -> MatchSums {
-    sums_of(index, matched.iter(), |folder| matched.contains(folder))
 }
 
 /// The [`MatchSums`] of the entries `matches`, whose folders
@@ -167,6 +162,24 @@ impl Totals {
         self.folders += other.folders;
         Ok(())
     }
+
+    /// The totals of the entries `matches` of `index`.
+    fn of(
+        index: &VolumeIndex,
+        matches: impl Iterator<Item = EntryIdx>,
+    ) -> Result<Self, SizeOverflow> {
+        let mut totals = Totals::default();
+        for entry in matches.map(|idx| index.entry(idx)) {
+            if entry.is_dir() {
+                totals.folders += 1;
+            } else {
+                totals.files += 1;
+                let size = entry.size().unwrap_or(0);
+                totals.size = totals.size.checked_add(size).ok_or(SizeOverflow)?;
+            }
+        }
+        Ok(totals)
+    }
 }
 
 /// The summed size of the matching files does not fit in a `u64`.
@@ -226,7 +239,7 @@ pub struct CompiledQuery {
     /// The bit and the needle of the [`Check::Component`] with the longest
     /// needle that is a clause on its own and not negated: every match has a
     /// path component that contains it. Drives the component walk of
-    /// [`scan`] when no `prefilter` drives the arena scan.
+    /// [`visit_candidates`] when no `prefilter` drives the arena scan.
     component_literal: Option<(u8, Vec<u8>)>,
     /// Literals one of which the folded name of every match holds where the
     /// literal says, from the clause whose every term is a positive name
@@ -242,6 +255,10 @@ pub struct CompiledQuery {
     /// the path, and the literal of `*\docs\*` is `\docs\`, which no name
     /// contains.
     prefilter: Vec<Literal>,
+    /// The clause `file:`, which the name scan tests of each entry in place
+    /// of an `ext:` clause that it decides once per name
+    /// ([`CompiledClause::tests_only_extension`]).
+    files: CompiledClause,
     /// The request's query has no clause, so it matches every entry; the
     /// clause [`Self::with_links`] adds for a scope does not count.
     every_entry: bool,
@@ -365,9 +382,19 @@ pub(super) enum Matcher {
     /// ASCII would turn `\D` into `\d`.
     Regex(Regex),
     Ordered {
-        terms: Vec<memmem::Finder<'static>>,
+        terms: Vec<OrderedTerm>,
+        /// The query's match mode, which `terms` read for each term.
         term_match: TermMatch,
     },
+}
+
+/// One term of [`Matcher::Ordered`] and where in the text it counts,
+/// decided when the query compiles: a start of the name only for the first
+/// term, and a word start only for a term that starts with a letter or
+/// digit, because one that does not starts its own word.
+pub(super) struct OrderedTerm {
+    finder: memmem::Finder<'static>,
+    term_match: TermMatch,
 }
 
 impl CompiledQuery {
@@ -475,29 +502,23 @@ impl CompiledQuery {
             let [
                 CompiledTerm {
                     negated: false,
-                    check: Check::Text(Target::Path, Matcher::Ordered { terms, term_match }),
+                    check: Check::Text(Target::Path, Matcher::Ordered { terms, .. }),
                     ..
                 },
             ] = clause.terms.as_slice()
             else {
                 continue;
             };
-            for (index, finder) in terms.iter().enumerate() {
+            for term in terms {
                 if components.len() == MAX_COMPONENT_TERMS {
                     break;
                 }
-                let matcher = match term_match {
-                    TermMatch::Anywhere => Matcher::Contains(finder.clone()),
-                    TermMatch::WholeWords => Matcher::WholeWord(finder.clone()),
-                    TermMatch::NameStart if index == 0 => Matcher::Start(finder.needle().to_vec()),
-                    TermMatch::WordStart | TermMatch::NameStart
-                        if is_word(crate::wtf8::CodePoints::new(finder.needle()).next()) =>
-                    {
-                        Matcher::WordStart(finder.clone())
-                    }
-                    TermMatch::WordStart | TermMatch::NameStart => {
-                        Matcher::Contains(finder.clone())
-                    }
+                let finder = term.finder.clone();
+                let matcher = match term.term_match {
+                    TermMatch::Anywhere => Matcher::Contains(finder),
+                    TermMatch::WholeWords => Matcher::WholeWord(finder),
+                    TermMatch::NameStart => Matcher::Start(finder.needle().to_vec()),
+                    TermMatch::WordStart => Matcher::WordStart(finder),
                 };
                 if matcher.component_needle().is_none() && !matcher.is_first_component_start() {
                     continue;
@@ -550,6 +571,13 @@ impl CompiledQuery {
             components,
             component_literal,
             prefilter,
+            files: CompiledClause {
+                terms: vec![CompiledTerm {
+                    negated: false,
+                    check: Check::Kind(Kind::File),
+                    through: None,
+                }],
+            },
             every_entry: parsed.clauses.is_empty(),
             scope: None,
             link_targets: Vec::new(),
@@ -893,7 +921,9 @@ impl CompiledClause {
                 (Matcher::WholeWord(finder), TermMatch::WholeWords) => finder,
                 _ => return false,
             };
-            terms.iter().any(|term| term.needle() == finder.needle())
+            terms
+                .iter()
+                .any(|term| term.finder.needle() == finder.needle())
         })
     }
 
@@ -984,6 +1014,26 @@ impl CompiledClause {
         self.terms
             .iter()
             .all(|term| matches!(term.check, Check::Text(Target::Name, _)))
+    }
+
+    /// Whether every term is a positive `ext:`, so the clause passes no
+    /// folder, and passes a file exactly when its name passes
+    /// [`Self::passes_as_file`].
+    fn tests_only_extension(&self) -> bool {
+        self.terms
+            .iter()
+            .all(|term| !term.negated && matches!(term.check, Check::Extension(_)))
+    }
+
+    /// [`Self::passes`] for a file named `name` as stored, of a clause that
+    /// [`Self::tests_only_extension`].
+    fn passes_as_file(&self, name: &[u8], folded: &mut Vec<u8>) -> bool {
+        self.terms.iter().any(|term| match &term.check {
+            Check::Extension(exts) => {
+                extension(name, false).is_some_and(|ext| is_one_of(exts, ext, folded))
+            }
+            _ => unreachable!("a clause that tests only the extension holds only ext: terms"),
+        })
     }
 
     /// Whether every folded name that holds one of `literals` where it
@@ -1230,7 +1280,22 @@ impl Check {
                     Target::Name
                 },
                 Matcher::Ordered {
-                    terms: terms.iter().map(|term| finder(term)).collect(),
+                    terms: (terms.iter().enumerate())
+                        .map(|(at, term)| {
+                            let finder = finder(term);
+                            let starts_word =
+                                is_word(crate::wtf8::CodePoints::new(finder.needle()).next());
+                            let term_match = match term_match {
+                                TermMatch::NameStart if at == 0 => TermMatch::NameStart,
+                                TermMatch::WordStart | TermMatch::NameStart if starts_word => {
+                                    TermMatch::WordStart
+                                }
+                                TermMatch::WordStart | TermMatch::NameStart => TermMatch::Anywhere,
+                                other => *other,
+                            };
+                            OrderedTerm { finder, term_match }
+                        })
+                        .collect(),
                     term_match: *term_match,
                 },
             ),
@@ -1352,17 +1417,8 @@ impl Check {
                 Metadata::DateModified => entry.mtime().is_none(),
                 Metadata::DateCreated => entry.created().is_none(),
             },
-            Check::Extension(exts) => match extension(entry.name(), entry.is_dir()) {
-                // An ASCII extension folds to its lowercase, and a folded
-                // value is lowercase already.
-                Some(ext) if ext.is_ascii() => exts.iter().any(|e| e.eq_ignore_ascii_case(ext)),
-                Some(ext) => {
-                    scratch.extension.clear();
-                    crate::fold::fold_accents_into(ext, &mut scratch.extension);
-                    exts.contains(&scratch.extension)
-                }
-                None => false,
-            },
+            Check::Extension(exts) => extension(entry.name(), entry.is_dir())
+                .is_some_and(|ext| is_one_of(exts, ext, &mut scratch.extension)),
             Check::Parent(folder) => {
                 // The path ends with the name in the same form, after the
                 // folder's path and, unless that is empty, a separator.
@@ -1475,6 +1531,19 @@ impl Check {
     }
 }
 
+/// Whether `ext`, an extension as stored, is one of the extensions `exts`,
+/// which are folded. `folded` is a buffer for a fold of `ext`.
+fn is_one_of(exts: &[Vec<u8>], ext: &[u8], folded: &mut Vec<u8>) -> bool {
+    // An ASCII extension folds to its lowercase, and a folded value is
+    // lowercase already.
+    if ext.is_ascii() {
+        return exts.iter().any(|e| e.eq_ignore_ascii_case(ext));
+    }
+    folded.clear();
+    crate::fold::fold_accents_into(ext, folded);
+    exts.contains(folded)
+}
+
 /// Whether `range` holds a value known to lie from `least` to `most`, such
 /// as a folder's size after a size pass that stopped, which is at least its
 /// sum, or a value of the writes table that may be low (rule 13):
@@ -1567,16 +1636,18 @@ impl Matcher {
                 term_match,
             });
         }
-        let text = match self {
-            Matcher::Wildcard(wildcard) => wildcard.longest_literal()?,
-            Matcher::Ordered { terms, .. } => terms
-                .iter()
-                .max_by_key(|finder| finder.needle().len())?
-                .needle()
-                .to_vec(),
-            _ => return None,
-        };
-        Some(Literal::anywhere(text))
+        match self {
+            Matcher::Wildcard(wildcard) => Some(Literal::anywhere(wildcard.longest_literal()?)),
+            // The longest term counts where it does in the name.
+            Matcher::Ordered { terms, .. } => {
+                let longest = terms.iter().max_by_key(|term| term.finder.needle().len())?;
+                Some(Literal {
+                    text: longest.finder.needle().to_vec(),
+                    term_match: longest.term_match,
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The text this matcher tests and where in the text it counts, when a
@@ -1600,9 +1671,7 @@ impl Matcher {
             Matcher::Start(start) => text.starts_with(start),
             Matcher::Wildcard(wildcard) => wildcard.matches_into(text, code_points),
             Matcher::Regex(regex) => regex.is_match(text),
-            Matcher::Ordered { terms, term_match } => {
-                ordered_parts(terms, *term_match, text, |_| {})
-            }
+            Matcher::Ordered { terms, .. } => ordered_parts(terms, text, |_| {}),
         }
     }
 
@@ -1696,7 +1765,7 @@ impl Matcher {
         code_points: &mut CodePointBuf,
         parts: &mut Vec<Range<usize>>,
     ) {
-        let found = |finder: &memmem::Finder, accept: fn(&Occurrence) -> bool| {
+        let found = |finder: &memmem::Finder, accept: fn(&Occurrence<'_>) -> bool| {
             let len = finder.needle().len();
             occurrences(finder, text, 0)
                 .filter(accept)
@@ -1705,8 +1774,8 @@ impl Matcher {
         };
         match self {
             Matcher::Contains(finder) => parts.extend(found(finder, |_| true)),
-            Matcher::WholeWord(finder) => parts.extend(found(finder, Occurrence::is_whole_word)),
-            Matcher::WordStart(finder) => parts.extend(found(finder, Occurrence::is_word_start)),
+            Matcher::WholeWord(finder) => parts.extend(found(finder, |o| o.is_whole_word())),
+            Matcher::WordStart(finder) => parts.extend(found(finder, |o| o.is_word_start())),
             Matcher::Start(start) => {
                 if text.starts_with(start) {
                     parts.push(0..start.len());
@@ -1714,9 +1783,9 @@ impl Matcher {
             }
             Matcher::Wildcard(wildcard) => wildcard.literal_parts(text, code_points, parts),
             Matcher::Regex(regex) => parts.extend(regex.find_iter(text).map(|m| m.range())),
-            Matcher::Ordered { terms, term_match } => {
+            Matcher::Ordered { terms, .. } => {
                 let before = parts.len();
-                if !ordered_parts(terms, *term_match, text, |range| parts.push(range)) {
+                if !ordered_parts(terms, text, |range| parts.push(range)) {
                     parts.truncate(before);
                 }
             }
@@ -1725,26 +1794,23 @@ impl Matcher {
 }
 
 fn ordered_parts(
-    terms: &[memmem::Finder<'static>],
-    term_match: TermMatch,
+    terms: &[OrderedTerm],
     text: &[u8],
     mut matched: impl FnMut(Range<usize>),
 ) -> bool {
     let mut from = 0;
-    for (index, finder) in terms.iter().enumerate() {
-        let occurrence = occurrences(finder, text, from).find(|occurrence| match term_match {
-            TermMatch::Anywhere => true,
-            TermMatch::WholeWords => occurrence.is_whole_word(),
-            TermMatch::NameStart if index == 0 => occurrence.start == 0,
-            TermMatch::WordStart | TermMatch::NameStart => {
-                !is_word(crate::wtf8::CodePoints::new(finder.needle()).next())
-                    || occurrence.is_word_start()
-            }
-        });
+    for term in terms {
+        let occurrence =
+            occurrences(&term.finder, text, from).find(|occurrence| match term.term_match {
+                TermMatch::Anywhere => true,
+                TermMatch::WholeWords => occurrence.is_whole_word(),
+                TermMatch::NameStart => occurrence.start == 0,
+                TermMatch::WordStart => occurrence.is_word_start(),
+            });
         let Some(occurrence) = occurrence else {
             return false;
         };
-        let end = occurrence.start + finder.needle().len();
+        let end = occurrence.start + term.finder.needle().len();
         matched(occurrence.start..end);
         from = end;
     }
@@ -1773,30 +1839,34 @@ pub(super) fn is_word(cp: Option<u32>) -> bool {
         .is_some_and(char::is_alphanumeric)
 }
 
-/// Where a needle occurs in a text, and the code points right before and
-/// after it; `None` at an edge of the text.
-struct Occurrence {
+/// Where a needle occurs in a text. A test reads only the characters beside
+/// it that it needs: a word start, the test of the window's default mode,
+/// reads the one byte before it when that byte is ASCII.
+struct Occurrence<'a> {
+    text: &'a [u8],
     start: usize,
-    before: Option<u32>,
-    after: Option<u32>,
+    len: usize,
 }
 
-impl Occurrence {
+impl<'a> Occurrence<'a> {
     /// The occurrence of a needle of `len` bytes at `start` in `text`.
-    fn at(text: &[u8], start: usize, len: usize) -> Self {
-        Occurrence {
-            start,
-            before: last_code_point(&text[..start]),
-            after: crate::wtf8::CodePoints::new(&text[start + len..]).next(),
-        }
+    fn at(text: &'a [u8], start: usize, len: usize) -> Self {
+        Occurrence { text, start, len }
     }
 
     fn is_whole_word(&self) -> bool {
-        !is_word(self.before) && !is_word(self.after)
+        self.is_word_start()
+            && !is_word(crate::wtf8::CodePoints::new(&self.text[self.start + self.len..]).next())
     }
 
     fn is_word_start(&self) -> bool {
-        !is_word(self.before)
+        match self.start.checked_sub(1).map(|before| self.text[before]) {
+            None => true,
+            // An ASCII character is a letter or digit as `char` reads it
+            // exactly when it is an ASCII one.
+            Some(byte) if byte.is_ascii() => !byte.is_ascii_alphanumeric(),
+            Some(_) => !is_word(last_code_point(&self.text[..self.start])),
+        }
     }
 }
 
@@ -1814,7 +1884,7 @@ fn occurrences<'a>(
     finder: &'a memmem::Finder,
     text: &'a [u8],
     mut from: usize,
-) -> impl Iterator<Item = Occurrence> + 'a {
+) -> impl Iterator<Item = Occurrence<'a>> + 'a {
     std::iter::from_fn(move || {
         let start = from + finder.find(text.get(from..)?)?;
         // The next occurrence may overlap this one: `a-a` in `xa-a-a`.
@@ -2075,7 +2145,7 @@ pub(crate) fn find_matches(
     stop: &AtomicBool,
 ) -> Matches {
     let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
-    scan.kept = Some(Kept::new(sort, limit, index));
+    scan.kept = Some(Kept::new(sort, limit));
     scan.run(mount_prefix, scope, SUBTREE_WALK_MAX);
     let Scan {
         mut records,
@@ -2090,7 +2160,7 @@ pub(crate) fn find_matches(
         // No one reads a stopped search, so its matches are neither summed
         // nor ordered.
         records.clear();
-        matched = Slots::default();
+        matched = Matched::Records;
     }
     let origin = Origin {
         instance: index.instance(),
@@ -2098,7 +2168,7 @@ pub(crate) fn find_matches(
         changes: index.change_mark(),
         scope: scope.map(|s| (s, index.entry(s).frn())),
         sort,
-        sums: sums.then(|| match_sums(index, &matched)),
+        sums: sums.then(|| matched.sums(index, &records)),
         mount_prefix: mount_prefix.to_string(),
     };
     let end = limit.map_or(records.len(), |n| (n as usize).min(records.len()));
@@ -2126,9 +2196,9 @@ pub(super) fn key_found(
     origin: Origin,
     seen_by: &SeenBy,
 ) -> Matches {
-    let mut kept = Kept::new(origin.sort, None, index);
+    let mut kept = Kept::new(origin.sort, None);
     for record in &mut records {
-        if let Some(keyed) = kept.found(index, seen_by, record.idx()) {
+        if let Some(keyed) = kept.found(index, seen_by, record.idx(), None) {
             *record = keyed;
         }
     }
@@ -2138,11 +2208,62 @@ pub(super) fn key_found(
     Matches {
         end: records.len(),
         records,
-        matched: kept.matched,
+        matched: Matched::Records,
         found_at: index.change_mark(),
         path_folders,
         origin,
     }
+}
+
+/// Which entries a search on one volume matched, besides those its records
+/// name.
+enum Matched {
+    /// None: the records are every match.
+    Records,
+    /// The slot of every match.
+    Slots(Slots),
+    /// Every live entry but the root and lost+found, of an index of `slots`
+    /// slots: an empty search over an index with no orphan
+    /// ([`VolumeIndex::has_orphans`]), which holds no placeholder, because a
+    /// placeholder is made below lost+found and leaves it only when its own
+    /// record makes it a real entry.
+    Every { slots: usize },
+}
+
+impl Matched {
+    /// The [`MatchSums`] of the matches, whose records are `records`.
+    fn sums(&self, index: &VolumeIndex, records: &[SortRecord]) -> MatchSums {
+        match self {
+            Matched::Records => {
+                // Only a folder among them can hold another, and a search
+                // seldom matches many folders.
+                let matches = || records.iter().map(|record| record.idx());
+                let folders: FxHashSet<EntryIdx> =
+                    matches().filter(|&idx| index.entry(idx).is_dir()).collect();
+                sums_of(index, matches(), |folder| folders.contains(&folder))
+            }
+            Matched::Slots(matched) => {
+                sums_of(index, matched.iter(), |folder| matched.contains(folder))
+            }
+            // Every folder below the root matches, so only a folder in the
+            // root adds its size.
+            Matched::Every { .. } => sums_of(index, every_match(index), |_| true),
+        }
+    }
+
+    /// The [`Totals`] of the matches, whose records are `records`.
+    fn totals(&self, index: &VolumeIndex, records: &[SortRecord]) -> Result<Totals, SizeOverflow> {
+        match self {
+            Matched::Records => Totals::of(index, records.iter().map(|record| record.idx())),
+            Matched::Slots(matched) => Totals::of(index, matched.iter()),
+            Matched::Every { .. } => Totals::of(index, every_match(index)),
+        }
+    }
+}
+
+/// The matches of [`Matched::Every`].
+fn every_match(index: &VolumeIndex) -> impl Iterator<Item = EntryIdx> + '_ {
+    index.live_entries().filter(|&idx| !index.is_synthetic(idx))
 }
 
 /// The keyed matches of one search on one volume, after the first hold of
@@ -2150,8 +2271,7 @@ pub(super) fn key_found(
 pub(crate) struct Matches {
     /// Every match, or for a limited search those that [`Kept`] kept.
     records: Vec<SortRecord>,
-    /// The slot of every match.
-    matched: Slots,
+    matched: Matched,
     /// [`VolumeIndex::change_mark`] when the matches were found: for a
     /// result snapshot sorted again, at that sort, not at the search that
     /// [`Origin::changes`] marks.
@@ -2171,7 +2291,7 @@ pub(crate) struct OrderedMatches {
     /// other records with the keys of the last row, unsorted, which
     /// [`Self::read_rows`] orders with the rows; the rest are in no order.
     records: Vec<SortRecord>,
-    matched: Slots,
+    matched: Matched,
     found_at: ChangeMark,
     end: usize,
     ties_end: usize,
@@ -2292,20 +2412,48 @@ impl OrderedMatches {
         // took over the slot, or the entry was removed, which the index notes
         // as a change of the slot. So only the changed slots are tested, and
         // every match only when more changed than the index keeps a note of.
+        // Without the slots of the matches, a died slot that no record names
+        // is left in the set, and the count below passes over it.
         let died: FxHashSet<EntryIdx> = match index.changed_since(self.found_at) {
             Some((changed, _)) => reused
                 .chain(changed.filter(|&idx| !index.is_live(idx)))
-                .filter(|&idx| self.matched.contains(idx))
+                .filter(|&idx| match &self.matched {
+                    Matched::Slots(matched) => matched.contains(idx),
+                    Matched::Records | Matched::Every { .. } => true,
+                })
                 .collect(),
             None => {
                 let reused: FxHashSet<EntryIdx> = reused.collect();
-                self.matched
-                    .iter()
-                    .filter(|idx| !index.is_live(*idx) || reused.contains(idx))
-                    .collect()
+                let dead = |idx: &EntryIdx| !index.is_live(*idx) || reused.contains(idx);
+                match &self.matched {
+                    Matched::Slots(matched) => matched.iter().filter(dead).collect(),
+                    Matched::Records | Matched::Every { .. } => {
+                        self.records.iter().map(|r| r.idx()).filter(dead).collect()
+                    }
+                }
             }
         };
-        let matches = self.matched.len();
+        // The matches that still live.
+        let matches = match &self.matched {
+            Matched::Slots(matched) => matched.len() - died.len(),
+            Matched::Records if died.is_empty() => self.records.len(),
+            Matched::Records => (self.records.iter())
+                .filter(|record| !died.contains(&record.idx()))
+                .count(),
+            // The entries live now, less the root, lost+found and each entry
+            // made since: in a slot that a new entry took over, or in one
+            // the index added. Each other live entry was a match.
+            Matched::Every { slots } => {
+                let reused = index.reused_since(origin.reuse_mark).ok_or(IndexChanged)?;
+                let made_in_reused: FxHashSet<EntryIdx> = reused
+                    .filter(|&idx| (idx as usize) < *slots && index.is_live(idx))
+                    .collect();
+                let made_in_added = (*slots..index.slot_count())
+                    .filter(|&idx| index.is_live(idx as EntryIdx))
+                    .count();
+                index.len() - 2 - made_in_reused.len() - made_in_added
+            }
+        };
         self.records.truncate(self.ties_end);
         // A removed entry's slot names no name, which the tie runs read, and
         // a reused one names another file.
@@ -2321,14 +2469,15 @@ impl OrderedMatches {
         if self.records.len() < self.records.capacity() / 2 {
             self.records.shrink_to_fit();
         }
-        let past_cut = (matches - died.len() - self.records.len()) as u64;
+        let past_cut = (matches - self.records.len()) as u64;
         Ok(VolumeRows::new(self.records, index, past_cut, origin))
     }
 }
 
 /// The [`Totals`] of every match of `query` over `index` that `seen_by`
 /// sees, with `scope` as in [`find_matches`]. No path is built and nothing
-/// is ordered.
+/// is ordered: a search for no row keeps no record, only the slot of each
+/// match.
 pub(super) fn run_totals(
     index: &VolumeIndex,
     mount_prefix: &str,
@@ -2337,23 +2486,11 @@ pub(super) fn run_totals(
     seen_by: &SeenBy,
     stop: &AtomicBool,
 ) -> Result<Totals, SizeOverflow> {
-    let records = scan(index, mount_prefix, query, scope, seen_by, stop).records;
-    let mut totals = Totals::default();
-    for entry in records.iter().map(|r| index.entry(r.idx())) {
-        totals.add(if entry.is_dir() {
-            Totals {
-                folders: 1,
-                ..Totals::default()
-            }
-        } else {
-            Totals {
-                files: 1,
-                size: entry.size().unwrap_or(0),
-                ..Totals::default()
-            }
-        })?;
-    }
-    Ok(totals)
+    let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
+    scan.kept = Some(Kept::new(SortSpec::default(), Some(0)));
+    scan.run(mount_prefix, scope, SUBTREE_WALK_MAX);
+    let kept = scan.kept.expect("the scan above keeps its matches");
+    kept.matched.totals(index, &scan.records)
 }
 
 /// A folder-scoped query walks the scope's subtree instead of scanning the
@@ -2430,6 +2567,7 @@ fn path_candidate(query: &CompiledQuery) -> Option<(&CompiledTerm, Vec<Vec<u8>>)
 /// unordered records whose keys are not set yet. Once `stop` is set, it
 /// tests no more entries and returns the matches found so far; the caller
 /// then sends them to no one.
+#[cfg(test)]
 fn scan<'q, 'i>(
     index: &'i VolumeIndex,
     mount_prefix: &str,
@@ -2452,6 +2590,7 @@ fn scan<'q, 'i>(
 /// [`scan`], with a scope walked unconditionally up to `walk_floor` entries
 /// instead of [`SUBTREE_WALK_MAX`], so a test can make a small tree choose
 /// between walking and scanning.
+#[cfg(test)]
 fn scan_with<'q, 'i>(
     index: &'i VolumeIndex,
     mount_prefix: &str,
@@ -2466,7 +2605,7 @@ fn scan_with<'q, 'i>(
     scan
 }
 
-/// Visits the candidates of [`scan_with`]. `READS_PATH` is set when the
+/// Visits the candidates of [`Scan::run`]. `READS_PATH` is set when the
 /// query has component or path clauses, so every candidate that reaches
 /// them runs them inline ([`Scan::visit`]).
 fn visit_candidates<const READS_PATH: bool>(
@@ -2507,6 +2646,22 @@ fn visit_candidates<const READS_PATH: bool>(
     let scope = scope.filter(|&root| root != index.root());
     scan.scope = scope;
 
+    // The empty search over an index with no orphan matches every entry but
+    // the root and lost+found, so a page of it sorted by name is the
+    // entries of the first names in the order of their keys, and no entry
+    // is tested.
+    if scope.is_none()
+        && query.clauses.is_empty()
+        && matches!(scan.seen_by, SeenBy::Everything)
+        && !index.has_orphans()
+        && let Some(kept) = &scan.kept
+        && kept.sort.key == SortKey::Name
+        && !kept.keeps_every_match()
+    {
+        scan.keep_in_name_order();
+        return;
+    }
+
     // Folder scope: walk the scope subtree via the child chains, so cost
     // tracks the folder, not the volume. Membership is by construction, so
     // the candidates are tested without the scope (its ancestry walk is the
@@ -2543,45 +2698,65 @@ fn visit_candidates<const READS_PATH: bool>(
     // exactly that holds for every hit and is not tested, and a clause that
     // tests only the name is tested once per name, not once per entry. A
     // search for names alone then tests no clause per entry. A hit proves
-    // nothing of the raw name that a query that matches case tests.
+    // nothing of the raw name that a query that matches case tests. An
+    // `ext:` clause is decided per name too, and leaves a test per entry
+    // that it is a file.
     if !query.prefilter.is_empty() {
-        let (by_name, by_entry): (Vec<_>, Vec<_>) = scan
-            .entry_clauses
-            .iter()
-            .copied()
-            .filter(|clause| query.match_case || !clause.is_proven_by(&query.prefilter))
-            .partition(|clause| clause.tests_only_name());
+        let mut by_name = Vec::new();
+        let mut by_extension = Vec::new();
+        let mut by_entry = Vec::new();
+        for clause in scan.entry_clauses.iter().copied() {
+            if !query.match_case && clause.is_proven_by(&query.prefilter) {
+                continue;
+            }
+            if clause.tests_only_name() {
+                by_name.push(clause);
+            } else if clause.tests_only_extension() {
+                by_extension.push(clause);
+            } else {
+                by_entry.push(clause);
+            }
+        }
+        if !by_extension.is_empty() {
+            by_entry.insert(0, &query.files);
+        }
         scan.entry_clauses = by_entry;
-        let name = |id| {
-            if query.match_case {
+        // A scope walk that priced this scan already found the names.
+        let mut names = prefilter_names.unwrap_or_else(|| {
+            let mut ids = Vec::new();
+            for_each_name_containing_any(index, &query.prefilter, |id| {
+                ids.push(id);
+                !scan.stopped()
+            });
+            ids
+        });
+        let Scratch {
+            code_points,
+            extension,
+            ..
+        } = &mut scan.scratch;
+        names.retain(|&id| {
+            let name = if query.match_case {
                 index.name_of(id)
             } else {
                 index.folded_name_of(id)
-            }
-        };
-        let mut on_name = |id: NameId| {
-            let code_points = &mut scan.scratch.code_points;
-            if !by_name
+            };
+            by_name
                 .iter()
-                .all(|clause| clause.passes_name(name(id), code_points))
-            {
-                return !scan.stopped();
-            }
-            let synthetic = index.name_may_be_synthetic(id);
-            index.name_chain(id).all(|idx| {
-                (synthetic && index.is_synthetic(idx)) || scan.visit::<READS_PATH>(idx, scope)
-            })
-        };
-        // A scope walk that priced this scan already found the names.
-        match prefilter_names {
-            Some(ids) => {
-                for id in ids {
-                    if !on_name(id) {
-                        break;
-                    }
-                }
-            }
-            None => for_each_name_containing_any(index, &query.prefilter, on_name),
+                .all(|clause| clause.passes_name(name, code_points))
+                && (by_extension.iter())
+                    .all(|clause| clause.passes_as_file(index.name_of(id), extension))
+        });
+        // With nothing left to test of an entry, each one is kept as found.
+        if !READS_PATH
+            && scan.entry_clauses.is_empty()
+            && scope.is_none()
+            && matches!(scan.seen_by, SeenBy::Everything)
+            && !index.has_orphans()
+        {
+            visit_named_entries::<false, false>(scan, &names, scope);
+        } else {
+            visit_named_entries::<READS_PATH, true>(scan, &names, scope);
         }
         return;
     }
@@ -2622,9 +2797,143 @@ fn visit_candidates<const READS_PATH: bool>(
     if scope.is_none() && query.clauses.is_empty() && scan.keeps_every_match() {
         scan.records.reserve_exact(index.len());
     }
+    // A clause of one test of one column, such as `size:>1gb` or
+    // `attrib:h`, reads that column of every slot first, so an entry it
+    // fails costs no visit. A test of a size passes a folder whose size is
+    // a lower bound too, which the visit then decides.
+    if let Some(check) = column_check(query) {
+        match *check {
+            Check::Size(range) => visit_where::<READS_PATH>(scan, scope, |entry| {
+                entry.size().is_some_and(|size| range.contains(size))
+            }),
+            Check::DateModified(range) => visit_where::<READS_PATH>(scan, scope, |entry| {
+                entry.mtime().is_some_and(|date| range.contains(date))
+            }),
+            Check::DateCreated(range) => visit_where::<READS_PATH>(scan, scope, |entry| {
+                entry.created().is_some_and(|date| range.contains(date))
+            }),
+            Check::Attributes { packed, folder } => {
+                visit_where::<READS_PATH>(scan, scope, |entry| {
+                    entry.packed_attributes().contains(packed) && (entry.is_dir() || !folder)
+                })
+            }
+            Check::Kind(kind) => visit_where::<READS_PATH>(scan, scope, |entry| {
+                entry.is_dir() == (kind == Kind::Folder)
+            }),
+            _ => unreachable!("column_check gives a test of one column"),
+        }
+        return;
+    }
     for idx in index.live_entries() {
         if !index.is_synthetic(idx) && !scan.visit::<READS_PATH>(idx, scope) {
             break;
+        }
+    }
+}
+
+/// The check of a clause that is one positive test of one column of an
+/// entry, which [`visit_where`] can read alone: a size, a date or the
+/// attributes, or else the kind, which most entries pass.
+fn column_check(query: &CompiledQuery) -> Option<&Check> {
+    query
+        .clauses
+        .iter()
+        .filter_map(|clause| match clause.terms.as_slice() {
+            [
+                CompiledTerm {
+                    negated: false,
+                    check,
+                    through: None,
+                },
+            ] => Some(check),
+            _ => None,
+        })
+        .filter(|check| {
+            matches!(
+                check,
+                Check::Size(_)
+                    | Check::DateModified(_)
+                    | Check::DateCreated(_)
+                    | Check::Attributes { .. }
+                    | Check::Kind(_)
+            )
+        })
+        .min_by_key(|check| matches!(check, Check::Kind(_)))
+}
+
+/// Visits each live entry, in the order of the slots, for which `passes`,
+/// a test of its columns, holds. A free slot keeps the values of the entry
+/// it held, so `passes` runs first and the slot is tested only when it
+/// holds.
+fn visit_where<const READS_PATH: bool>(
+    scan: &mut Scan<'_, '_>,
+    scope: Option<EntryIdx>,
+    passes: impl Fn(EntryView<'_>) -> bool,
+) {
+    let index = scan.index;
+    for idx in 0..index.slot_count() as EntryIdx {
+        if passes(index.entry(idx))
+            && index.is_live(idx)
+            && !index.is_synthetic(idx)
+            && !scan.visit::<READS_PATH>(idx, scope)
+        {
+            return;
+        }
+    }
+}
+
+/// The share of a volume's entries, as one in this many, past which the
+/// entries that bear the names of [`visit_named_entries`] are found by one
+/// pass over every slot instead of by their same-name chains. A cache line
+/// holds 16 name ids, so the pass reads one line for every 16 slots, in
+/// order, which the processor fetches ahead; a chain reads at least one
+/// line for each entry, at a slot it cannot predict. From one entry in 16
+/// on, the pass reads no more lines, and cheaper ones. That is a bound, not
+/// the measured break-even: the pass also works on every slot and reads
+/// each match's name rank, so only matched bench runs can move it.
+const SLOT_PASS_SHARE: usize = 16;
+
+/// Visits the entries that bear one of `names`, each once: through each
+/// name's same-name chain, or, when they are more than a
+/// [`SLOT_PASS_SHARE`] of the volume, in one pass over every slot. With
+/// `TESTS` unset, nothing is left to test of an entry, and each one is kept
+/// as it is found.
+fn visit_named_entries<const READS_PATH: bool, const TESTS: bool>(
+    scan: &mut Scan<'_, '_>,
+    names: &[NameId],
+    scope: Option<EntryIdx>,
+) {
+    let index = scan.index;
+    let entries: usize = names
+        .iter()
+        .map(|&id| index.name_refcount(id) as usize)
+        .sum();
+    if entries > index.len() / SLOT_PASS_SHARE {
+        // One bit for each name of the index.
+        let mut named = Slots::new(index.name_pairs().len());
+        for &id in names {
+            named.insert(id);
+        }
+        for idx in 0..index.slot_count() as EntryIdx {
+            // A free slot bears no name, which no bit stands for.
+            let id = index.name_id(idx);
+            if named.contains(id)
+                && !index.is_synthetic(idx)
+                && !scan.visit_named::<READS_PATH, TESTS>(idx, id, scope)
+            {
+                return;
+            }
+        }
+        return;
+    }
+    for &id in names {
+        let synthetic = index.name_may_be_synthetic(id);
+        for idx in index.name_chain(id) {
+            if !(synthetic && index.is_synthetic(idx))
+                && !scan.visit_named::<READS_PATH, TESTS>(idx, id, scope)
+            {
+                return;
+            }
         }
     }
 }
@@ -2755,8 +3064,9 @@ fn name_at(pairs: &[NamePair], from: usize, pos: u32) -> usize {
     }
 }
 
-/// The component walk of [`scan`] gives up past this share of a volume's
-/// entries, as one in this many, and the scan visits every entry instead.
+/// The component walk of [`visit_candidates`] gives up past this share of a
+/// volume's entries, as one in this many, and the scan visits every entry
+/// instead.
 /// So a walk that gives up adds at most a quarter of a full pass, while one
 /// that finishes visits at most a quarter of the entries.
 const COMPONENT_WALK_SHARE: usize = 4;
@@ -2785,11 +3095,13 @@ struct Scan<'q, 'i> {
     /// too.
     folder_facts: Option<FolderFacts<Option<PathFacts>>>,
     path: Vec<u8>,
-    /// The matches' folders. ONE memo, shared by the presentability check and
-    /// the path sort: both need exactly these folders.
+    /// The matches' folders, which a path sort copies.
     folders: FolderCopy,
     /// The table `folders` copies into.
     folder_names: ResultNames,
+    /// The entries below lost+found, found at the first entry that
+    /// [`Self::is_orphan`] asks about.
+    orphans: Option<Slots>,
     scope_memo: FxHashMap<EntryIdx, bool>,
     scratch: Scratch,
     /// The matches, unkeyed, or as `kept` keeps them.
@@ -2797,8 +3109,8 @@ struct Scan<'q, 'i> {
     /// How [`find_matches`] keeps its matches, which it sets before the
     /// walk; `None` keeps every match unkeyed.
     kept: Option<Kept>,
-    /// The folder the matches are in, set by [`scan`]; `None` for the whole
-    /// volume.
+    /// The folder the matches are in, set by [`visit_candidates`]; `None`
+    /// for the whole volume.
     scope: Option<EntryIdx>,
     /// [`CompiledQuery::deepest`], which no walk below an entry passes.
     deepest: Option<u32>,
@@ -2869,6 +3181,7 @@ impl<'q, 'i> Scan<'q, 'i> {
             path: Vec::new(),
             folders: FolderCopy::new(index, mount_prefix, None, &mut folder_names),
             folder_names,
+            orphans: None,
             scope_memo: FxHashMap::default(),
             scratch,
             records: Vec::new(),
@@ -2880,7 +3193,9 @@ impl<'q, 'i> Scan<'q, 'i> {
     }
 
     /// Visits the candidates of the query below `scope`, or of the whole
-    /// volume mounted at `mount_prefix`, as [`scan_with`] does.
+    /// volume mounted at `mount_prefix`, with a scope walked unconditionally
+    /// up to `walk_floor` entries ([`SUBTREE_WALK_MAX`]). Once the request is
+    /// stopped, it tests no more entries.
     fn run(&mut self, mount_prefix: &str, scope: Option<EntryIdx>, walk_floor: usize) {
         if self.component_bits.is_some() || self.query_paths.is_some() {
             visit_candidates::<true>(self, mount_prefix, scope, walk_floor);
@@ -2941,13 +3256,70 @@ impl<'q, 'i> Scan<'q, 'i> {
         if self.stopped() {
             return false;
         }
-        if let Some(record) = self.evaluate::<READS_PATH>(idx, scope) {
-            match &mut self.kept {
-                Some(kept) => kept.add(self.index, self.seen_by, idx, &mut self.records),
-                None => self.records.push(record),
-            }
+        if self.evaluate::<READS_PATH>(idx, scope).is_some() {
+            self.keep(idx, None);
         }
         true
+    }
+
+    /// [`Self::visit`] of entry `idx`, which bears name `id`, so a match
+    /// does not load its name again. With `TESTS` unset, the caller knows
+    /// that the entry matches, and it is kept untested.
+    #[inline]
+    fn visit_named<const READS_PATH: bool, const TESTS: bool>(
+        &mut self,
+        idx: EntryIdx,
+        id: NameId,
+        scope: Option<EntryIdx>,
+    ) -> bool {
+        if self.stopped() {
+            return false;
+        }
+        if !TESTS || self.evaluate::<READS_PATH>(idx, scope).is_some() {
+            self.keep(idx, Some(id));
+        }
+        true
+    }
+
+    /// Keeps match `idx`, which bears name `id` when the caller holds it.
+    #[inline]
+    fn keep(&mut self, idx: EntryIdx, id: Option<NameId>) {
+        match &mut self.kept {
+            Some(kept) => kept.add(self.index, self.seen_by, idx, id, &mut self.records),
+            None => self.records.push(SortRecord::new(idx)),
+        }
+    }
+
+    /// Keeps the matches of a search that matches every entry but the root
+    /// and lost+found, sorted by name for a limited page: the entries of
+    /// each name in the order of the names' keys, until the records fill
+    /// the limit and hold every entry whose keys equal the last one's.
+    fn keep_in_name_order(&mut self) {
+        let index = self.index;
+        let kept = self
+            .kept
+            .as_mut()
+            .expect("a sort by name keeps its matches");
+        let mut last = None;
+        for (key, id) in index.names_by_key(kept.sort.dir == SortDir::Desc) {
+            if (self.records.len() >= kept.limit && last != Some(key))
+                || self.stop.load(Ordering::Relaxed)
+            {
+                break;
+            }
+            let synthetic = index.name_may_be_synthetic(id);
+            for idx in index.name_chain(id) {
+                if !(synthetic && index.is_synthetic(idx)) {
+                    let record = kept.found(index, self.seen_by, idx, Some(id));
+                    self.records
+                        .push(record.expect("a sort by name keys each match"));
+                }
+            }
+            last = Some(key);
+        }
+        kept.matched = Matched::Every {
+            slots: index.slot_count(),
+        };
     }
 
     /// Visits, each once, the candidates of the [`Check::Component`] at
@@ -3065,11 +3437,13 @@ impl<'q, 'i> Scan<'q, 'i> {
         true
     }
 
+    /// Whether entry `idx` passes every clause that is left to test of it,
+    /// below `scope` when one is given, and the request sees it.
     fn evaluate<const READS_PATH: bool>(
         &mut self,
         idx: EntryIdx,
         scope: Option<EntryIdx>,
-    ) -> Option<SortRecord> {
+    ) -> Option<()> {
         let index = self.index;
         let query = self.query;
         let mut subject = Subject {
@@ -3106,28 +3480,17 @@ impl<'q, 'i> Scan<'q, 'i> {
             return None;
         }
 
-        // An entry whose parent has no path (ancestry ends in lost+found) is
-        // left out by `Reply`. Reject it here so it never takes one of the
-        // limit's rows: a left-out row in a volume whose limit cut off later
-        // matches ends the reply short, so `gozler -n 10 report` could print
-        // nothing while the same query without `-n` prints the real matches.
-        //
-        // Applies the same `FolderCopy::entry_folder` rule that `Reply`
-        // applies, so the two cannot drift. Gated on `has_orphans` because an
-        // index with nothing under lost+found cannot contain an unpresentable
-        // entry, and the walk it guards copies every distinct parent folder,
-        // which a broad limited query would mostly never need. A query that
-        // reads the path skips it too: `ComponentBits::entry_bits` and
-        // `DirPaths::full_path_into` below refuse the same entries by the
-        // same rule, without copying folders.
-        if index.has_orphans()
-            && self.component_bits.is_none()
-            && self.query_paths.is_none()
-            && self
-                .folders
-                .entry_folder(index, idx, &mut self.folder_names)
-                .is_none()
-        {
+        // An entry below lost+found has no full path, and `Reply` leaves it
+        // out. Reject it here so it never takes one of the limit's rows: a
+        // left-out row in a volume whose limit cut off later matches ends
+        // the reply short, so `gozler -n 10 report` could print nothing
+        // while the same query without `-n` prints the real matches. A
+        // query that reads the path skips this: `ComponentBits::entry_bits`
+        // and `DirPaths::full_path_into` below refuse every entry with no
+        // full path. An entry whose parents loop, or are more than
+        // `MAX_PATH_HOPS`, is not below lost+found, and counts as on an
+        // index with no orphan; its page leaves it out.
+        if self.component_bits.is_none() && self.query_paths.is_none() && self.is_orphan(idx) {
             return None;
         }
 
@@ -3138,7 +3501,27 @@ impl<'q, 'i> Scan<'q, 'i> {
                 self.run_path_tests(&mut subject)?;
             }
         }
-        Some(SortRecord::new(idx))
+        Some(())
+    }
+
+    /// Whether entry `idx` lies below lost+found. The first entry asked
+    /// about walks lost+found's subtree once into a bit for each slot, so
+    /// each later one costs a bit, and an index with no orphan costs one
+    /// load.
+    #[inline]
+    fn is_orphan(&mut self, idx: EntryIdx) -> bool {
+        let index = self.index;
+        index.has_orphans()
+            && self
+                .orphans
+                .get_or_insert_with(|| {
+                    let mut orphans = Slots::new(index.slot_count());
+                    for orphan in index.orphans() {
+                        orphans.insert(orphan);
+                    }
+                    orphans
+                })
+                .contains(idx)
     }
 
     /// [`Self::path_tests`] out of line, so [`Self::visit`] without
@@ -3316,15 +3699,19 @@ pub(super) fn in_scope(
     verdict
 }
 
-/// How [`find_matches`] keeps the matches its scan finds: the slot of each,
-/// and its record, keyed at once when the entry alone gives its keys. A
-/// limited search keeps only the records that can be among its first
-/// `limit` rows. The slots count and sum every match, so the other matches
-/// need no record, no sort and no test that they still live.
+/// How [`find_matches`] keeps the matches its scan finds: the record of
+/// each, keyed at once when the entry alone gives its keys. A limited search
+/// keeps only the records that can be among its first `limit` rows, and from
+/// its first dropped record on, the slot of each match. The slots count and
+/// sum every match, so the other matches need no record, no sort and no test
+/// that they still live.
 struct Kept {
-    /// The slot of every match. A walk that gives up visits its matches again
-    /// in the scan after it, which sets their bits again, so each counts once.
-    matched: Slots,
+    /// [`Matched::Records`] while the records hold every match, so a search
+    /// that keeps them all allocates no bit for each slot of the volume, and
+    /// from the first dropped match on, the slot of every match. A walk that
+    /// gives up visits its matches again in the scan after it, which sets
+    /// their bits again, so each counts once.
+    matched: Matched,
     sort: SortSpec,
     /// How many records the rows take, or `usize::MAX` for every one.
     limit: usize,
@@ -3333,16 +3720,16 @@ struct Kept {
     cut: u128,
     /// How many records are kept before the cut is lowered again.
     room: usize,
-    /// The last match's name and its name key: the name scan finds the
-    /// entries of one name one after the other, so it reads each name's key
-    /// once.
+    /// The last match's name and its name key: a walk of the same-name
+    /// chains finds the entries of one name one after the other, so it
+    /// reads each name's key once.
     name: Option<(NameId, u32)>,
 }
 
 impl Kept {
-    /// Keeps the matches on `index` for the first `limit` rows in the order
-    /// of `sort`, or for every row with no limit.
-    fn new(sort: SortSpec, limit: Option<u32>, index: &VolumeIndex) -> Self {
+    /// Keeps the matches for the first `limit` rows in the order of `sort`,
+    /// or for every row with no limit.
+    fn new(sort: SortSpec, limit: Option<u32>) -> Self {
         // A path's or an extension's keys rank each match among the others,
         // so [`rank_records`] sets them once every match is found, and every
         // match is kept.
@@ -3351,7 +3738,7 @@ impl Kept {
             _ => limit.map(|n| n as usize),
         };
         Self {
-            matched: Slots::new(index.slot_count()),
+            matched: Matched::Records,
             sort,
             limit: limit.unwrap_or(usize::MAX),
             cut: if limit == Some(0) { 0 } else { u128::MAX },
@@ -3364,43 +3751,71 @@ impl Kept {
         self.room == usize::MAX
     }
 
-    /// Keeps match `idx` in `records` when it can be among the rows.
+    /// Keeps match `idx`, which bears name `id` when the caller holds it, in
+    /// `records` when it can be among the rows.
     #[inline]
     fn add(
         &mut self,
         index: &VolumeIndex,
         seen_by: &SeenBy,
         idx: EntryIdx,
+        id: Option<NameId>,
         records: &mut Vec<SortRecord>,
     ) {
-        let Some(record) = self.found(index, seen_by, idx) else {
+        // A search for no row, as for the totals, keys no match.
+        if self.cut == 0 {
+            self.matched(index, records).insert(idx);
+            return;
+        }
+        let Some(record) = self.found(index, seen_by, idx, id) else {
             records.push(SortRecord::new(idx));
             return;
         };
         if record.keys() < self.cut {
+            if let Matched::Slots(matched) = &mut self.matched {
+                matched.insert(idx);
+            }
             records.push(record);
             if records.len() == self.room {
-                self.lower_cut(records);
+                self.lower_cut(index, records);
             }
+        } else {
+            self.matched(index, records).insert(idx);
         }
     }
 
-    /// Notes match `idx`, and returns its record keyed under the sort, as
-    /// `seen_by` may read it, when the entry alone gives its keys; `None`
-    /// for a path or an extension sort.
+    /// The slots of the matches, made from `records` before the first match
+    /// is dropped, while they hold every match.
+    fn matched(&mut self, index: &VolumeIndex, records: &[SortRecord]) -> &mut Slots {
+        if let Matched::Records = self.matched {
+            let mut slots = Slots::new(index.slot_count());
+            for record in records {
+                slots.insert(record.idx());
+            }
+            self.matched = Matched::Slots(slots);
+        }
+        let Matched::Slots(slots) = &mut self.matched else {
+            unreachable!("only a walk in name order matches every entry, and it adds no match");
+        };
+        slots
+    }
+
+    /// The record of match `idx`, which bears name `id` when the caller
+    /// holds it, keyed under the sort, as `seen_by` may read it, when the
+    /// entry alone gives its keys; `None` for a path or an extension sort.
     #[inline]
     fn found(
         &mut self,
         index: &VolumeIndex,
         seen_by: &SeenBy,
         idx: EntryIdx,
+        id: Option<NameId>,
     ) -> Option<SortRecord> {
-        self.matched.insert(idx);
         let entry = index.entry(idx);
         let writes = || index.writes().of_entry(index, idx, seen_by);
         let value = match self.sort.key {
             SortKey::Path | SortKey::Extension => return None,
-            SortKey::Name => KeyValue::Name(self.name_key(index, idx)),
+            SortKey::Name => KeyValue::Name(self.name_key(index, idx, id)),
             SortKey::Size => KeyValue::Size(entry.size()),
             SortKey::DateModified => KeyValue::DateModified(entry.mtime()),
             SortKey::DateCreated => KeyValue::DateCreated(entry.created()),
@@ -3409,7 +3824,7 @@ impl Kept {
                 writes().and_then(|values| Written::of(values.written, values.marks).known()),
             ),
         };
-        let name_key = self.name_key(index, idx);
+        let name_key = self.name_key(index, idx, id);
         Some(SortRecord::keyed(
             primary_key(self.sort.dir, value),
             name_key,
@@ -3417,10 +3832,11 @@ impl Kept {
         ))
     }
 
-    /// [`VolumeIndex::name_key`] of `idx`.
+    /// [`VolumeIndex::name_key`] of `idx`, which bears name `id` when the
+    /// caller holds it.
     #[inline]
-    fn name_key(&mut self, index: &VolumeIndex, idx: EntryIdx) -> u32 {
-        let id = index.name_id(idx);
+    fn name_key(&mut self, index: &VolumeIndex, idx: EntryIdx, id: Option<NameId>) -> u32 {
+        let id = id.unwrap_or_else(|| index.name_id(idx));
         match self.name {
             Some((last, key)) if last == id => key,
             _ => {
@@ -3434,7 +3850,8 @@ impl Kept {
     /// Lowers the cut to one past the keys of the `limit`-th record, and
     /// keeps the records below it: the first `limit`, and every other with
     /// the keys of the last, which only [`order_ties`] puts in order.
-    fn lower_cut(&mut self, records: &mut Vec<SortRecord>) {
+    fn lower_cut(&mut self, index: &VolumeIndex, records: &mut Vec<SortRecord>) {
+        self.matched(index, records);
         let (_, last, _) = records.select_nth_unstable(self.limit - 1);
         let cut = last.keys() + 1;
         records.retain(|record| record.keys() < cut);
@@ -6637,6 +7054,183 @@ mod tests {
                 .collect();
             naive.sort_unstable();
             prop_assert_eq!(engine, naive);
+        }
+    }
+
+    /// The rows, the total and the sums of `text` over `index`, below no
+    /// folder, sorted by `sort` and cut at `limit`.
+    fn page_of(
+        index: &mut VolumeIndex,
+        text: &str,
+        sort: SortSpec,
+        limit: u32,
+    ) -> (Vec<String>, u64, Option<MatchSums>) {
+        let matches = find_matches(
+            index,
+            "",
+            &compiled(text),
+            None,
+            sort,
+            Some(limit),
+            true,
+            &SeenBy::Everything,
+            &AtomicBool::new(false),
+        );
+        let sums = matches.origin.sums;
+        let answer = matches.order().read_rows(index).expect("nothing changed");
+        let (paths, total) = read_all(answer, index);
+        (paths, total, sums)
+    }
+
+    /// The empty search sorted by name, which takes its rows from the names
+    /// in the order of their keys and matches every entry, counts out of its
+    /// total an entry removed between the two locks, and no entry made
+    /// since: neither one in a slot the index added nor one in the slot
+    /// that the removed entry left.
+    #[test]
+    fn the_empty_search_by_name_counts_only_its_matches_that_still_live() {
+        let mut idx = sample_index();
+        idx.rank_names();
+        let ordered = find_matches(
+            &idx,
+            "",
+            &compiled(""),
+            None,
+            SortSpec::default(),
+            Some(2),
+            false,
+            &SeenBy::Everything,
+            &AtomicBool::new(false),
+        )
+        .order();
+        idx.apply_batch(&Batch::of(&[enum_rec(
+            frn(300),
+            NTFS_ROOT_FRN,
+            "added.txt",
+            false,
+        )]));
+        let notes = idx.head_of(frn(103));
+        idx.apply_batch(&Batch::of(&[delete(frn(103))]));
+        idx.apply_batch(&Batch::of(&[enum_rec(
+            frn(301),
+            NTFS_ROOT_FRN,
+            "reused.txt",
+            false,
+        )]));
+        assert_eq!(idx.head_of(frn(301)), notes, "the new file took the slot");
+        let answer = ordered.read_rows(&idx).expect("one reuse is kept");
+        let (paths, total) = read_all(answer, &mut idx);
+        assert_eq!(paths, ["docs"], "notes.txt, the second row, is gone");
+        assert_eq!(total, 4);
+    }
+
+    proptest! {
+        /// The empty search sorted by name walks the names in the order of
+        /// their keys instead of testing each entry, and gives the rows, the
+        /// total and the sums of a search that tests each entry, in both
+        /// directions and at each limit. Names are ranked, then more are
+        /// added, some of them new spellings of ranked names, whose keys
+        /// equal theirs, and some files are removed, so the walk meets
+        /// unranked and dead names, and a limit that cuts a run of equal
+        /// keys must keep the run whole.
+        #[test]
+        fn the_empty_search_by_name_finds_what_testing_every_entry_finds(
+            ranked in prop::collection::vec(("[aAb]{1,2}", any::<bool>()), 1..12),
+            added in prop::collection::vec(("[aAb]{1,2}", any::<bool>()), 0..6),
+            removed in prop::collection::vec(any::<prop::sample::Index>(), 0..3),
+            limit in 0u32..8,
+            descending: bool,
+        ) {
+            let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
+            let mut files = Vec::new();
+            let mut next = 1000;
+            let mut folder = NTFS_ROOT_FRN;
+            let mut add = |idx: &mut VolumeIndex, batch: &[(String, bool)]| {
+                for (name, is_dir) in batch {
+                    let entry = frn(next);
+                    idx.insert_enum(&enum_rec(entry, folder, name, *is_dir));
+                    if *is_dir {
+                        folder = entry;
+                    } else {
+                        idx.set_stat(entry, next, 0);
+                        files.push(entry);
+                    }
+                    next += 1;
+                }
+            };
+            add(&mut idx, &ranked);
+            idx.rank_names();
+            add(&mut idx, &added);
+            if !files.is_empty() {
+                let deletes: Vec<ParsedUsnRecord> =
+                    removed.iter().map(|at| delete(files[at.index(files.len())])).collect();
+                idx.apply_batch(&Batch::of(&deletes));
+            }
+            idx.compute_folder_sizes();
+            prop_assert!(!idx.has_orphans(), "only files were removed");
+
+            let dir = if descending { SortDir::Desc } else { SortDir::Asc };
+            let sort = SortSpec { key: SortKey::Name, dir };
+            let walked = page_of(&mut idx, "", sort, limit);
+            prop_assert_eq!(walked, page_of(&mut idx, "file:|folder:", sort, limit));
+        }
+
+        /// A filter of one column, a size, a date or the kind, reads its
+        /// column of every slot before it visits an entry, and finds what
+        /// testing every entry finds: over folders, unknown sizes and dates,
+        /// ranges that hold no value, and the free slots of removed entries,
+        /// which keep their values.
+        #[test]
+        fn a_filter_of_one_column_finds_what_testing_every_entry_finds(
+            entries in prop::collection::vec(
+                (any::<bool>(), prop::option::of(0u64..4), prop::option::of(0i64..4)),
+                1..20,
+            ),
+            removed in prop::collection::vec(any::<prop::sample::Index>(), 0..4),
+            test in prop_oneof![
+                (0u64..4, 0u64..4).prop_map(|(min, max)| Test::Size(SizeRange { min, max })),
+                (0i64..4, 0i64..4)
+                    .prop_map(|(min, max)| Test::DateModified(DateRange { min, max })),
+                any::<bool>().prop_map(|folder| {
+                    Test::Kind(if folder { Kind::Folder } else { Kind::File })
+                }),
+            ],
+            negated: bool,
+            files_too: bool,
+            sizes_kept: bool,
+        ) {
+            let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
+            for (i, (is_dir, size, mtime)) in entries.iter().enumerate() {
+                let entry = frn(1000 + i as u64);
+                idx.insert_enum(&enum_rec(entry, NTFS_ROOT_FRN, &format!("e{i}"), *is_dir));
+                idx.set_stat(entry, size.unwrap_or(u64::MAX), mtime.unwrap_or(i64::MIN));
+            }
+            let deletes: Vec<ParsedUsnRecord> = removed
+                .iter()
+                .map(|at| delete(frn(1000 + at.index(entries.len()) as u64)))
+                .collect();
+            idx.apply_batch(&Batch::of(&deletes));
+            if sizes_kept {
+                idx.compute_folder_sizes();
+            }
+            let mut clauses = vec![vec![term(negated, test)]];
+            if files_too {
+                clauses.push(vec![term(false, Test::Kind(Kind::File))]);
+            }
+            let query = CompiledQuery::new(&query_of(clauses)).unwrap();
+            let never = AtomicBool::new(false);
+            let seen = SeenBy::Everything;
+            let mut every = Scan::new(&idx, r"C:\", &query, &seen, &never);
+            for entry in idx.live_entries().filter(|&e| !idx.is_synthetic(e)) {
+                every.visit::<false>(entry, None);
+            }
+            let sorted = |scan: Scan<'_, '_>| {
+                let mut entries: Vec<_> = scan.records.iter().map(|r| r.idx()).collect();
+                entries.sort_unstable();
+                entries
+            };
+            let found = sorted(scan(&idx, r"C:\", &query, None, &seen, &never));
+            prop_assert_eq!(found, sorted(every));
         }
     }
 }

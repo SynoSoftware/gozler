@@ -2450,7 +2450,24 @@ impl VolumeIndex {
         NameChain {
             entries: &self.entries,
             cur: self.names.chain_head(id),
+            left: self.names.refcount(id),
         }
+    }
+
+    /// Every live name and its [`Self::name_key_of`], in the order of the
+    /// keys, or the reverse order when `descending`
+    /// ([`NameStore::by_key`]).
+    pub(crate) fn names_by_key(
+        &self,
+        descending: bool,
+    ) -> impl Iterator<Item = (u32, NameId)> + '_ {
+        self.names.by_key(descending)
+    }
+
+    /// Every entry below lost+found: the entries with no full path that
+    /// [`Self::has_orphans`] tells of.
+    pub(crate) fn orphans(&self) -> SubtreeWalk<'_> {
+        self.subtree_entries(self.lost_found)
     }
 
     /// Depth-first walk of every live entry strictly under `root` (the scope
@@ -2568,7 +2585,8 @@ impl VolumeIndex {
     }
 
     /// The invariant the same-name chains must uphold: walking every name's
-    /// chain visits exactly the live entries bearing that name, each once.
+    /// chain visits exactly the live entries bearing that name, each once,
+    /// as many as the name's refcount, which [`NameChain`] stops at.
     /// The model-op-tape proptest asserts this after every applied op.
     #[cfg(test)]
     pub fn name_chains_match_rebuild(&self) -> bool {
@@ -2580,10 +2598,15 @@ impl VolumeIndex {
         }
         for id in 0..self.names.ids() as NameId {
             let mut seen: FxHashSet<EntryIdx> = FxHashSet::default();
-            for e in self.name_chain(id) {
+            let mut e = self.names.chain_head(id);
+            while e != NIL {
                 if !seen.insert(e) {
                     return false; // revisit = corrupt chain
                 }
+                e = self.entries.next_same(e);
+            }
+            if seen.len() != self.names.refcount(id) as usize {
+                return false;
             }
             if seen != want.remove(&id).unwrap_or_default() {
                 return false;
@@ -2648,16 +2671,24 @@ impl Iterator for SubtreeWalk<'_> {
 pub(crate) struct NameChain<'a> {
     entries: &'a EntryTable,
     cur: EntryIdx,
+    /// The entries not yet given: the name's refcount ends the chain, so
+    /// the walk reads no link of its last entry, which on a real volume
+    /// lies in a slot of its own.
+    left: u32,
 }
 
 impl Iterator for NameChain<'_> {
     type Item = EntryIdx;
+    #[inline]
     fn next(&mut self) -> Option<EntryIdx> {
-        if self.cur == NIL {
+        if self.left == 0 {
             return None;
         }
+        self.left -= 1;
         let e = self.cur;
-        self.cur = self.entries.next_same(e);
+        if self.left > 0 {
+            self.cur = self.entries.next_same(e);
+        }
         Some(e)
     }
 }

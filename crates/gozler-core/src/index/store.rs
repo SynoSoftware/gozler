@@ -616,6 +616,33 @@ impl NameStore {
         }
     }
 
+    /// Every live name and its [`Self::name_key`], in the order of the keys,
+    /// or the reverse order when `descending`, so names whose keys are equal
+    /// follow each other. The ranked names come in rank order. The unranked
+    /// names are keyed and sorted first, a binary search each, so the walk
+    /// is in order whatever their number.
+    pub(crate) fn by_key(&self, descending: bool) -> NamesByKey<'_> {
+        let mut unranked: Vec<(u32, NameId)> = Vec::new();
+        if self.ranks.unranked > 0 {
+            unranked.extend(
+                (0..self.pairs.len() as NameId)
+                    .filter(|&id| {
+                        self.ranks.rank[id as usize].is_none() && self.refcount[id as usize] > 0
+                    })
+                    .map(|id| (self.name_key(id), id)),
+            );
+            unranked.sort_unstable();
+        }
+        NamesByKey {
+            store: self,
+            ranked: self.ranks.by_rank.iter(),
+            unranked: unranked.into_iter(),
+            descending,
+            next_ranked: None,
+            next_unranked: None,
+        }
+    }
+
     pub(crate) fn raw_mem(&self) -> ComponentBytes {
         ComponentBytes::of_vec(&self.raw)
     }
@@ -692,6 +719,58 @@ impl NameStore {
             grown.insert_unique(hash(&id), id, hash);
         }
         Some(grown)
+    }
+}
+
+/// The walk of [`NameStore::by_key`]: the live ranked names and the sorted
+/// unranked ones, merged by their keys from the front or from the back.
+pub(crate) struct NamesByKey<'a> {
+    store: &'a NameStore,
+    ranked: std::slice::Iter<'a, NameId>,
+    unranked: std::vec::IntoIter<(u32, NameId)>,
+    descending: bool,
+    /// The next name of each part, already taken from it.
+    next_ranked: Option<(u32, NameId)>,
+    next_unranked: Option<(u32, NameId)>,
+}
+
+impl Iterator for NamesByKey<'_> {
+    type Item = (u32, NameId);
+
+    fn next(&mut self) -> Option<(u32, NameId)> {
+        if self.next_ranked.is_none() {
+            // A ranked name that died stays in the rank order.
+            let store = self.store;
+            let live = |id: &&NameId| store.refcount[**id as usize] > 0;
+            let id = if self.descending {
+                self.ranked.rfind(live)
+            } else {
+                self.ranked.find(live)
+            };
+            self.next_ranked = id.map(|&id| (store.name_key(id), id));
+        }
+        if self.next_unranked.is_none() {
+            self.next_unranked = if self.descending {
+                self.unranked.next_back()
+            } else {
+                self.unranked.next()
+            };
+        }
+        let ranked_first = match (self.next_ranked, self.next_unranked) {
+            (Some((ranked, _)), Some((unranked, _))) => {
+                if self.descending {
+                    ranked >= unranked
+                } else {
+                    ranked <= unranked
+                }
+            }
+            (ranked, _) => ranked.is_some(),
+        };
+        if ranked_first {
+            self.next_ranked.take()
+        } else {
+            self.next_unranked.take()
+        }
     }
 }
 
@@ -1144,6 +1223,11 @@ impl EntryTable {
         }
     }
 
+    /// How many folders were renamed or moved so far.
+    pub(crate) fn path_changes(&self) -> u64 {
+        self.path_changes
+    }
+
     /// The slots noted as changed since `mark`, a slot once for each change,
     /// and whether some full paths below them changed too; `None` when they
     /// are too many to have been kept.
@@ -1221,11 +1305,6 @@ impl EntryTable {
     #[inline]
     pub(crate) fn descriptor(&self, idx: EntryIdx) -> Option<DescriptorId> {
         self.descriptor[idx as usize]
-    }
-
-    /// How many folders were renamed or moved so far.
-    pub(crate) fn path_changes(&self) -> u64 {
-        self.path_changes
     }
 
     #[inline]
