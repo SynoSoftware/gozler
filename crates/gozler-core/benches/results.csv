@@ -1,0 +1,266 @@
+source,commit,date,bench,median_cycles
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document),409949967
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document),437697326
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document),496173584
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document),698848888
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document) scope=root,373099261
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document) scope=root,392911044
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document) scope=root,441250906
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document) scope=root,491447960
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document) sort=size,379051110
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document) sort=size,391252256
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document) sort=size,412183444
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/common(document) sort=size,600777137
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),66743481
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),73585791
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),75661355
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),77710019
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(kernel32),22666321
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(kernel32),19368698
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(kernel32),20531668
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(kernel32),21625031
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(module_group_007),55313201
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(module_group_007),55398860
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(module_group_007),49624172
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(module_group_007),54195825
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(report),454194574
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(report),440735874
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(report),412731044
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(report),541369234
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(startwith_kernel32),1657
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(startwith_kernel32),1866
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(startwith_kernel32),1689
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/match-path(startwith_kernel32),1486
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/medium(report),546477010
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/medium(report),519852646
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/medium(report),406334530
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/medium(report),382831322
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_names_after,668955232
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_names_after,670141068
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_names_after,843213894
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_names_after,970705075
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_names_before,648669486
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_names_before,863190968
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_names_before,764609978
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_names_before,1263434664
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_paths_after,846003893
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_paths_after,721182404
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_paths_after,640505098
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_paths_after,671168443
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_paths_before,720739373
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_paths_before,710819695
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_paths_before,730512018
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/ordering_paths_before,967104134
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/path-term(group_007_bin_x64_03),98836087
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/path-term(group_007_bin_x64_03),107259617
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/path-term(group_007_bin_x64_03),112278760
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/path-term(group_007_bin_x64_03),81286616
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,106006249
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,82581075
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,112861321
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,98378985
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/rare(kernel32),23796205
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/rare(kernel32),20057511
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/rare(kernel32),22909785
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/rare(kernel32),18636100
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/two-term(report txt),649358928
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/two-term(report txt),714163280
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/two-term(report txt),557152340
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/two-term(report txt),576496050
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/wildcard(_.dll),24494280
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/wildcard(_.dll),20503171
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/wildcard(_.dll),18673196
+b0bcf5ea4729,b557b30b9453,2026-12-01,query_2m/wildcard(_.dll),19114594
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document),470386055
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document),385125010
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document),504246703
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document),428265861
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document) scope=root,573955251
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document) scope=root,500026762
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document) scope=root,450019392
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document) scope=root,539515671
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document) sort=size,434553854
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document) sort=size,529478670
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document) sort=size,543726799
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/common(document) sort=size,560516932
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),123586494
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),85636778
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),92332493
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),87397983
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(kernel32),18283535
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(kernel32),16212426
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(kernel32),17795867
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(kernel32),15859029
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(module_group_007),60162197
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(module_group_007),63481721
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(module_group_007),60954842
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(module_group_007),68117695
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(report),702573522
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(report),720840564
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(report),669246061
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(report),543419083
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(startwith_kernel32),2324
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(startwith_kernel32),2977
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(startwith_kernel32),2898
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/match-path(startwith_kernel32),1976
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/medium(report),451334406
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/medium(report),450488858
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/medium(report),525530018
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/medium(report),411962876
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_names_after,769811391
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_names_after,651677922
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_names_after,872047302
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_names_after,834957764
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_names_before,873465312
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_names_before,674457838
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_names_before,901027613
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_names_before,775342779
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_paths_after,656147772
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_paths_after,945415038
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_paths_after,782462171
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_paths_after,812357620
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_paths_before,875778716
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_paths_before,902787332
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_paths_before,817388906
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/ordering_paths_before,812463300
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/path-term(group_007_bin_x64_03),122858194
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/path-term(group_007_bin_x64_03),120539829
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/path-term(group_007_bin_x64_03),103484999
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/path-term(group_007_bin_x64_03),105334395
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,111618857
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,106715960
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,152449776
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,97534953
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/rare(kernel32),20955276
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/rare(kernel32),14148632
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/rare(kernel32),17052437
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/rare(kernel32),17601653
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/rare(kernel32),14855027
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/rare(kernel32),14797944
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/rare(kernel32),14714424
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/rare(kernel32),14011243
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/two-term(report txt),740158080
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/two-term(report txt),734806856
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/two-term(report txt),700309819
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/two-term(report txt),593066102
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/wildcard(_.dll),15607702
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/wildcard(_.dll),14175038
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/wildcard(_.dll),13806919
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/wildcard(_.dll),19239371
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/wildcard(_.dll),13698889
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/wildcard(_.dll),14057623
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/wildcard(_.dll),15026489
+514ff2d7b4f1,bdd7186de257,2026-12-01,query_2m/wildcard(_.dll),18257585
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/common(document),255477782
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/common(document),323881918
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/common(document) scope=root,256238530
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/common(document) scope=root,281269704
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/common(document) sort=size,235324066
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/common(document) sort=size,280511994
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),72923644
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),74505829
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(kernel32),14891481
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(kernel32),17968606
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(module_group_007),56748097
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(module_group_007),53566353
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(report),408116978
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(report),423613344
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(startwith_kernel32),83734
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/match-path(startwith_kernel32),88484
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/medium(report),292032932
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/medium(report),292733070
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/ordering_names_after,584072532
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/ordering_names_after,639503310
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/ordering_names_before,517215234
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/ordering_names_before,664361979
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/ordering_paths_after,692256846
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/ordering_paths_after,574305048
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/ordering_paths_before,775214896
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/ordering_paths_before,607189092
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/path-term(group_007_bin_x64_03),69697077
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/path-term(group_007_bin_x64_03),69921370
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,69712334
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,66537346
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/rare(kernel32),15902392
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/rare(kernel32),18114318
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/rare(kernel32),19892836
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/rare(kernel32),14829160
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/rare(kernel32),14003535
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/two-term(report txt),409327566
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/two-term(report txt),383161352
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/wildcard(_.dll),16411552
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/wildcard(_.dll),13216994
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/wildcard(_.dll),14144689
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/wildcard(_.dll),17906202
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_2m/wildcard(_.dll),14991524
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/doc rep,20524443
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/doc rep,26660968
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/doc rep,32447077
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/empty,158460810
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/empty,149970587
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/empty,95168436
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/ext_txt,82008135
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/ext_txt,59196166
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/ext_txt,67408244
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/report,93218423
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/report,91413059
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/report,59632103
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/report match case,90437118
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/report match case,58323614
+9faeb0e6a4fa,3363b8e6bf83,2026-12-01,query_window_1m/report match case,96882546
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/common(document),270926836
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/common(document) scope=root,213028960
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/common(document) sort=size,223842830
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),113907742
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(kernel32),14941363
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(module_group_007),85537708
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(report),447293148
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(startwith_kernel32),1681
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/medium(report),254259173
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/ordering_names_after,489637483
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/ordering_names_before,579469204
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/ordering_paths_after,565208988
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/ordering_paths_before,623986720
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/path-term(group_007_bin_x64_03),56467126
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,67498986
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/rare(kernel32),21873957
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/two-term(report txt),501728216
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/wildcard(_.dll),19755759
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/dm_1h,32246102
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/doc rep,31116754
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/empty,26541325
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/ext_txt,52706295
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/report,46637823
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/report match case,49317014
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/size__9mb,37849686
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/common(document),248336861
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/common(document) scope=root,229932070
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/common(document) sort=size,237978167
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(bin_x64_03 kernel32),71349986
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(kernel32),17526714
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(module_group_007),57284044
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(report),560423402
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/match-path(startwith_kernel32),2650
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/medium(report),221340486
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/ordering_names_after,437542202
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/ordering_names_before,381680943
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/ordering_paths_after,436144314
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/ordering_paths_before,797441426
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/path-term(group_007_bin_x64_03),61691867
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/path-term(group_007_bin_x64_03) one link,91191632
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/rare(kernel32),16628526
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/two-term(report txt),536477086
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/wildcard(_.dll),15585462
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/dm_1h,22929234
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/doc rep,23008908
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/empty,25283906
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/ext_txt,47157264
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/report,58104212
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/report match case,54570320
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_window_1m/size__9mb,25760760
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/medium(report),248888548
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/two-term(report txt),399161645
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/medium(report),212750080
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/two-term(report txt),356395382
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/medium(report),311812837
+18f27a1a1da5,5209af4b27f9,2026-12-01,query_2m/two-term(report txt),360448218

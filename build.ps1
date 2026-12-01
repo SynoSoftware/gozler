@@ -82,11 +82,48 @@ try {
         Invoke-Cargo build --release --workspace @features
     }
     elseif ($Bench) {
+        # The same source measures the same every time, so its medians are
+        # kept in benches/results.csv and a source the file holds for this
+        # filter is not run again. The source is a hash of the measured files
+        # as committed and of their uncommitted changes, so neither a commit
+        # of other files nor an iteration left uncommitted runs it again.
+        $results = Join-Path $PSScriptRoot 'crates/gozler-core/benches/results.csv'
+        # A crate's tests folder and this file build into no bench.
+        $measured = 'crates/gozler-core', 'crates/gozler-fileops', 'crates/gozler-client',
+            'crates/gozler-winfs', 'Cargo.toml', 'Cargo.lock', '.cargo',
+            ':(exclude)crates/gozler-core/benches/results.csv', ':(exclude,glob)crates/*/tests/**'
+        $changes = @(& git diff HEAD -- @measured) + @(
+            & git ls-files --others --exclude-standard -- @measured |
+                ForEach-Object { "$_ $(& git hash-object $_)" })
+        $committed = & git ls-tree -r HEAD -- @($measured | Where-Object { $_ -notlike ':*' }) |
+            Where-Object { $_ -notmatch 'benches/results\.csv$|^\S+ \S+ \S+\tcrates/[^/]+/tests/' }
+        $source = ((@($committed) + $changes) -join "`n" | & git hash-object --stdin).Substring(0, 12)
+        $commit = (& git rev-parse --short=12 HEAD) + $(if ($changes) { '+' })
+        $recorded = @(Import-Csv $results | Where-Object { $_.source -eq $source -and $_.bench -match $Bench })
+        if ($recorded) {
+            Write-Host "Recorded for $source, not run again:"
+            $recorded | Format-Table commit, date, bench, median_cycles -AutoSize | Out-Host
+            return
+        }
         Invoke-Cargo bench --workspace --bench '*' --no-run
         # Measured at the caller's priority: below normal, any other load on
         # the machine would take the CPU first and decide the timings.
         $process.PriorityClass = $priority
+        $started = Get-Date
         Invoke-Cargo bench --workspace --bench '*' $Bench
+        $criterion = $env:CRITERION_HOME ?? (Join-Path $targetDir 'criterion')
+        $date = Get-Date -Format 'yyyy-MM-dd'
+        Get-ChildItem $criterion -Recurse -Filter estimates.json |
+            Where-Object { $_.Directory.Name -eq 'new' -and $_.LastWriteTime -ge $started } |
+            ForEach-Object {
+                $bench = [IO.Path]::GetRelativePath($criterion, $_.Directory.Parent.FullName) -replace '\\', '/'
+                $median = (Get-Content $_.FullName -Raw | ConvertFrom-Json).median.point_estimate
+                [pscustomobject]@{
+                    source = $source; commit = $commit; date = $date; bench = $bench
+                    median_cycles = [long]$median
+                }
+            } |
+            Export-Csv $results -Append -UseQuotes AsNeeded
     }
     else {
         Invoke-CargoStep fmt --all --check

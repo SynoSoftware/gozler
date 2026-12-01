@@ -205,13 +205,16 @@ sentences.
   whole query), decides a per-query test once by choosing the loop, passes
   structs by reference, and gives a helper extracted from it `#[inline]` or
   a look at the disassembly. Measure with the criterion benches in
-  `crates/gozler-core/benches` before you claim a speed-up. Compare matched
-  before/after runs of `pwsh ./build.ps1 -Bench <name filter>`, because
-  criterion's previous run may belong to another agent, and accept a
-  difference only when every pair agrees in direction; a mixed result is
-  reported as mixed. `build.ps1 -Timing optimizations` checks that each
-  shortcut still beats the work it replaces, and only matched runs against
-  an older build show a slowdown of a few percent. Reuse a valid
+  `crates/gozler-core/benches` before you claim a speed-up.
+  `pwsh ./build.ps1 -Bench <name filter>` keeps the medians of each source
+  it measures in `crates/gozler-core/benches/results.csv`, keyed by a hash
+  of the measured files, committed or not, and does not run a source that
+  file holds again, so a comparison reads its baseline from the file. Accept a difference only when every run of one side lies beyond
+  every run of the other, because the load on this machine moves a run by
+  tens of percent; report any other result as mixed.
+  `build.ps1 -Timing optimizations` checks that each shortcut still beats
+  the work it replaces, and only runs against an older build show a
+  slowdown of a few percent. Reuse a valid
   baseline; a bench run is a build, so it takes the steps in "Building and
   finishing". On Windows the benches count the bench thread's CPU cycles, not
   wall time, because other work on this machine moves wall-clock timings by
