@@ -1473,6 +1473,12 @@ impl VolumeIndex {
         !self.entries.is_tombstone(idx)
     }
 
+    /// How many slots the entries take, live or awaiting reuse: every
+    /// [`EntryIdx`] is below it.
+    pub(crate) fn slots(&self) -> usize {
+        self.entries.capacity()
+    }
+
     /// Whether slot `idx` holds the entry of file `frn`.
     pub(crate) fn holds(&self, idx: EntryIdx, frn: Frn) -> bool {
         self.is_live(idx) && self.entries.frn(idx) == frn

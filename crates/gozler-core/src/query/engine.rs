@@ -23,7 +23,9 @@ use super::parse::{
     Kind, LengthTarget, Malformed, Metadata, ParsedQuery, QueryError, SizeRange, TermMatch, Test,
     term_count,
 };
-use super::paths::{ComponentBits, DirPaths, FolderCopy, NameForm, ResultNames, root_name};
+use super::paths::{
+    ComponentBits, DirPaths, FolderCopy, FolderFacts, NameForm, ResultNames, root_name,
+};
 use super::rows::VolumeRows;
 use super::through::{LinkPaths, Target as LinkTarget, Through};
 use super::wildcard::{CodePointBuf, OneName, Wildcard};
@@ -952,6 +954,86 @@ impl CompiledClause {
                 _ => real,
             };
             pass.is_some_and(|pass| pass != term.negated)
+        })
+    }
+}
+
+/// What the full path of a folder decides of the path clauses for each
+/// entry in the folder, when every term of them is a path literal with a
+/// separator matched anywhere ([`Self::decides`]): one bit for each term, in
+/// the clauses' order.
+///
+/// The part of such a literal after its last separator holds none. So the
+/// full path of an entry, which is its folder's path, a separator and a name
+/// without one, holds the literal exactly when the folder's path holds it,
+/// or ends with the part before the last separator while the name starts
+/// with the part after it: an occurrence that does not lie in the folder's
+/// path has its last separator just before the name.
+#[derive(Clone, Copy)]
+struct PathFacts {
+    /// The terms whose literal the folder's path holds.
+    within: u64,
+    /// The terms whose literal before its last separator the folder's path
+    /// ends with.
+    at_end: u64,
+}
+
+impl PathFacts {
+    /// Whether facts decide every one of `clauses`.
+    fn decides(clauses: &[CompiledClause]) -> bool {
+        let mut terms = clauses.iter().flat_map(|clause| &clause.terms);
+        terms.clone().count() <= u64::BITS as usize
+            && terms.all(|term| Self::literal(term).is_some())
+    }
+
+    /// The finder of a term that facts decide, and where its last separator
+    /// is; `None` for every other term.
+    fn literal(term: &CompiledTerm) -> Option<(&memmem::Finder<'static>, usize)> {
+        let Check::Text(Target::Path, Matcher::Contains(finder)) = &term.check else {
+            return None;
+        };
+        Some((finder, memchr::memrchr(b'\\', finder.needle())?))
+    }
+
+    /// The facts of the folder whose full path is `path`, for `clauses`,
+    /// which facts decide.
+    fn of_folder(clauses: &[CompiledClause], path: &[u8]) -> Self {
+        let mut facts = Self {
+            within: 0,
+            at_end: 0,
+        };
+        let terms = clauses.iter().flat_map(|clause| &clause.terms);
+        for (bit, term) in terms.enumerate() {
+            let (finder, separator) = Self::literal(term).expect("facts decide every term");
+            if finder.find(path).is_some() {
+                facts.within |= 1 << bit;
+            }
+            // The path of a root mounted nowhere is empty, and its entries'
+            // paths start with their names, after no separator.
+            if !path.is_empty() && path.ends_with(&finder.needle()[..separator]) {
+                facts.at_end |= 1 << bit;
+            }
+        }
+        facts
+    }
+
+    /// Whether the entry named `name`, which holds no separator, in the
+    /// folder passes every one of `clauses`.
+    #[inline]
+    fn passes(self, clauses: &[CompiledClause], name: &[u8]) -> bool {
+        let mut next = 0;
+        clauses.iter().all(|clause| {
+            let first = next;
+            next += clause.terms.len();
+            clause.terms.iter().zip(first..).any(|(term, bit)| {
+                let found = self.within & (1 << bit) != 0
+                    || self.at_end & (1 << bit) != 0 && {
+                        let (finder, separator) =
+                            Self::literal(term).expect("facts decide every term");
+                        name.starts_with(&finder.needle()[separator + 1..])
+                    };
+                found != term.negated
+            })
         })
     }
 }
@@ -2532,6 +2614,11 @@ struct Scan<'q, 'i> {
     /// Full paths in the form the query compares, folded unless it matches
     /// case; `None` when no clause tests the path.
     query_paths: Option<DirPaths>,
+    /// The [`PathFacts`] of each folder when they decide every path clause,
+    /// so an entry in a folder builds no full path; `None` for a folder at or
+    /// below a link target, whose paths through the link the clauses test
+    /// too.
+    folder_facts: Option<FolderFacts<Option<PathFacts>>>,
     path: Vec<u8>,
     /// The matches' folders. ONE memo, shared by the presentability check and
     /// the path sort: both need exactly these folders.
@@ -2595,6 +2682,9 @@ impl<'q, 'i> Scan<'q, 'i> {
                 paths.count_lengths(mount_prefix);
             }
         }
+        let folder_facts = (query_paths.is_some()
+            && PathFacts::decides(&query.clauses[query.path_clauses..]))
+        .then(FolderFacts::new);
         Self {
             index,
             query,
@@ -2606,6 +2696,7 @@ impl<'q, 'i> Scan<'q, 'i> {
                 })
             }),
             query_paths,
+            folder_facts,
             path: Vec::new(),
             folders: FolderCopy::new(index, mount_prefix, None, &mut folder_names),
             folder_names,
@@ -2753,12 +2844,15 @@ impl<'q, 'i> Scan<'q, 'i> {
             }));
         }
         // Nested name matches and link targets can reach the same entry.
-        // Deduplicate before evaluating it, and bound the speculative walk
-        // as the component walk does before falling back to the full scan.
-        let mut visited = FxHashSet::default();
+        // Deduplicate before evaluating it, with a bit for each slot, and
+        // bound the speculative walk as the component walk does before
+        // falling back to the full scan.
+        let mut visited = vec![0u64; index.slots().div_ceil(64)];
+        let bit = |idx: EntryIdx| (idx as usize / 64, 1u64 << (idx % 64));
         let mut walked = 0;
         for root in roots {
-            if visited.contains(&root) {
+            let (word, mask) = bit(root);
+            if visited[word] & mask != 0 {
                 continue;
             }
             if root != index.root()
@@ -2776,7 +2870,10 @@ impl<'q, 'i> Scan<'q, 'i> {
                 if walked > most {
                     return false;
                 }
-                if visited.insert(idx) && !index.is_synthetic(idx) {
+                let (word, mask) = bit(idx);
+                let first = visited[word] & mask == 0;
+                visited[word] |= mask;
+                if first && !index.is_synthetic(idx) {
                     self.visit::<true>(idx, scope);
                 }
             }
@@ -2911,6 +3008,23 @@ impl<'q, 'i> Scan<'q, 'i> {
                     clause.passes_in_name(subject.name, &mut self.scratch.code_points)
                 });
         if let Some(paths) = self.query_paths.as_mut().filter(|_| !in_name) {
+            if let Some(facts) = &mut self.folder_facts {
+                let found = facts.parent_facts(index, paths, idx, |path, folder| {
+                    folder
+                        .target
+                        .is_none()
+                        .then(|| PathFacts::of_folder(path_clauses, path))
+                })?;
+                // The full path decides an entry whose folded name holds a
+                // separator, as `＼` folds to `\`, and a link target, whose
+                // path through the link the clauses test too.
+                if let Some(found) = found
+                    && !paths.is_target(idx)
+                    && memchr::memchr(b'\\', subject.name).is_none()
+                {
+                    return found.passes(path_clauses, subject.name).then_some(());
+                }
+            }
             let path = paths.full_path_into(index, idx, &mut self.path)?;
             subject.path = Some(&self.path);
             subject.path_length = path.utf16_len;
@@ -6005,15 +6119,18 @@ mod tests {
             prop_assert_eq!(engine, oracle(&uniq, &terms));
         }
 
-        /// A path term finds exactly the entries whose full path, built by
-        /// walking to the root, contains it: over random trees that include
-        /// orphans, which have no path.
+        /// Path terms with a separator, negated or not, of AND and OR
+        /// clauses, find exactly the entries whose full path, built by
+        /// walking to the root, passes them: over random trees that include
+        /// orphans, which have no path, names whose folded form holds a
+        /// separator, and a root mounted nowhere, so a test that decides a
+        /// path from its folder's path and the name misses none of them.
         #[test]
         fn path_terms_agree_with_a_naive_full_path_search(
             parents in prop::collection::vec(0usize..14, 1..40),
-            names in prop::collection::vec("[a-cA-C]{1,3}", 40),
-            before in "[a-cA-C]{0,2}",
-            after in "[a-cA-C]{0,2}",
+            names in prop::collection::vec("[a-cA-C＼]{1,3}", 40),
+            query in "!?[a-cA-C]{0,2}\\\\[a-cA-C]{0,2}([ |]!?[a-cA-C]{0,2}\\\\[a-cA-C]{0,2}){0,2}",
+            mount_prefix in prop::sample::select(&[r"C:\", ""][..]),
         ) {
             let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
             for (i, &p) in parents.iter().enumerate() {
@@ -6024,21 +6141,30 @@ mod tests {
                 };
                 idx.insert_enum(&enum_rec(frn(1000 + i as u64), parent, &names[i], i % 3 != 0));
             }
-            let term = format!("{before}\\{after}");
-            let parsed = compiled(&term);
-            let out = run_query(&idx, r"C:\", &parsed, None, SortSpec::default(), None);
+            let parsed = parse_query(&query).unwrap();
+            let compiled = CompiledQuery::new(&parsed).unwrap();
+            let out = run_query(&idx, mount_prefix, &compiled, None, SortSpec::default(), None);
             let engine: BTreeSet<String> = texts(&out).into_iter().collect();
 
-            let needle = crate::fold::fold_accents(term.as_bytes());
+            let mut code_points = CodePointBuf::new();
             let mut naive = BTreeSet::new();
             for e in idx.live_entries().filter(|&e| !idx.is_synthetic(e)) {
                 let mut rel = Vec::new();
                 if idx.path_of(e, &mut rel) != crate::index::PathStatus::Ok {
                     continue;
                 }
-                let full = [b"C:\\".as_slice(), &rel].concat();
+                let full = [mount_prefix.as_bytes(), &rel].concat();
                 let folded = crate::fold::fold_accents(&full);
-                if folded.windows(needle.len()).any(|w| w == needle.as_slice()) {
+                let passes = parsed.clauses.iter().all(|clause| {
+                    clause.terms.iter().any(|term| {
+                        let Ok(Check::Text(Target::Path, matcher)) = Check::new(&term.test, false)
+                        else {
+                            panic!("a term with a separator is a path text term");
+                        };
+                        matcher.matches(&folded, &mut code_points) != term.negated
+                    })
+                });
+                if passes {
                     naive.insert(crate::wtf8::to_string_lossy(&full));
                 }
             }

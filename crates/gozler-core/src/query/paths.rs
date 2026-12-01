@@ -8,7 +8,8 @@
 //! cache is bounded, because the folders a local user creates decide how large
 //! it would grow. A path term that one component decides needs no path:
 //! [`ComponentBits`] passes which terms each folder matches down to its
-//! children in the same way.
+//! children in the same way, and [`FolderFacts`] keeps what other path terms
+//! learn from each folder's path.
 //!
 //! A query's results hold no full paths at all: each row names its folder in
 //! a [`ResultNames`] table, which holds each folder once, as its parent and its
@@ -150,6 +151,11 @@ impl DirPaths {
         self.targets
             .iter()
             .map(|(&folder, &number)| (folder, number))
+    }
+
+    /// Whether entry `idx` is a link target.
+    pub(crate) fn is_target(&self, idx: EntryIdx) -> bool {
+        self.targets.contains_key(&idx)
     }
 
     /// Writes the full path of entry `idx` into `out` (cleared first).
@@ -425,6 +431,65 @@ impl ComponentBits {
             self.memo.insert(folder, Some((found, depth)));
         }
         Some((found, depth))
+    }
+}
+
+/// What a query's path tests learn from the full path of each folder, found
+/// once per folder and query, so an entry's tests read its folder's facts
+/// and its own name instead of its full path. An entry has facts exactly
+/// when it has a full path, by the rule of [`DirPaths::full_path_into`].
+pub(crate) struct FolderFacts<T> {
+    /// Each folder's facts, and `None` for a folder whose entries have no
+    /// path.
+    memo: FxHashMap<EntryIdx, Option<T>>,
+    /// The folder read last and its facts, which the next entry, often its
+    /// sibling, reads again without a lookup in `memo`.
+    last: Option<(EntryIdx, Option<T>)>,
+    /// The full path of the folder whose facts are found.
+    path: Vec<u8>,
+}
+
+impl<T: Copy> FolderFacts<T> {
+    pub(crate) fn new() -> Self {
+        Self {
+            memo: FxHashMap::default(),
+            last: None,
+            path: Vec::new(),
+        }
+    }
+
+    /// The facts of the folder that holds entry `idx`, or `None` when the
+    /// entry has no path. The first time, `facts` finds them from the
+    /// folder's full path, which `paths` builds, and its ancestry.
+    #[inline]
+    pub(crate) fn parent_facts(
+        &mut self,
+        index: &VolumeIndex,
+        paths: &mut DirPaths,
+        idx: EntryIdx,
+        facts: impl FnOnce(&[u8], Ancestry) -> T,
+    ) -> Option<T> {
+        let dir = index.entry(idx).parent();
+        if let Some((last, found)) = self.last
+            && last == dir
+        {
+            return found;
+        }
+        let found = match self.memo.get(&dir) {
+            Some(&found) => found,
+            None => {
+                let found = paths
+                    .folder_path_into(index, dir, &mut self.path)
+                    // The entry's own walk is one entry longer than its
+                    // folder's.
+                    .filter(|folder| folder.depth < MAX_PATH_HOPS)
+                    .map(|folder| facts(&self.path, folder));
+                self.memo.insert(dir, found);
+                found
+            }
+        };
+        self.last = Some((dir, found));
+        found
     }
 }
 
