@@ -40,11 +40,40 @@ pub(crate) struct Kept<W> {
     /// When it was made or last read.
     pub(crate) last_read: Instant,
     pub(crate) snapshot: Arc<ResultSnapshot>,
-    /// The query of the search whose rows it holds, which a read tests the
-    /// files changed since against
-    /// ([`SnapshotRows::check_matches`](gozler_core::query::SnapshotRows::check_matches)).
-    pub(crate) query: Arc<CompiledQuery>,
+    pub(crate) search: Arc<KeptSearch<W>>,
     pub(crate) volumes: Vec<W>,
+}
+
+/// A kept result snapshot as [`ResultSnapshots::get`] gives it: the
+/// snapshot, its search and the volumes it reads.
+pub(crate) type Found<W> = (Arc<ResultSnapshot>, Arc<KeptSearch<W>>, Vec<W>);
+
+/// The search whose rows a result snapshot holds, with what decided the
+/// volumes it reached and what its query meant.
+pub(crate) struct KeptSearch<W> {
+    /// The query, which a read tests the files changed since against
+    /// ([`SnapshotRows::check_matches`](gozler_core::query::SnapshotRows::check_matches)).
+    pub(crate) query: CompiledQuery,
+    /// The [`Links::fingerprint`](gozler_core::links::Links::fingerprint)
+    /// of the folder links the query was compiled with.
+    pub(crate) links: u64,
+    /// Every volume gozlerd had when the search ran, in `VolumeSet` order,
+    /// of which the search took those its scope reaches.
+    pub(crate) volume_set: Vec<W>,
+}
+
+impl<T> KeptSearch<Weak<T>> {
+    /// Whether `other`, the same query searched later, reaches the volumes
+    /// this search reached and means what it meant: gozlerd had the same
+    /// volumes and the same folder links. A held `Weak` keeps its volume's
+    /// address, so another volume never compares equal.
+    pub(crate) fn reaches_as(&self, other: &Self) -> bool {
+        self.links == other.links
+            && self.volume_set.len() == other.volume_set.len()
+            && (self.volume_set.iter())
+                .zip(&other.volume_set)
+                .all(|(a, b)| Weak::ptr_eq(a, b))
+    }
 }
 
 impl<W: Clone> ResultSnapshots<W> {
@@ -71,20 +100,16 @@ impl<W: Clone> ResultSnapshots<W> {
         kept.push(new);
     }
 
-    /// The result snapshot `id`, its query and its volumes, which it marks
+    /// The result snapshot `id`, its search and its volumes, which it marks
     /// as read `now`; `None` once it was dropped.
-    pub(crate) fn get(
-        &self,
-        id: ResultSnapshotId,
-        now: Instant,
-    ) -> Option<(Arc<ResultSnapshot>, Arc<CompiledQuery>, Vec<W>)> {
+    pub(crate) fn get(&self, id: ResultSnapshotId, now: Instant) -> Option<Found<W>> {
         let mut kept = self.kept.lock().expect("no table user panics");
         expire(&mut kept, now);
         let found = kept.iter_mut().find(|k| k.id == id)?;
         found.last_read = now;
         Some((
             found.snapshot.clone(),
-            found.query.clone(),
+            found.search.clone(),
             found.volumes.clone(),
         ))
     }
@@ -218,7 +243,11 @@ mod tests {
             user: user.to_vec(),
             last_read: now,
             snapshot: snapshot(rows),
-            query: Arc::new(query()),
+            search: Arc::new(KeptSearch {
+                query: query(),
+                links: 0,
+                volume_set: Vec::new(),
+            }),
             volumes: Vec::new(),
         }
     }

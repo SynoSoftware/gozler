@@ -137,6 +137,54 @@ impl RowList {
         bytes as u64
     }
 
+    fn is_wide(&self) -> bool {
+        matches!(self, RowList::Wide(_))
+    }
+
+    /// The rows less those of the entries in `left_out`, with room for
+    /// `more` rows.
+    fn without(&self, left_out: &FxHashSet<EntryIdx>, more: usize) -> RowList {
+        fn keep<T: Copy>(
+            rows: &[T],
+            idx: impl Fn(&T) -> EntryIdx,
+            left_out: &FxHashSet<EntryIdx>,
+            more: usize,
+        ) -> Vec<T> {
+            let mut kept = Vec::with_capacity(rows.len() + more);
+            kept.extend(rows.iter().filter(|&row| !left_out.contains(&idx(row))));
+            kept
+        }
+        match self {
+            RowList::Narrow(rows) => RowList::Narrow(keep(rows, |row| row.idx, left_out, more)),
+            RowList::Wide(rows) => RowList::Wide(keep(rows, |row| row.idx, left_out, more)),
+        }
+    }
+
+    /// Puts each of `placed`, an entry and its file ID, before the row at
+    /// its place now; the places ascend.
+    fn place(&mut self, placed: &[(usize, EntryIdx, Frn)]) {
+        match self {
+            RowList::Narrow(rows) => {
+                let placed: Vec<(usize, NarrowRow)> = (placed.iter())
+                    .map(|&(at, idx, frn)| {
+                        let frn = u64::try_from(frn.0).expect("an index without wide IDs has none");
+                        (at, NarrowRow { frn, idx })
+                    })
+                    .collect();
+                insert_sorted(rows, &placed);
+            }
+            RowList::Wide(rows) => {
+                let placed: Vec<(usize, WideRow)> = (placed.iter())
+                    .map(|&(at, idx, frn)| {
+                        let frn = [frn.0 as u64, (frn.0 >> 64) as u64];
+                        (at, WideRow { frn, idx })
+                    })
+                    .collect();
+                insert_sorted(rows, &placed);
+            }
+        }
+    }
+
     /// Keeps the rows whose place `kept` marks, in their order.
     fn retain_kept(&mut self, kept: &[bool]) {
         let mut kept = kept.iter();
@@ -162,6 +210,24 @@ impl RowList {
     }
 }
 
+/// Puts each of `placed` into `items` before the item at its place now, in
+/// one pass that moves each item once; the places ascend.
+fn insert_sorted<T: Copy>(items: &mut Vec<T>, placed: &[(usize, T)]) {
+    let Some(&(_, filler)) = placed.first() else {
+        return;
+    };
+    let mut end = items.len();
+    items.resize(end + placed.len(), filler);
+    let mut write = items.len();
+    for &(at, item) in placed.iter().rev() {
+        let moved = end - at;
+        items.copy_within(at..end, write - moved);
+        write -= moved + 1;
+        items[write] = item;
+        end = at;
+    }
+}
+
 /// One volume's answer to a search: its rows in the result order, from
 /// [`super::engine::OrderedMatches::read_rows`]. A reply only reads it; what
 /// a reply changes as it reads is in its [`VolumeReader`].
@@ -171,6 +237,9 @@ pub(crate) struct VolumeRows {
     instance: u64,
     /// [`VolumeIndex::change_mark`] when the search found the matches.
     changes: ChangeMark,
+    /// [`VolumeIndex::reuse_mark`] before the rows' file IDs were read: a
+    /// slot reused since holds another file than its row's.
+    reuse_mark: u64,
     /// The scope folder and its file ID; `None` without a scope.
     scope: Option<(EntryIdx, Frn)>,
     /// The matches after the rows that the limit cut off, less those removed
@@ -195,6 +264,7 @@ impl VolumeRows {
             rows: RowList::new(records, index),
             instance: origin.instance,
             changes: origin.changes,
+            reuse_mark: origin.reuse_mark,
             scope: origin.scope,
             past_cut,
             sort: origin.sort,
@@ -218,23 +288,24 @@ impl VolumeRows {
     }
 
     /// The entries of `index`, held under its read lock, whose change since
-    /// the search can change which entries match `query`, each once; `None`
-    /// when only a new search can tell: `index` is not the rows' index, more
-    /// changed than it keeps a note of, the search's folder is gone, a folder
-    /// was renamed or moved and the matches depend on the folders above
-    /// them, or something changed and the matches depend on other entries.
+    /// the search can change which entries match `query`, each once, and
+    /// whether a folder was renamed or moved since; `None` when only a new
+    /// search can tell: `index` is not the rows' index, more changed than it
+    /// keeps a note of, the search's folder is gone, a folder was renamed or
+    /// moved and the matches depend on the folders above them, or something
+    /// changed and the matches depend on other entries.
     pub(super) fn changed_since(
         &self,
         index: &VolumeIndex,
         query: &CompiledQuery,
-    ) -> Option<FxHashSet<EntryIdx>> {
+    ) -> Option<(FxHashSet<EntryIdx>, bool)> {
         if index.instance() != self.instance {
             return None;
         }
         let (entries, paths) = index.changed_since(self.changes)?;
         let entries: FxHashSet<EntryIdx> = entries.collect();
         if entries.is_empty() {
-            return Some(entries);
+            return Some((entries, paths));
         }
         let reach = match self.scope {
             Some((scope, frn)) if !index.holds(scope, frn) => return None,
@@ -242,50 +313,35 @@ impl VolumeRows {
             None => query.reach(),
         };
         match reach {
-            Reach::Entry => Some(entries),
-            Reach::Folders if !paths => Some(entries),
+            Reach::Entry => Some((entries, paths)),
+            Reach::Folders if !paths => Some((entries, paths)),
             Reach::Folders | Reach::Elsewhere => None,
         }
     }
 
-    /// Each of `entries`, slots of `index` held under its read lock, with
-    /// the file ID of its entry when that entry matches `query` now, as
-    /// `seen_by` sees it.
-    pub(super) fn matches_now(
-        &self,
-        index: &VolumeIndex,
-        query: &CompiledQuery,
-        seen_by: &SeenBy,
-        entries: FxHashSet<EntryIdx>,
-    ) -> FxHashMap<EntryIdx, Option<Frn>> {
+    /// Whether an entry of `index`, held under its read lock, matches
+    /// `query` now below the search's folder, as `seen_by` sees it.
+    pub(super) fn matches_now<'a>(
+        &'a self,
+        index: &'a VolumeIndex,
+        query: &'a CompiledQuery,
+        seen_by: &'a SeenBy,
+    ) -> impl FnMut(EntryIdx) -> bool + 'a {
         let mut test = EntryTest::new(index, &self.mount_prefix, query, seen_by);
         let scope = self.scope.map(|(scope, _)| scope);
-        entries
-            .into_iter()
-            .map(|idx| {
-                let matches = test.matches(idx, scope);
-                (idx, matches.then(|| index.entry(idx).frn()))
-            })
-            .collect()
+        move |idx| test.matches(idx, scope)
     }
 
-    /// Whether the rows differ from `now`, from [`Self::matches_now`]: a
-    /// row's entry no longer matches, or its slot holds another file, or an
-    /// entry matches that is no row. It reads no index, so it runs without
-    /// a hold of the lock.
-    pub(super) fn differ_from(&self, mut now: FxHashMap<EntryIdx, Option<Frn>>) -> bool {
-        for at in 0..self.rows.len() {
-            if now.is_empty() {
-                return false;
-            }
-            let (idx, frn) = self.rows.get(at);
-            if let Some(matched) = now.remove(&idx)
-                && matched != Some(frn)
-            {
-                return true;
-            }
-        }
-        now.values().any(Option::is_some)
+    /// Whether a new entry took over the slot of one of `rows`, entries of
+    /// rows on `index` held under its read lock, since the rows' file IDs
+    /// were read, so that row names a file that is gone; also when the index
+    /// no longer knows.
+    pub(super) fn any_reused(&self, index: &VolumeIndex, rows: &[EntryIdx]) -> bool {
+        let Some(mut reused) = index.reused_since(self.reuse_mark) else {
+            return true;
+        };
+        let rows: FxHashSet<EntryIdx> = rows.iter().copied().collect();
+        reused.any(|idx| rows.contains(&idx))
     }
 
     /// Every match's [`MatchSums`], when the search asked for them.
@@ -744,9 +800,7 @@ impl VolumeReader {
         if self.folder_path.as_ref().is_some_and(|(f, _)| *f == head) {
             return;
         }
-        let mut path = Vec::new();
-        names.folder_path_into(head, &mut path);
-        self.folder_path = Some((head, fold_accents(&path)));
+        self.folder_path = Some((head, compared_path(names, head)));
     }
 
     /// Whether this volume's next row comes before `other`'s, each read from
@@ -793,6 +847,13 @@ impl VolumeReader {
             seen_by: &self.seen_by,
         }
     }
+}
+
+/// The folded full path of `folder`, which [`compare_paths`] compares.
+fn compared_path(names: &ResultNames, folder: FolderId) -> Vec<u8> {
+    let mut path = Vec::new();
+    names.folder_path_into(folder, &mut path);
+    fold_accents(&path)
 }
 
 /// The folder of the row `(idx, frn)` when a page can send it: its slot still
@@ -2068,6 +2129,129 @@ mod tests {
         let renamed = crate::usn::record::USN_REASON_RENAME_NEW_NAME;
         apply(a, data, "a.md", renamed);
         assert!(changed(&second), "a row no longer matches");
+
+        let third = made();
+        let columns = Frn::ntfs(501, 1);
+        apply(columns, NTFS_ROOT_FRN, "rows.txt", renamed);
+        assert!(!changed(&third), "a row renamed so that it still matches");
+        let deleted = crate::usn::record::USN_REASON_FILE_DELETE;
+        apply(columns, NTFS_ROOT_FRN, "", deleted);
+        apply(Frn::ntfs(502, 1), NTFS_ROOT_FRN, "cells.txt", create);
+        assert!(
+            changed(&third),
+            "a new match took the slot of a row whose file was deleted"
+        );
+    }
+
+    /// A change the journal applies to one volume of
+    /// `an_updated_result_snapshot_holds_what_a_new_search_finds`: a file
+    /// made in a folder, past the last of [`FOLDERS`] the root, or a file of
+    /// the volume's [`File`]s deleted, or renamed into a folder.
+    #[derive(Clone, Debug)]
+    enum Change {
+        Create(usize, String),
+        Delete(usize),
+        Rename(usize, usize, String),
+    }
+
+    fn change() -> impl Strategy<Value = (usize, Change)> {
+        let name = r"[aA~ ]{1,2}(\.[ab])?";
+        let folder = 0..=FOLDERS.len();
+        (
+            0..3usize,
+            prop_oneof![
+                (folder.clone(), name).prop_map(|(folder, name)| Change::Create(folder, name)),
+                (0..6usize).prop_map(Change::Delete),
+                (0..6usize, folder, name)
+                    .prop_map(|(file, folder, name)| Change::Rename(file, folder, name)),
+            ],
+        )
+    }
+
+    proptest! {
+        /// A result snapshot updated with the files made, deleted and renamed
+        /// since its search holds the rows a new search finds, in its order,
+        /// on one volume and merged over several whose paths interleave, and
+        /// its sums. Under a sort by size the search is for files only,
+        /// because only a new search can place a folder, whose size changes
+        /// with the files below it.
+        #[test]
+        fn an_updated_result_snapshot_holds_what_a_new_search_finds(
+            mounts in prop::sample::subsequence(vec![r"C:\", r"C:\Data2\", r"D:\"], 1..=3),
+            files in prop::collection::vec(prop::collection::vec(file(), 0..6), 3),
+            changes in prop::collection::vec(change(), 1..8),
+        ) {
+            let stop = AtomicBool::new(false);
+            // As `volume` numbers the folders and the files.
+            let folder_frn = |n: usize| FOLDERS.get(n).map_or(NTFS_ROOT_FRN, |_| Frn::ntfs(n as u64 + 100, 1));
+            let file_frn = |n: usize| Frn::ntfs((FOLDERS.len() + n) as u64 + 100, 1);
+            for sort in all_sorts() {
+                let text = if sort.key == SortKey::Size { "file:" } else { "" };
+                let query = CompiledQuery::new(&parse_query(text).expect("parses")).expect("compiles");
+                let volumes: Vec<Arc<ChangingVolume>> = mounts
+                    .iter()
+                    .zip(&files)
+                    .map(|(mount, files)| Arc::new(ChangingVolume {
+                        index: std::sync::RwLock::new(volume(files)),
+                        mounts: [mount.to_string()],
+                    }))
+                    .collect();
+                let spec = RowsSpec { sort, offset: 0, limit: None, sums: true };
+                let search = || {
+                    ResultRows::search(volumes.clone(), &query, None, spec, Viewer::Everything, &stop)
+                        .expect("no scope")
+                };
+                let (snapshot, kept) = search().into_snapshot(&stop).expect("at most three volumes");
+                for (made, (v, change)) in changes.iter().enumerate() {
+                    let (frn, parent, name, reason) = match change {
+                        Change::Create(at, name) => (
+                            Frn::ntfs(1000 + made as u64, 1),
+                            folder_frn(*at),
+                            name.as_str(),
+                            USN_REASON_FILE_CREATE,
+                        ),
+                        Change::Delete(n) => (
+                            file_frn(*n),
+                            NTFS_ROOT_FRN,
+                            "",
+                            crate::usn::record::USN_REASON_FILE_DELETE,
+                        ),
+                        Change::Rename(n, at, name) => (
+                            file_frn(*n),
+                            folder_frn(*at),
+                            name.as_str(),
+                            crate::usn::record::USN_REASON_RENAME_NEW_NAME,
+                        ),
+                    };
+                    let changed = &volumes[v % volumes.len()];
+                    let mut index = changed.index.write().expect("no test panics holding it");
+                    index.apply_batch(&Batch::of(&[ParsedUsnRecord {
+                        frn,
+                        parent_frn: parent,
+                        reason,
+                        attributes: 0,
+                        name: name.as_bytes().to_vec(),
+                        time: 0,
+                    }]));
+                }
+                let updated = snapshot
+                    .update(&kept, &query, Viewer::Everything, &stop)
+                    .expect("not stopped")
+                    .expect("few files changed, and no folder");
+                let mut found = search();
+                let mut expected = Vec::new();
+                while found.page(usize::MAX, |row, names| {
+                    let mut path = Vec::new();
+                    names.full_path_into(row.folder, row.name, &mut path);
+                    expected.push(Some(path));
+                    true
+                }) {}
+                prop_assert_eq!(updated.total(), expected.len() as u64, "{:?} on {:?}", sort, mounts);
+                prop_assert_eq!(updated.sums(), found.sums(), "{:?} on {:?}", sort, mounts);
+                let read = snapshot_paths(&updated, kept, 0, None).expect("no index replaced");
+                prop_assert_eq!(read, expected, "{:?} on {:?}", sort, mounts);
+            }
+        }
     }
 
     /// The descriptor of the folders the filtered user of these tests may

@@ -150,14 +150,20 @@ pub(crate) struct ValuesAsk {
     pub(crate) rows: ChunkAsk,
     /// Sorted by their start.
     pub(crate) cached: Vec<CachedRows>,
+    /// The read also asks whether the files that match the search changed
+    /// since its result snapshot was made; not once a read said so, because
+    /// the service tests every file changed since for it.
+    pub(crate) check_matches: bool,
 }
 
 impl ValuesAsk {
     /// The request that reads the rows again, and asks whether the files
-    /// that match the search changed since its result snapshot was made.
+    /// that match the search changed, when `check_matches`.
     pub(crate) fn request(&self) -> Request {
         let mut request = self.rows.request();
-        if let Request::ResultSnapshotRows(read) = &mut request {
+        if let Request::ResultSnapshotRows(read) = &mut request
+            && self.check_matches
+        {
             read.wants.push(Want::Changed);
         }
         request
@@ -245,6 +251,11 @@ pub(crate) enum FromSnapshot {
     /// From a result snapshot that the request makes by sorting the list's
     /// one again in the ask's sort, with no search, which replaces it.
     Sort(ResultSnapshotId),
+    /// From a result snapshot that the request makes by updating the list's
+    /// one, of the ask's search and sort, with the files changed since,
+    /// which replaces it; the service searches again when only a search can
+    /// tell.
+    Update(ResultSnapshotId),
 }
 
 impl ChunkAsk {
@@ -284,9 +295,20 @@ impl ChunkAsk {
         };
         match self.snapshot {
             FromSnapshot::No => Request::Search(self.search.clone().request(Returns::Rows(rows))),
-            FromSnapshot::Make { replaces } => Request::Search(
-                (self.search.clone()).request(Returns::ResultSnapshot { rows, replaces }),
-            ),
+            FromSnapshot::Make { replaces } => {
+                Request::Search((self.search.clone()).request(Returns::ResultSnapshot {
+                    rows,
+                    replaces,
+                    update: false,
+                }))
+            }
+            FromSnapshot::Update(id) => {
+                Request::Search((self.search.clone()).request(Returns::ResultSnapshot {
+                    rows,
+                    replaces: Some(id),
+                    update: true,
+                }))
+            }
             FromSnapshot::Read(id) => Request::ResultSnapshotRows(SnapshotRowsRequest {
                 id,
                 offset,

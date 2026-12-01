@@ -383,6 +383,12 @@ pub enum Returns {
     ResultSnapshot {
         rows: Rows,
         replaces: Option<ResultSnapshotId>,
+        /// `replaces` holds this search's matches in `rows`' sort, so the
+        /// daemon may make the new result snapshot by updating it with the
+        /// files that changed since, instead of searching. An addition
+        /// within protocol 22, sent only when set.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        update: bool,
     },
 }
 

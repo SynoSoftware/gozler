@@ -1756,10 +1756,11 @@ impl Model {
     ///   snapshot ([`super::results::Results::start_values`]), and asks
     ///   whether the files that match changed. Sorted by Writes or Written,
     ///   before it has a result snapshot, or once the matches changed, it
-    ///   runs its search again, holding the list's place in `place`: the
-    ///   native selection's key, its rows and the focused row
-    ///   ([`Model::start_refresh`]). While that cannot start, it reads the
-    ///   values.
+    ///   asks for its search as it is now, which the service answers by
+    ///   updating the list's result snapshot when it can, holding the
+    ///   list's place in `place`: the native selection's key, its rows and
+    ///   the focused row ([`Model::start_refresh`]). While that cannot
+    ///   start, it reads the values.
     /// - A folder panel on an indexed volume asks gozlerd for the entries
     ///   on screen by name ([`Panels::ask_visible`]).
     /// - A search panel reads nothing yet.
@@ -1836,8 +1837,8 @@ impl Model {
     /// new values in place, and the selected files among them take theirs,
     /// so the inspector and the status bar show them too. A folder selected
     /// alone keeps its counted contents. When the read says that the files
-    /// that match the search changed, the live refresh runs the search
-    /// again at once rather than at the next tick.
+    /// that match the search changed, the live refresh asks for the search
+    /// as it is now at once rather than at the next tick.
     fn accept_values(
         &mut self,
         generation: Generation,

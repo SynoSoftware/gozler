@@ -171,7 +171,7 @@ pub(crate) trait OrderFields {
 
 /// The result order of `a` and `b` under `sort`. Total: two different
 /// entries never compare equal.
-pub(crate) fn compare<T: OrderFields>(sort: SortSpec, a: &T, b: &T) -> Ordering {
+pub(crate) fn compare<A: OrderFields, B: OrderFields>(sort: SortSpec, a: &A, b: &B) -> Ordering {
     let primary = match sort.key {
         SortKey::Name => directed(sort.dir, a.folded_name().cmp(b.folded_name())),
         SortKey::Path => directed(
@@ -195,14 +195,15 @@ pub(crate) fn compare<T: OrderFields>(sort: SortSpec, a: &T, b: &T) -> Ordering 
     primary.then_with(|| tie_breaks(a, b))
 }
 
-/// The path-sort order of `a` and `b` on different volumes, whose folder
-/// ranks do not compare: `a_folder` and `b_folder` are the folded full paths
-/// of their folders, which order folders as [`folder_ranks`] does.
-pub(crate) fn compare_paths<T: OrderFields>(
+/// The path-sort order of `a` and `b` by `a_folder` and `b_folder`, the
+/// folded full paths of their folders, which order folders as
+/// [`folder_ranks`] does: for rows on different volumes, whose folder ranks
+/// do not compare, and for an entry that has no rank.
+pub(crate) fn compare_paths<A: OrderFields, B: OrderFields>(
     dir: SortDir,
-    a: &T,
+    a: &A,
     a_folder: &[u8],
-    b: &T,
+    b: &B,
     b_folder: &[u8],
 ) -> Ordering {
     directed(
@@ -215,7 +216,7 @@ pub(crate) fn compare_paths<T: OrderFields>(
 }
 
 /// What orders two rows whose sort keys are equal, always ascending.
-fn tie_breaks<T: OrderFields>(a: &T, b: &T) -> Ordering {
+fn tie_breaks<A: OrderFields, B: OrderFields>(a: &A, b: &B) -> Ordering {
     a.folded_name()
         .cmp(b.folded_name())
         .then_with(|| a.volume().cmp(b.volume()))

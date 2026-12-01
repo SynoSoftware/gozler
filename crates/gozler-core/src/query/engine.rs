@@ -27,6 +27,7 @@ use super::paths::{
     ComponentBits, DirPaths, FolderCopy, FolderFacts, NameForm, ResultNames, root_name,
 };
 use super::rows::VolumeRows;
+use super::slots::Slots;
 use super::through::{LinkPaths, Target as LinkTarget, Through};
 use super::wildcard::{CodePointBuf, OneName, Wildcard};
 use crate::attributes::PackedAttributes;
@@ -83,10 +84,19 @@ impl MatchSums {
     }
 }
 
-/// The [`MatchSums`] of the matches in `matched`, in one pass over them. A
-/// folder inside another matching folder adds to the count only, because its
-/// size is in that folder's.
+/// The [`MatchSums`] of the matches in `matched`, in one pass over them.
 fn match_sums(index: &VolumeIndex, matched: &Slots) -> MatchSums {
+    sums_of(index, matched.iter(), |folder| matched.contains(folder))
+}
+
+/// The [`MatchSums`] of the entries `matches`, whose folders
+/// `matches_folder` tells. A folder inside another matching folder adds to
+/// the count only, because its size is in that folder's.
+pub(super) fn sums_of(
+    index: &VolumeIndex,
+    matches: impl Iterator<Item = EntryIdx>,
+    matches_folder: impl Fn(EntryIdx) -> bool,
+) -> MatchSums {
     // A loop in the parent links, which a move can make until the next
     // journal record breaks it, never reaches the root; the walk stops after
     // more folders than a Windows path can hold.
@@ -97,7 +107,7 @@ fn match_sums(index: &VolumeIndex, matched: &Slots) -> MatchSums {
             if parent == crate::types::NIL || parent == index.root() {
                 return false;
             }
-            if matched.contains(parent) && index.entry(parent).is_dir() {
+            if matches_folder(parent) {
                 return true;
             }
             parent = index.entry(parent).parent();
@@ -108,7 +118,7 @@ fn match_sums(index: &VolumeIndex, matched: &Slots) -> MatchSums {
         folder_bytes_at_least: index.folder_sizes_at_least(),
         ..MatchSums::default()
     };
-    for idx in matched.iter() {
+    for idx in matches {
         let entry = index.entry(idx);
         if entry.is_dir() {
             sums.folders += 1;
@@ -3026,12 +3036,10 @@ impl<'q, 'i> Scan<'q, 'i> {
         // Deduplicate before evaluating it, with a bit for each slot, and
         // bound the speculative walk as the component walk does before
         // falling back to the full scan.
-        let mut visited = vec![0u64; index.slots().div_ceil(64)];
-        let bit = |idx: EntryIdx| (idx as usize / 64, 1u64 << (idx % 64));
+        let mut visited = Slots::new(index.slot_count());
         let mut walked = 0;
         for root in roots {
-            let (word, mask) = bit(root);
-            if visited[word] & mask != 0 {
+            if visited.contains(root) {
                 continue;
             }
             if root != index.root()
@@ -3049,10 +3057,7 @@ impl<'q, 'i> Scan<'q, 'i> {
                 if walked > most {
                     return false;
                 }
-                let (word, mask) = bit(idx);
-                let first = visited[word] & mask == 0;
-                visited[word] |= mask;
-                if first && !index.is_synthetic(idx) {
+                if visited.insert(idx) && !index.is_synthetic(idx) {
                     self.visit::<true>(idx, scope);
                 }
             }
@@ -3437,49 +3442,6 @@ impl Kept {
         // A run of equal keys stays whole however long it is; room for twice
         // the records kept keeps the work per match constant.
         self.room = self.room.max(2 * records.len());
-    }
-}
-
-/// A set of entry slots, one bit each.
-#[derive(Default)]
-struct Slots(Vec<u64>);
-
-impl Slots {
-    /// An empty set for an index of `count` slots.
-    fn new(count: usize) -> Self {
-        Self(vec![0; count.div_ceil(64)])
-    }
-
-    #[inline]
-    fn insert(&mut self, idx: EntryIdx) {
-        self.0[idx as usize / 64] |= 1u64 << (idx % 64);
-    }
-
-    /// Whether `idx` is in the set; `false` for a slot the index made after
-    /// the set.
-    fn contains(&self, idx: EntryIdx) -> bool {
-        self.0
-            .get(idx as usize / 64)
-            .is_some_and(|word| word & (1u64 << (idx % 64)) != 0)
-    }
-
-    fn len(&self) -> usize {
-        self.0.iter().map(|word| word.count_ones() as usize).sum()
-    }
-
-    /// The slots in the set, ascending.
-    fn iter(&self) -> impl Iterator<Item = EntryIdx> + '_ {
-        self.0.iter().enumerate().flat_map(|(at, &word)| {
-            let first = (at * 64) as EntryIdx;
-            let mut rest = word;
-            std::iter::from_fn(move || {
-                (rest != 0).then(|| {
-                    let bit = rest.trailing_zeros();
-                    rest &= rest - 1;
-                    first + bit
-                })
-            })
-        })
     }
 }
 

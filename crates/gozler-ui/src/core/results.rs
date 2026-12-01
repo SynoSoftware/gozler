@@ -292,8 +292,8 @@ pub(crate) struct ShownRows {
     /// The result snapshot the rows are read from, once a request made it.
     snapshot: Option<ResultSnapshotId>,
     /// A values read said that the files that match the search changed
-    /// since the result snapshot was made, so the next live refresh runs the
-    /// search again.
+    /// since the result snapshot was made, so the next live refresh asks for
+    /// the first chunk of the search as it is now ([`Results::start_refresh`]).
     outdated: bool,
 }
 
@@ -433,7 +433,8 @@ impl Remap {
 pub(crate) enum RefreshKind {
     /// Their values again, from the list's result snapshot, in place.
     Values,
-    /// The search again, which holds the list's place ([`Remap`]).
+    /// The first chunk of the search as it is now, which holds the list's
+    /// place ([`Remap`]).
     Search,
 }
 
@@ -779,9 +780,11 @@ impl Results {
     /// stay. A sort by Writes or Written asks for the first chunk alone,
     /// which the service selects without sorting every match, because it
     /// searches again at each refresh; any other sort makes the result
-    /// snapshot whose rows the next refreshes read ([`Results::start_values`]).
-    /// `None` while another request is in flight, whose rows or search are
-    /// the person's, or the list shows no rows.
+    /// snapshot whose rows the next refreshes read ([`Results::start_values`]),
+    /// by updating the list's one with the files changed since, so a broad
+    /// search is not run again for each new file. `None` while another
+    /// request is in flight, whose rows or search are the person's, or the
+    /// list shows no rows.
     pub(crate) fn start_refresh(&mut self, generation: Generation, held: Held) -> Option<ChunkAsk> {
         let Shown::Rows(shown) = &self.shown else {
             return None;
@@ -789,8 +792,12 @@ impl Results {
         if self.in_flight.is_some() || self.refreshed.is_some() {
             return None;
         }
-        let snapshot = match shown.ask.sort.key {
-            SortKey::Writes | SortKey::Written => FromSnapshot::No,
+        let snapshot = match (shown.ask.sort.key, shown.snapshot) {
+            (SortKey::Writes | SortKey::Written, _) => FromSnapshot::No,
+            (_, Some(id)) if self.last_snapshot == Some(id) => FromSnapshot::Update(id),
+            // Before the list has one, or after a refresh whose rows did not
+            // show made the last one, which the new one replaces, so the
+            // service does not keep it.
             _ => FromSnapshot::Make {
                 replaces: self.last_snapshot,
             },
@@ -808,11 +815,12 @@ impl Results {
     /// Reads the values of the rows `visible` again from the list's result
     /// snapshot, which `generation` asks for with the returned ask; the
     /// order and the rows stay. Only the rows of cached chunks are read,
-    /// because a row the cache lacks is asked for as scrolling asks. With
-    /// no row on screen cached, as in an empty list, the read takes no row
-    /// and only asks whether the files that match the search changed.
-    /// `None` while another request is in flight or the list has no result
-    /// snapshot.
+    /// because a row the cache lacks is asked for as scrolling asks. The
+    /// read also asks whether the files that match the search changed,
+    /// until a read says they did; with no row on screen cached, as in an
+    /// empty list, it asks only that. `None` while another request is in
+    /// flight, the list has no result snapshot, or the read would ask for
+    /// nothing.
     pub(crate) fn start_values(
         &mut self,
         generation: Generation,
@@ -842,6 +850,9 @@ impl Results {
             ),
             _ => (visible.start, visible.start),
         };
+        if shown.outdated && start == end {
+            return None;
+        }
         let ask = ValuesAsk {
             rows: ChunkAsk {
                 start,
@@ -850,6 +861,7 @@ impl Results {
                 ..shown.ask.clone()
             },
             cached,
+            check_matches: !shown.outdated,
         };
         self.in_flight = Some(InFlight::Values(generation, ask.cached.clone(), start..end));
         Some(ask)
@@ -860,7 +872,8 @@ impl Results {
     /// it read; `None` when the list no longer waits for `generation`, or
     /// the read replaced no row. A chunk that scrolling or a selection reply
     /// replaced meanwhile keeps its newer rows. When `matches_changed`, the
-    /// next live refresh runs the search again ([`Self::refresh_kind`]).
+    /// next live refresh asks for the search as it is now
+    /// ([`Self::refresh_kind`]).
     pub(crate) fn accept_values(
         &mut self,
         generation: Generation,

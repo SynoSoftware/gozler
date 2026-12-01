@@ -24,23 +24,37 @@
 //!
 //! [`SnapshotRows::check_matches`] tells an open search whether the files
 //! that match it changed since it ran. It tests only the entries the index
-//! noted as changed since then, so a check while nothing changed reads no
-//! entry.
+//! noted as changed since then, and finds them among the rows by the
+//! snapshot's slots, so a check costs what changed, and a check
+//! while nothing changed reads no entry.
+//!
+//! [`ResultSnapshot::update`] makes a new result snapshot of the same search
+//! from one whose matches changed, with no scan and no sort: each changed
+//! entry leaves its row and, when it matches now, takes its place among the
+//! rows by binary search; in the merged order of several volumes it comes
+//! after every row, of every volume, that comes before it.
 //!
 //! A result snapshot keeps no answers about who may see what. Each sort and
 //! each read asks its own [`Viewer`] under its first hold of each volume,
 //! because a later request can come from another token of the user, or
 //! after the folders' permissions changed.
 
-use super::{Coverage, IndexedVolume, Reply, ResultRows, RowView, Viewer, VolumeRows, row_folder};
+use super::{
+    Coverage, IndexedVolume, Live, Reply, ResultRows, RowList, RowView, Viewer, VolumeRows,
+    compared_path, insert_sorted, row_folder,
+};
+use crate::index::store::ChangeMark;
 use crate::index::{SeenBy, VolumeIndex};
 use crate::query::CompiledQuery;
-use crate::query::engine::{IndexChanged, MatchSums, key_found};
-use crate::query::order::SortRecord;
+use crate::query::engine::{IndexChanged, MatchSums, key_found, sums_of};
+use crate::query::order::{OrderFields, SortRecord, compare, compare_paths};
 use crate::query::paths::{FolderCopy, ResultNames};
-use crate::types::{EntryIdx, SortSpec};
-use rustc_hash::FxHashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use crate::query::slots::Slots;
+use crate::types::{EntryIdx, Frn, SortKey, SortSpec};
+use core::cmp::Ordering;
+use core::ops::Range;
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{self, AtomicBool};
 
 /// Rows of the merged order between two checkpoints.
 const CHECKPOINT_ROWS: usize = 4096;
@@ -58,6 +72,8 @@ pub struct ResultSnapshot {
     /// Each volume's rows in the result order, the volumes in the order the
     /// search was given them.
     answers: Vec<VolumeRows>,
+    /// Which slots each volume's rows name, in the order of `answers`.
+    slots: Vec<Slots>,
     /// For a search over several volumes, which volume each row is on.
     order: Option<MergedOrder>,
     total: u64,
@@ -73,6 +89,35 @@ struct MergedOrder {
     tags: Vec<u8>,
     /// At every [`CHECKPOINT_ROWS`]th row, each volume's next row.
     checkpoints: Vec<Box<[u32]>>,
+}
+
+impl MergedOrder {
+    /// The merged order whose rows are on the volumes `tags` name, of
+    /// `volumes` volumes.
+    fn new(tags: Vec<u8>, volumes: usize) -> Self {
+        let mut placed = vec![0u32; volumes];
+        let mut checkpoints = Vec::with_capacity(tags.len().div_ceil(CHECKPOINT_ROWS));
+        for (at, &v) in tags.iter().enumerate() {
+            if at % CHECKPOINT_ROWS == 0 {
+                checkpoints.push(placed.clone().into_boxed_slice());
+            }
+            placed[usize::from(v)] += 1;
+        }
+        Self { tags, checkpoints }
+    }
+}
+
+/// The slots that `rows` name, up to the last of them, so a changed entry is
+/// found among the rows with no pass over them, and the rows are visited in
+/// the index's order.
+fn row_slots(rows: &RowList) -> Slots {
+    let entries = (0..rows.len()).map(|at| rows.get(at).0);
+    let count = entries.clone().max().map_or(0, |last| last as usize + 1);
+    let mut slots = Slots::new(count);
+    for idx in entries {
+        slots.insert(idx);
+    }
+    slots
 }
 
 /// A search over more volumes than the merged order can name.
@@ -139,20 +184,29 @@ impl<V: IndexedVolume> ResultRows<V> {
             return Err(TooManyVolumes.into());
         }
         let order = (volumes > 1).then(|| self.merge(stop));
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(atomic::Ordering::Relaxed) {
             return Err(Stopped.into());
         }
+        let total = match &order {
+            Some(order) => order.tags.len() as u64,
+            None => self.reply.total(),
+        };
+        let volumes_incomplete = self.volumes_incomplete();
+        let metadata_pending = self.metadata_pending();
+        let writes_partial = self.writes_partial();
+        let answers: Vec<VolumeRows> = self.reply.volumes.into_iter().map(|v| v.answer).collect();
         let snapshot = ResultSnapshot {
-            total: match &order {
-                Some(order) => order.tags.len() as u64,
-                None => self.reply.total(),
-            },
+            total,
             order,
-            volumes_incomplete: self.volumes_incomplete(),
-            metadata_pending: self.metadata_pending(),
-            writes_partial: self.writes_partial(),
+            volumes_incomplete,
+            metadata_pending,
+            writes_partial,
             sums: self.sums,
-            answers: self.reply.volumes.into_iter().map(|v| v.answer).collect(),
+            slots: answers
+                .iter()
+                .map(|answer| row_slots(&answer.rows))
+                .collect(),
+            answers,
         };
         Ok((snapshot, self.volumes))
     }
@@ -163,24 +217,18 @@ impl<V: IndexedVolume> ResultRows<V> {
         let mut kept: Vec<Vec<bool>> = (self.reply.volumes.iter())
             .map(|v| vec![false; v.answer.rows.len()])
             .collect();
-        let mut placed = vec![0u32; kept.len()];
         let mut tags = Vec::with_capacity(self.reply.rows_left());
-        let mut checkpoints = Vec::new();
-        while !stop.load(Ordering::Relaxed)
+        while !stop.load(atomic::Ordering::Relaxed)
             && self.page_placed(MERGE_PAGE_ROWS, |v, at, _, _| {
-                if tags.len() % CHECKPOINT_ROWS == 0 {
-                    checkpoints.push(placed.clone().into_boxed_slice());
-                }
                 tags.push(u8::try_from(v).expect("into_snapshot checked the volume count"));
                 kept[v][at] = true;
-                placed[v] += 1;
                 true
             })
         {}
         for (volume, kept) in self.reply.volumes.iter_mut().zip(&kept) {
             volume.answer.rows.retain_kept(kept);
         }
-        MergedOrder { tags, checkpoints }
+        MergedOrder::new(tags, kept.len())
     }
 }
 
@@ -194,6 +242,7 @@ impl ResultSnapshot {
     /// reports for every result snapshot gozlerd keeps.
     pub fn bytes(&self) -> u64 {
         let rows: u64 = self.answers.iter().map(VolumeRows::bytes).sum();
+        let slots: u64 = self.slots.iter().map(Slots::bytes).sum();
         let order = self.order.as_ref().map_or(0, |order| {
             order.tags.capacity()
                 + order
@@ -202,7 +251,12 @@ impl ResultSnapshot {
                     .map(|c| size_of_val(&**c))
                     .sum::<usize>()
         });
-        rows + order as u64
+        rows + slots + order as u64
+    }
+
+    /// The order of its rows; `None` when it holds no volume's.
+    pub fn sort(&self) -> Option<SortSpec> {
+        self.answers.first().map(|answer| answer.sort)
     }
 
     /// Whether a volume searched was not complete, as
@@ -259,7 +313,7 @@ impl ResultSnapshot {
         );
         let mut answers = Vec::with_capacity(self.answers.len());
         for (volume, answer) in volumes.iter().zip(&self.answers) {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(atomic::Ordering::Relaxed) {
                 return Err(Stopped.into());
             }
             let (matches, seen_by) = {
@@ -294,6 +348,250 @@ impl ResultSnapshot {
                 writes_partial: self.writes_partial,
             },
         })
+    }
+
+    /// A new result snapshot of the same search, `query`, as `viewer` sees
+    /// it, with no scan and no sort: these rows updated with the files that
+    /// changed since the search, from `volumes`, as [`Self::read`] takes
+    /// them. Each changed entry leaves its row, and when it matches now it
+    /// takes its place by the result order, so the rows are those a new
+    /// search finds, in its order. A match with no full path now is left
+    /// out, as the merge of several volumes leaves out a row it cannot send.
+    /// The sums and whether the writes cover the hour are read again.
+    ///
+    /// Each volume's changed entries are tested, and the sums counted from
+    /// the slots of its new rows, under one hold of its read lock; its rows
+    /// without the changed entries are copied without a hold; a second hold
+    /// finds by binary search how many of them come before each match; the
+    /// new rows and their merged order are made without a hold. So beside
+    /// the changes it costs one copy of the rows and one pass over the slots
+    /// they name.
+    ///
+    /// `None` when only a new search can tell: the search lacked a volume's
+    /// entries, sizes or dates, or does now; the rows are sorted by writes,
+    /// which change with no note, or by size and hold a folder, whose size
+    /// changes with the files below it; the changed entries cannot tell, as
+    /// for [`SnapshotRows::check_matches`]; a folder was renamed or moved
+    /// under a path sort; or a volume's index was replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`Stopped`] when `stop` was set.
+    ///
+    /// # Panics
+    ///
+    /// When `volumes` holds another number of volumes.
+    pub fn update<V: IndexedVolume>(
+        &self,
+        volumes: &[V],
+        query: &CompiledQuery,
+        viewer: Viewer<'_>,
+        stop: &AtomicBool,
+    ) -> Result<Option<ResultSnapshot>, Stopped> {
+        assert_eq!(
+            volumes.len(),
+            self.answers.len(),
+            "an update gives the volumes of the search"
+        );
+        let Some(sort) = self.sort() else {
+            return Ok(None);
+        };
+        if self.volumes_incomplete
+            || self.metadata_pending
+            || matches!(sort.key, SortKey::Writes | SortKey::Written)
+        {
+            return Ok(None);
+        }
+        // Under a first hold of each volume: its changed entries, those of
+        // them that match now, and the slots of its new rows and their sums.
+        let mut firsts: Vec<FirstRead> = Vec::with_capacity(volumes.len());
+        let mut placed: Vec<Placed<'_>> = Vec::new();
+        let mut writes_partial = false;
+        for (v, (volume, answer)) in volumes.iter().zip(&self.answers).enumerate() {
+            if stop.load(atomic::Ordering::Relaxed) {
+                return Err(Stopped);
+            }
+            let held = volume.read();
+            let index: &VolumeIndex = &held.index;
+            if !held.complete
+                || held.metadata_pending
+                || (index.has_wide_ids() && !answer.rows.is_wide())
+            {
+                return Ok(None);
+            }
+            let Some((entries, paths)) = answer.changed_since(index, query) else {
+                return Ok(None);
+            };
+            // A path sort orders the rows by the folders above them.
+            if paths && sort.key == SortKey::Path {
+                return Ok(None);
+            }
+            writes_partial |= index.writes().is_part_of_hour();
+            let seen_by = viewer.seen_by(index);
+            let mut slots = self.slots[v].clone();
+            slots.grow(index.slot_count());
+            {
+                let mut matches = answer.matches_now(index, query, &seen_by);
+                let mut folders = FolderPaths::new(index, &answer.mount_prefix);
+                for &idx in &entries {
+                    slots.remove(idx);
+                    if !matches(idx) {
+                        continue;
+                    }
+                    let Some(folder) = folders.of(index, idx) else {
+                        continue;
+                    };
+                    slots.insert(idx);
+                    let volume = answer.mount_prefix.as_bytes();
+                    let key = Copied::of(index, idx, volume, folder);
+                    placed.push(Placed {
+                        volume: v,
+                        idx,
+                        key,
+                    });
+                }
+            }
+            let sums = match answer.sums {
+                Some(sums) if entries.is_empty() => sums,
+                _ => sums_of(index, slots.iter(), |folder| slots.contains(folder)),
+            };
+            // A folder's size changes with the files below it, which the
+            // change note holds instead of the folder, so its place in a
+            // sort by size is not known.
+            if sort.key == SortKey::Size && sums.folders > 0 {
+                return Ok(None);
+            }
+            firsts.push(FirstRead {
+                sums,
+                entries,
+                slots,
+                seen_by,
+                changes: index.change_mark(),
+                reuse_mark: index.reuse_mark(),
+            });
+        }
+
+        // Without a hold: the matches in the result order, and each volume's
+        // rows without the changed entries'.
+        placed.sort_by(|a, b| a.key.order(sort, &b.key, &b.key.folder));
+        let kept: Vec<RowList> = (self.answers.iter().zip(&firsts).enumerate())
+            .map(|(v, (answer, first))| {
+                let more = placed.iter().filter(|entry| entry.volume == v).count();
+                answer.rows.without(&first.entries, more)
+            })
+            .collect();
+
+        // Under a second hold of each volume: how many of its rows come
+        // before each match, which places the match among the rows of its
+        // own volume, and their sum in the merged order. The matches compare
+        // by their values at the first hold, so a row that changed since,
+        // whose value is newer than its place, is passed over.
+        let mut before: Vec<Vec<usize>> = Vec::with_capacity(volumes.len());
+        for ((volume, answer), (rows, first)) in
+            (volumes.iter().zip(&self.answers)).zip(kept.iter().zip(&firsts))
+        {
+            if stop.load(atomic::Ordering::Relaxed) {
+                return Err(Stopped);
+            }
+            let held = volume.read();
+            let index: &VolumeIndex = &held.index;
+            if index.instance() != answer.instance {
+                return Ok(None);
+            }
+            let Some((since, paths)) = index.changed_since(first.changes) else {
+                return Ok(None);
+            };
+            if paths && sort.key == SortKey::Path {
+                return Ok(None);
+            }
+            let since: FxHashSet<EntryIdx> = since.collect();
+            let mut folders =
+                (sort.key == SortKey::Path).then(|| FolderPaths::new(index, &answer.mount_prefix));
+            let mut from = 0;
+            let counts = placed.iter().map(|entry| {
+                from = rows_before(from..rows.len(), |at| {
+                    let (idx, _) = rows.get(at);
+                    if since.contains(&idx) {
+                        return None;
+                    }
+                    let folder = match &mut folders {
+                        Some(folders) => folders.of(index, idx)?,
+                        None => Vec::new(),
+                    };
+                    let row = Live {
+                        index,
+                        idx,
+                        volume: answer.mount_prefix.as_bytes(),
+                        seen_by: &first.seen_by,
+                    };
+                    Some(entry.key.order(sort, &row, &folder).is_gt())
+                });
+                from
+            });
+            before.push(counts.collect());
+        }
+
+        // Without a hold: the new rows, and their merged order, in which a
+        // match comes after every row of every volume that comes before it.
+        let order = self.order.as_ref().map(|order| {
+            let mut next = vec![0; self.answers.len()];
+            let mut tags = Vec::with_capacity(order.tags.len() + placed.len());
+            for &tag in &order.tags {
+                let v = usize::from(tag);
+                let (idx, _) = self.answers[v].rows.get(next[v]);
+                next[v] += 1;
+                if !firsts[v].entries.contains(&idx) {
+                    tags.push(tag);
+                }
+            }
+            let at: Vec<(usize, u8)> = (placed.iter().enumerate())
+                .map(|(i, entry)| {
+                    let rows_before: usize = before.iter().map(|counts| counts[i]).sum();
+                    let tag =
+                        u8::try_from(entry.volume).expect("the merged order names each volume");
+                    (rows_before, tag)
+                })
+                .collect();
+            insert_sorted(&mut tags, &at);
+            MergedOrder::new(tags, self.answers.len())
+        });
+        let mut answers = Vec::with_capacity(self.answers.len());
+        let mut slots = Vec::with_capacity(self.answers.len());
+        let mut sums = MatchSums::default();
+        let parts = self.answers.iter().zip(kept.into_iter().zip(firsts));
+        for (v, (answer, (mut rows, first))) in parts.enumerate() {
+            let at: Vec<(usize, EntryIdx, Frn)> = (placed.iter().zip(&before[v]))
+                .filter(|(entry, _)| entry.volume == v)
+                .map(|(entry, &at)| (at, entry.idx, entry.key.frn))
+                .collect();
+            rows.place(&at);
+            sums.add(first.sums);
+            answers.push(VolumeRows {
+                rows,
+                instance: answer.instance,
+                changes: first.changes,
+                reuse_mark: first.reuse_mark,
+                scope: answer.scope,
+                past_cut: 0,
+                sort,
+                sums: Some(first.sums),
+                mount_prefix: answer.mount_prefix.clone(),
+            });
+            slots.push(first.slots);
+        }
+        Ok(Some(ResultSnapshot {
+            total: match &order {
+                Some(order) => order.tags.len() as u64,
+                None => answers.iter().map(|answer| answer.rows.len() as u64).sum(),
+            },
+            answers,
+            slots,
+            order,
+            volumes_incomplete: false,
+            metadata_pending: false,
+            writes_partial,
+            sums: Some(sums),
+        }))
     }
 
     /// Reads the rows from `offset`, at most `limit` of them, from
@@ -428,31 +726,42 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
     /// that made the result snapshot, changed since that search: a file
     /// matches that is no row, or a row no longer matches or names another
     /// file now. Under each volume's read lock it tests only the entries
-    /// that changed since the search; without the lock it looks for them
-    /// among the rows. A change that the changed entries cannot tell, such
-    /// as a renamed folder under a search of full paths, counts as a change.
+    /// that changed since the search, and finds them among the rows by
+    /// their slots. A change that the changed entries cannot tell, such as
+    /// a renamed folder under a search of full paths, counts as a change.
     pub fn check_matches(&mut self, query: &CompiledQuery) {
         let snapshot = self.snapshot;
         for (v, volume) in self.volumes.iter().enumerate() {
             let answer = &snapshot.answers[v];
-            let now = {
-                let held = volume.read();
-                let index: &VolumeIndex = &held.index;
-                let Some(entries) = answer.changed_since(index, query) else {
-                    self.matches_changed = true;
-                    return;
-                };
-                if entries.is_empty() {
-                    continue;
-                }
-                // The pages that follow reuse what the viewer sees.
-                let reader = &mut self.readers[v];
-                let guid = volume.mounts().guid;
-                reader.begin_page(index, answer, guid, self.viewer, &mut self.names);
-                let (seen_by, _) = (reader.view.as_ref()).expect("begin_page asked the viewer");
-                answer.matches_now(index, query, seen_by, entries)
+            let held = volume.read();
+            let index: &VolumeIndex = &held.index;
+            let Some((entries, _)) = answer.changed_since(index, query) else {
+                self.matches_changed = true;
+                return;
             };
-            if answer.differ_from(now) {
+            if entries.is_empty() {
+                continue;
+            }
+            // The pages that follow reuse what the viewer sees.
+            let reader = &mut self.readers[v];
+            let guid = volume.mounts().guid;
+            reader.begin_page(index, answer, guid, self.viewer, &mut self.names);
+            let (seen_by, _) = (reader.view.as_ref()).expect("begin_page asked the viewer");
+            let mut matches = answer.matches_now(index, query, seen_by);
+            let slots = &snapshot.slots[v];
+            // The rows that changed and still match.
+            let mut still = Vec::new();
+            for idx in entries {
+                match (slots.contains(idx), matches(idx)) {
+                    (true, true) => still.push(idx),
+                    (false, false) => {}
+                    (true, false) | (false, true) => {
+                        self.matches_changed = true;
+                        return;
+                    }
+                }
+            }
+            if !still.is_empty() && answer.any_reused(index, &still) {
                 self.matches_changed = true;
                 return;
             }
@@ -547,6 +856,152 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
         }
         Ok(self.next < self.end)
     }
+}
+
+/// What the first hold of [`ResultSnapshot::update`] read of one volume.
+struct FirstRead {
+    /// The entries changed since the search, which leave their rows.
+    entries: FxHashSet<EntryIdx>,
+    /// The slots of the new rows.
+    slots: Slots,
+    sums: MatchSums,
+    seen_by: SeenBy,
+    changes: ChangeMark,
+    reuse_mark: u64,
+}
+
+/// A changed entry that matches now, which [`ResultSnapshot::update`] places
+/// among the rows.
+struct Placed<'s> {
+    volume: usize,
+    idx: EntryIdx,
+    key: Copied<'s>,
+}
+
+/// What the result order reads of an entry, copied out of its index under
+/// one hold of the lock, to compare with the rows of every volume under
+/// later holds.
+struct Copied<'s> {
+    is_dir: bool,
+    folded_name: Box<[u8]>,
+    name: Box<[u8]>,
+    size: Option<u64>,
+    mtime: Option<i64>,
+    created: Option<i64>,
+    frn: Frn,
+    parent_frn: Frn,
+    volume: &'s [u8],
+    /// The folded full path of its folder, which a path sort compares.
+    folder: Vec<u8>,
+}
+
+impl<'s> Copied<'s> {
+    /// Entry `idx` of `index`, on the volume `volume` names, whose folder's
+    /// folded full path is `folder`.
+    fn of(index: &VolumeIndex, idx: EntryIdx, volume: &'s [u8], folder: Vec<u8>) -> Self {
+        let entry = index.entry(idx);
+        Copied {
+            is_dir: entry.is_dir(),
+            folded_name: index.folded_name(idx).into(),
+            name: entry.name().into(),
+            size: entry.size(),
+            mtime: entry.mtime(),
+            created: entry.created(),
+            frn: entry.frn(),
+            parent_frn: index.entry(entry.parent()).frn(),
+            volume,
+            folder,
+        }
+    }
+
+    /// Where this entry comes against `other`, whose folder's folded full
+    /// path is `other_folder`, in the result order `sort`. A path sort
+    /// compares the folders' paths, as the merge of several volumes does,
+    /// which within one volume orders them as their ranks do.
+    fn order(&self, sort: SortSpec, other: &impl OrderFields, other_folder: &[u8]) -> Ordering {
+        match sort.key {
+            SortKey::Path => compare_paths(sort.dir, self, &self.folder, other, other_folder),
+            _ => compare(sort, self, other),
+        }
+    }
+}
+
+impl OrderFields for Copied<'_> {
+    fn is_dir(&self) -> bool {
+        self.is_dir
+    }
+    fn folder_rank(&self) -> u32 {
+        unreachable!("an update orders a path sort by compare_paths")
+    }
+    fn folded_name(&self) -> &[u8] {
+        &self.folded_name
+    }
+    fn size(&self) -> Option<u64> {
+        self.size
+    }
+    fn mtime(&self) -> Option<i64> {
+        self.mtime
+    }
+    fn created(&self) -> Option<i64> {
+        self.created
+    }
+    fn writes(&self) -> Option<u64> {
+        unreachable!("an update refuses a sort by writes")
+    }
+    fn written(&self) -> Option<u64> {
+        unreachable!("an update refuses a sort by writes")
+    }
+    fn volume(&self) -> &[u8] {
+        self.volume
+    }
+    fn frn(&self) -> Frn {
+        self.frn
+    }
+    fn parent_frn(&self) -> Frn {
+        self.parent_frn
+    }
+    fn name(&self) -> &[u8] {
+        &self.name
+    }
+}
+
+/// The folded full paths of the folders of a volume's entries, read under
+/// one hold of its lock, as a path sort compares them.
+struct FolderPaths {
+    copy: FolderCopy,
+    names: ResultNames,
+}
+
+impl FolderPaths {
+    fn new(index: &VolumeIndex, mount_prefix: &str) -> Self {
+        let mut names = ResultNames::default();
+        let copy = FolderCopy::new(index, mount_prefix, None, &mut names);
+        Self { copy, names }
+    }
+
+    /// The folded full path of the folder of `idx`; `None` when it has none.
+    fn of(&mut self, index: &VolumeIndex, idx: EntryIdx) -> Option<Vec<u8>> {
+        let folder = self.copy.entry_folder(index, idx, &mut self.names)?;
+        Some(compared_path(&self.names, folder))
+    }
+}
+
+/// How many rows of `rows`, places in the result order, come before an
+/// entry, counted from the start of the volume's rows: those before
+/// `rows.start` do. `comes_before` tells for the row at a place, or gives
+/// `None` for a row it cannot compare, such as one that changed since the
+/// entry's values were read, which the search passes over. The rows are in
+/// the result order, so the search halves them.
+fn rows_before(rows: Range<usize>, mut comes_before: impl FnMut(usize) -> Option<bool>) -> usize {
+    let (mut low, mut high) = (rows.start, rows.end);
+    while low < high {
+        let mid = low + (high - low) / 2;
+        match (mid..high).find_map(|at| Some((at, comes_before(at)?))) {
+            Some((at, true)) => low = at + 1,
+            Some((_, false)) | None => high = mid,
+        }
+    }
+    low
 }
 
 impl PlaceReader {
