@@ -291,6 +291,10 @@ pub(crate) struct ShownRows {
     clock: u64,
     /// The result snapshot the rows are read from, once a request made it.
     snapshot: Option<ResultSnapshotId>,
+    /// A values read said that the files that match the search changed
+    /// since the result snapshot was made, so the next live refresh runs the
+    /// search again.
+    outdated: bool,
 }
 
 struct CachedChunk {
@@ -753,18 +757,19 @@ impl Results {
     }
 
     /// How a live refresh reads the rows on screen (DESIGN.md: Results
-    /// list): `None` while the list shows no rows; the values of the rows
-    /// alone, from the list's result snapshot, while it has one; otherwise
-    /// the search again. A sort by Writes or Written always searches again
-    /// (**Owner decision**), because the order is what that sort shows: a
-    /// new writer rises only in a new search.
+    /// list): `None` while the list shows no search; the values of the rows
+    /// alone, from the list's result snapshot, while it has one and the
+    /// files that match the search are the snapshot's; otherwise the search
+    /// again. A sort by Writes or Written always searches again (**Owner
+    /// decision**), because the order is what that sort shows: a new writer
+    /// rises only in a new search.
     pub(crate) fn refresh_kind(&self) -> Option<RefreshKind> {
         let Shown::Rows(shown) = &self.shown else {
             return None;
         };
         let writes = matches!(shown.ask.sort.key, SortKey::Writes | SortKey::Written);
         Some(match shown.snapshot {
-            Some(_) if !writes => RefreshKind::Values,
+            Some(_) if !writes && !shown.outdated => RefreshKind::Values,
             _ => RefreshKind::Search,
         })
     }
@@ -803,9 +808,11 @@ impl Results {
     /// Reads the values of the rows `visible` again from the list's result
     /// snapshot, which `generation` asks for with the returned ask; the
     /// order and the rows stay. Only the rows of cached chunks are read,
-    /// because a row the cache lacks is asked for as scrolling asks.
-    /// `None` while another request is in flight, the list has no result
-    /// snapshot, or no row on screen is cached.
+    /// because a row the cache lacks is asked for as scrolling asks. With
+    /// no row on screen cached, as in an empty list, the read takes no row
+    /// and only asks whether the files that match the search changed.
+    /// `None` while another request is in flight or the list has no result
+    /// snapshot.
     pub(crate) fn start_values(
         &mut self,
         generation: Generation,
@@ -828,11 +835,13 @@ impl Results {
             .filter(|chunk| chunk.range.start < visible.end && visible.start < chunk.range.end)
             .collect();
         cached.sort_by_key(|chunk| chunk.range.start);
-        let start = visible.start.max(cached.first()?.range.start);
-        let end = visible.end.min(cached.last()?.range.end);
-        if start >= end {
-            return None;
-        }
+        let (start, end) = match (cached.first(), cached.last()) {
+            (Some(first), Some(last)) => (
+                visible.start.max(first.range.start),
+                visible.end.min(last.range.end),
+            ),
+            _ => (visible.start, visible.start),
+        };
         let ask = ValuesAsk {
             rows: ChunkAsk {
                 start,
@@ -848,13 +857,15 @@ impl Results {
 
     /// Gives each cached chunk that a values read copied its copy with the
     /// rows read again, and returns the positions it replaced and the rows
-    /// it read; `None` when the list no longer waits for `generation`. A
-    /// chunk that scrolling or a selection reply replaced meanwhile keeps
-    /// its newer rows.
+    /// it read; `None` when the list no longer waits for `generation`, or
+    /// the read replaced no row. A chunk that scrolling or a selection reply
+    /// replaced meanwhile keeps its newer rows. When `matches_changed`, the
+    /// next live refresh runs the search again ([`Self::refresh_kind`]).
     pub(crate) fn accept_values(
         &mut self,
         generation: Generation,
         copies: Vec<CachedRows>,
+        matches_changed: bool,
     ) -> Option<(Range<u64>, Range<u64>)> {
         let Some(InFlight::Values(_, bases, read)) = self
             .in_flight
@@ -864,6 +875,9 @@ impl Results {
             self.retired.push(copies, items);
             return None;
         };
+        if let Shown::Rows(shown) = &mut self.shown {
+            shown.outdated |= matches_changed;
+        }
         let (current, stale): (Vec<CachedRows>, Vec<CachedRows>) =
             copies.into_iter().partition(|copy| {
                 let Shown::Rows(shown) = &self.shown else {
@@ -935,6 +949,7 @@ impl Results {
             coverage_scope: old.coverage_scope.take(),
             clock: 0,
             snapshot: chunk.made,
+            outdated: false,
         };
         if chunk.made.is_some() {
             self.last_snapshot = chunk.made;
@@ -1097,6 +1112,7 @@ impl Results {
             return false;
         }
         shown.snapshot = Some(id);
+        shown.outdated = false;
         let chunks = std::mem::take(&mut shown.chunks);
         let items = chunks.iter().map(|chunk| chunk.rows.len()).sum();
         self.retired.push(chunks, items);
@@ -1205,6 +1221,7 @@ impl Results {
                     coverage_scope: None,
                     clock: 0,
                     snapshot: chunk.made,
+                    outdated: false,
                 };
                 shown.add_skipped(chunk.skipped);
                 shown.insert(chunk.start, chunk.rows, first_page, &mut self.retired);
@@ -1415,7 +1432,7 @@ pub(crate) mod tests {
         rows[0].size = Some(12);
         rows[1].size = Some(34);
         results
-            .accept_values(Generation(4), ask.merge(reply.rows))
+            .accept_values(Generation(4), ask.merge(reply.rows), false)
             .expect("the list still shows the refreshed chunks");
 
         let size = |row| results.row(row).expect("the row is cached").size;

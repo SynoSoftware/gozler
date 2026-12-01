@@ -22,6 +22,11 @@
 //! holds rows by their place. An index replaced since the search makes the
 //! whole result snapshot gone.
 //!
+//! [`SnapshotRows::check_matches`] tells an open search whether the files
+//! that match it changed since it ran. It tests only the entries the index
+//! noted as changed since then, so a check while nothing changed reads no
+//! entry.
+//!
 //! A result snapshot keeps no answers about who may see what. Each sort and
 //! each read asks its own [`Viewer`] under its first hold of each volume,
 //! because a later request can come from another token of the user, or
@@ -29,6 +34,7 @@
 
 use super::{Coverage, IndexedVolume, Reply, ResultRows, RowView, Viewer, VolumeRows, row_folder};
 use crate::index::{SeenBy, VolumeIndex};
+use crate::query::CompiledQuery;
 use crate::query::engine::{IndexChanged, MatchSums, key_found};
 use crate::query::order::SortRecord;
 use crate::query::paths::{FolderCopy, ResultNames};
@@ -270,15 +276,7 @@ impl ResultSnapshot {
                         .filter(|&(idx, frn)| index.holds(idx, frn) && index.is_seen(idx, &seen_by))
                         .map(|(idx, _)| SortRecord::new(idx)),
                 );
-                let matches = key_found(
-                    index,
-                    &answer.mount_prefix,
-                    records,
-                    answer.scope,
-                    answer.sums,
-                    sort,
-                    &seen_by,
-                );
+                let matches = key_found(index, records, answer.origin(index, sort), &seen_by);
                 (matches, seen_by)
             };
             // Without a hold, so the journal does not wait for the sort.
@@ -354,6 +352,7 @@ impl ResultSnapshot {
             names: ResultNames::default(),
             next,
             end,
+            matches_changed: false,
         }
     }
 
@@ -378,6 +377,8 @@ pub struct SnapshotRows<'s, V> {
     next: u64,
     /// The place after the last row the read sends.
     end: u64,
+    /// [`Self::check_matches`] found that the matches changed.
+    matches_changed: bool,
 }
 
 /// One volume's rows as a read reads them.
@@ -416,6 +417,46 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
 
     pub fn writes_partial(&self) -> bool {
         self.snapshot.writes_partial
+    }
+
+    /// Whether [`Self::check_matches`] found that the matches changed.
+    pub fn matches_changed(&self) -> bool {
+        self.matches_changed
+    }
+
+    /// Checks whether the files that match `query`, the query of the search
+    /// that made the result snapshot, changed since that search: a file
+    /// matches that is no row, or a row no longer matches or names another
+    /// file now. Under each volume's read lock it tests only the entries
+    /// that changed since the search; without the lock it looks for them
+    /// among the rows. A change that the changed entries cannot tell, such
+    /// as a renamed folder under a search of full paths, counts as a change.
+    pub fn check_matches(&mut self, query: &CompiledQuery) {
+        let snapshot = self.snapshot;
+        for (v, volume) in self.volumes.iter().enumerate() {
+            let answer = &snapshot.answers[v];
+            let now = {
+                let held = volume.read();
+                let index: &VolumeIndex = &held.index;
+                let Some(entries) = answer.changed_since(index, query) else {
+                    self.matches_changed = true;
+                    return;
+                };
+                if entries.is_empty() {
+                    continue;
+                }
+                // The pages that follow reuse what the viewer sees.
+                let reader = &mut self.readers[v];
+                let guid = volume.mounts().guid;
+                reader.begin_page(index, answer, guid, self.viewer, &mut self.names);
+                let (seen_by, _) = (reader.view.as_ref()).expect("begin_page asked the viewer");
+                answer.matches_now(index, query, seen_by, entries)
+            };
+            if answer.differ_from(now) {
+                self.matches_changed = true;
+                return;
+            }
+        }
     }
 
     /// Reads the next page under the read lock of each volume it reads, in

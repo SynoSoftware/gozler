@@ -433,6 +433,9 @@ pub enum Want {
     Counts,
     /// [`ResultItem::writes`]. An addition within protocol 22.
     Writes,
+    /// [`QueryResults::matches_changed`], for a read of a result snapshot.
+    /// An addition within protocol 22.
+    Changed,
 }
 
 /// A server→client message.
@@ -509,6 +512,11 @@ pub struct QueryResults {
     /// service.
     #[serde(default)]
     pub writes_partial: bool,
+    /// `true` → the files that match the result snapshot's search changed
+    /// since it ran, so a new search shows other rows. Only a read of a
+    /// result snapshot that asks with [`Want::Changed`] sets it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub matches_changed: bool,
     /// Always 0: gozlerd sends no index generation. The field stays because
     /// `--json` prints it and scripts may read it.
     pub generation: u64,
@@ -530,6 +538,7 @@ impl QueryResults {
         self.volumes_incomplete |= page.volumes_incomplete;
         self.metadata_pending |= page.metadata_pending;
         self.writes_partial |= page.writes_partial;
+        self.matches_changed |= page.matches_changed;
         self.generation = page.generation;
         self.sums = page.sums;
     }
@@ -1014,6 +1023,7 @@ mod tests {
             volumes_incomplete: true,
             metadata_pending: true,
             writes_partial: false,
+            matches_changed: false,
             generation: 42,
             sums: Some(MatchSums {
                 files: 3,
@@ -1032,6 +1042,7 @@ mod tests {
             volumes_incomplete: false,
             metadata_pending: false,
             writes_partial: false,
+            matches_changed: false,
             generation: 0,
             sums: None,
         }));

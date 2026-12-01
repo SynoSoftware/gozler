@@ -940,25 +940,59 @@ pub(crate) struct EntryTable {
     descriptor: Vec<Option<DescriptorId>>,
     free: Vec<EntryIdx>,
     live: usize,
-    reused: ReusedSlots,
+    /// The slots [`Self::alloc`] gave to a new entry after another had died
+    /// there, so a search that released the index can tell which of its
+    /// matches' slots hold another entry since.
+    reused: SlotNote,
+    /// The slots whose entry changed in a way a search can see, so an open
+    /// search can tell whether its matches changed ([`Self::note_change`]).
+    changed: SlotNote,
+    /// How many changes noted in `changed` also changed the full paths below
+    /// the entry: a folder renamed or moved.
+    path_changes: u64,
 }
 
-/// How many of the latest reused slots [`ReusedSlots`] keeps. They cover the
-/// time between a search's two holds of the lock, in which the journal
-/// applies the changes queued during the first hold and those that arrive
-/// during the sort. Past them, the search loses the volume's answer, so the
-/// note keeps a burst of deletes and creates, such as `npm install` over an
-/// old `node_modules`; DESIGN.md ("Rows on demand") gives the figures.
-pub(crate) const REUSED_SLOTS_KEPT: usize = 65_536;
+/// How many of the latest slots a [`SlotNote`] keeps. For the reused slots
+/// they cover the time between a search's two holds of the lock, in which
+/// the journal applies the changes queued during the first hold and those
+/// that arrive during the sort. Past them, the search loses the volume's
+/// answer, so the note keeps a burst of deletes and creates, such as `npm
+/// install` over an old `node_modules`; DESIGN.md ("Rows on demand") gives
+/// the figures. For the changed slots they cover the time between two reads
+/// of an open search; past them, the search runs again.
+pub(crate) const SLOTS_KEPT: usize = 65_536;
 
-/// The slots [`EntryTable::alloc`] gave to a new entry after another had
-/// died there, the latest last, so a search that released the index can
-/// tell which of its matches' slots hold another entry since.
+/// The latest [`SLOTS_KEPT`] slots that something happened to, the latest
+/// last, and how many there were in all, which marks a moment.
 #[derive(Debug, Default)]
-struct ReusedSlots {
-    /// Every reuse since the table was made.
+struct SlotNote {
     count: u64,
     latest: std::collections::VecDeque<EntryIdx>,
+}
+
+impl SlotNote {
+    fn push(&mut self, idx: EntryIdx) {
+        if self.latest.len() == SLOTS_KEPT {
+            self.latest.pop_front();
+        }
+        self.latest.push_back(idx);
+        self.count += 1;
+    }
+
+    /// The slots noted since `mark`, a `count` of before, or `None` when they
+    /// are too many to have been kept.
+    fn since(&self, mark: u64) -> Option<impl Iterator<Item = EntryIdx> + '_> {
+        let since = usize::try_from(self.count - mark).ok()?;
+        (since <= self.latest.len()).then(|| self.latest.iter().rev().take(since).copied())
+    }
+}
+
+/// The moment an open search found its matches, for
+/// [`EntryTable::changed_since`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ChangeMark {
+    changes: u64,
+    path_changes: u64,
 }
 
 impl EntryTable {
@@ -988,11 +1022,7 @@ impl EntryTable {
     ) -> EntryIdx {
         self.live += 1;
         if let Some(idx) = self.free.pop() {
-            if self.reused.latest.len() == REUSED_SLOTS_KEPT {
-                self.reused.latest.pop_front();
-            }
-            self.reused.latest.push_back(idx);
-            self.reused.count += 1;
+            self.reused.push(idx);
             let i = idx as usize;
             self.frn.set(i, frn);
             self.parent[i] = parent;
@@ -1093,9 +1123,36 @@ impl EntryTable {
     /// The slots reused since `mark`, or `None` when they are too many to
     /// have been kept.
     pub(crate) fn reused_since(&self, mark: u64) -> Option<impl Iterator<Item = EntryIdx> + '_> {
-        let since = usize::try_from(self.reused.count - mark).ok()?;
-        (since <= self.reused.latest.len())
-            .then(|| self.reused.latest.iter().rev().take(since).copied())
+        self.reused.since(mark)
+    }
+
+    /// Notes that the entry at `idx` changed in a way a search can see: it
+    /// came, went, or got another name, folder or value. `below` says that
+    /// the full paths below it changed too.
+    pub(crate) fn note_change(&mut self, idx: EntryIdx, below: bool) {
+        self.changed.push(idx);
+        if below {
+            self.path_changes += 1;
+        }
+    }
+
+    /// Marks the changes noted so far, for [`Self::changed_since`].
+    pub(crate) fn change_mark(&self) -> ChangeMark {
+        ChangeMark {
+            changes: self.changed.count,
+            path_changes: self.path_changes,
+        }
+    }
+
+    /// The slots noted as changed since `mark`, a slot once for each change,
+    /// and whether some full paths below them changed too; `None` when they
+    /// are too many to have been kept.
+    pub(crate) fn changed_since(
+        &self,
+        mark: ChangeMark,
+    ) -> Option<(impl Iterator<Item = EntryIdx> + '_, bool)> {
+        let slots = self.changed.since(mark.changes)?;
+        Some((slots, self.path_changes != mark.path_changes))
     }
 
     #[inline]
@@ -1291,6 +1348,7 @@ impl EntryTable {
         // The kept slots name slots that moved; no mark from before outlives
         // the compaction, because it gives the index a new instance.
         self.reused.latest.clear();
+        self.changed.latest.clear();
         remap
     }
 

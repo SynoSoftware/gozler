@@ -153,6 +153,16 @@ pub(crate) struct ValuesAsk {
 }
 
 impl ValuesAsk {
+    /// The request that reads the rows again, and asks whether the files
+    /// that match the search changed since its result snapshot was made.
+    pub(crate) fn request(&self) -> Request {
+        let mut request = self.rows.request();
+        if let Request::ResultSnapshotRows(read) = &mut request {
+            read.wants.push(Want::Changed);
+        }
+        request
+    }
+
     /// The cached chunks with `read`, the rows from `self.rows.start` on, in
     /// place of the rows they held. A row past a chunk's rows changes
     /// nothing.
@@ -388,8 +398,12 @@ pub(crate) struct Fetched {
 pub(crate) enum Outcome {
     Rows(Chunk),
     /// The reply to [`Ask::Values`]: its cached chunks with the rows read
-    /// again in place.
-    Values(Vec<CachedRows>),
+    /// again in place, and whether the files that match the search changed
+    /// since its result snapshot was made.
+    Values {
+        cached: Vec<CachedRows>,
+        matches_changed: bool,
+    },
     Selection(SelectionRows),
     /// The reply to [`Ask::FolderSize`].
     Totals(QueryTotals),
@@ -420,7 +434,7 @@ impl Outcome {
     pub(crate) fn items(&self) -> usize {
         match self {
             Self::Rows(chunk) => chunk.rows.len(),
-            Self::Values(cached) => cached.iter().map(|chunk| chunk.rows.len()).sum(),
+            Self::Values { cached, .. } => cached.iter().map(|chunk| chunk.rows.len()).sum(),
             Self::Selection(rows) => rows
                 .files
                 .len()

@@ -118,6 +118,8 @@ pub(crate) enum Effect {
     },
     ReleaseOperations,
     FetchVisible(List),
+    /// Runs the live refresh of the list now rather than at its next tick.
+    Refresh(List),
     NewRows(List, NewRows),
     EnterFirst(ChunkAsk),
     ReadMemory,

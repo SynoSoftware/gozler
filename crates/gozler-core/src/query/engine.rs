@@ -30,7 +30,7 @@ use super::wildcard::{CodePointBuf, OneName, Wildcard};
 use crate::attributes::PackedAttributes;
 use crate::fold::fold_accents;
 use crate::index::repeats::RepeatTest;
-use crate::index::store::{NameId, NamePair};
+use crate::index::store::{ChangeMark, NameId, NamePair};
 use crate::index::volume::SubtreeWalk;
 use crate::index::writes::{Low, Values, Written};
 use crate::index::{EntryView, SeenBy, VolumeIndex};
@@ -715,6 +715,51 @@ impl CompiledQuery {
                     _ => false,
                 })
     }
+
+    /// What the query reads of the index besides each entry's own name and
+    /// values.
+    pub(super) fn reach(&self) -> Reach {
+        let terms = self.clauses.iter().flat_map(|clause| &clause.terms);
+        terms
+            .map(|term| match term.check {
+                Check::Child { .. }
+                | Check::ChildCount { .. }
+                | Check::Writes(_)
+                | Check::Written(_) => Reach::Elsewhere,
+                // A folder's size changes with the files below it, and the
+                // change note holds only those files.
+                Check::Size(_) | Check::Unknown(Metadata::Size) => Reach::Elsewhere,
+                Check::Text(Target::Path, _)
+                | Check::Component(_)
+                | Check::Parent(_)
+                | Check::Folders { .. }
+                | Check::Depth(_)
+                | Check::Repeats { .. }
+                | Check::Length {
+                    target: LengthTarget::FullPath,
+                    ..
+                } => Reach::Folders,
+                _ if term.through.is_some() => Reach::Folders,
+                _ => Reach::Entry,
+            })
+            .max()
+            .unwrap_or(Reach::Entry)
+    }
+}
+
+/// What a query reads of the index besides each entry's own name and values
+/// ([`CompiledQuery::reach`]), which says what a change to other entries can
+/// change of its matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reach {
+    /// Nothing: an entry matches by itself.
+    Entry,
+    /// The folders above the entry: their names, as its full path, and how
+    /// many there are.
+    Folders,
+    /// The entries below a folder, or the writes, which change without a
+    /// change to the entry.
+    Elsewhere,
 }
 
 /// The most terms of one query that [`ComponentBits`] decide, one bit each;
@@ -852,6 +897,42 @@ impl CompiledClause {
         (reads.max().unwrap_or(Reads::Entry), cost.unwrap_or(0))
     }
 
+    /// Whether every term tests the name alone, so every entry that bears
+    /// one name passes the clause or fails it alike.
+    fn tests_only_name(&self) -> bool {
+        self.terms
+            .iter()
+            .all(|term| matches!(term.check, Check::Text(Target::Name, _)))
+    }
+
+    /// Whether every name that contains one of `literals` passes the clause:
+    /// each literal is the text of one of its positive name terms that
+    /// match anywhere in the name. A literal with a NUL proves nothing,
+    /// because in the folded names it can match across the NUL between two.
+    fn is_proven_by(&self, literals: &[Vec<u8>]) -> bool {
+        !literals.is_empty()
+            && literals.iter().all(|literal| {
+                !literal.contains(&0)
+                    && self.terms.iter().any(|term| {
+                        !term.negated
+                            && matches!(&term.check,
+                        Check::Text(Target::Name, Matcher::Contains(finder))
+                        if finder.needle() == literal.as_slice())
+                    })
+            })
+    }
+
+    /// [`Self::passes`] for a clause that [`Self::tests_only_name`], given
+    /// the name in the form the query compares.
+    fn passes_name(&self, name: &[u8], code_points: &mut CodePointBuf) -> bool {
+        self.terms.iter().any(|term| match &term.check {
+            Check::Text(Target::Name, matcher) => {
+                matcher.matches(name, code_points) != term.negated
+            }
+            _ => unreachable!("a clause that tests only the name holds only name terms"),
+        })
+    }
+
     fn passes(
         &self,
         subject: &Subject,
@@ -898,42 +979,6 @@ impl<'a> Subject<'a> {
     /// The entry, whose columns a check loads only when it reads them.
     fn entry(&self) -> EntryView<'a> {
         self.index.entry(self.idx)
-    }
-
-    /// Whether every term tests the name alone, so every entry that bears
-    /// one name passes the clause or fails it alike.
-    fn tests_only_name(&self) -> bool {
-        self.terms
-            .iter()
-            .all(|term| matches!(term.check, Check::Text(Target::Name, _)))
-    }
-
-    /// Whether every name that contains one of `literals` passes the clause:
-    /// each literal is the text of one of its positive name terms that
-    /// match anywhere in the name. A literal with a NUL proves nothing,
-    /// because in the folded names it can match across the NUL between two.
-    fn is_proven_by(&self, literals: &[Vec<u8>]) -> bool {
-        !literals.is_empty()
-            && literals.iter().all(|literal| {
-                !literal.contains(&0)
-                    && self.terms.iter().any(|term| {
-                        !term.negated
-                            && matches!(&term.check,
-                        Check::Text(Target::Name, Matcher::Contains(finder))
-                        if finder.needle() == literal.as_slice())
-                    })
-            })
-    }
-
-    /// [`Self::passes`] for a clause that [`Self::tests_only_name`], given
-    /// the name in the form the query compares.
-    fn passes_name(&self, name: &[u8], code_points: &mut CodePointBuf) -> bool {
-        self.terms.iter().any(|term| match &term.check {
-            Check::Text(Target::Name, matcher) => {
-                matcher.matches(name, code_points) != term.negated
-            }
-            _ => unreachable!("a clause that tests only the name holds only name terms"),
-        })
     }
 
     /// The entry's writes as the request may read them.
@@ -1138,51 +1183,6 @@ impl Check {
                 Metadata::DateModified => entry.mtime().is_none(),
                 Metadata::DateCreated => entry.created().is_none(),
             },
-            Check::Length { target, range } => range.contains(match target {
-                LengthTarget::Name => crate::wtf8::utf16_len(entry.name()),
-                LengthTarget::FullPath => subject
-                    .path_length
-                    .expect("the scan counts path lengths for a length test"),
-            } as u64),
-            Check::Child { matcher, form } => {
-                entry.is_dir()
-                    && subject.index.children(subject.idx).any(|child| {
-                        subject.index.is_seen(child, subject.seen_by)
-                            && matcher.matches(
-                                form.name_of(subject.index, child),
-                                &mut scratch.code_points,
-                            )
-                    })
-            }
-            Check::Depth(range) => range.contains(subject.index.depth(subject.idx)?.into()),
-            Check::Repeats { range, least } => {
-                let test = scratch.repeats.get_or_insert_with(RepeatTest::allocate);
-                entry.is_dir()
-                    && range.contains(test.most_copies(subject.index, subject.idx, *least).into())
-            }
-            Check::Writes(range) => {
-                let values = subject.writes()?;
-                let most = scratch.writes_low.most_writes(&values);
-                return holds_between(*range, values.writes.into(), most);
-            }
-            Check::Written(range) => {
-                let values = subject.writes()?;
-                let most = scratch.writes_low.most_written(&values);
-                return holds_between(*range, values.written, most);
-            }
-            Check::ChildCount { kind, range } => {
-                if !entry.is_dir() {
-                    return Some(false);
-                }
-                if !subject.index.sees_into(subject.idx, subject.seen_by) {
-                    return None;
-                }
-                let children = subject
-                    .index
-                    .children(subject.idx)
-                    .filter(|&child| !subject.index.is_synthetic(child))
-                    .filter(|&child| match kind {
-                        None => true,
             Check::Extension(exts) => match extension(entry.name(), entry.is_dir()) {
                 Some(ext) => {
                     scratch.extension.clear();
@@ -1229,6 +1229,51 @@ impl Check {
     fn test_rare(&self, subject: &Subject, scratch: &mut Scratch) -> Option<bool> {
         let entry = subject.entry();
         Some(match self {
+            Check::Length { target, range } => range.contains(match target {
+                LengthTarget::Name => crate::wtf8::utf16_len(entry.name()),
+                LengthTarget::FullPath => subject
+                    .path_length
+                    .expect("the scan counts path lengths for a length test"),
+            } as u64),
+            Check::Child { matcher, form } => {
+                entry.is_dir()
+                    && subject.index.children(subject.idx).any(|child| {
+                        subject.index.is_seen(child, subject.seen_by)
+                            && matcher.matches(
+                                form.name_of(subject.index, child),
+                                &mut scratch.code_points,
+                            )
+                    })
+            }
+            Check::Depth(range) => range.contains(subject.index.depth(subject.idx)?.into()),
+            Check::Repeats { range, least } => {
+                let test = scratch.repeats.get_or_insert_with(RepeatTest::allocate);
+                entry.is_dir()
+                    && range.contains(test.most_copies(subject.index, subject.idx, *least).into())
+            }
+            Check::Writes(range) => {
+                let values = subject.writes()?;
+                let most = scratch.writes_low.most_writes(&values);
+                return holds_between(*range, values.writes.into(), most);
+            }
+            Check::Written(range) => {
+                let values = subject.writes()?;
+                let most = scratch.writes_low.most_written(&values);
+                return holds_between(*range, values.written, most);
+            }
+            Check::ChildCount { kind, range } => {
+                if !entry.is_dir() {
+                    return Some(false);
+                }
+                if !subject.index.sees_into(subject.idx, subject.seen_by) {
+                    return None;
+                }
+                let children = subject
+                    .index
+                    .children(subject.idx)
+                    .filter(|&child| !subject.index.is_synthetic(child))
+                    .filter(|&child| match kind {
+                        None => true,
                         Some(Kind::File) => !subject.index.entry(child).is_dir(),
                         Some(Kind::Folder) => subject.index.entry(child).is_dir(),
                     })
@@ -1850,48 +1895,40 @@ pub(crate) fn find_matches(
     let origin = Origin {
         instance: index.instance(),
         reuse_mark: index.reuse_mark(),
+        changes: index.change_mark(),
         scope: scope.map(|s| (s, index.entry(s).frn())),
+        sort,
         sums: sums.then(|| match_sums(index, &records)),
         mount_prefix: mount_prefix.to_string(),
     };
     let folders = (folders, folder_names);
-    key_matches(index, records, folders, sort, limit, origin, seen_by)
+    key_matches(index, records, folders, limit, origin, seen_by)
 }
 
-/// Keys `records`, matches an earlier search found on `index` below the
-/// scope folder `scope`, under `sort`, as [`find_matches`] keys its own but
-/// with no scan: how a result snapshot is sorted again. `sums` are the
-/// search's, and `seen_by` what its request sees.
-pub(crate) fn key_found(
+/// Keys `records`, matches an earlier search found on `index`, as
+/// [`find_matches`] keys its own but with no scan: how a result snapshot is
+/// sorted again. `origin` is the search's, with the instance and the reuse
+/// mark of this hold of the lock and the new sort, and `seen_by` what its
+/// request sees.
+pub(super) fn key_found(
     index: &VolumeIndex,
-    mount_prefix: &str,
     records: Vec<SortRecord>,
-    scope: Option<(EntryIdx, Frn)>,
-    sums: Option<MatchSums>,
-    sort: SortSpec,
+    origin: Origin,
     seen_by: &SeenBy,
 ) -> Matches {
     let mut folder_names = ResultNames::default();
-    let folders = FolderCopy::new(index, mount_prefix, None, &mut folder_names);
-    let origin = Origin {
-        instance: index.instance(),
-        reuse_mark: index.reuse_mark(),
-        scope,
-        sums,
-        mount_prefix: mount_prefix.to_string(),
-    };
+    let folders = FolderCopy::new(index, &origin.mount_prefix, None, &mut folder_names);
     let folders = (folders, folder_names);
-    key_matches(index, records, folders, sort, None, origin, seen_by)
+    key_matches(index, records, folders, None, origin, seen_by)
 }
 
-/// Keys `records` under `sort` for [`Matches::order`], whose first `limit`
-/// become the rows; a path sort copies the records' folders into `folders`.
-/// A sort by writes reads them as `seen_by` may.
+/// Keys `records` under the origin's sort for [`Matches::order`], whose
+/// first `limit` become the rows; a path sort copies the records' folders
+/// into `folders`. A sort by writes reads them as `seen_by` may.
 fn key_matches(
     index: &VolumeIndex,
     mut records: Vec<SortRecord>,
     folders: (FolderCopy, ResultNames),
-    sort: SortSpec,
     limit: Option<u32>,
     origin: Origin,
     seen_by: &SeenBy,
@@ -1901,12 +1938,11 @@ fn key_matches(
         None => records.len(),
     };
     let path_folders = (end > 0)
-        .then(|| key_records(index, &mut records, folders, sort, seen_by))
+        .then(|| key_records(index, &mut records, folders, origin.sort, seen_by))
         .flatten();
     Matches {
         records,
         path_folders,
-        sort,
         end,
         origin,
     }
@@ -1919,7 +1955,6 @@ pub(crate) struct Matches {
     /// For a path sort: the folders of the records, while each record's
     /// primary key holds its folder's place in this table.
     path_folders: Option<ResultNames>,
-    sort: SortSpec,
     /// How many records the rows take.
     end: usize,
     origin: Origin,
@@ -1932,24 +1967,28 @@ pub(crate) struct OrderedMatches {
     /// other records with the keys of the last row, unsorted, which
     /// [`Self::read_rows`] orders with the rows; the rest are in no order.
     records: Vec<SortRecord>,
-    sort: SortSpec,
     end: usize,
     ties_end: usize,
     origin: Origin,
 }
 
-/// Where a search found its matches, read at the first hold of the lock:
-/// what the second hold checks the index against, and what the rows keep.
-struct Origin {
+/// The search a volume's matches come from, and the index it found them in
+/// as the first hold of the lock read it: what the second hold checks the
+/// index against, and what the rows keep.
+pub(super) struct Origin {
     /// [`VolumeIndex::instance`] of the index the records name.
-    instance: u64,
+    pub(super) instance: u64,
     /// [`VolumeIndex::reuse_mark`] at the scan: a record whose slot a new
     /// entry took over after it names an entry that died.
-    reuse_mark: u64,
+    pub(super) reuse_mark: u64,
+    /// [`VolumeIndex::change_mark`] at the scan, which a result snapshot
+    /// keeps to tell whether its matches changed since.
+    pub(super) changes: ChangeMark,
     /// The scope folder and its file ID; `None` without a scope.
-    scope: Option<(EntryIdx, Frn)>,
-    sums: Option<MatchSums>,
-    mount_prefix: String,
+    pub(super) scope: Option<(EntryIdx, Frn)>,
+    pub(super) sort: SortSpec,
+    pub(super) sums: Option<MatchSums>,
+    pub(super) mount_prefix: String,
 }
 
 /// The index changed between [`find_matches`] and
@@ -1984,7 +2023,6 @@ impl Matches {
         let Self {
             mut records,
             path_folders,
-            sort,
             end,
             origin,
         } = self;
@@ -1995,7 +2033,7 @@ impl Matches {
                     folder_rank: ranks[record.primary() as usize],
                     name_key: record.name_key(),
                 };
-                let primary = primary_key(sort.dir, value);
+                let primary = primary_key(origin.sort.dir, value);
                 *record = SortRecord::keyed(primary, record.name_key(), record.idx());
             }
         }
@@ -2015,7 +2053,6 @@ impl Matches {
         }
         OrderedMatches {
             records,
-            sort,
             end,
             ties_end,
             origin,
@@ -2051,7 +2088,7 @@ impl OrderedMatches {
         let removed = self.records.iter().filter(|r| !kept(r)).count();
         self.records.truncate(self.ties_end);
         self.records.retain(kept);
-        order_ties(index, self.sort, &mut self.records);
+        order_ties(index, origin.sort, &mut self.records);
         self.records.truncate(self.end);
         // Otherwise a limited search's few rows would keep the room of every
         // match. Shrinking copies the rows, so it runs only where it frees
@@ -2061,15 +2098,7 @@ impl OrderedMatches {
             self.records.shrink_to_fit();
         }
         let past_cut = (matches - removed - self.records.len()) as u64;
-        Ok(VolumeRows::new(
-            self.records,
-            index,
-            origin.scope,
-            past_cut,
-            self.sort,
-            origin.sums,
-            origin.mount_prefix,
-        ))
+        Ok(VolumeRows::new(self.records, index, past_cut, origin))
     }
 }
 
@@ -2135,6 +2164,24 @@ fn scan_cost(index: &VolumeIndex, query: &CompiledQuery, names: &mut Option<Vec<
     index.len()
 }
 
+/// The names that contain one of `needles`, as [`for_each_name_containing_any`]
+/// finds them, and how many entries bear them, counted without walking
+/// their chains. The search for them stops once the entries pass `most`.
+fn names_containing(
+    index: &VolumeIndex,
+    needles: &[impl AsRef<[u8]>],
+    most: usize,
+) -> (Vec<NameId>, usize) {
+    let mut ids = Vec::new();
+    let mut entries = 0usize;
+    for_each_name_containing_any(index, needles, |id| {
+        entries += index.name_refcount(id) as usize;
+        ids.push(id);
+        entries <= most
+    });
+    (ids, entries)
+}
+
 /// The positive path term, alone in its clause, whose shortest
 /// [`Matcher::path_needles`] is the longest, and those needles, which
 /// [`Scan::visit_path_candidates`] starts from.
@@ -2164,24 +2211,6 @@ fn path_candidate(query: &CompiledQuery) -> Option<(&CompiledTerm, Vec<Vec<u8>>)
 fn scan<'q, 'i>(
     index: &'i VolumeIndex,
     mount_prefix: &str,
-/// The names that contain one of `needles`, as [`for_each_name_containing_any`]
-/// finds them, and how many entries bear them, counted without walking
-/// their chains. The search for them stops once the entries pass `most`.
-fn names_containing(
-    index: &VolumeIndex,
-    needles: &[impl AsRef<[u8]>],
-    most: usize,
-) -> (Vec<NameId>, usize) {
-    let mut ids = Vec::new();
-    let mut entries = 0usize;
-    for_each_name_containing_any(index, needles, |id| {
-        entries += index.name_refcount(id) as usize;
-        ids.push(id);
-        entries <= most
-    });
-    (ids, entries)
-}
-
     query: &'q CompiledQuery,
     scope: Option<EntryIdx>,
     seen_by: &'i SeenBy,
@@ -2211,6 +2240,25 @@ fn scan_with<'q, 'i>(
     walk_floor: usize,
 ) -> Scan<'q, 'i> {
     let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
+    if scan.component_bits.is_some() || scan.query_paths.is_some() {
+        visit_candidates::<true>(&mut scan, mount_prefix, scope, walk_floor);
+    } else {
+        visit_candidates::<false>(&mut scan, mount_prefix, scope, walk_floor);
+    }
+    scan
+}
+
+/// Visits the candidates of [`scan_with`]. `READS_PATH` is set when the
+/// query has component or path clauses, so every candidate that reaches
+/// them runs them inline ([`Scan::visit`]).
+fn visit_candidates<const READS_PATH: bool>(
+    scan: &mut Scan<'_, '_>,
+    mount_prefix: &str,
+    scope: Option<EntryIdx>,
+    walk_floor: usize,
+) {
+    let index = scan.index;
+    let query = scan.query;
     // A clause with no terms passes no entry, so this saves visiting every
     // candidate to reject it. The daemon leaves such a clause when it skips
     // a term it cannot read (`proto::decode_request`).
@@ -2235,25 +2283,6 @@ fn scan_with<'q, 'i>(
         }
         return;
     }
-    if scan.component_bits.is_some() || scan.query_paths.is_some() {
-        visit_candidates::<true>(&mut scan, mount_prefix, scope, walk_floor);
-    } else {
-        visit_candidates::<false>(&mut scan, mount_prefix, scope, walk_floor);
-    }
-    scan
-}
-
-/// Visits the candidates of [`scan_with`]. `READS_PATH` is set when the
-/// query has component or path clauses, so every candidate that reaches
-/// them runs them inline ([`Scan::visit`]).
-fn visit_candidates<const READS_PATH: bool>(
-    scan: &mut Scan<'_, '_>,
-    mount_prefix: &str,
-    scope: Option<EntryIdx>,
-    walk_floor: usize,
-) {
-    let index = scan.index;
-    let query = scan.query;
     // The volume root (`-path C:\`) holds the whole volume, so it is no scope;
     // as one it would walk the capped subtree and then pay an ancestry walk
     // per match for nothing.
@@ -2292,8 +2321,26 @@ fn visit_candidates<const READS_PATH: bool>(
 
     // Fast path: case-insensitive query with usable literals → scan the
     // folded arena for each prefilter literal and verify the rest per hit.
+    // Every hit's name contains a literal, so a clause with a term that
+    // contains each literal holds for every hit and is not tested, and a
+    // clause that tests only the name is tested once per name, not once per
+    // entry. A search for names alone then tests no clause per entry.
     if !query.match_case && !query.prefilter.is_empty() {
+        let (by_name, by_entry): (Vec<_>, Vec<_>) = scan
+            .entry_clauses
+            .iter()
+            .copied()
+            .filter(|clause| !clause.is_proven_by(&query.prefilter))
+            .partition(|clause| clause.tests_only_name());
+        scan.entry_clauses = by_entry;
         let mut on_name = |id: NameId| {
+            let code_points = &mut scan.scratch.code_points;
+            if !by_name
+                .iter()
+                .all(|clause| clause.passes_name(index.folded_name_of(id), code_points))
+            {
+                return !scan.stopped();
+            }
             index
                 .name_chain(id)
                 .all(|idx| index.is_synthetic(idx) || scan.visit::<READS_PATH>(idx, scope))
@@ -2321,26 +2368,8 @@ fn visit_candidates<const READS_PATH: bool>(
         && memmem::find(&fold_accents(root_name(mount_prefix)), needle).is_none()
     {
         if scan.visit_components(*bit, needle, scope) {
-    // Every hit's name contains a literal, so a clause with a term that
-    // contains each literal holds for every hit and is not tested, and a
-    // clause that tests only the name is tested once per name, not once per
-    // entry. A search for names alone then tests no clause per entry.
             return;
-        let (by_name, by_entry): (Vec<_>, Vec<_>) = scan
-            .entry_clauses
-            .iter()
-            .copied()
-            .filter(|clause| !clause.is_proven_by(&query.prefilter))
-            .partition(|clause| clause.tests_only_name());
-        scan.entry_clauses = by_entry;
         }
-            let code_points = &mut scan.scratch.code_points;
-            if !by_name
-                .iter()
-                .all(|clause| clause.passes_name(index.folded_name_of(id), code_points))
-            {
-                return !scan.stopped();
-            }
         scan.records.clear();
     }
 
@@ -2491,6 +2520,10 @@ const COMPONENT_WALK_SHARE: usize = 4;
 struct Scan<'q, 'i> {
     index: &'i VolumeIndex,
     query: &'q CompiledQuery,
+    /// The clauses that read an entry's own columns and name, cheapest
+    /// first: every one of them, unless the walk decides some before it
+    /// visits an entry, as the name scan of [`visit_candidates`] does.
+    entry_clauses: Vec<&'q CompiledClause>,
     /// What the request sees: an entry it does not see never matches.
     seen_by: &'i SeenBy,
     /// The bits of the query's [`Check::Component`] terms, in the form the
@@ -2520,10 +2553,6 @@ struct Scan<'q, 'i> {
 impl<'q, 'i> Scan<'q, 'i> {
     fn new(
         index: &'i VolumeIndex,
-    /// The clauses that read an entry's own columns and name, cheapest
-    /// first: every one of them, unless the walk decides some before it
-    /// visits an entry, as the name scan of [`visit_candidates`] does.
-    entry_clauses: Vec<&'q CompiledClause>,
         mount_prefix: &str,
         query: &'q CompiledQuery,
         seen_by: &'i SeenBy,
@@ -2569,6 +2598,7 @@ impl<'q, 'i> Scan<'q, 'i> {
         Self {
             index,
             query,
+            entry_clauses: query.clauses[..query.component_clauses].iter().collect(),
             seen_by,
             component_bits: (!query.components.is_empty()).then(|| {
                 ComponentBits::new(index, form, mount_prefix, |text, first| {
@@ -2598,7 +2628,6 @@ impl<'q, 'i> Scan<'q, 'i> {
     /// the depth the query allows.
     fn below(&self, root: EntryIdx) -> SubtreeWalk<'i> {
         match self.deepest {
-            entry_clauses: query.clauses[..query.component_clauses].iter().collect(),
             Some(deepest) => self.index.subtree_to_depth(root, deepest),
             None => self.index.subtree_entries(root),
         }
@@ -2708,6 +2737,11 @@ impl<'q, 'i> Scan<'q, 'i> {
         if named > most {
             return false;
         }
+        let mut roots: Vec<EntryIdx> = names
+            .iter()
+            .flat_map(|&id| index.name_chain(id))
+            .filter(|&idx| !index.is_synthetic(idx))
+            .collect();
         if let (Some(through), Check::Text(_, matcher), Some(paths)) =
             (&term.through, &term.check, &self.query_paths)
         {
@@ -2737,11 +2771,6 @@ impl<'q, 'i> Scan<'q, 'i> {
             {
                 continue;
             }
-        let mut roots: Vec<EntryIdx> = names
-            .iter()
-            .flat_map(|&id| index.name_chain(id))
-            .filter(|&idx| !index.is_synthetic(idx))
-            .collect();
             for idx in std::iter::once(root).chain(self.below(root)) {
                 walked += 1;
                 if walked > most {
@@ -2892,6 +2921,48 @@ impl<'q, 'i> Scan<'q, 'i> {
             }
         }
         Some(())
+    }
+}
+
+/// Tests entries of a volume one at a time, as a search tests its
+/// candidates: how a result snapshot tells whether the entries that changed
+/// since its search match now. It walks nothing, so a search's own scan
+/// pays nothing for it.
+pub(super) struct EntryTest<'q, 'i> {
+    scan: Scan<'q, 'i>,
+    /// The query matches nothing on the volume, as [`visit_candidates`]
+    /// decides before it visits a candidate.
+    matches_none: bool,
+}
+
+/// The stop of an [`EntryTest`], which tests too few entries to stop.
+static NEVER_STOPPED: AtomicBool = AtomicBool::new(false);
+
+impl<'q, 'i> EntryTest<'q, 'i> {
+    /// Tests for `query` on `index`, the volume mounted at `mount_prefix`,
+    /// the entries `seen_by` sees.
+    pub(super) fn new(
+        index: &'i VolumeIndex,
+        mount_prefix: &str,
+        query: &'q CompiledQuery,
+        seen_by: &'i SeenBy,
+    ) -> Self {
+        let matches_none =
+            query.has_empty_clause() || query.root_fails(&compared_root(query, mount_prefix));
+        Self {
+            scan: Scan::new(index, mount_prefix, query, seen_by, &NEVER_STOPPED),
+            matches_none,
+        }
+    }
+
+    /// Whether slot `idx` holds an entry that matches below the folder
+    /// `scope`, or anywhere on the volume for `None`.
+    pub(super) fn matches(&mut self, idx: EntryIdx, scope: Option<EntryIdx>) -> bool {
+        let index = self.scan.index;
+        !self.matches_none
+            && index.is_live(idx)
+            && !index.is_synthetic(idx)
+            && self.scan.evaluate::<false>(idx, scope).is_some()
     }
 }
 
@@ -5405,7 +5476,7 @@ mod tests {
         )
         .order();
         let mut last = frn(103);
-        for i in 0..=crate::index::store::REUSED_SLOTS_KEPT as u64 {
+        for i in 0..=crate::index::store::SLOTS_KEPT as u64 {
             let next = frn(1000 + i);
             idx.apply_batch(&Batch::of(&[delete(last)]));
             idx.apply_batch(&Batch::of(&[enum_rec(

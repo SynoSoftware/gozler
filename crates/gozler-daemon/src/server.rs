@@ -32,7 +32,7 @@ use gozler_core::proto::{
 };
 use gozler_core::query::{
     CompiledQuery, HeldVolume, IntoSnapshotError, ResultRows, ResultSnapshot, RowsSpec,
-    SortAgainError, TotalsError, Viewer, search_totals,
+    SnapshotRows, SortAgainError, TotalsError, Viewer, search_totals,
 };
 use gozler_core::scope::{Scope, VolumeMounts};
 use gozler_winfs::{PipeSecurity, build_pipe_security};
@@ -729,7 +729,11 @@ impl Serving<'_> {
                     // not take the place of the user's last result snapshot.
                     Ok(_) if stop.load(Ordering::Relaxed) => {}
                     Ok(found) => {
-                        self.make_snapshot(found, &rows, replaces, viewer);
+                        let made = self.make_snapshot(found, Arc::new(query), replaces);
+                        if let Some((snapshot, volumes)) = made {
+                            let read = snapshot.read(volumes, rows.offset, rows.limit, viewer);
+                            self.stream_snapshot(&snapshot, read, &rows.wants);
+                        }
                     }
                     Err(not_indexed) => self.reply(refusal(not_indexed.to_string())),
                 }
@@ -737,9 +741,10 @@ impl Serving<'_> {
         }
     }
 
-    /// Keeps `found`, a search for every row, as a result snapshot, answers its
-    /// id, and streams the rows that `rows`' offset and limit ask for, as
-    /// `viewer` sees them.
+    /// Keeps `found`, a search of `query` for every row, as a result snapshot,
+    /// and answers its id. Returns it with its volumes, for the caller to
+    /// stream the rows the request asks for; `None` when it kept nothing,
+    /// after any reply that says why.
     ///
     /// `replaces` is the snapshot this one takes the place of. All result
     /// snapshots hold at most twice the entries of every index, two empty
@@ -747,10 +752,9 @@ impl Serving<'_> {
     fn make_snapshot(
         &mut self,
         found: ResultRows<Arc<VolumeState>>,
-        rows: &Rows,
+        query: Arc<CompiledQuery>,
         replaces: Option<ResultSnapshotId>,
-        viewer: Viewer<'_>,
-    ) {
+    ) -> Option<(Arc<ResultSnapshot>, Vec<Arc<VolumeState>>)> {
         let cap = 2 * self
             .volumes
             .iter()
@@ -759,15 +763,19 @@ impl Serving<'_> {
         let (snapshot, volumes) = match found.into_snapshot(self.stop) {
             Ok(kept) => kept,
             Err(IntoSnapshotError::TooManyVolumes(too_many)) => {
-                return self.reply(refusal(too_many.to_string()));
+                self.reply(refusal(too_many.to_string()));
+                return None;
             }
             // The client left: nothing is kept, so no slot is taken and the
             // snapshot this one replaces stays.
-            Err(IntoSnapshotError::Stopped(_)) => return,
+            Err(IntoSnapshotError::Stopped(_)) => return None,
         };
         let id = match gozler_winfs::random_u128() {
             Ok(bits) => ResultSnapshotId(bits),
-            Err(e) => return self.reply(refusal(format!("no id for a result snapshot: {e}"))),
+            Err(e) => {
+                self.reply(refusal(format!("no id for a result snapshot: {e}")));
+                return None;
+            }
         };
         let snapshot = Arc::new(snapshot);
         self.snapshots.keep(
@@ -776,6 +784,7 @@ impl Serving<'_> {
                 user: self.user.to_vec(),
                 last_read: Instant::now(),
                 snapshot: snapshot.clone(),
+                query,
                 volumes: volumes.iter().map(Arc::downgrade).collect(),
             },
             replaces,
@@ -784,29 +793,25 @@ impl Serving<'_> {
         let total = snapshot.total();
         let mut made_frame = Vec::new();
         encode_response_frame(&Response::ResultSnapshot { id, total }, &mut made_frame);
-        if !(self.emit)(made_frame) {
-            return;
-        }
-        let read = SnapshotRowsRequest {
-            id,
-            offset: rows.offset,
-            limit: rows.limit,
-            wants: rows.wants.clone(),
-        };
-        self.stream_snapshot(&snapshot, volumes, &read, viewer);
+        (self.emit)(made_frame).then_some((snapshot, volumes))
     }
 
     /// Streams the rows of the result snapshot that `read` names, as `viewer`
-    /// sees them, or says it is gone.
+    /// sees them, or says it is gone. With [`Want::Changed`], the pages also
+    /// say whether the files that match its search changed since it ran.
     fn read_snapshot(&mut self, read: &SnapshotRowsRequest, viewer: Viewer<'_>) {
         let found = self.snapshots.get(read.id, Instant::now());
-        let Some((snapshot, held)) = found else {
+        let Some((snapshot, query, held)) = found else {
             return self.reply(snapshot_gone());
         };
         let Some(held) = live_volumes(&held, self.volumes) else {
             return self.reply(snapshot_gone());
         };
-        self.stream_snapshot(&snapshot, held, read, viewer);
+        let mut rows = snapshot.read(held, read.offset, read.limit, viewer);
+        if read.wants.contains(&Want::Changed) {
+            rows.check_matches(&query);
+        }
+        self.stream_snapshot(&snapshot, rows, &read.wants);
     }
 
     /// Sorts the result snapshot that `sort` names again with no search, as
@@ -815,7 +820,7 @@ impl Serving<'_> {
     /// it is gone.
     fn sort_snapshot(&mut self, sort: &SortSnapshotRequest, viewer: Viewer<'_>) {
         let found = self.snapshots.get(sort.id, Instant::now());
-        let Some((snapshot, held)) = found else {
+        let Some((snapshot, query, held)) = found else {
             return self.reply(snapshot_gone());
         };
         let Some(held) = live_volumes(&held, self.volumes) else {
@@ -827,27 +832,29 @@ impl Serving<'_> {
             // The client left: no one reads an answer.
             Err(SortAgainError::Stopped(_)) => return,
         };
-        self.make_snapshot(sorted, &sort.rows, Some(sort.id), viewer);
+        if let Some((sorted, volumes)) = self.make_snapshot(sorted, query, Some(sort.id)) {
+            let rows = &sort.rows;
+            let read = sorted.read(volumes, rows.offset, rows.limit, viewer);
+            self.stream_snapshot(&sorted, read, &rows.wants);
+        }
     }
 
-    /// Streams the rows of `snapshot` that `read` asks for, from `volumes`, its
-    /// volumes, as `viewer` sees them and as [`Self::stream_rows`] streams a search's;
-    /// each page carries the search's sums when `read` asks for them. An index
+    /// Streams `rows`, a read of `snapshot`, as [`Self::stream_rows`] streams
+    /// a search's, each row with the values `wants` asks for; each page
+    /// carries the search's sums when `wants` asks for them. An index
     /// replaced meanwhile ends the reply with the gone error.
     fn stream_snapshot(
         &mut self,
         snapshot: &ResultSnapshot,
-        volumes: Vec<Arc<VolumeState>>,
-        read: &SnapshotRowsRequest,
-        viewer: Viewer<'_>,
+        mut rows: SnapshotRows<'_, Arc<VolumeState>>,
+        wants: &[Want],
     ) {
-        let sums = (read.wants.contains(&Want::Sums))
+        let sums = (wants.contains(&Want::Sums))
             .then(|| snapshot.sums())
             .flatten();
-        let mut rows = snapshot.read(volumes, read.offset, read.limit, viewer);
         let mut sent = SentFolders::default();
         loop {
-            match encode_snapshot_page(&mut rows, &read.wants, sums, &mut sent) {
+            match encode_snapshot_page(&mut rows, wants, sums, &mut sent) {
                 Ok((page, more)) => {
                     if !(self.emit)(page) || !more {
                         return;

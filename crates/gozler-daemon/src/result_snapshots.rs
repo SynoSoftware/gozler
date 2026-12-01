@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use gozler_core::proto::ResultSnapshotId;
-use gozler_core::query::ResultSnapshot;
+use gozler_core::query::{CompiledQuery, ResultSnapshot};
 
 /// A result snapshot nobody read for this long is dropped, whenever the
 /// table is used: a person who looks away for a few minutes keeps
@@ -40,6 +40,10 @@ pub(crate) struct Kept<W> {
     /// When it was made or last read.
     pub(crate) last_read: Instant,
     pub(crate) snapshot: Arc<ResultSnapshot>,
+    /// The query of the search whose rows it holds, which a read tests the
+    /// files changed since against
+    /// ([`SnapshotRows::check_matches`](gozler_core::query::SnapshotRows::check_matches)).
+    pub(crate) query: Arc<CompiledQuery>,
     pub(crate) volumes: Vec<W>,
 }
 
@@ -67,18 +71,22 @@ impl<W: Clone> ResultSnapshots<W> {
         kept.push(new);
     }
 
-    /// The result snapshot `id` and its volumes, which it marks as read
-    /// `now`; `None` once it was dropped.
+    /// The result snapshot `id`, its query and its volumes, which it marks
+    /// as read `now`; `None` once it was dropped.
     pub(crate) fn get(
         &self,
         id: ResultSnapshotId,
         now: Instant,
-    ) -> Option<(Arc<ResultSnapshot>, Vec<W>)> {
+    ) -> Option<(Arc<ResultSnapshot>, Arc<CompiledQuery>, Vec<W>)> {
         let mut kept = self.kept.lock().expect("no table user panics");
         expire(&mut kept, now);
         let found = kept.iter_mut().find(|k| k.id == id)?;
         found.last_read = now;
-        Some((found.snapshot.clone(), found.volumes.clone()))
+        Some((
+            found.snapshot.clone(),
+            found.query.clone(),
+            found.volumes.clone(),
+        ))
     }
 
     /// The bytes every result snapshot kept `now` holds, after it drops the
@@ -176,7 +184,7 @@ mod tests {
             index,
             mounts: [r"C:\".to_string()],
         });
-        let query = CompiledQuery::new(&parse_query("txt").expect("parses")).expect("compiles");
+        let query = query();
         let spec = RowsSpec {
             sort: SortSpec::default_for(SortKey::Name),
             offset: 0,
@@ -200,12 +208,17 @@ mod tests {
         Arc::new(snapshot)
     }
 
+    fn query() -> CompiledQuery {
+        CompiledQuery::new(&parse_query("txt").expect("parses")).expect("compiles")
+    }
+
     fn kept(n: u128, user: &[u8], rows: u128, now: Instant) -> Kept<()> {
         Kept {
             id: ResultSnapshotId(n),
             user: user.to_vec(),
             last_read: now,
             snapshot: snapshot(rows),
+            query: Arc::new(query()),
             volumes: Vec::new(),
         }
     }

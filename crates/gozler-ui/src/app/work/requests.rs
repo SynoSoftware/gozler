@@ -3,7 +3,7 @@
 
 use crate::core::fetch::{
     Ask, Chunk, ChunkAsk, DaemonFailure, ExportAsk, Fetch, Fetched, Generation, Outcome, Programs,
-    Purpose, SelectionAsk, SelectionRows, WriteFailure,
+    Purpose, SelectionAsk, SelectionRows, ValuesAsk, WriteFailure,
 };
 use crate::core::work::{INLINE_ITEMS, Interest, Replacement, Retirement, Waiting};
 use crate::win::wake::OpenWaker;
@@ -232,8 +232,7 @@ fn run(
             Ask::Program(ask) | Ask::FolderSizes(_, ask) | Ask::Refresh(ask) => {
                 rows(&mut client, &ask, None).map(Outcome::Rows)
             }
-            Ask::Values(ask) => rows(&mut client, &ask.rows, None)
-                .map(|chunk| Outcome::Values(ask.merge(chunk.rows))),
+            Ask::Values(ask) => values(&mut client, ask),
             Ask::Selection(_, ask) => selection(&mut client, ask).map(Outcome::Selection),
             Ask::FolderSize(search) => client
                 .totals(search.request(Returns::Totals))
@@ -315,6 +314,27 @@ fn rows(
         skipped,
         rest_follows: false,
         made: made.get(),
+    })
+}
+
+/// The rows a values read asks for again, in place in its cached chunks,
+/// and whether the files that match the search changed since its result
+/// snapshot was made.
+fn values(client: &mut Client, ask: ValuesAsk) -> Result<Outcome, ClientError> {
+    let mut read = Vec::new();
+    let mut matches_changed = false;
+    client.rows(
+        ask.request(),
+        |_| {},
+        |page, _| {
+            matches_changed |= page.matches_changed;
+            read.extend(page.items);
+            Ok::<(), ClientError>(())
+        },
+    )?;
+    Ok(Outcome::Values {
+        cached: ask.merge(read.into()),
+        matches_changed,
     })
 }
 

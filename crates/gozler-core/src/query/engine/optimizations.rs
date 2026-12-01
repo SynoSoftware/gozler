@@ -365,6 +365,20 @@ fn every_record(index: &VolumeIndex) -> Vec<SortRecord> {
     scan(index, MOUNT, &compiled(""), None, &seen, &never).records
 }
 
+/// The origin of matches on `index` with no scope and no sums, sorted by
+/// `sort`, for [`key_found`].
+fn origin(index: &VolumeIndex, sort: SortSpec) -> Origin {
+    Origin {
+        instance: index.instance(),
+        reuse_mark: index.reuse_mark(),
+        changes: index.change_mark(),
+        scope: None,
+        sort,
+        sums: None,
+        mount_prefix: MOUNT.to_owned(),
+    }
+}
+
 /// Asserts that `index` holds each distinct name of its entries once, and no
 /// name that no entry bears. A name already in its folded form, as every file
 /// and folder name of a [`Volume`] is, has no raw copy. Returns how many
@@ -885,15 +899,8 @@ fn matches_sort_by_packed_number_keys() {
     // sorts run on this thread.
     records.truncate(90_000);
     let by_rank = |records| {
-        let matches = key_found(
-            index,
-            MOUNT,
-            records,
-            None,
-            None,
-            SortSpec::default(),
-            &SeenBy::Everything,
-        );
+        let origin = origin(index, SortSpec::default());
+        let matches = key_found(index, records, origin, &SeenBy::Everything);
         matches.order().records
     };
     let by_name = |mut records: Vec<SortRecord>| {
@@ -923,15 +930,8 @@ fn a_page_sorts_only_its_rows() {
     let records = every_record(index);
     let by_size = SortSpec::default_for(SortKey::Size);
     let keyed = || {
-        key_found(
-            index,
-            MOUNT,
-            records.clone(),
-            None,
-            None,
-            by_size,
-            &SeenBy::Everything,
-        )
+        let origin = origin(index, by_size);
+        key_found(index, records.clone(), origin, &SeenBy::Everything)
     };
     assert_saves(
         "a page of 100 rows by size",
@@ -960,15 +960,8 @@ fn a_long_page_sorts_in_parallel() {
     let records = every_record(index);
     let by_size = SortSpec::default_for(SortKey::Size);
     let keyed = || {
-        key_found(
-            index,
-            MOUNT,
-            records.clone(),
-            None,
-            None,
-            by_size,
-            &SeenBy::Everything,
-        )
+        let origin = origin(index, by_size);
+        key_found(index, records.clone(), origin, &SeenBy::Everything)
     };
     assert_saves(
         "a page of all but 5 rows by size, on the calling thread",

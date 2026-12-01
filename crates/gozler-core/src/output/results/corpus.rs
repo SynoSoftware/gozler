@@ -49,6 +49,7 @@ fn results() -> QueryResults {
         volumes_incomplete: false,
         metadata_pending: false,
         writes_partial: false,
+        matches_changed: false,
         generation: 0,
         sums: None,
     }

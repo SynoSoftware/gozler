@@ -2933,46 +2933,48 @@ impl MainWindow {
         }
     }
 
-    /// The live refresh's tick: gives the model each shown list's rows on
-    /// screen, whose values it reads again ([`Model::read_visible`]), and
-    /// reads each folder panel's free space again. Nothing while the
-    /// person's own work with the lists comes first: an open menu, dialog
-    /// or drag, whose rows must not move under it. A list whose command
-    /// waits for its selection is left out. A search again, which holds the
-    /// list's place, also waits while rows past the first chunk show, which
-    /// its rows do not reach, so they would show empty until read again, or
-    /// while the selection is still being written.
+    /// The live refresh's tick, for each shown list ([`Self::refresh_list`]).
     fn refresh_live(&self, hwnd: Hwnd) {
-        if win::present::in_modal_loop() {
-            return;
-        }
         let mode = self.model.borrow().mode();
         let lists = match mode {
             Mode::Search => vec![List::Search],
             Mode::Commander => Side::BOTH.map(List::Panel).to_vec(),
         };
         for list in lists {
-            if self.selection_command_pending(list) {
-                continue;
-            }
-            let control = self.list_control(list);
-            let visible = control.visible_rows();
-            let place = (list == List::Search && visible.end <= CHUNK_ROWS)
-                .then(|| self.selected_rows(list))
-                .flatten()
-                .map(|selected| (self.native_key(list), selected, control.focused()));
-            let accepted = (self.model.borrow_mut()).read_visible(list, visible, place);
-            self.apply(hwnd, accepted);
-            if let List::Panel(side) = list {
-                let folder = {
-                    let model = self.model.borrow();
-                    let panel = model.panels().panel(side);
-                    matches!(panel.view(), crate::core::panel::View::Folder)
-                        .then(|| panel.folder().to_owned())
-                };
-                if let Some(folder) = folder {
-                    (self.created().work.borrow_mut().folders).read_free(side, &folder);
-                }
+            self.refresh_list(hwnd, list);
+        }
+    }
+
+    /// The live refresh of `list`: gives the model its rows on screen,
+    /// whose values it reads again ([`Model::read_visible`]), and for a
+    /// folder panel reads its free space again. Nothing while the person's
+    /// own work with the lists comes first: an open menu, dialog or drag,
+    /// whose rows must not move under it, or a command that waits for the
+    /// list's selection. A search again, which holds the list's place, also
+    /// waits while rows past the first chunk show, which its rows do not
+    /// reach, so they would show empty until read again, or while the
+    /// selection is still being written.
+    pub(super) fn refresh_list(&self, hwnd: Hwnd, list: List) {
+        if win::present::in_modal_loop() || self.selection_command_pending(list) {
+            return;
+        }
+        let control = self.list_control(list);
+        let visible = control.visible_rows();
+        let place = (list == List::Search && visible.end <= CHUNK_ROWS)
+            .then(|| self.selected_rows(list))
+            .flatten()
+            .map(|selected| (self.native_key(list), selected, control.focused()));
+        let accepted = (self.model.borrow_mut()).read_visible(list, visible, place);
+        self.apply(hwnd, accepted);
+        if let List::Panel(side) = list {
+            let folder = {
+                let model = self.model.borrow();
+                let panel = model.panels().panel(side);
+                matches!(panel.view(), crate::core::panel::View::Folder)
+                    .then(|| panel.folder().to_owned())
+            };
+            if let Some(folder) = folder {
+                (self.created().work.borrow_mut().folders).read_free(side, &folder);
             }
         }
     }

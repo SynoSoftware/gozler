@@ -39,13 +39,14 @@
 
 use super::CompiledQuery;
 use super::engine::{
-    IndexChanged, MatchSums, SizeOverflow, Totals, find_matches, in_scope, resolve_scope,
-    run_totals,
+    EntryTest, IndexChanged, MatchSums, Origin, Reach, SizeOverflow, Totals, find_matches,
+    in_scope, resolve_scope, run_totals,
 };
 use super::order::{OrderFields, SortRecord, compare, compare_paths};
 use super::paths::{FolderCopy, FolderId, ResultNames, root_name};
 use crate::attributes::Attributes;
 use crate::fold::fold_accents;
+use crate::index::store::ChangeMark;
 use crate::index::writes::{Values, Written};
 use crate::index::{Counts, SeenBy, VolumeIndex};
 use crate::links::Reached;
@@ -53,7 +54,7 @@ use crate::scope::{Scope, VolumeMounts};
 use crate::types::{EntryIdx, Frn, SortDir, SortKey, SortSpec};
 use core::cmp::Ordering;
 use core::ops::Deref;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
 
@@ -168,6 +169,8 @@ pub(crate) struct VolumeRows {
     rows: RowList,
     /// [`VolumeIndex::instance`] of the index the rows name entries of.
     instance: u64,
+    /// [`VolumeIndex::change_mark`] when the search found the matches.
+    changes: ChangeMark,
     /// The scope folder and its file ID; `None` without a scope.
     scope: Option<(EntryIdx, Frn)>,
     /// The matches after the rows that the limit cut off, less those removed
@@ -180,24 +183,109 @@ pub(crate) struct VolumeRows {
 }
 
 impl VolumeRows {
+    /// The rows of `records`, the matches the search of `origin` found on
+    /// `index` that the rows take, with the file IDs `index` holds now.
     pub(super) fn new(
         records: Vec<SortRecord>,
         index: &VolumeIndex,
-        scope: Option<(EntryIdx, Frn)>,
         past_cut: u64,
-        sort: SortSpec,
-        sums: Option<MatchSums>,
-        mount_prefix: String,
+        origin: Origin,
     ) -> Self {
         Self {
             rows: RowList::new(records, index),
-            instance: index.instance(),
-            scope,
+            instance: origin.instance,
+            changes: origin.changes,
+            scope: origin.scope,
             past_cut,
-            sort,
-            sums,
-            mount_prefix,
+            sort: origin.sort,
+            sums: origin.sums,
+            mount_prefix: origin.mount_prefix,
         }
+    }
+
+    /// The search's origin again, for sorting its rows again on `index`
+    /// under this hold of the lock by `sort`.
+    pub(super) fn origin(&self, index: &VolumeIndex, sort: SortSpec) -> Origin {
+        Origin {
+            instance: index.instance(),
+            reuse_mark: index.reuse_mark(),
+            changes: self.changes,
+            scope: self.scope,
+            sort,
+            sums: self.sums,
+            mount_prefix: self.mount_prefix.clone(),
+        }
+    }
+
+    /// The entries of `index`, held under its read lock, whose change since
+    /// the search can change which entries match `query`, each once; `None`
+    /// when only a new search can tell: `index` is not the rows' index, more
+    /// changed than it keeps a note of, the search's folder is gone, a folder
+    /// was renamed or moved and the matches depend on the folders above
+    /// them, or something changed and the matches depend on other entries.
+    pub(super) fn changed_since(
+        &self,
+        index: &VolumeIndex,
+        query: &CompiledQuery,
+    ) -> Option<FxHashSet<EntryIdx>> {
+        if index.instance() != self.instance {
+            return None;
+        }
+        let (entries, paths) = index.changed_since(self.changes)?;
+        let entries: FxHashSet<EntryIdx> = entries.collect();
+        if entries.is_empty() {
+            return Some(entries);
+        }
+        let reach = match self.scope {
+            Some((scope, frn)) if !index.holds(scope, frn) => return None,
+            Some(_) => query.reach().max(Reach::Folders),
+            None => query.reach(),
+        };
+        match reach {
+            Reach::Entry => Some(entries),
+            Reach::Folders if !paths => Some(entries),
+            Reach::Folders | Reach::Elsewhere => None,
+        }
+    }
+
+    /// Each of `entries`, slots of `index` held under its read lock, with
+    /// the file ID of its entry when that entry matches `query` now, as
+    /// `seen_by` sees it.
+    pub(super) fn matches_now(
+        &self,
+        index: &VolumeIndex,
+        query: &CompiledQuery,
+        seen_by: &SeenBy,
+        entries: FxHashSet<EntryIdx>,
+    ) -> FxHashMap<EntryIdx, Option<Frn>> {
+        let mut test = EntryTest::new(index, &self.mount_prefix, query, seen_by);
+        let scope = self.scope.map(|(scope, _)| scope);
+        entries
+            .into_iter()
+            .map(|idx| {
+                let matches = test.matches(idx, scope);
+                (idx, matches.then(|| index.entry(idx).frn()))
+            })
+            .collect()
+    }
+
+    /// Whether the rows differ from `now`, from [`Self::matches_now`]: a
+    /// row's entry no longer matches, or its slot holds another file, or an
+    /// entry matches that is no row. It reads no index, so it runs without
+    /// a hold of the lock.
+    pub(super) fn differ_from(&self, mut now: FxHashMap<EntryIdx, Option<Frn>>) -> bool {
+        for at in 0..self.rows.len() {
+            if now.is_empty() {
+                return false;
+            }
+            let (idx, frn) = self.rows.get(at);
+            if let Some(matched) = now.remove(&idx)
+                && matched != Some(frn)
+            {
+                return true;
+            }
+        }
+        now.values().any(Option::is_some)
     }
 
     /// Every match's [`MatchSums`], when the search asked for them.
@@ -1914,6 +2002,72 @@ mod tests {
             ),
             Err(SortAgainError::Gone(ResultSnapshotGone))
         ));
+    }
+
+    /// An open search shows a file created after it ran only when a read of
+    /// its result snapshot says that the files that match changed. A file
+    /// that matches is a new match, which no row holds; a row renamed so
+    /// that it no longer matches is found among the rows. A change that
+    /// matches nothing, and no change, say nothing, so the window does not
+    /// search again.
+    #[test]
+    fn a_read_says_whether_the_files_that_match_changed() {
+        let a = Frn::ntfs(FOLDERS.len() as u64 + 100, 1);
+        let volume = Arc::new(ChangingVolume {
+            index: std::sync::RwLock::new(volume(&[(0, "a.txt".to_string(), None)])),
+            mounts: [r"C:\".to_string()],
+        });
+        let query = CompiledQuery::new(&parse_query("txt").expect("parses")).expect("compiles");
+        let made = || {
+            let spec = RowsSpec {
+                sort: SortSpec::default_for(SortKey::Name),
+                offset: 0,
+                limit: None,
+                sums: false,
+            };
+            let viewer = Viewer::Everything;
+            let rows = ResultRows::search(
+                vec![volume.clone()],
+                &query,
+                None,
+                spec,
+                viewer,
+                &AtomicBool::new(false),
+            );
+            (rows.expect("no scope"))
+                .into_snapshot(&AtomicBool::new(false))
+                .expect("one volume")
+        };
+        let changed = |(snapshot, kept): &(ResultSnapshot, Vec<Arc<ChangingVolume>>)| {
+            let mut rows = snapshot.read(kept.clone(), 0, Some(0), Viewer::Everything);
+            rows.check_matches(&query);
+            rows.matches_changed()
+        };
+        let apply = |frn: Frn, parent: Frn, name: &str, reason: u32| {
+            let mut index = volume.index.write().expect("no test panics holding it");
+            index.apply_batch(&Batch::of(&[ParsedUsnRecord {
+                frn,
+                parent_frn: parent,
+                reason,
+                attributes: 0,
+                name: name.as_bytes().to_vec(),
+                time: 0,
+            }]));
+        };
+
+        let first = made();
+        assert!(!changed(&first), "nothing changed");
+        let create = USN_REASON_FILE_CREATE;
+        apply(Frn::ntfs(500, 1), NTFS_ROOT_FRN, "notes.md", create);
+        assert!(!changed(&first), "the new file does not match");
+        apply(Frn::ntfs(501, 1), NTFS_ROOT_FRN, "columns.txt", create);
+        assert!(changed(&first), "the new file matches");
+
+        let second = made();
+        let data = Frn::ntfs(100, 1);
+        let renamed = crate::usn::record::USN_REASON_RENAME_NEW_NAME;
+        apply(a, data, "a.md", renamed);
+        assert!(changed(&second), "a row no longer matches");
     }
 
     /// The descriptor of the folders the filtered user of these tests may

@@ -20,7 +20,8 @@
 //! total:      u64 LE    match count less the rows left out so far; the last page's holds
 //! generation: u64 LE
 //! page_flags: u8        bit0 more, bit1 volumes_incomplete, bit2 metadata_pending,
-//!                       bit3 has_sums, bit4 identities, bit5 writes_partial
+//!                       bit3 has_sums, bit4 identities, bit5 writes_partial,
+//!                       bit6 matches_changed
 //! folder_count: u32 LE  folders this page adds to the reply's folders
 //! folder_count folders, each:
 //!   parent:   u32 LE    the reply's id of its parent folder; u32::MAX for a
@@ -98,6 +99,7 @@ const FLAG_METADATA_PENDING: u8 = 1 << 2;
 const FLAG_SUMS: u8 = 1 << 3;
 const FLAG_IDENTITIES: u8 = 1 << 4;
 const FLAG_WRITES_PARTIAL: u8 = 1 << 5;
+const FLAG_MATCHES_CHANGED: u8 = 1 << 6;
 
 /// The sums' bytes after the items.
 const SUMS_LEN: usize = 5 * 8 + 1;
@@ -226,6 +228,14 @@ impl ResultsPage {
     pub fn with_writes_partial(mut self, writes_partial: bool) -> Self {
         if writes_partial {
             self.frame[self.flags_at] |= FLAG_WRITES_PARTIAL;
+        }
+        self
+    }
+
+    /// Sets the page's [`QueryResults::matches_changed`].
+    pub fn with_matches_changed(mut self, matches_changed: bool) -> Self {
+        if matches_changed {
+            self.frame[self.flags_at] |= FLAG_MATCHES_CHANGED;
         }
         self
     }
@@ -445,7 +455,8 @@ pub fn encode_page<V: IndexedVolume>(
 
 /// Reads the next page of a result snapshot's `rows` and encodes it as one
 /// results page frame, each row with the values that `wants` asks for, and
-/// a gone row as such; the page carries the search's sums when `sums`.
+/// a gone row as such; the page carries the search's sums when `sums`, and
+/// whether [`SnapshotRows::check_matches`] found that the matches changed.
 /// `sent` holds the folders the reply's earlier pages sent. Returns the
 /// frame and whether rows are left.
 ///
@@ -461,6 +472,7 @@ pub fn encode_snapshot_page<V: IndexedVolume>(
 ) -> Result<(Vec<u8>, bool), ResultSnapshotGone> {
     let mut page = ResultsPage::new(0, rows.metadata_pending(), rows.rows_left())
         .with_writes_partial(rows.writes_partial())
+        .with_matches_changed(rows.matches_changed())
         .with_sums(sums)
         .with_identities(wants.contains(&Want::Identity));
     let values = Values::of(wants);
@@ -716,6 +728,7 @@ pub fn decode_results_payload(
         volumes_incomplete: flags & FLAG_VOLUMES_INCOMPLETE != 0,
         metadata_pending: flags & FLAG_METADATA_PENDING != 0,
         writes_partial: flags & FLAG_WRITES_PARTIAL != 0,
+        matches_changed: flags & FLAG_MATCHES_CHANGED != 0,
         generation,
         sums,
     })
@@ -817,6 +830,7 @@ mod tests {
         let mut sent = SentFolders::default();
         let mut page = ResultsPage::new(42, true, 3)
             .with_writes_partial(true)
+            .with_matches_changed(true)
             .with_identities(true);
         let refs_id = Frn(0x0123_4567_89ab_cdef_0011_2233_4455_6677);
         assert!(page.push(
@@ -913,6 +927,7 @@ mod tests {
                 volumes_incomplete: true,
                 metadata_pending: true,
                 writes_partial: true,
+                matches_changed: true,
                 generation: 42,
                 sums: None,
             }]

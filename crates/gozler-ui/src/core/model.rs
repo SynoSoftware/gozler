@@ -1748,15 +1748,18 @@ impl Model {
     /// again (DESIGN.md: Results list, Folder sizes). Every `LIVE_MS` the
     /// window gives each shown list's rows on screen, `visible`, and this
     /// reads their values again, so sizes, dates, counts and writes follow
-    /// the disk without `F5`; which rows a list holds, and their order,
-    /// change only with `F5`, `Ctrl+R`, a new search and a folder's watch.
+    /// the disk without `F5`. A folder panel's rows change with its
+    /// folder's watch, and Search's rows when the files that match its
+    /// search change.
     ///
     /// - Search's list reads the values of those rows from its result
-    ///   snapshot ([`super::results::Results::start_values`]). Sorted by
-    ///   Writes or Written, or before it has a result snapshot, it runs its
-    ///   search again, holding the list's place in `place`: the native
-    ///   selection's key, its rows and the focused row
-    ///   ([`Model::start_refresh`]).
+    ///   snapshot ([`super::results::Results::start_values`]), and asks
+    ///   whether the files that match changed. Sorted by Writes or Written,
+    ///   before it has a result snapshot, or once the matches changed, it
+    ///   runs its search again, holding the list's place in `place`: the
+    ///   native selection's key, its rows and the focused row
+    ///   ([`Model::start_refresh`]). While that cannot start, it reads the
+    ///   values.
     /// - A folder panel on an indexed volume asks gozlerd for the entries
     ///   on screen by name ([`Panels::ask_visible`]).
     /// - A search panel reads nothing yet.
@@ -1788,10 +1791,22 @@ impl Model {
             List::Search => match self.search.list.results.refresh_kind() {
                 None => Accepted::default(),
                 Some(RefreshKind::Values) => self.start_values(visible),
-                Some(RefreshKind::Search) => match place {
-                    Some((key, selected, focused)) => self.start_refresh(key, selected, focused),
-                    None => Accepted::default(),
-                },
+                Some(RefreshKind::Search) => {
+                    let refresh = match place {
+                        Some((key, selected, focused)) => {
+                            self.start_refresh(key, selected, focused)
+                        }
+                        None => Accepted::default(),
+                    };
+                    // Rows whose search cannot run again now, as while the
+                    // person scrolled past the first chunk, still take their
+                    // new values.
+                    if refresh.effects.is_empty() {
+                        self.start_values(visible)
+                    } else {
+                        refresh
+                    }
+                }
             },
         }
     }
@@ -1820,11 +1835,28 @@ impl Model {
     /// A values read's chunks with the rows read again: the rows show their
     /// new values in place, and the selected files among them take theirs,
     /// so the inspector and the status bar show them too. A folder selected
-    /// alone keeps its counted contents.
-    fn accept_values(&mut self, generation: Generation, copies: Vec<CachedRows>) -> Accepted {
+    /// alone keeps its counted contents. When the read says that the files
+    /// that match the search changed, the live refresh runs the search
+    /// again at once rather than at the next tick.
+    fn accept_values(
+        &mut self,
+        generation: Generation,
+        copies: Vec<CachedRows>,
+        matches_changed: bool,
+    ) -> Accepted {
         let shown = &mut self.search.list;
-        let Some((rows, read)) = shown.results.accept_values(generation, copies) else {
-            return Accepted::default();
+        let before = shown.results.refresh_kind();
+        let replaced = shown
+            .results
+            .accept_values(generation, copies, matches_changed);
+        let searches_again = before == Some(RefreshKind::Values)
+            && shown.results.refresh_kind() == Some(RefreshKind::Search);
+        let refresh = searches_again.then_some(Effect::Refresh(List::Search));
+        let Some((rows, read)) = replaced else {
+            return Accepted {
+                touched: Areas::NONE,
+                effects: refresh.into_iter().collect(),
+            };
         };
         // Only the rows read, and only for a selection that shows values.
         let read: std::collections::HashMap<&str, &ResultItem> = match shown.selection {
@@ -1868,16 +1900,15 @@ impl Model {
             *folder = item;
             touched |= Areas::INSPECTOR;
         }
-        Accepted {
-            touched,
-            effects: vec![
-                Effect::Redraw {
-                    list: List::Search,
-                    rows,
-                },
-                Effect::InspectAge,
-            ],
-        }
+        let mut effects = vec![
+            Effect::Redraw {
+                list: List::Search,
+                rows,
+            },
+            Effect::InspectAge,
+        ];
+        effects.extend(refresh);
+        Accepted { touched, effects }
     }
 
     /// Runs Search's shown search again for a live refresh, holding the
@@ -3156,7 +3187,10 @@ impl Model {
             // the status poll and `F5` report a service that stopped.
             Purpose::Refresh => match fetched.outcome {
                 Outcome::Rows(_) => self.accept_results(List::Search, generation, fetched.outcome),
-                Outcome::Values(copies) => self.accept_values(generation, copies),
+                Outcome::Values {
+                    cached,
+                    matches_changed,
+                } => self.accept_values(generation, cached, matches_changed),
                 // The next tick searches again, holding the list's place,
                 // which makes a new result snapshot; a search as `F5` runs
                 // it would empty the selection and scroll to the top.

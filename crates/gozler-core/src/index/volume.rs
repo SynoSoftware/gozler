@@ -30,9 +30,9 @@ use super::descriptors::{DescriptorTable, Listable, SeenBy};
 use super::repeats::RepeatEvents;
 use super::settle::{Batch, SharedIndex};
 use super::store::{
-    CompactedNames, ComponentBytes, Counts, EntryFlags, EntryTable, FrnMap, Grow, IdWidth,
-    MTIME_UNKNOWN, NameId, NamePair, NameRanks, NameStore, SIZE_UNKNOWN, grown_map, hash_bytes,
-    moved, shrink_vec,
+    ChangeMark, CompactedNames, ComponentBytes, Counts, EntryFlags, EntryTable, FrnMap, Grow,
+    IdWidth, MTIME_UNKNOWN, NameId, NamePair, NameRanks, NameStore, SIZE_UNKNOWN, grown_map,
+    hash_bytes, moved, shrink_vec,
 };
 use super::writes::{PendingWrite, Writes};
 use crate::alarm::Watched;
@@ -953,6 +953,14 @@ impl VolumeIndex {
         };
         if self.entries.flags(head).contains(EntryFlags::DIR) {
             let id = self.descriptors.id_of(descriptor);
+            if self.entries.descriptor(head) != Some(id) {
+                // The descriptor decides who sees the folder's entries.
+                let mut child = self.entries.first_child(head);
+                while child != NIL {
+                    self.entries.note_change(child, false);
+                    child = self.entries.next_child(child);
+                }
+            }
             self.entries.set_descriptor(head, Some(id));
             if self.descriptors.wants_collection() {
                 self.collect_descriptors();
@@ -1318,7 +1326,12 @@ impl VolumeIndex {
         let attributes = PackedAttributes::from_record(bits);
         let mut cur = self.head_of(frn).unwrap_or(NIL);
         while cur != NIL {
-            self.entries.set_attributes(cur, attributes);
+            // Every journal record carries the attributes, which seldom
+            // change, so a note of each record would fill the change note.
+            if self.entries.attributes(cur) != attributes {
+                self.entries.set_attributes(cur, attributes);
+                self.entries.note_change(cur, false);
+            }
             cur = self.entries.next_link(cur);
         }
     }
@@ -1337,8 +1350,10 @@ impl VolumeIndex {
     ) {
         let mut cur = head;
         while cur != NIL {
+            let mut changed = false;
             if let Some(size) = size
                 && !self.entries.flags(cur).contains(EntryFlags::DIR)
+                && self.entries.size(cur) != size
             {
                 let before = self.counted(cur).size;
                 self.entries.set_size(cur, size);
@@ -1347,12 +1362,25 @@ impl VolumeIndex {
                     counts: Counts::default(),
                 };
                 self.add_to_folders_from(self.entries.parent(cur), change);
+                changed = true;
             }
-            if let Some(mtime) = mtime {
+            if let Some(mtime) = mtime
+                && self.entries.mtime(cur) != mtime
+            {
                 self.entries.set_mtime(cur, mtime);
+                changed = true;
             }
-            if let Some(created) = created {
+            if let Some(created) = created
+                && self
+                    .entries
+                    .created(cur)
+                    .is_some_and(|known| known != created)
+            {
                 self.entries.set_created(cur, created);
+                changed = true;
+            }
+            if changed {
+                self.entries.note_change(cur, false);
             }
             cur = self.entries.next_link(cur);
         }
@@ -1467,6 +1495,23 @@ impl VolumeIndex {
     /// slot is listed has died since, whatever the slot holds now.
     pub(crate) fn reused_since(&self, mark: u64) -> Option<impl Iterator<Item = EntryIdx> + '_> {
         self.entries.reused_since(mark)
+    }
+
+    /// Marks the changes to the entries so far, for [`Self::changed_since`].
+    pub(crate) fn change_mark(&self) -> ChangeMark {
+        self.entries.change_mark()
+    }
+
+    /// The slots whose entry came, went, or got another name, folder, value
+    /// or visibility since `mark`, from [`Self::change_mark`] on this
+    /// instance, and whether a folder was renamed or moved since, which
+    /// changes the full paths below it; `None` when more changed than the
+    /// index keeps a note of.
+    pub(crate) fn changed_since(
+        &self,
+        mark: ChangeMark,
+    ) -> Option<(impl Iterator<Item = EntryIdx> + '_, bool)> {
+        self.entries.changed_since(mark)
     }
 
     /// Read access to a live entry's fields (for the query engine / tests).
@@ -1639,6 +1684,10 @@ impl VolumeIndex {
         self.unlink_child(idx);
         self.entries.set_parent(idx, new_parent);
         self.link_child(idx);
+        if old_parent != new_parent {
+            let is_dir = self.entries.flags(idx).contains(EntryFlags::DIR);
+            self.entries.note_change(idx, is_dir);
+        }
         let Some((old_folders, new_folders)) = folders else {
             return;
         };
@@ -1773,6 +1822,7 @@ impl VolumeIndex {
         self.link_child(idx);
         self.dir_index_insert(idx);
         self.add_to_folders_from(parent, self.counted(idx));
+        self.entries.note_change(idx, false);
         #[cfg(test)]
         {
             self.dirty += 1;
@@ -1794,6 +1844,7 @@ impl VolumeIndex {
         self.add_to_folders_from(parent, self.counted(idx).negated());
         self.names.release(self.entries.name_id(idx));
         self.entries.tombstone(idx);
+        self.entries.note_change(idx, false);
         #[cfg(test)]
         {
             self.dirty += 1;
@@ -1922,6 +1973,10 @@ impl VolumeIndex {
             .flags(idx)
             .with(EntryFlags::DIR, is_dir)
             .with(EntryFlags::PLACEHOLDER, false);
+        // A move is noted by `move_entry`.
+        if id != old || flags != self.entries.flags(idx) {
+            self.entries.note_change(idx, was_dir || is_dir);
+        }
         self.entries.set_flags(idx, flags);
         if was_dir != is_dir {
             // A folder's size slot holds its sum and a file's its own size,
@@ -2292,6 +2347,13 @@ impl VolumeIndex {
         self.names.folded_bytes_of(self.entries.name_id(idx))
     }
 
+    /// The folded name `id`, which [`Self::folded_name`] gives for each entry
+    /// bearing it.
+    #[inline]
+    pub(crate) fn folded_name_of(&self, id: NameId) -> &[u8] {
+        self.names.folded_bytes_of(id)
+    }
+
     /// Where this entry's folded name sorts among every name of the index
     /// ([`NameStore::name_key`]).
     #[inline]
@@ -2347,13 +2409,6 @@ impl VolumeIndex {
 
     /// The walk below `root` down to `levels` folders below it: its children
     /// are the first level.
-    /// The folded name `id`, which [`Self::folded_name`] gives for each entry
-    /// bearing it.
-    #[inline]
-    pub(crate) fn folded_name_of(&self, id: NameId) -> &[u8] {
-        self.names.folded_bytes_of(id)
-    }
-
     fn walk_levels(&self, root: EntryIdx, levels: u32) -> SubtreeWalk<'_> {
         SubtreeWalk {
             entries: &self.entries,
