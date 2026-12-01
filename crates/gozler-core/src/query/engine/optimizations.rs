@@ -612,7 +612,7 @@ fn the_name_scan_moves_to_the_next_name_after_a_hit() {
     };
     let hits = |index: &VolumeIndex| {
         let mut count = 0;
-        for_each_name_containing(index, b"e", |_| {
+        for_each_name_containing(index, b"e", TermMatch::Anywhere, |_| {
             count += 1;
             true
         });

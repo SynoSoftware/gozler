@@ -1545,6 +1545,16 @@ impl VolumeIndex {
             || self.entries.flags(idx).contains(EntryFlags::PLACEHOLDER)
     }
 
+    /// Whether an entry bearing name `id` can be synthetic
+    /// ([`Self::is_synthetic`]): only one bearing the root's name,
+    /// lost+found's name or [`PLACEHOLDER_NAME`], the only name a
+    /// placeholder bears, can. A real file can bear one of them too.
+    pub(crate) fn name_may_be_synthetic(&self, id: NameId) -> bool {
+        id == self.entries.name_id(self.root)
+            || id == self.entries.name_id(self.lost_found)
+            || self.names.raw_bytes(id) == PLACEHOLDER_NAME
+    }
+
     /// Whether the index holds no real entry of `frn`: none at all, or only a
     /// placeholder that a child's record left.
     fn lacks(&self, frn: Frn) -> bool {
@@ -2363,6 +2373,13 @@ impl VolumeIndex {
     #[inline]
     pub(crate) fn folded_name_of(&self, id: NameId) -> &[u8] {
         self.names.folded_bytes_of(id)
+    }
+
+    /// The name `id` as stored, which [`EntryView::name`] gives for each
+    /// entry bearing it.
+    #[inline]
+    pub(crate) fn name_of(&self, id: NameId) -> &[u8] {
+        self.names.raw_bytes(id)
     }
 
     /// Where this entry's folded name sorts among every name of the index

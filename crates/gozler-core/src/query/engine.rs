@@ -218,19 +218,20 @@ pub struct CompiledQuery {
     /// path component that contains it. Drives the component walk of
     /// [`scan`] when no `prefilter` drives the arena scan.
     component_literal: Option<(u8, Vec<u8>)>,
-    /// Literals one of which every matching name contains, from the clause
-    /// whose every term is a positive name term, name wildcard (`.dll` of
-    /// `*.dll`), `ext:` (`.ext` for each value) or name `regex:` (what its
-    /// matches start with): one for `report`, two for `report|notes` or
-    /// `ext:pdf;jpg`. Drives the folded-arena prefilter scan; empty when no
-    /// clause offers them (then the query iterates every entry).
-    /// [`CompiledClause::name_literals`] says which clause offers the fewest.
+    /// Literals one of which the folded name of every match holds where the
+    /// literal says, from the clause whose every term is a positive name
+    /// term, name wildcard (`.dll` of `*.dll`), `ext:` (`.ext` for each
+    /// value) or name `regex:` (what its matches start with): one for
+    /// `report`, two for `report|notes` or `ext:pdf;jpg`. Drives the
+    /// folded-arena prefilter scan; empty when no clause offers them (then
+    /// the query iterates every entry). [`CompiledClause::name_literals`]
+    /// says which clause offers the fewest.
     ///
     /// No other clause supplies them: a negated term lets through names
     /// without the literal, the text of a path term can lie in any folder of
     /// the path, and the literal of `*\docs\*` is `\docs\`, which no name
     /// contains.
-    prefilter: Vec<Vec<u8>>,
+    prefilter: Vec<Literal>,
     /// The request's query has no clause, so it matches every entry; the
     /// clause [`Self::with_links`] adds for a scope does not count.
     every_entry: bool,
@@ -427,9 +428,9 @@ impl CompiledQuery {
         // literal finds fewer names; the first of equal clauses wins.
         let prefilter = clauses
             .iter()
-            .filter_map(CompiledClause::name_literals)
+            .filter_map(|clause| clause.name_literals(match_case))
             .min_by_key(|literals| {
-                let shortest = literals.iter().map(Vec::len).min();
+                let shortest = literals.iter().map(|literal| literal.text.len()).min();
                 (literals.len(), std::cmp::Reverse(shortest))
             })
             .unwrap_or_default();
@@ -770,6 +771,55 @@ const MAX_COMPONENT_TERMS: usize = u64::BITS as usize;
 /// for it.
 const MAX_PREFILTER_LITERALS: usize = 8;
 
+/// A text that the name scan looks for in the folded names, and where in a
+/// name it counts: [`TermMatch`] read for one text, so `NameStart` is the
+/// start of the name.
+struct Literal {
+    text: Vec<u8>,
+    term_match: TermMatch,
+}
+
+impl Literal {
+    fn anywhere(text: Vec<u8>) -> Self {
+        Literal {
+            text,
+            term_match: TermMatch::Anywhere,
+        }
+    }
+}
+
+/// What [`for_each_name_containing_any`] looks for: a text, and where in a
+/// name it counts. A plain text, as a path walk looks for, counts anywhere.
+trait Needle {
+    fn text(&self) -> &[u8];
+
+    fn term_match(&self) -> TermMatch {
+        TermMatch::Anywhere
+    }
+}
+
+impl Needle for &[u8] {
+    fn text(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Needle for Vec<u8> {
+    fn text(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Needle for Literal {
+    fn text(&self) -> &[u8] {
+        &self.text
+    }
+
+    fn term_match(&self) -> TermMatch {
+        self.term_match
+    }
+}
+
 /// `literals` without each one that holds another, because every name that
 /// contains it contains the other; `None` when one is empty, which every name
 /// contains, or when more than [`MAX_PREFILTER_LITERALS`] remain.
@@ -852,8 +902,14 @@ impl CompiledClause {
     /// which gives `.ext` for each value, or a name `regex:`, which gives
     /// what its matches start with ([`regex_literals`]). A literal that
     /// holds another is left out, because every name that contains it
-    /// contains the other.
-    fn name_literals(&self) -> Option<Vec<Vec<u8>>> {
+    /// contains the other, and the literals that remain then count
+    /// anywhere.
+    ///
+    /// When the query matches case, each literal must be ASCII and counts
+    /// anywhere in its lowercase: a raw name that holds an ASCII text holds
+    /// its lowercase in the folded name, but folding drops the accent after
+    /// a letter, which can join two words.
+    fn name_literals(&self, match_case: bool) -> Option<Vec<Literal>> {
         let mut literals = Vec::new();
         for term in &self.terms {
             if term.negated {
@@ -861,7 +917,7 @@ impl CompiledClause {
             }
             match &term.check {
                 Check::Text(Target::Name, Matcher::Regex(regex)) => {
-                    literals.extend(regex_literals(regex)?);
+                    literals.extend(regex_literals(regex)?.into_iter().map(Literal::anywhere));
                 }
                 Check::Text(Target::Name, matcher) => literals.push(matcher.name_literal()?),
                 // An empty value stands for names with no extension, which
@@ -869,12 +925,29 @@ impl CompiledClause {
                 Check::Extension(exts)
                     if !exts.is_empty() && exts.iter().all(|e| !e.is_empty()) =>
                 {
-                    literals.extend(exts.iter().map(|ext| [b".", ext.as_slice()].concat()));
+                    literals.extend(
+                        exts.iter()
+                            .map(|ext| Literal::anywhere([b".", ext.as_slice()].concat())),
+                    );
                 }
                 _ => return None,
             }
         }
-        fewest_literals(literals)
+        if match_case {
+            for literal in &mut literals {
+                if !literal.text.is_ascii() {
+                    return None;
+                }
+                literal.text.make_ascii_lowercase();
+                literal.term_match = TermMatch::Anywhere;
+            }
+        }
+        let texts = fewest_literals(literals.iter().map(|l| l.text.clone()).collect())?;
+        Some(if texts.len() == literals.len() {
+            literals
+        } else {
+            texts.into_iter().map(Literal::anywhere).collect()
+        })
     }
 
     /// What the clause reads, then the cost of its dearest term: the order
@@ -903,19 +976,20 @@ impl CompiledClause {
             .all(|term| matches!(term.check, Check::Text(Target::Name, _)))
     }
 
-    /// Whether every name that contains one of `literals` passes the clause:
-    /// each literal is the text of one of its positive name terms that
-    /// match anywhere in the name. A literal with a NUL proves nothing,
-    /// because in the folded names it can match across the NUL between two.
-    fn is_proven_by(&self, literals: &[Vec<u8>]) -> bool {
+    /// Whether every folded name that holds one of `literals` where it
+    /// counts passes the clause: each literal is exactly what one of its
+    /// positive name terms tests ([`Matcher::exact_literal`]). A literal
+    /// with a NUL proves nothing, because in the folded names it can match
+    /// across the NUL between two.
+    fn is_proven_by(&self, literals: &[Literal]) -> bool {
         !literals.is_empty()
             && literals.iter().all(|literal| {
-                !literal.contains(&0)
+                !literal.text.contains(&0)
                     && self.terms.iter().any(|term| {
                         !term.negated
                             && matches!(&term.check,
-                        Check::Text(Target::Name, Matcher::Contains(finder))
-                        if finder.needle() == literal.as_slice())
+                        Check::Text(Target::Name, matcher)
+                        if matcher.exact_literal() == Some((literal.text.as_slice(), literal.term_match)))
                     })
             })
     }
@@ -1038,8 +1112,9 @@ impl PathFacts {
 struct Subject<'a> {
     index: &'a VolumeIndex,
     idx: EntryIdx,
-    /// The name as the query compares it: folded unless it matches case.
-    name: &'a [u8],
+    /// The form of the name the query compares: folded unless it matches
+    /// case.
+    form: NameForm,
     /// The entry's [`ComponentBits`]; set before the component clauses run.
     components: Option<u64>,
     /// The full path in the same form as `name`; set before the path
@@ -1057,6 +1132,12 @@ impl<'a> Subject<'a> {
     /// The entry, whose columns a check loads only when it reads them.
     fn entry(&self) -> EntryView<'a> {
         self.index.entry(self.idx)
+    }
+
+    /// The name as the query compares it, loaded only by a test that reads
+    /// it, so an entry whose clauses the name scan decided loads none.
+    fn name(&self) -> &'a [u8] {
+        self.form.name_of(self.index, self.idx)
     }
 
     /// The entry's writes as the request may read them.
@@ -1262,6 +1343,9 @@ impl Check {
                 Metadata::DateCreated => entry.created().is_none(),
             },
             Check::Extension(exts) => match extension(entry.name(), entry.is_dir()) {
+                // An ASCII extension folds to its lowercase, and a folded
+                // value is lowercase already.
+                Some(ext) if ext.is_ascii() => exts.iter().any(|e| e.eq_ignore_ascii_case(ext)),
                 Some(ext) => {
                     scratch.extension.clear();
                     crate::fold::fold_accents_into(ext, &mut scratch.extension);
@@ -1273,13 +1357,13 @@ impl Check {
                 // The path ends with the name in the same form, after the
                 // folder's path and, unless that is empty, a separator.
                 let parent = path()
-                    .strip_suffix(subject.name)
+                    .strip_suffix(subject.name())
                     .expect("a full path ends with its name");
                 parent.strip_suffix(b"\\").unwrap_or(parent) == folder.as_slice()
             }
             Check::Text(target, matcher) => {
                 let text = match target {
-                    Target::Name => subject.name,
+                    Target::Name => subject.name(),
                     Target::Path => path(),
                 };
                 matcher.matches(text, &mut scratch.code_points)
@@ -1465,19 +1549,36 @@ fn folded_pattern(pattern: &str) -> String {
 }
 
 impl Matcher {
-    /// The literal every name this matcher passes contains, as a name term.
-    fn name_literal(&self) -> Option<Vec<u8>> {
-        match self {
-            Matcher::Contains(finder) | Matcher::WholeWord(finder) | Matcher::WordStart(finder) => {
-                Some(finder.needle().to_vec())
-            }
-            Matcher::Start(start) => Some(start.clone()),
-            Matcher::Wildcard(wildcard) => wildcard.longest_literal(),
+    /// The literal every name this matcher passes holds, as a name term.
+    fn name_literal(&self) -> Option<Literal> {
+        if let Some((text, term_match)) = self.exact_literal() {
+            return Some(Literal {
+                text: text.to_vec(),
+                term_match,
+            });
+        }
+        let text = match self {
+            Matcher::Wildcard(wildcard) => wildcard.longest_literal()?,
             Matcher::Ordered { terms, .. } => terms
                 .iter()
-                .max_by_key(|finder| finder.needle().len())
-                .map(|finder| finder.needle().to_vec()),
-            Matcher::Regex(_) => None,
+                .max_by_key(|finder| finder.needle().len())?
+                .needle()
+                .to_vec(),
+            _ => return None,
+        };
+        Some(Literal::anywhere(text))
+    }
+
+    /// The text this matcher tests and where in the text it counts, when a
+    /// text passes exactly if it holds that text there; `None` for a
+    /// wildcard, a regular expression and ordered terms.
+    fn exact_literal(&self) -> Option<(&[u8], TermMatch)> {
+        match self {
+            Matcher::Contains(finder) => Some((finder.needle(), TermMatch::Anywhere)),
+            Matcher::WholeWord(finder) => Some((finder.needle(), TermMatch::WholeWords)),
+            Matcher::WordStart(finder) => Some((finder.needle(), TermMatch::WordStart)),
+            Matcher::Start(start) => Some((start.as_slice(), TermMatch::NameStart)),
+            Matcher::Wildcard(_) | Matcher::Regex(_) | Matcher::Ordered { .. } => None,
         }
     }
 
@@ -1671,6 +1772,15 @@ struct Occurrence {
 }
 
 impl Occurrence {
+    /// The occurrence of a needle of `len` bytes at `start` in `text`.
+    fn at(text: &[u8], start: usize, len: usize) -> Self {
+        Occurrence {
+            start,
+            before: last_code_point(&text[..start]),
+            after: crate::wtf8::CodePoints::new(&text[start + len..]).next(),
+        }
+    }
+
     fn is_whole_word(&self) -> bool {
         !is_word(self.before) && !is_word(self.after)
     }
@@ -1695,17 +1805,11 @@ fn occurrences<'a>(
     text: &'a [u8],
     mut from: usize,
 ) -> impl Iterator<Item = Occurrence> + 'a {
-    use crate::wtf8::CodePoints;
     std::iter::from_fn(move || {
         let start = from + finder.find(text.get(from..)?)?;
-        let end = start + finder.needle().len();
         // The next occurrence may overlap this one: `a-a` in `xa-a-a`.
         from = start + 1;
-        Some(Occurrence {
-            start,
-            before: last_code_point(&text[..start]),
-            after: CodePoints::new(&text[end..]).next(),
-        })
+        Some(Occurrence::at(text, start, finder.needle().len()))
     })
 }
 
@@ -2261,15 +2365,13 @@ const SUBTREE_WALK_MAX: usize = 200_000;
 /// first, whose cost shows only by walking, so the scope walk stops at its
 /// floor; or else every entry.
 fn scan_cost(index: &VolumeIndex, query: &CompiledQuery, names: &mut Option<Vec<NameId>>) -> usize {
-    if !query.match_case {
-        if !query.prefilter.is_empty() {
-            let (ids, entries) = names_containing(index, &query.prefilter, usize::MAX);
-            *names = Some(ids);
-            return entries;
-        }
-        if query.component_literal.is_some() || path_candidate(query).is_some() {
-            return 0;
-        }
+    if !query.prefilter.is_empty() {
+        let (ids, entries) = names_containing(index, &query.prefilter, usize::MAX);
+        *names = Some(ids);
+        return entries;
+    }
+    if !query.match_case && (query.component_literal.is_some() || path_candidate(query).is_some()) {
+        return 0;
     }
     index.len()
 }
@@ -2279,7 +2381,7 @@ fn scan_cost(index: &VolumeIndex, query: &CompiledQuery, names: &mut Option<Vec<
 /// their chains. The search for them stops once the entries pass `most`.
 fn names_containing(
     index: &VolumeIndex,
-    needles: &[impl AsRef<[u8]>],
+    needles: &[impl Needle],
     most: usize,
 ) -> (Vec<NameId>, usize) {
     let mut ids = Vec::new();
@@ -2425,31 +2527,40 @@ fn visit_candidates<const READS_PATH: bool>(
         scan.records.clear();
     }
 
-    // Fast path: case-insensitive query with usable literals → scan the
-    // folded arena for each prefilter literal and verify the rest per hit.
-    // Every hit's name contains a literal, so a clause with a term that
-    // contains each literal holds for every hit and is not tested, and a
-    // clause that tests only the name is tested once per name, not once per
-    // entry. A search for names alone then tests no clause per entry.
-    if !query.match_case && !query.prefilter.is_empty() {
+    // Fast path: a query with usable literals → scan the folded arena for
+    // each prefilter literal and verify the rest per hit. Every hit's name
+    // holds a literal where it counts, so a clause with a term that tests
+    // exactly that holds for every hit and is not tested, and a clause that
+    // tests only the name is tested once per name, not once per entry. A
+    // search for names alone then tests no clause per entry. A hit proves
+    // nothing of the raw name that a query that matches case tests.
+    if !query.prefilter.is_empty() {
         let (by_name, by_entry): (Vec<_>, Vec<_>) = scan
             .entry_clauses
             .iter()
             .copied()
-            .filter(|clause| !clause.is_proven_by(&query.prefilter))
+            .filter(|clause| query.match_case || !clause.is_proven_by(&query.prefilter))
             .partition(|clause| clause.tests_only_name());
         scan.entry_clauses = by_entry;
+        let name = |id| {
+            if query.match_case {
+                index.name_of(id)
+            } else {
+                index.folded_name_of(id)
+            }
+        };
         let mut on_name = |id: NameId| {
             let code_points = &mut scan.scratch.code_points;
             if !by_name
                 .iter()
-                .all(|clause| clause.passes_name(index.folded_name_of(id), code_points))
+                .all(|clause| clause.passes_name(name(id), code_points))
             {
                 return !scan.stopped();
             }
-            index
-                .name_chain(id)
-                .all(|idx| index.is_synthetic(idx) || scan.visit::<READS_PATH>(idx, scope))
+            let synthetic = index.name_may_be_synthetic(id);
+            index.name_chain(id).all(|idx| {
+                (synthetic && index.is_synthetic(idx)) || scan.visit::<READS_PATH>(idx, scope)
+            })
         };
         // A scope walk that priced this scan already found the names.
         match prefilter_names {
@@ -2491,12 +2602,13 @@ fn visit_candidates<const READS_PATH: bool>(
         scan.records.clear();
     }
 
-    // Slow path: case-sensitive, or no name literal (only filters, path
-    // terms or all-wildcard patterns). Iterate every live entry. The empty
-    // search with no scope, as a full export runs, matches every entry, so
-    // its records are reserved once: a list that grows holds its old and new
-    // buffers together. Other scans grow the list, so a selective one does
-    // not commit a record for every entry, and neither does a limited one.
+    // Slow path: no name literal (only filters, path terms, all-wildcard
+    // patterns, or text outside ASCII that matches case), or a case-sensitive
+    // path term. Iterate every live entry. The empty search with no scope, as
+    // a full export runs, matches every entry, so its records are reserved
+    // once: a list that grows holds its old and new buffers together. Other
+    // scans grow the list, so a selective one does not commit a record for
+    // every entry, and neither does a limited one.
     if scope.is_none() && query.clauses.is_empty() && scan.keeps_every_match() {
         scan.records.reserve_exact(index.len());
     }
@@ -2518,22 +2630,22 @@ fn compared_root(query: &CompiledQuery, mount_prefix: &str) -> Vec<u8> {
     }
 }
 
-/// Calls `found` once with each name of the folded arena that contains one
-/// of `needles`, until it returns `false`: by [`for_each_name_containing`]
-/// for each needle, with a bit for each name so a name that holds two is
-/// found once.
+/// Calls `found` once with each name of the folded arena that holds one of
+/// `needles` where it counts, until it returns `false`: by
+/// [`for_each_name_containing`] for each needle, with a bit for each name so
+/// a name that holds two is found once.
 fn for_each_name_containing_any(
     index: &VolumeIndex,
-    needles: &[impl AsRef<[u8]>],
+    needles: &[impl Needle],
     mut found: impl FnMut(NameId) -> bool,
 ) {
     if let [needle] = needles {
-        return for_each_name_containing(index, needle.as_ref(), found);
+        return for_each_name_containing(index, needle.text(), needle.term_match(), found);
     }
     let mut seen = vec![0u64; index.name_pairs().len().div_ceil(64)];
     let mut going = true;
     for needle in needles {
-        for_each_name_containing(index, needle.as_ref(), |id| {
+        for_each_name_containing(index, needle.text(), needle.term_match(), |id| {
             let (word, bit) = (id as usize / 64, 1u64 << (id % 64));
             if seen[word] & bit == 0 {
                 seen[word] |= bit;
@@ -2547,7 +2659,8 @@ fn for_each_name_containing_any(
     }
 }
 
-/// Calls `found` with each name of the folded arena that contains `needle`,
+/// Calls `found` with each name of the folded arena that holds `needle`
+/// where `term_match` says, as a [`Matcher`] of the folded name tests it,
 /// once per name, in arena order, until it returns `false`.
 ///
 /// The arena holds each distinct name once (names are interned), so the
@@ -2557,6 +2670,7 @@ fn for_each_name_containing_any(
 fn for_each_name_containing(
     index: &VolumeIndex,
     needle: &[u8],
+    term_match: TermMatch,
     mut found: impl FnMut(NameId) -> bool,
 ) {
     let pairs = index.name_pairs();
@@ -2572,16 +2686,33 @@ fn for_each_name_containing(
     while let Some(found_at) = hay.get(at..).and_then(|rest| finder.find(rest)) {
         let pos = at + found_at;
         cursor = name_at(pairs, cursor, pos as u32);
-        if !found(cursor as NameId) {
-            return;
-        }
         // A name is a NUL-terminated region, so the search resumes at the
         // next name: a short needle like `e` occurs about three times in
         // each name it is in, and finding the rest only to drop them was
         // most of the pass. `max` moves past an empty needle, which matches
         // at every position.
         let name = pairs[cursor].folded;
-        at = (name.off as usize + usize::from(name.len) + 1).max(pos + 1);
+        let next_name = (name.off as usize + usize::from(name.len) + 1).max(pos + 1);
+        // The NUL around a name is no letter or digit, so it reads as the
+        // edge of the name, as the edge of a text does in [`occurrences`].
+        let counts = match term_match {
+            TermMatch::Anywhere => true,
+            TermMatch::NameStart => pos == name.off as usize,
+            TermMatch::WordStart => Occurrence::at(hay, pos, needle.len()).is_word_start(),
+            TermMatch::WholeWords => Occurrence::at(hay, pos, needle.len()).is_whole_word(),
+        };
+        if counts {
+            if !found(cursor as NameId) {
+                return;
+            }
+            at = next_name;
+        } else if term_match == TermMatch::NameStart {
+            at = next_name;
+        } else {
+            // A later occurrence in the name, an overlapping one too, may
+            // count.
+            at = pos + 1;
+        }
     }
 }
 
@@ -2940,10 +3071,10 @@ impl<'q, 'i> Scan<'q, 'i> {
             index,
             idx,
             // The precomputed folded name serves a case-insensitive query.
-            name: if query.match_case {
-                index.entry(idx).name()
+            form: if query.match_case {
+                NameForm::Raw
             } else {
-                index.folded_name(idx)
+                NameForm::Folded
             },
             components: None,
             path: None,
@@ -3025,7 +3156,7 @@ impl<'q, 'i> Scan<'q, 'i> {
         let (component_clauses, path_clauses) =
             later.split_at(query.path_clauses - query.component_clauses);
         let in_name = query.names_decide_path
-            && path_clauses[0].passes_in_name(subject.name, &mut self.scratch.code_points);
+            && path_clauses[0].passes_in_name(subject.name(), &mut self.scratch.code_points);
         if let Some(bits) = &mut self.component_bits {
             let code_points = &mut self.scratch.code_points;
             // An entry without a path matches no path test.
@@ -3053,7 +3184,7 @@ impl<'q, 'i> Scan<'q, 'i> {
             || !query.names_decide_path
                 && subject.components.is_some()
                 && path_clauses.iter().all(|clause| {
-                    clause.passes_in_name(subject.name, &mut self.scratch.code_points)
+                    clause.passes_in_name(subject.name(), &mut self.scratch.code_points)
                 });
         if let Some(paths) = self.query_paths.as_mut().filter(|_| !in_name) {
             if let Some(facts) = &mut self.folder_facts {
@@ -3068,9 +3199,9 @@ impl<'q, 'i> Scan<'q, 'i> {
                 // path through the link the clauses test too.
                 if let Some(found) = found
                     && !paths.is_target(idx)
-                    && memchr::memchr(b'\\', subject.name).is_none()
+                    && memchr::memchr(b'\\', subject.name()).is_none()
                 {
-                    return found.passes(path_clauses, subject.name).then_some(());
+                    return found.passes(path_clauses, subject.name()).then_some(());
                 }
             }
             let path = paths.full_path_into(index, idx, &mut self.path)?;
@@ -3607,7 +3738,7 @@ mod tests {
         };
         for needle in [&b"e"[..], b"ee", b"zz", b"the end", b"q"] {
             let mut found = Vec::new();
-            for_each_name_containing(&idx, needle, |id| {
+            for_each_name_containing(&idx, needle, TermMatch::Anywhere, |id| {
                 found.push(id);
                 true
             });
@@ -6480,6 +6611,69 @@ mod tests {
                     naive.insert(crate::wtf8::to_string_lossy(&full));
                 }
             }
+            prop_assert_eq!(engine, naive);
+        }
+
+        /// Name terms, negated or not, of AND and OR clauses, ordered or
+        /// not, in each match mode and with Match case on or off, find
+        /// exactly the entries whose name passes them. The name scan proves
+        /// a word-start, whole-word or name-start term by where its hit
+        /// lies, and with Match case it scans the folded names for the
+        /// lowercase of the text, where folding drops an accent after a
+        /// letter: a hit tested at the wrong edge, or a fold that hides a
+        /// raw match, fails this.
+        #[test]
+        fn name_terms_agree_with_a_test_of_every_name(
+            names in prop::collection::vec(
+                "[a-cA-C _.]{0,2}(e\u{301}|é|É)?[a-cA-C]{1,2}[ _.]?",
+                1..40,
+            ),
+            query in "!?[a-cA-Cé*?]{1,3}([ |]!?[a-cA-Cé*?]{1,3}){0,2}",
+            term_match in prop::sample::select(&[
+                TermMatch::Anywhere,
+                TermMatch::WholeWords,
+                TermMatch::WordStart,
+                TermMatch::NameStart,
+            ][..]),
+            match_case: bool,
+            ordered_terms: bool,
+        ) {
+            let idx = flat_index(&names);
+            let options = ParseOptions {
+                match_case,
+                term_match,
+                ordered_terms,
+                ..ParseOptions::default()
+            };
+            let parsed = parse_query_with(&query, options).unwrap();
+            let compiled = CompiledQuery::new(&parsed).unwrap();
+            let out = run_query(&idx, "", &compiled, None, SortSpec::default(), None);
+            let mut engine = texts(&out);
+            engine.sort_unstable();
+
+            let mut code_points = CodePointBuf::new();
+            let mut naive: Vec<String> = names
+                .iter()
+                .filter(|name| {
+                    let text = if match_case {
+                        name.as_bytes().to_vec()
+                    } else {
+                        crate::fold::fold_accents(name.as_bytes())
+                    };
+                    parsed.clauses.iter().all(|clause| {
+                        clause.terms.iter().any(|term| {
+                            let Ok(Check::Text(Target::Name, matcher)) =
+                                Check::new(&term.test, match_case)
+                            else {
+                                panic!("without -p every term tests the name");
+                            };
+                            matcher.matches(&text, &mut code_points) != term.negated
+                        })
+                    })
+                })
+                .cloned()
+                .collect();
+            naive.sort_unstable();
             prop_assert_eq!(engine, naive);
         }
     }
