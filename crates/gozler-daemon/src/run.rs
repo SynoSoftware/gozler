@@ -63,40 +63,37 @@ pub(crate) fn allocator_committed() -> u64 {
         .unwrap_or(0)
 }
 
-/// Best-effort post-bootstrap memory settling, which the supervisor runs once
-/// no volume is `Bootstrapping`. Never fatal: logs and continues.
-///
-/// Default: purge the allocator and trim the working set once. Pages return
-/// on first touch as soft faults, spread over the first queries, and the
-/// process's visible memory drops to what queries actually touch instead of
-/// the bootstrap peak.
-///
-/// `GOZLER_PIN_WORKING_SET=1` opts into the opposite trade: pin the resident set
-/// as a hard minimum so a low-memory burst can never page the index out and
-/// no query ever pays a soft-fault storm. For latency-sensitive setups.
-pub(crate) fn settle_working_set() {
-    // Have mimalloc return freed bootstrap memory to the OS first: whichever
-    // branch follows, transient bootstrap garbage (enumeration buffers,
-    // pre-shrink slack) must not be counted, pinned, or trimmed-and-refaulted.
+/// Returns to Windows all the memory that startup indexing freed, its
+/// enumeration buffers and slack, once no volume is `Bootstrapping`, so
+/// [`keep_resident`] does not keep that memory in RAM.
+pub(crate) fn return_bootstrap_memory() {
     // SAFETY: mi_collect takes no pointers and is documented safe to call
     // from any thread at any time.
     unsafe { libmimalloc_sys::mi_collect(true) };
-    let pin = std::env::var_os("GOZLER_PIN_WORKING_SET").is_some_and(|v| v == "1");
-    if pin {
-        match gozler_winfs::pin_working_set() {
-            Ok(()) => tracing::info!("working set pinned (index kept resident)"),
-            // Best-effort: the memory manager may refuse a large hard minimum.
-            // The index still works, so this is a quiet note, not a warning.
-            Err(e) => tracing::debug!(error = %e, "working set not pinned (best-effort)"),
-        }
-    } else {
-        match gozler_winfs::trim_working_set() {
-            Ok(()) => {
-                tracing::info!("working set trimmed once (GOZLER_PIN_WORKING_SET=1 to pin instead)")
-            }
-            Err(e) => tracing::debug!(error = %e, "working set not trimmed (best-effort)"),
-        }
-    }
+}
+
+/// What [`keep_resident`] adds to gozlerd's private bytes: the pages of its
+/// program and its libraries, which the private bytes do not count.
+const PROGRAM_PAGES: u64 = 32 << 20;
+
+/// Keeps everything gozlerd holds in RAM: its private bytes and
+/// [`PROGRAM_PAGES`] become its hard working-set minimum, so Windows does not
+/// page the indexes out under memory pressure. A search that meets a paged-out
+/// index reads it back from the disk one page at a time while it holds the
+/// index's read lock, and the journal tail and every other request wait
+/// behind it, so a search of milliseconds takes as long as the disk needs.
+/// The supervisor calls it on every scan, so the minimum follows the indexes
+/// as they grow and shrink. Returns the minimum set.
+///
+/// # Errors
+/// Fails when the counters cannot be read, or when Windows refuses the
+/// minimum, as it may for more memory than it can spare.
+pub(crate) fn keep_resident() -> Result<u64, gozler_winfs::WinError> {
+    let minimum = gozler_winfs::self_memory()?
+        .private_bytes
+        .saturating_add(PROGRAM_PAGES);
+    gozler_winfs::pin_working_set(minimum)?;
+    Ok(minimum)
 }
 
 /// Console entry: start indexing, serve on the pipe, and stop on Ctrl+C.

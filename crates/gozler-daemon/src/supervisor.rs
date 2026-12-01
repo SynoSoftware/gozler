@@ -412,6 +412,9 @@ struct Fleet {
     discovery: Option<(mpsc::Receiver<Listing>, Instant)>,
     /// When the daemon started, until no volume is `Bootstrapping`.
     starting: Option<Instant>,
+    /// Whether Windows kept gozlerd's memory in RAM at the last scan
+    /// ([`crate::run::keep_resident`]); `None` before the first try.
+    resident: Option<bool>,
     /// Where the volumes' removal notifications post.
     signals: Arc<StopFlag>,
     /// Volumes let go of for a removal that has not ended, with the
@@ -440,6 +443,7 @@ impl Fleet {
             skipped: HashSet::new(),
             discovery: None,
             starting: None,
+            resident: None,
             signals,
             removing: HashMap::new(),
             removed: Vec::new(),
@@ -745,28 +749,41 @@ impl Fleet {
         }
     }
 
-    /// Once no volume is `Bootstrapping`, logs the startup totals and settles
-    /// the working set, one time only.
-    fn settle_once_indexed(&mut self) {
-        let Some(started) = self.starting else {
-            return;
-        };
-        let volumes = self.volumes.current();
-        if volumes
-            .iter()
-            .any(|v| v.phase() == VolumePhase::Bootstrapping)
-        {
+    /// Once no volume is `Bootstrapping`, logs the startup totals and returns
+    /// the memory startup indexing freed, one time only; from then on, keeps
+    /// what gozlerd holds in RAM ([`crate::run::keep_resident`]), and logs
+    /// only when Windows starts or stops allowing it.
+    fn settle_memory(&mut self) {
+        if let Some(started) = self.starting {
+            let volumes = self.volumes.current();
+            if volumes
+                .iter()
+                .any(|v| v.phase() == VolumePhase::Bootstrapping)
+            {
+                return;
+            }
+            let entries: usize = volumes.iter().map(|v| v.index().len()).sum();
+            tracing::info!(
+                entries,
+                volumes = volumes.len(),
+                elapsed_s = started.elapsed().as_secs_f64(),
+                "startup indexing finished"
+            );
+            crate::run::return_bootstrap_memory();
+            self.starting = None;
+        }
+        let kept = crate::run::keep_resident();
+        if self.resident == Some(kept.is_ok()) {
             return;
         }
-        let entries: usize = volumes.iter().map(|v| v.index().len()).sum();
-        tracing::info!(
-            entries,
-            volumes = volumes.len(),
-            elapsed_s = started.elapsed().as_secs_f64(),
-            "startup indexing finished"
-        );
-        crate::run::settle_working_set();
-        self.starting = None;
+        self.resident = Some(kept.is_ok());
+        match kept {
+            Ok(minimum) => tracing::info!(minimum_mb = minimum >> 20, "keeping the indexes in RAM"),
+            Err(e) => tracing::warn!(
+                error = %e,
+                "Windows does not keep the indexes in RAM; a search may wait for the disk"
+            ),
+        }
     }
 
     /// Stops every tail, resolving in-flight starts first so a tail a worker
@@ -1035,8 +1052,10 @@ fn scan_loop(fleet: &mut Fleet, stop: &StopFlag) {
         // After the scan, so a volume found now gets its first poll a full
         // scan interval after its start, the grace `poll_revival` assumes.
         fleet.discover();
-        fleet.settle_once_indexed();
+        // After the freed memory returns, so the memory kept in RAM is the
+        // memory in use.
         crate::run::return_freed_memory();
+        fleet.settle_memory();
         next_scan = Instant::now() + SCAN_INTERVAL;
     }
 }

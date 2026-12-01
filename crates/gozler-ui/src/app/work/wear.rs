@@ -43,10 +43,10 @@ impl Watch {
     /// Starts the watch from now, for folders copied into themselves `copies`
     /// times and for `limits`: run 0 asks the service for its run id and
     /// highest number only, so nothing from before warns. A request that
-    /// still runs is dropped, never waited for, because a cancel that
-    /// arrives just before its read starts leaves that read blocked until
-    /// the service sends something; the new request has its own connection
-    /// and its own reply channel, so the old one's reply never arrives.
+    /// still runs is dropped, never waited for, because its wait sees the
+    /// cancel only at its next check of the token; the new request has its
+    /// own connection and its own reply channel, so the old one's reply
+    /// never arrives.
     pub(in crate::app) fn start(&mut self, copies: u32, limits: WearLimits) {
         self.request = WearRequest {
             after: RepeatsAfter { run: 0, number: 0 },

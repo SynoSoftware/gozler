@@ -1,8 +1,6 @@
 //! The connection: JSON requests and tagged responses over the pipe, whose
 //! results pages carry a binary body.
 
-use std::fs::File;
-use std::io::{Read, Write};
 use std::os::windows::io::AsHandle;
 use std::time::{Duration, Instant};
 
@@ -13,27 +11,32 @@ use gozler_core::proto::{
     WearRequest, decode_response_frame, encode_request,
 };
 use gozler_core::query::ResultNames;
-use gozler_winfs::ServiceState;
+use gozler_winfs::{ClientPipe, ServiceState};
 
 use crate::{CancelToken, ClientError, NotRunning};
-
-/// The pipe is opened at the identification level, so gozlerd can tell which
-/// user is searching, and so which entries it may show, but neither gozlerd
-/// nor a rogue server that squatted the name can act as this client. gozlerd
-/// refuses the searches of a client that opens the pipe anonymously. The
-/// level does NOT authenticate the server: see [`Client::connect`], which
-/// verifies the pipe's owner is the elevated daemon before any request is
-/// sent.
-const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
-const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 
 /// How long the daemon may stay silent while a reply is due before the client
 /// gives up, so a wedged-but-alive daemon cannot hang it forever. It measures
 /// silence, not the whole reply, because a large export streams for longer.
 const READ_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Poll interval while waiting for a reply (see [`Client::next_response`]).
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// How often a wait for a reply checks the cancel token. The reply itself
+/// wakes the wait at once.
+const CANCEL_CHECK: Duration = Duration::from_millis(5);
+
+/// How often the wait for a held request checks the cancel token. Nobody
+/// waits for a cancelled held request, so its wait only has to end, and the
+/// longer interval lets the thread that holds it sleep while the window idles.
+const HELD_CANCEL_CHECK: Duration = Duration::from_secs(1);
+
+/// How long the client waits for a free pipe instance while every instance is
+/// busy, before it reports that it cannot open the pipe.
+const BUSY_PATIENCE: Duration = Duration::from_millis(500);
+
+/// The most one read of the pipe returns: larger than one 64 KiB pipe read,
+/// because a broad query streams hundreds of MB, and fewer, bigger reads cut
+/// syscall overhead.
+const READ_BUFFER: usize = 256 * 1024;
 
 /// The failure for a pipe that does not exist, from the state of the gozler
 /// service: a service that is running or changing state may open the pipe
@@ -62,12 +65,11 @@ fn missing_pipe() -> ClientError {
 
 /// One connection to the daemon, which serves its requests one at a time.
 pub struct Client {
-    pipe: File,
+    pipe: ClientPipe,
     /// Bytes read past the last whole response.
     decoder: FrameDecoder,
     /// The folders that the current reply's results pages have sent.
     names: ResultNames,
-    buf: Vec<u8>,
     cancel: CancelToken,
     /// The daemon's name and version, from its reply to the hello.
     server: String,
@@ -80,6 +82,10 @@ impl Client {
     /// this connection, its connect included, ends with
     /// [`ClientError::Cancelled`] once `cancel` is set.
     ///
+    /// The pipe opens at the identification level ([`ClientPipe::open`]), so
+    /// gozlerd can tell which user is searching, and so which entries it may
+    /// show; it refuses the searches of a client that opens it anonymously.
+    ///
     /// Fails with [`ClientError::NotRunning`] or [`ClientError::NotReady`],
     /// from the state of the gozler service, if no pipe exists,
     /// [`ClientError::Untrusted`] if a server is present but not owned by
@@ -90,46 +96,40 @@ impl Client {
         check_owner: bool,
         cancel: CancelToken,
     ) -> Result<Self, ClientError> {
-        use std::os::windows::fs::OpenOptionsExt;
-
         // Win32 error codes (gozler-client intentionally has no windows-sys
         // dep).
-        const ERROR_FILE_NOT_FOUND: i32 = 2;
-        const ERROR_PATH_NOT_FOUND: i32 = 3;
-        const ERROR_PIPE_BUSY: i32 = 231;
+        const ERROR_FILE_NOT_FOUND: u32 = 2;
+        const ERROR_PATH_NOT_FOUND: u32 = 3;
+        const ERROR_PIPE_BUSY: u32 = 231;
 
         // The daemon keeps a single listening instance and recreates it only
         // after accepting a client, so a burst of concurrent clients can
         // momentarily find no free instance (ERROR_PIPE_BUSY). That is transient
         // and retryable: the daemon IS running, so it must not be reported as
         // "unreachable".
-        let mut attempts = 0u32;
+        let busy_until = Instant::now() + BUSY_PATIENCE;
         let pipe = loop {
-            match std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .custom_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
-                .open(pipe_name)
-            {
+            match ClientPipe::open(pipe_name, READ_BUFFER) {
                 Ok(pipe) => break pipe,
-                Err(e) => match e.raw_os_error() {
-                    Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => {
+                Err(e) => match e.code {
+                    ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {
                         return Err(missing_pipe());
                     }
-                    // All instances momentarily busy: brief backoff and retry.
-                    Some(ERROR_PIPE_BUSY) if attempts < 20 => {
+                    // All instances momentarily busy: wait for the next one,
+                    // which opens the moment the daemon makes it.
+                    ERROR_PIPE_BUSY if Instant::now() < busy_until => {
                         if cancel.is_cancelled() {
                             return Err(ClientError::Cancelled);
                         }
-                        attempts += 1;
-                        std::thread::sleep(Duration::from_millis(25));
+                        gozler_winfs::wait_for_pipe(pipe_name, CANCEL_CHECK);
                     }
-                    // Busy past the retry budget, ERROR_ACCESS_DENIED, or anything
+                    // Busy past the patience, ERROR_ACCESS_DENIED, or anything
                     // unexpected: the pipe is present but we could not open it,
                     // so surface the real OS error rather than "not running".
-                    _ => {
+                    code => {
+                        let error = std::io::Error::from_raw_os_error(code as i32);
                         return Err(ClientError::Communication(format!(
-                            "cannot open {pipe_name}: {e}"
+                            "cannot open {pipe_name}: {error}"
                         )));
                     }
                 },
@@ -150,10 +150,6 @@ impl Client {
             pipe,
             decoder: FrameDecoder::new(MAX_SERVER_FRAME),
             names: ResultNames::default(),
-            // Heap, and larger than one 64 KiB pipe read: a broad query
-            // streams hundreds of MB, so fewer, bigger reads cut syscall
-            // overhead, and the main thread's 1 MiB stack stays safe.
-            buf: vec![0u8; 256 * 1024],
             cancel,
             server: String::new(),
         };
@@ -329,14 +325,9 @@ impl Client {
 
     /// Sends a [`Request::Wear`] and waits for its reply. The service holds
     /// the request until it has something to warn about, so the wait has no
-    /// deadline. It is one blocking read of the pipe, which uses no CPU while
-    /// it waits; `CancelSynchronousIo` on the waiting thread ends it, and so
-    /// does the cancel token set before the read starts.
-    ///
-    /// A cancel that arrives after the token check but before the read
-    /// starts finds no read to end, so the read then blocks until the
-    /// service sends something or the pipe closes. A caller never waits for
-    /// a cancelled call: it sends its next request on a new connection.
+    /// deadline, and it checks the cancel token only every
+    /// `HELD_CANCEL_CHECK`. A caller never waits for a cancelled call: it
+    /// sends its next request on a new connection.
     ///
     /// Fails with [`ClientError::Cancelled`] when cancelled,
     /// [`ClientError::Lost`] when the service stops, and
@@ -366,55 +357,29 @@ impl Client {
             .map_err(|e| ClientError::Communication(e.to_string()))
     }
 
-    /// Reads the next framed response. The wait is enforced by polling
-    /// `PeekNamedPipe` rather than issuing a blocking read, so a
-    /// wedged-but-alive daemon cannot hang the client past [`READ_DEADLINE`]
-    /// of silence, and a cancelled request stops at the next poll.
+    /// Reads the next framed response, which a wedged-but-alive daemon
+    /// cannot delay past [`READ_DEADLINE`] of silence.
     fn next_response(&mut self) -> Result<Response, ClientError> {
-        let mut deadline = Instant::now() + READ_DEADLINE;
-        loop {
-            if self.cancel.is_cancelled() {
-                return Err(ClientError::Cancelled);
-            }
-            match self.decoder.next_frame() {
-                Ok(Some(frame)) => {
-                    return decode_response_frame(&frame, &mut self.names)
-                        .map_err(|e| ClientError::Communication(e.to_string()));
-                }
-                Ok(None) => {}
-                Err(e) => return Err(ClientError::Communication(e.to_string())),
-            }
-            let avail = gozler_winfs::pipe_bytes_available(self.pipe.as_handle())
-                .map_err(|_| ClientError::Lost)?;
-            if avail == 0 {
-                if Instant::now() > deadline {
-                    return Err(ClientError::Communication(
-                        "the service did not reply in time".into(),
-                    ));
-                }
-                std::thread::sleep(POLL_INTERVAL);
-                continue;
-            }
-            let n = self
-                .pipe
-                .read(&mut self.buf)
-                .map_err(|e| ClientError::Communication(e.to_string()))?;
-            if n == 0 {
-                return Err(ClientError::Lost);
-            }
-            self.decoder.feed(&self.buf[..n]);
-            deadline = Instant::now() + READ_DEADLINE;
-        }
+        self.response(CANCEL_CHECK, Some(READ_DEADLINE))
     }
 
     /// Reads the next framed response of a request that the daemon holds,
-    /// with blocking reads, so it waits without a deadline and without a
-    /// poll. A read that `CancelSynchronousIo` stops is
-    /// [`ClientError::Cancelled`], and every other failed read is
-    /// [`ClientError::Lost`], as a failed peek is in [`Self::next_response`]:
-    /// a service that stops or disconnects the pipe fails the read.
+    /// which has no deadline.
     fn held_response(&mut self) -> Result<Response, ClientError> {
-        const ERROR_OPERATION_ABORTED: i32 = 995;
+        self.response(HELD_CANCEL_CHECK, None)
+    }
+
+    /// Reads the next framed response. The wait wakes the moment the
+    /// daemon's bytes arrive ([`ClientPipe::read`]), checks the cancel token
+    /// every `check`, and fails once the daemon has been silent for
+    /// `silence`. A service that stops or disconnects the pipe is
+    /// [`ClientError::Lost`].
+    fn response(
+        &mut self,
+        check: Duration,
+        silence: Option<Duration>,
+    ) -> Result<Response, ClientError> {
+        let mut deadline = silence.map(|silence| Instant::now() + silence);
         loop {
             if self.cancel.is_cancelled() {
                 return Err(ClientError::Cancelled);
@@ -427,15 +392,21 @@ impl Client {
                 Ok(None) => {}
                 Err(e) => return Err(ClientError::Communication(e.to_string())),
             }
-            let n = match self.pipe.read(&mut self.buf) {
-                Ok(0) => return Err(ClientError::Lost),
-                Ok(n) => n,
-                Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED) => {
-                    return Err(ClientError::Cancelled);
+            match self.pipe.read(check) {
+                Ok(Some([])) => return Err(ClientError::Lost),
+                Ok(Some(bytes)) => {
+                    self.decoder.feed(bytes);
+                    deadline = silence.map(|silence| Instant::now() + silence);
                 }
-                Err(_) => return Err(ClientError::Lost),
-            };
-            self.decoder.feed(&self.buf[..n]);
+                Ok(None) => {
+                    if deadline.is_some_and(|deadline| Instant::now() > deadline) {
+                        return Err(ClientError::Communication(
+                            "the service did not reply in time".into(),
+                        ));
+                    }
+                }
+                Err(e) => return Err(ClientError::Communication(e.to_string())),
+            }
         }
     }
 }
@@ -566,11 +537,12 @@ mod tests {
     }
 
     /// The service holds a wear request until it has something to warn
-    /// about, so only `CancelSynchronousIo` ends the wait. A wait it cannot
-    /// end, or that it ends as another failure, would hold the window's Exit
-    /// and each change of the limits behind a reply that may never come.
+    /// about, so only the cancel token ends the wait. A wait that ignores it,
+    /// or ends as another failure, would keep a thread and a connection of
+    /// the service for each change of the limits, until a reply that may
+    /// never come.
     #[test]
-    fn a_held_wear_request_ends_at_cancel_synchronous_io() {
+    fn a_held_wear_request_ends_when_cancelled() {
         use gozler_core::proto::RepeatsAfter;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -617,31 +589,31 @@ mod tests {
             std::future::pending::<()>().await;
         });
 
-        let (sent, handle) = std::sync::mpsc::channel();
+        let cancel = CancelToken::default();
+        let token = cancel.clone();
         let waiter = std::thread::spawn(move || {
-            let io = gozler_winfs::current_thread_io_handle().expect("a handle to this thread");
-            sent.send(io).expect("the test waits for the handle");
-            let mut client = Client::connect(&name, false, CancelToken::default())?;
+            let mut client = Client::connect(&name, false, token)?;
             client.wear(WearRequest {
                 after: RepeatsAfter { run: 0, number: 0 },
                 copies: 4,
                 limits: Default::default(),
             })
         });
-        let thread = handle.recv().expect("the waiting thread sends its handle");
-        // `Client::connect` and the request's write are synchronous I/O too,
-        // and a cancel there ends them as another failure, so the cancels
-        // start once the service has read the request. From then on, the
-        // thread waits only in the held read, which a cancel finds once the
-        // thread is in it. A thread that fails before ends the wait too, so
-        // the assert shows its error.
+        // A cancel during the connect would end it as `Cancelled` too, so
+        // the cancel waits until the service has read the request, and the
+        // thread waits only for the held reply. A thread that fails before
+        // ends the wait too, so the assert shows its error.
         while wear_read.try_recv().is_err() && !waiter.is_finished() {
             std::thread::yield_now();
         }
-        while !waiter.is_finished() {
-            let _ = gozler_winfs::cancel_synchronous_io(&thread);
-            std::thread::yield_now();
+        cancel.cancel();
+        // Bounded, so a wait that ignores the token fails the test instead
+        // of holding the run.
+        let cancelled = Instant::now();
+        while !waiter.is_finished() && cancelled.elapsed() < 10 * HELD_CANCEL_CHECK {
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(waiter.is_finished(), "the held wait ignored its token");
         let result = waiter.join().expect("the waiting thread does not panic");
         assert!(matches!(result, Err(ClientError::Cancelled)), "{result:?}");
     }

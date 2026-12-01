@@ -24,6 +24,8 @@ mod caller;
 #[cfg(windows)]
 mod cancel_io;
 #[cfg(windows)]
+mod client_pipe;
+#[cfg(windows)]
 mod clock;
 #[cfg(windows)]
 mod console;
@@ -82,6 +84,8 @@ pub use caller::{ClientToken, Sid, account_name, account_sid, pipe_client_token}
 #[cfg(windows)]
 pub use cancel_io::{ThreadIoHandle, cancel_synchronous_io, current_thread_io_handle};
 #[cfg(windows)]
+pub use client_pipe::{ClientPipe, wait_for_pipe};
+#[cfg(windows)]
 pub use clock::{
     awake_time, own_process_cycles, process_cycles, program_linked, system_time, thread_cycles,
 };
@@ -94,7 +98,7 @@ pub use locale::first_day_of_week;
 #[cfg(windows)]
 pub use time_zone::local_time_zone;
 #[cfg(windows)]
-pub use working_set::{SelfMemory, pin_working_set, self_memory, trim_working_set};
+pub use working_set::{SelfMemory, pin_working_set, self_memory};
 
 #[cfg(windows)]
 pub use elevation::{enable_desktop_privileges, enable_volume_privileges, is_elevated};
@@ -157,7 +161,7 @@ pub use pipe_client::{pipe_client_user, random_u128};
 pub use pipe_sd::{PipeSecurity, build_pipe_security};
 
 #[cfg(windows)]
-pub use pipe_trust::{pipe_bytes_available, pipe_server_is_trusted};
+pub use pipe_trust::pipe_server_is_trusted;
 
 #[cfg(windows)]
 pub use processes::{ProcessWrites, process_writes};

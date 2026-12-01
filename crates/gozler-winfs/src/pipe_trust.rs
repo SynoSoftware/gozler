@@ -24,7 +24,6 @@ use windows_sys::Win32::Security::{
     CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, WELL_KNOWN_SID_TYPE,
     WinBuiltinAdministratorsSid, WinLocalSystemSid,
 };
-use windows_sys::Win32::System::Pipes::PeekNamedPipe;
 
 use crate::error::{WinError, last_error};
 
@@ -91,34 +90,6 @@ pub fn pipe_server_is_trusted(handle: BorrowedHandle<'_>) -> Result<bool, WinErr
     }
 
     verdict
-}
-
-/// Returns the number of bytes currently available to read from the pipe
-/// `handle` without blocking. The blocking client polls this so a wedged
-/// (accepted-but-never-replying) daemon can't hang it past its read deadline.
-///
-/// # Errors
-/// Returns [`WinError`] if the peek fails (e.g. the pipe was closed / broken).
-pub fn pipe_bytes_available(handle: BorrowedHandle<'_>) -> Result<u32, WinError> {
-    let mut avail: u32 = 0;
-    // SAFETY: `handle` is a live borrowed pipe handle valid for this call. Every
-    // out-pointer except `avail` (a live local) is null, which PeekNamedPipe
-    // documents as "not wanted"; it reads no data (buffer null, size 0) and only
-    // reports the available byte count.
-    let ok = unsafe {
-        PeekNamedPipe(
-            handle.as_raw_handle(),
-            ptr::null_mut(),
-            0,
-            ptr::null_mut(),
-            &mut avail,
-            ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(last_error("PeekNamedPipe"));
-    }
-    Ok(avail)
 }
 
 /// Is `owner` equal to any of the [`TRUSTED_OWNERS`] well-known SIDs?

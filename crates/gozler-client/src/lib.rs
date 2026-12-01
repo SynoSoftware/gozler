@@ -6,11 +6,11 @@
 //! messages with the codec of `gozler_core::proto`. Every failure that a
 //! caller handles differently is its own [`ClientError`]; when the pipe does
 //! not exist, the error carries the state of the gozler service as Windows
-//! reports it. Each request waits for its reply by polling the pipe, so a
-//! [`CancelToken`] that another thread sets ends the wait at the next poll.
-//! The one exception is a wear request, which the service holds until it
-//! has something to warn about: it waits in a blocking read, which
-//! `CancelSynchronousIo` on the waiting thread ends.
+//! reports it. Each request waits for its reply in an overlapped read of the
+//! pipe, which wakes the moment the reply arrives, and checks its
+//! [`CancelToken`] while it waits, so a token that another thread sets ends
+//! the wait; a wear request, which the service holds until it has something
+//! to warn about, checks it less often.
 //! [`ClientError::repair`] says what makes a failed request work again, which
 //! `gozler` prints and the window runs. [`folder_is_missing`] is the rule that
 //! refuses a scope folder that does not exist, which both callers check before
@@ -163,8 +163,8 @@ impl Repair {
 
 /// Stops a request from another thread: a clone of the token that a
 /// `Client` holds. A request that waits for the daemon then returns
-/// [`ClientError::Cancelled`] within one poll of the pipe. A token that is
-/// never set never cancels.
+/// [`ClientError::Cancelled`] at its next check of the token. A token that
+/// is never set never cancels.
 #[derive(Clone, Debug, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 

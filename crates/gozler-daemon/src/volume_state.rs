@@ -107,6 +107,18 @@ pub(crate) struct Indexed {
     pub built: bool,
 }
 
+thread_local! {
+    /// How long this thread has waited for index locks in
+    /// [`VolumeState::read`] since [`take_lock_wait`] last took it.
+    static LOCK_WAIT: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// How long this thread waited for index locks in [`VolumeState::read`]
+/// since the last call, which the server logs for a slow request.
+pub(crate) fn take_lock_wait() -> Duration {
+    LOCK_WAIT.with(|wait| wait.replace(Duration::ZERO))
+}
+
 /// One volume as a request reads it: the index held, and the phase read while
 /// it was held.
 pub(crate) struct VolumeRead<'a> {
@@ -296,9 +308,12 @@ impl VolumeState {
     }
 
     /// The volume for a request: its index, build facts and phase, which
-    /// describe each other (see the module doc).
+    /// describe each other (see the module doc). The wait for the index lock
+    /// adds to this thread's [`take_lock_wait`].
     pub(crate) fn read(&self) -> VolumeRead<'_> {
+        let asked = Instant::now();
         let indexed = self.indexed.read();
+        LOCK_WAIT.with(|wait| wait.set(wait.get() + asked.elapsed()));
         let phase = self.phase.read();
         VolumeRead {
             indexed,

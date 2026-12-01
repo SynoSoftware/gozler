@@ -80,6 +80,9 @@ const WARN_EVERY: Duration = Duration::from_secs(60);
 const RETURN_MEMORY_AFTER: Duration = Duration::from_millis(1_100);
 /// How often to try the pipe name again while another process holds it.
 const CLAIM_RETRY_EVERY: Duration = Duration::from_secs(2);
+/// A request whose answer took gozlerd this long, not counting the time its
+/// client took to read the reply, logs what it waited for ([`Timing`]).
+const SLOW_REQUEST: Duration = Duration::from_secs(1);
 
 /// Runs the pipe server until stopped. Blocks on a tokio runtime.
 ///
@@ -343,6 +346,7 @@ async fn handle_connection(
                 Ok(None) => break,
                 Err(e) => return Err(anyhow::anyhow!("frame error: {e}")),
             };
+            let received = Instant::now();
             // Taken before the reply reads the pipe again, because the pipe
             // gives the token of the last message read, and on the blocking
             // pool, because it reads the registry. Asked for each frame, so
@@ -396,6 +400,8 @@ async fn handle_connection(
             let stopped = stop.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(QUERY_PAGE_BACKLOG);
             let encoder = tokio::task::spawn_blocking(move || {
+                let timing = Timing::start(received, kind(&decoded));
+                let mut sending = Duration::ZERO;
                 // A failed send means the receiver is gone (client vanished or
                 // write error): stop encoding.
                 Serving {
@@ -404,9 +410,15 @@ async fn handle_connection(
                     snapshots: &snapshots,
                     user: &user,
                     stop: &stopped,
-                    emit: &mut |reply| tx.blocking_send(reply).is_ok(),
+                    emit: &mut |reply| {
+                        let started = Instant::now();
+                        let sent = tx.blocking_send(reply).is_ok();
+                        sending += started.elapsed();
+                        sent
+                    },
                 }
                 .serve(&access, decoded);
+                timing.log_if_slow(sending);
                 match access {
                     Access::Refused(Refusal::Unidentified(error)) => Some(error),
                     _ => None,
@@ -475,6 +487,82 @@ pub(crate) async fn write_reply(server: &mut NamedPipeServer, bytes: &[u8]) -> s
     tokio::time::timeout(WRITE_TIMEOUT, server.write_all(bytes))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "client stopped reading"))?
+}
+
+/// What one request cost gozlerd, for the log line of a slow one, which says
+/// what the request waited for: wall time far above the thread's cycles with
+/// many page faults means the disk, a long lock wait means the journal tail
+/// or another request, a long queue means the access check or the blocking
+/// pool, and none of them means a busy processor. The cycles leave out the
+/// threads that sort a large result.
+struct Timing {
+    request: &'static str,
+    /// When the request's frame arrived.
+    received: Instant,
+    /// When this thread began to answer it.
+    started: Instant,
+    cycles: u64,
+    page_faults: u64,
+}
+
+impl Timing {
+    /// Starts timing `request`, whose frame arrived at `received`, on the
+    /// thread that answers it.
+    fn start(received: Instant, request: &'static str) -> Timing {
+        // Forgets the lock waits of earlier work on this pool thread.
+        crate::volume_state::take_lock_wait();
+        Timing {
+            request,
+            received,
+            started: Instant::now(),
+            cycles: gozler_winfs::thread_cycles(),
+            page_faults: page_faults(),
+        }
+    }
+
+    /// Logs the request when gozlerd took [`SLOW_REQUEST`] or longer to
+    /// answer it, leaving out `sending`, the time its client took to read
+    /// the reply.
+    fn log_if_slow(self, sending: Duration) {
+        let wall = self.received.elapsed();
+        if wall.saturating_sub(sending) < SLOW_REQUEST {
+            return;
+        }
+        tracing::warn!(
+            request = self.request,
+            wall_ms = wall.as_millis(),
+            queued_ms = (self.started - self.received).as_millis(),
+            lock_wait_ms = crate::volume_state::take_lock_wait().as_millis(),
+            sending_ms = sending.as_millis(),
+            cycles = gozler_winfs::thread_cycles().saturating_sub(self.cycles),
+            page_faults = page_faults().saturating_sub(self.page_faults),
+            "slow request"
+        );
+    }
+}
+
+/// The page faults of the whole process so far; 0 when Windows does not say.
+fn page_faults() -> u64 {
+    gozler_winfs::self_memory().map_or(0, |memory| memory.page_faults)
+}
+
+/// The kind of request a frame holds, for the log. Never the request
+/// itself, whose query names the person's files.
+fn kind(decoded: &Result<Decoded, DecodeError>) -> &'static str {
+    let Ok(Decoded { request, .. }) = decoded else {
+        return "unreadable";
+    };
+    match request {
+        Request::Hello { .. } => "hello",
+        Request::Status { .. } => "status",
+        Request::Search(_) => "search",
+        Request::SettingsSaved => "settings saved",
+        Request::CountIncluded(_) => "count included",
+        Request::ResultSnapshotRows(_) => "result snapshot rows",
+        Request::SortResultSnapshot(_) => "sort result snapshot",
+        Request::Wear(_) => "wear",
+        Request::DiskHealth => "disk health",
+    }
 }
 
 /// The reply to a read of a result snapshot that no longer answers.
