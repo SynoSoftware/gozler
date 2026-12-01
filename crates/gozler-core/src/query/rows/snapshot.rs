@@ -477,7 +477,7 @@ impl ResultSnapshot {
         let kept: Vec<RowList> = (self.answers.iter().zip(&firsts).enumerate())
             .map(|(v, (answer, first))| {
                 let more = placed.iter().filter(|entry| entry.volume == v).count();
-                answer.rows.without(&first.entries, more)
+                answer.rows.without(&self.slots[v], &first.entries, more)
             })
             .collect();
 

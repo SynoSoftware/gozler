@@ -44,6 +44,7 @@ use super::engine::{
 };
 use super::order::{OrderFields, SortRecord, compare, compare_paths};
 use super::paths::{FolderCopy, FolderId, ResultNames, root_name};
+use super::slots::Slots;
 use crate::attributes::Attributes;
 use crate::fold::fold_accents;
 use crate::index::store::ChangeMark;
@@ -142,21 +143,38 @@ impl RowList {
     }
 
     /// The rows less those of the entries in `left_out`, with room for
-    /// `more` rows.
-    fn without(&self, left_out: &FxHashSet<EntryIdx>, more: usize) -> RowList {
+    /// `more` rows. `row_slots` are the slots the rows name.
+    fn without(&self, row_slots: &Slots, left_out: &FxHashSet<EntryIdx>, more: usize) -> RowList {
         fn keep<T: Copy>(
             rows: &[T],
             idx: impl Fn(&T) -> EntryIdx,
-            left_out: &FxHashSet<EntryIdx>,
+            gone: &Slots,
+            any_gone: bool,
             more: usize,
         ) -> Vec<T> {
             let mut kept = Vec::with_capacity(rows.len() + more);
-            kept.extend(rows.iter().filter(|&row| !left_out.contains(&idx(row))));
+            if any_gone {
+                kept.extend(rows.iter().filter(|&row| !gone.contains(idx(row))));
+            } else {
+                kept.extend_from_slice(rows);
+            }
             kept
         }
+        // Only a changed entry that is a row leaves one, and a test of a
+        // slot is a bit, not a hash probe.
+        let rows_gone: Vec<EntryIdx> = (left_out.iter().copied())
+            .filter(|&idx| row_slots.contains(idx))
+            .collect();
+        let mut gone = Slots::new(rows_gone.iter().max().map_or(0, |&last| last as usize + 1));
+        for &idx in &rows_gone {
+            gone.insert(idx);
+        }
+        let any_gone = !rows_gone.is_empty();
         match self {
-            RowList::Narrow(rows) => RowList::Narrow(keep(rows, |row| row.idx, left_out, more)),
-            RowList::Wide(rows) => RowList::Wide(keep(rows, |row| row.idx, left_out, more)),
+            RowList::Narrow(rows) => {
+                RowList::Narrow(keep(rows, |row| row.idx, &gone, any_gone, more))
+            }
+            RowList::Wide(rows) => RowList::Wide(keep(rows, |row| row.idx, &gone, any_gone, more)),
         }
     }
 
