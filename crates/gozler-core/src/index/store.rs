@@ -1223,6 +1223,11 @@ impl EntryTable {
         self.descriptor[idx as usize]
     }
 
+    /// How many folders were renamed or moved so far.
+    pub(crate) fn path_changes(&self) -> u64 {
+        self.path_changes
+    }
+
     #[inline]
     pub(crate) fn set_parent(&mut self, idx: EntryIdx, parent: EntryIdx) {
         self.parent[idx as usize] = parent;

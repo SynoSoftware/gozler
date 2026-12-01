@@ -230,6 +230,7 @@ For a literal, wildcard or regular expression path clause with one positive term
 
 ### Dates
 
+  - gozlerd keeps the link table of a user who sees every file from one request to the next, because building it reads the full path and the target of every link, and every search and every status poll with `links_held` needs it. It builds the table again only when the volume set changed or a volume's mark (`VolumeIndex::folder_mark`) did: a folder came, went, was renamed or moved, a link was set or removed, or the index was rebuilt. A change to a file leaves the table as it is, so a request compares three numbers for each volume. A filtered user's table is built for each request, because it also depends on the user's token and on each folder's descriptor, which the mark does not cover.
 A `dm:` or `dc:` value resolves once, to UTC bounds, from the query start and a time zone. The date resolver in `gozler-core` (`query::dates`, with `jiff`) does it: the client passes its own clock and time zone, and the daemon's text path passes its own. The bounds travel as UTC, so the daemon never needs the client's time zone.
 
 The time zone is the one the clock in the taskbar keeps (`gozler_winfs::local_time_zone`), for `dm:` and `dc:` and for every date that gozler and the window show. With "Adjust for daylight saving time automatically" off, that is the zone's standard offset all year. `jiff`'s system zone follows the zone's rules by name and would put every date an hour off through the summer.

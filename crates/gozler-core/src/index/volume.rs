@@ -88,6 +88,15 @@ pub(crate) const MAX_PATH_HOPS: usize = 4096;
 /// to an index it was not built from.
 pub struct CompactPlan(Compaction);
 
+/// A volume's folders and folder links at one moment
+/// ([`VolumeIndex::folder_mark`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderMark {
+    instance: u64,
+    folder_changes: u64,
+    path_changes: u64,
+}
+
 /// The name storage that [`VolumeIndex::apply_compaction`] replaced. The
 /// caller drops it after it releases the lock, so the old buffers are freed
 /// while searches keep reading.
@@ -488,6 +497,10 @@ pub struct VolumeIndex {
     /// Where each folder link on the volume leads, by its file ID, as gozlerd
     /// read it from the disk ([`crate::links`]).
     folder_links: FxHashMap<Frn, ReparseTarget>,
+    /// How many times a folder came or went, or a folder link was set or
+    /// removed. With the folder renames and moves that the entries count, it
+    /// makes [`Self::folder_mark`].
+    folder_changes: u64,
     /// The folder trees copied into themselves that journal batches found.
     /// A rebuild moves them into the new index.
     repeats: RepeatEvents,
@@ -566,6 +579,7 @@ impl VolumeIndex {
             left_out: FxHashSet::default(),
             descriptors: DescriptorTable::default(),
             folder_links: FxHashMap::default(),
+            folder_changes: 0,
             repeats: RepeatEvents::allocate(),
             writes: Writes::none(),
             alarms: FileAlarms::allocate(),
@@ -1154,10 +1168,14 @@ impl VolumeIndex {
     /// Records where folder `frn` leads, or with `None` that it is no folder
     /// link any more.
     pub fn set_folder_link(&mut self, frn: Frn, target: Option<ReparseTarget>) {
+        if self.folder_links.get(&frn) == target.as_ref() {
+            return;
+        }
         match target {
             Some(target) => self.folder_links.insert(frn, target),
             None => self.folder_links.remove(&frn),
         };
+        self.folder_changes += 1;
     }
 
     /// The volume's folder links, mounted at `mount_prefix` (`C:\`), with
@@ -1201,6 +1219,21 @@ impl VolumeIndex {
                 Some(FolderLink { link, target })
             })
             .collect()
+    }
+
+    /// Marks the folders and the folder links as they are now. A later mark
+    /// differs from this one when a folder came, went, was renamed or moved,
+    /// a folder link was set or removed, or the index is another one, so a
+    /// caller that keeps what [`Self::folder_links`] and a folder's lookup by
+    /// its path answered can tell when they may answer differently. It does
+    /// not cover the folders' descriptors, which decide what `may_list` lets
+    /// a filtered user see.
+    pub fn folder_mark(&self) -> FolderMark {
+        FolderMark {
+            instance: self.instance,
+            folder_changes: self.folder_changes,
+            path_changes: self.entries.path_changes(),
+        }
     }
 
     /// Reconciles the hard-link set of `frn` to exactly `actual` (the daemon's
@@ -1838,6 +1871,9 @@ impl VolumeIndex {
         self.dir_index_insert(idx);
         self.add_to_folders_from(parent, self.counted(idx));
         self.entries.note_change(idx, false);
+        if flags.contains(EntryFlags::DIR) {
+            self.folder_changes += 1;
+        }
         #[cfg(test)]
         {
             self.dirty += 1;
@@ -1849,7 +1885,10 @@ impl VolumeIndex {
     /// moves its children to lost+found, takes it and its size from the
     /// folders above it, releases its name and frees its slot.
     fn remove_entry(&mut self, idx: EntryIdx) {
-        self.folder_links.remove(&self.entries.frn(idx));
+        let was_link = self.folder_links.remove(&self.entries.frn(idx)).is_some();
+        if was_link || self.entries.flags(idx).contains(EntryFlags::DIR) {
+            self.folder_changes += 1;
+        }
         self.dir_index_remove(idx); // while the name/parent are still readable
         self.unlink_same_name(idx);
         self.unlink_child(idx);

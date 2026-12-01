@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gozler_core::include::IndexSettings;
+use gozler_core::index::volume::FolderMark;
 use gozler_core::index::{PathStatus, VolumeIndex};
 use gozler_core::links::{FolderLink, Links};
 use gozler_core::proto::{
@@ -36,6 +37,7 @@ use gozler_core::query::{
 };
 use gozler_core::scope::{Scope, VolumeMounts};
 use gozler_winfs::{PipeSecurity, build_pipe_security};
+use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use tokio::sync::{Semaphore, watch};
@@ -100,14 +102,25 @@ pub(crate) fn run(
         .enable_all()
         .build()
         .context("building tokio runtime")?;
-    let snapshots = Arc::new(ResultSnapshots::new());
-    rt.block_on(accept_loop(volumes, include, snapshots, security, shutdown))
+    let shared = Arc::new(Shared {
+        volumes,
+        include,
+        snapshots: ResultSnapshots::new(),
+        links: LinkTable::default(),
+    });
+    rt.block_on(accept_loop(shared, security, shutdown))
+}
+
+/// What every connection shares, for as long as the server runs.
+struct Shared {
+    volumes: Arc<VolumeRegistry>,
+    include: Arc<Include>,
+    snapshots: Snapshots,
+    links: LinkTable,
 }
 
 async fn accept_loop(
-    volumes: Arc<VolumeRegistry>,
-    include: Arc<Include>,
-    snapshots: Arc<Snapshots>,
+    shared: Arc<Shared>,
     security: PipeSecurity,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
@@ -147,12 +160,10 @@ async fn accept_loop(
                 // we drop the newest connection rather than pin an extra one.
                 match Arc::clone(&conn_limit).try_acquire_owned() {
                     Ok(permit) => {
-                        let vols = volumes.clone();
-                        let include = include.clone();
-                        let snapshots = snapshots.clone();
+                        let shared = shared.clone();
                         tokio::spawn(async move {
                             let _permit = permit; // held for the connection's lifetime
-                            if let Err(e) = handle_connection(&mut connected, vols, include, snapshots).await {
+                            if let Err(e) = handle_connection(&mut connected, shared).await {
                                 tracing::debug!(error = %e, "connection ended");
                             }
                             // Dropping the instance cancels only reads and
@@ -311,12 +322,7 @@ fn create_instance(security: &PipeSecurity, first: bool) -> Result<NamedPipeServ
     Ok(server)
 }
 
-async fn handle_connection(
-    server: &mut NamedPipeServer,
-    volumes: Arc<VolumeRegistry>,
-    include: Arc<Include>,
-    snapshots: Arc<Snapshots>,
-) -> Result<()> {
+async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) -> Result<()> {
     // The user a result snapshot counts against. A client whose user cannot
     // be read, such as one that already exited, counts as one user with
     // every other such client.
@@ -379,10 +385,12 @@ async fn handle_connection(
                         ..
                     }),
                     Access::Sees(visibility),
-                ) => match crate::wear::hold(server, &volumes, visibility, *request).await? {
-                    crate::wear::Held::Answered => continue,
-                    crate::wear::Held::Left => return Ok(()),
-                },
+                ) => {
+                    match crate::wear::hold(server, &shared.volumes, visibility, *request).await? {
+                        crate::wear::Held::Answered => continue,
+                        crate::wear::Held::Left => return Ok(()),
+                    }
+                }
                 (_, access) => access,
             };
             // Query execution plus result serialization is the heaviest CPU
@@ -392,9 +400,8 @@ async fn handle_connection(
             // a large export never exists as one buffer, at most
             // QUERY_PAGE_BACKLOG pages are in flight, and encoding overlaps the
             // pipe writes instead of preceding them.
-            let vols = volumes.current();
-            let include = include.clone();
-            let snapshots = snapshots.clone();
+            let vols = shared.volumes.current();
+            let shared = shared.clone();
             let user = user.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let stopped = stop.clone();
@@ -406,8 +413,9 @@ async fn handle_connection(
                 // write error): stop encoding.
                 Serving {
                     volumes: &vols,
-                    include: &include,
-                    snapshots: &snapshots,
+                    include: &shared.include,
+                    snapshots: &shared.snapshots,
+                    links: &shared.links,
                     user: &user,
                     stop: &stopped,
                     emit: &mut |reply| {
@@ -596,6 +604,7 @@ struct Serving<'a> {
     volumes: &'a VolumeSet,
     include: &'a Include,
     snapshots: &'a Snapshots,
+    links: &'a LinkTable,
     /// The user a result snapshot counts against.
     user: &'a [u8],
     /// Set when the client is gone; it stops a search, even before its first
@@ -648,8 +657,8 @@ impl Serving<'_> {
             Request::Status { links_held } => {
                 let mut status = build_status(volumes, include, snapshots, access.caller_sees());
                 if let (Some(held), Access::Sees(visibility)) = (links_held, access) {
-                    let links = folder_links(volumes, visibility.viewer());
-                    status.links = (links.fingerprint() != held).then_some(links);
+                    let links = self.links.get(volumes, visibility.viewer());
+                    status.links = (links.fingerprint() != held).then(|| Links::clone(&links));
                 }
                 return self.reply(Response::Status(status));
             }
@@ -699,7 +708,7 @@ impl Serving<'_> {
             return self.reply(refusal(off.to_string()));
         }
         let scope = search.scope.as_deref();
-        let links = folder_links(volumes, viewer);
+        let links = self.links.get(volumes, viewer);
         let query = match CompiledQuery::with_links(&search.query, &links, scope) {
             Ok(query) => query,
             Err(e) => return self.reply(refusal(e.to_string())),
@@ -1087,6 +1096,59 @@ fn build_status(
     }
 }
 
+/// The folder links table of a user who sees every file, kept from one
+/// request to the next: [`folder_links`] reads the path and the target of
+/// every link, and every search needs the table before it compiles.
+#[derive(Default)]
+struct LinkTable {
+    kept: Mutex<Option<KeptLinks>>,
+}
+
+/// A table that [`LinkTable`] keeps, with what it was built from.
+struct KeptLinks {
+    /// The volume set it read. Held weakly, as [`KeptSearch`] holds its
+    /// volumes, so a removed volume's index is freed and another set never
+    /// compares equal.
+    volumes: Weak<Vec<Arc<VolumeState>>>,
+    /// Each volume's mark, in `VolumeSet` order.
+    marks: Vec<FolderMark>,
+    links: Arc<Links>,
+}
+
+impl LinkTable {
+    /// The folder links on `volumes` that `viewer` sees ([`folder_links`]).
+    /// A user who sees every file gets the kept table while `volumes` is the
+    /// set it read and no volume's mark changed. A filtered user's table is
+    /// built for each request, because it also depends on the user's token
+    /// and each folder's descriptor, which the marks do not cover.
+    fn get(&self, volumes: &VolumeSet, viewer: Viewer<'_>) -> Arc<Links> {
+        if let Viewer::Filtered(_) = viewer {
+            return Arc::new(folder_links(volumes, viewer));
+        }
+        // Held through the build, so requests that arrive meanwhile take
+        // its table instead of building their own.
+        let mut kept = self.kept.lock();
+        // Taken before the build, so a change while it reads the volumes
+        // leaves an older mark, and the next request builds again.
+        let marks: Vec<FolderMark> = (volumes.iter())
+            .map(|volume| volume.read().index().folder_mark())
+            .collect();
+        if let Some(held) = kept.as_ref()
+            && std::ptr::eq(held.volumes.as_ptr(), Arc::as_ptr(volumes))
+            && held.marks == marks
+        {
+            return held.links.clone();
+        }
+        let links = Arc::new(folder_links(volumes, viewer));
+        *kept = Some(KeptLinks {
+            volumes: Arc::downgrade(volumes),
+            marks,
+            links: links.clone(),
+        });
+        links
+    }
+}
+
 /// The folder links on `volumes` whose names `viewer` sees
 /// ([`VolumeIndex::folder_links`]), and each mount of a volume after its
 /// first, as a link to the mount its paths print with.
@@ -1171,7 +1233,7 @@ mod optimizations;
 
 #[cfg(test)]
 mod tests {
-    use super::{Serving, Snapshots, build_status};
+    use super::{LinkTable, Serving, Snapshots, build_status};
     use crate::access::{Access, Refusal, Visibility};
     use crate::include::Include;
     use crate::result_snapshots::ResultSnapshots;
@@ -1282,6 +1344,62 @@ mod tests {
         let found = results(&encode_query_binary(&mounted, scoped));
         assert_eq!(found[0].total, 1);
         assert_eq!(found[0].items[0].path, r"C:\repo\data\Windows\System32");
+    }
+
+    /// The table is kept between requests, so a change to anything it was
+    /// built from must build it again, or a search through a link uses an
+    /// old path or target.
+    #[test]
+    fn a_kept_link_table_is_built_again_after_each_change_it_reads() {
+        use gozler_core::links::ReparseTarget;
+        use gozler_core::query::Viewer;
+        let host_with = |target: &str| {
+            let mut host = VolumeIndex::new(NTFS_ROOT_FRN);
+            host.insert_enum(&dir_record(100, NTFS_ROOT_FRN.0, "alias"));
+            host.set_folder_link(Frn(100), Some(ReparseTarget::Absolute(target.into())));
+            host
+        };
+        let host = volume(r"C:\", host_with(r"D:\Windows"), VolumePhase::Live);
+        let data = live_volume(r"D:\");
+        let vols = set(&[host.clone(), data.clone()]);
+        let table = LinkTable::default();
+        let links = |vols: &VolumeSet| -> Vec<String> {
+            (table.get(vols, Viewer::Everything).as_slice().iter())
+                .map(|l| format!("{} > {}", l.link, l.target))
+                .collect()
+        };
+        assert_eq!(links(&vols), [r"C:\alias > D:\Windows"]);
+
+        // A file is no folder, so the table stays.
+        let kept = table.get(&vols, Viewer::Everything);
+        let mut file = dir_record(102, 100, "notes.txt");
+        file.attributes = 0;
+        data.index_mut().insert_enum(&file);
+        assert!(Arc::ptr_eq(&kept, &table.get(&vols, Viewer::Everything)));
+
+        // A rebuilt index, whose counts equal the old one's.
+        *host.index_mut() = host_with(r"D:\Windows\System32");
+        assert_eq!(links(&vols), [r"C:\alias > D:\Windows\System32"]);
+
+        // The target renamed, on another volume than the link.
+        data.index_mut()
+            .insert_enum(&dir_record(101, 100, "SYSTEM32"));
+        assert_eq!(links(&vols), [r"C:\alias > D:\Windows\SYSTEM32"]);
+
+        // A target that comes into being takes its spelling from the index.
+        host.index_mut()
+            .insert_enum(&dir_record(104, NTFS_ROOT_FRN.0, "later"));
+        let later = ReparseTarget::Absolute(r"D:\LATER".into());
+        host.index_mut().set_folder_link(Frn(104), Some(later));
+        assert_eq!(links(&vols)[1], r"C:\later > D:\LATER");
+        data.index_mut()
+            .insert_enum(&dir_record(103, NTFS_ROOT_FRN.0, "Later"));
+        assert_eq!(links(&vols)[1], r"C:\later > D:\Later");
+
+        host.index_mut().set_folder_link(Frn(104), None);
+        assert_eq!(links(&vols), [r"C:\alias > D:\Windows\SYSTEM32"]);
+
+        assert!(links(&set(std::slice::from_ref(&data))).is_empty());
     }
 
     /// An index whose name order is the REVERSE of its path order: `a\z.log`
@@ -1443,6 +1561,7 @@ mod tests {
             volumes,
             include: &defaults(),
             snapshots,
+            links: &LinkTable::default(),
             user: b"",
             stop: &AtomicBool::new(false),
             emit: &mut |reply: Vec<u8>| {
@@ -1711,6 +1830,7 @@ mod tests {
             volumes: &vols,
             include: &defaults(),
             snapshots: &ResultSnapshots::new(),
+            links: &LinkTable::default(),
             user: b"",
             stop: &AtomicBool::new(false),
             emit: &mut |reply: Vec<u8>| {
@@ -2051,6 +2171,7 @@ mod tests {
                 volumes: &vols,
                 include: &defaults(),
                 snapshots: &snapshots,
+                links: &LinkTable::default(),
                 user: b"",
                 stop: &AtomicBool::new(stop),
                 emit: &mut |reply: Vec<u8>| {
@@ -2147,6 +2268,7 @@ mod tests {
             volumes: &vols,
             include: &defaults(),
             snapshots: &ResultSnapshots::new(),
+            links: &LinkTable::default(),
             user: b"",
             stop: &AtomicBool::new(false),
             emit: &mut |reply: Vec<u8>| {
@@ -2246,6 +2368,7 @@ mod tests {
             volumes: &vols,
             include: &defaults(),
             snapshots: &ResultSnapshots::new(),
+            links: &LinkTable::default(),
             user: b"",
             stop: &AtomicBool::new(false),
             emit: &mut |_page: Vec<u8>| {
