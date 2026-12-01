@@ -181,8 +181,9 @@ fn bench_query(c: &mut Criterion<measure::Measure>) {
         ("common(document)", "document"),
         ("wildcard(*.dll)", "*.dll"),
         ("two-term(report txt)", "report txt"),
-        // No name term to drive the arena scan, so every entry's full path
-        // is tested.
+        // No name term drives the name scan, so the full paths tested are
+        // those of the folders whose names hold `bin_x64_03`, the term's
+        // last part, and of the entries below them.
         (
             "path-term(group_007\\bin_x64_03)",
             r"module_group_007\bin_x64_03",

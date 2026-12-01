@@ -2347,6 +2347,13 @@ impl VolumeIndex {
 
     /// The walk below `root` down to `levels` folders below it: its children
     /// are the first level.
+    /// The folded name `id`, which [`Self::folded_name`] gives for each entry
+    /// bearing it.
+    #[inline]
+    pub(crate) fn folded_name_of(&self, id: NameId) -> &[u8] {
+        self.names.folded_bytes_of(id)
+    }
+
     fn walk_levels(&self, root: EntryIdx, levels: u32) -> SubtreeWalk<'_> {
         SubtreeWalk {
             entries: &self.entries,

@@ -96,6 +96,9 @@ pub(crate) struct DirPaths {
     /// Cached folders, and `None` for folders known to have no path. A folder
     /// missing here is not built yet, or has a path too long to cache.
     memo: FxHashMap<EntryIdx, Option<Folder>>,
+    /// The cached folder read last, which the next entry, often its
+    /// sibling, reads again without a lookup in `memo`.
+    last: Option<(EntryIdx, Folder)>,
     targets: FxHashMap<EntryIdx, usize>,
 }
 
@@ -120,6 +123,7 @@ impl DirPaths {
             arena,
             root: (index.root(), root),
             memo,
+            last: None,
             targets: FxHashMap::default(),
         }
     }
@@ -187,6 +191,13 @@ impl DirPaths {
             self.arena.truncate(root.end);
             self.memo.clear();
             self.memo.insert(root_idx, Some(root));
+            self.last = None;
+        }
+        if let Some((last, folder)) = self.last
+            && last == dir
+        {
+            out.extend_from_slice(&self.arena[folder.start..folder.end]);
+            return Some(folder.ancestry);
         }
         // Climb to the nearest cached folder (at worst the root), then build
         // each folder on the way back down from its parent's path.
@@ -214,6 +225,9 @@ impl DirPaths {
             }
             return None;
         };
+        if chain.is_empty() {
+            self.last = Some((dir, base));
+        }
         out.extend_from_slice(&self.arena[base.start..base.end]);
         let mut ancestry = base.ancestry;
         for (i, &folder) in chain.iter().rev().enumerate() {
@@ -295,6 +309,10 @@ pub(crate) struct ComponentBits {
     /// Each folder's bits and its depth, counted as [`DirPaths`] counts it,
     /// and `None` for a folder known to have no path.
     memo: FxHashMap<EntryIdx, Option<(u64, usize)>>,
+    /// The folder read last and what [`Self::folder_bits`] gave for it,
+    /// which the next entry, often its sibling, reads again without a lookup
+    /// in `memo`.
+    last: Option<(EntryIdx, Option<(u64, usize)>)>,
 }
 
 impl ComponentBits {
@@ -316,6 +334,7 @@ impl ComponentBits {
             form,
             unnamed_root,
             memo,
+            last: None,
         }
     }
 
@@ -344,7 +363,16 @@ impl ComponentBits {
         idx: EntryIdx,
         mut bits: impl FnMut(&[u8], bool) -> u64,
     ) -> Option<u64> {
-        match self.folder_bits(index, index.entry(idx).parent(), &mut bits) {
+        let dir = index.entry(idx).parent();
+        let folder = match self.last {
+            Some((last, folder)) if last == dir => folder,
+            _ => {
+                let folder = self.folder_bits(index, dir, &mut bits);
+                self.last = Some((dir, folder));
+                folder
+            }
+        };
+        match folder {
             // The entry's own walk is one entry longer than its folder's.
             Some((folder, depth)) if depth < MAX_PATH_HOPS => Some(folder),
             _ => None,
