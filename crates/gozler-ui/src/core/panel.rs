@@ -3264,25 +3264,31 @@ pub(crate) mod tests {
     /// wrote loads too.
     #[test]
     fn a_saved_selection_loads_back_and_other_programs_lists_load() {
-        let saved = listing(
-            &[PathBuf::from(r"C:\d\a.jpg"), PathBuf::from(r"C:\d\b c.jpg")],
-            true,
-        );
+        let (folder, elsewhere) = if cfg!(windows) {
+            (r"C:\d", r"D:\x.txt")
+        } else {
+            ("/d", "/x.txt")
+        };
+        let paths = [
+            PathBuf::from(folder).join("a.jpg"),
+            PathBuf::from(folder).join("b c.jpg"),
+        ];
+        let saved = listing(&paths, true);
         assert_eq!(saved, b"\xEF\xBB\xBFa.jpg\r\nb c.jpg\r\n");
-        assert_eq!(
-            listed_paths(&decoded(&saved), r"C:\d"),
-            [PathBuf::from(r"C:\d\a.jpg"), PathBuf::from(r"C:\d\b c.jpg")]
-        );
+        assert_eq!(listed_paths(&decoded(&saved), folder), paths);
         let unicode: Vec<u8> = (b"\xFF\xFE".iter().copied())
             .chain(
-                "\"D:\\x.txt\"  \r\n\r\nd.txt"
+                format!("\"{elsewhere}\"  \r\n\r\nd.txt")
                     .encode_utf16()
                     .flat_map(u16::to_le_bytes),
             )
             .collect();
         assert_eq!(
-            listed_paths(&decoded(&unicode), r"C:\d"),
-            [PathBuf::from(r"D:\x.txt"), PathBuf::from(r"C:\d\d.txt")]
+            listed_paths(&decoded(&unicode), folder),
+            [
+                PathBuf::from(elsewhere),
+                PathBuf::from(folder).join("d.txt")
+            ]
         );
     }
 
