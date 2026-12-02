@@ -515,6 +515,9 @@ pub(crate) struct Disk<'a> {
     /// The volume as log lines name it.
     volume: &'a str,
     buf: Vec<u64>,
+    /// The kinds of link read failure already logged at info level: the
+    /// call and its error code.
+    link_failures: Vec<(&'static str, u32)>,
 }
 
 impl<'a> Disk<'a> {
@@ -523,6 +526,7 @@ impl<'a> Disk<'a> {
             handle,
             volume,
             buf: vec![0; LISTING_BUFFER_WORDS],
+            link_failures: Vec::new(),
         }
     }
 
@@ -602,7 +606,15 @@ impl VolumeReads for Disk<'_> {
                     .collect()
             })),
             Err(e) => {
-                tracing::debug!(volume = %self.volume, ?frn, error = %e, "link walk failed");
+                // A busy volume can fail many walks, so only each new kind
+                // reaches the service's log.
+                let kind = (e.context, e.code);
+                if self.link_failures.contains(&kind) {
+                    tracing::debug!(volume = %self.volume, ?frn, error = %e, "link walk failed");
+                } else {
+                    self.link_failures.push(kind);
+                    tracing::info!(volume = %self.volume, ?frn, error = %e, "link walk failed; later failures of this kind are logged at debug level");
+                }
                 Err(e.into())
             }
         }

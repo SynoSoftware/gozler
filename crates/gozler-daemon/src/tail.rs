@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use gozler_core::include::VolumeRules;
-use gozler_core::index::settle::{Batch, OpenFiles, settle_batch};
+use gozler_core::index::settle::{Batch, OpenFiles, read_unread_links, settle_batch};
 use gozler_core::links::{ReparseTarget, parse_reparse_data};
 use gozler_core::types::Frn;
 use gozler_core::usn::ParsedUsnRecord;
@@ -88,7 +88,8 @@ const READ_BUFFER_BYTES: usize = 512 * 1024;
 /// Poll interval when the journal is caught up.
 const IDLE_POLL: Duration = Duration::from_millis(50);
 /// How often the sizes of the files that programs hold open are read again
-/// ([`OpenFiles`]).
+/// ([`OpenFiles`]), and the names that could not be read
+/// ([`read_unread_links`]).
 const OPEN_REFRESH: Duration = Duration::from_secs(3);
 
 /// How long journal reads may keep failing before the volume stops claiming to
@@ -347,6 +348,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
     let mut disk = Disk::new(handle, state.mount_prefix());
     let mut open = OpenFiles::default();
     let mut refreshed = Instant::now();
+    let mut round = 0u32;
     // The settle and the read of open files ask before each folder and file
     // they read. Teardown must not wait behind them: each read is a
     // blocking open, and dozens on a slow disk outlast the teardown
@@ -368,6 +370,8 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
             let sizes = open.read(state, &mut disk, cancelled);
             let limits = crate::wear::watched();
             wake_on_warning(|| sizes.add(state, &limits, gozler_winfs::system_time()));
+            read_unread_links(state, &mut disk, round, cancelled);
+            round = round.wrapping_add(1);
         }
         // Here, between batches, so a change of the rules never races one.
         // Not a journal fault, so it costs nothing of the rescan budget.

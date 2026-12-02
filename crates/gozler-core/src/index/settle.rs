@@ -25,7 +25,9 @@
 //!
 //! A file that a program holds open writes no record until it closes, so
 //! [`OpenFiles`] keeps such files, and the tail reads their sizes again
-//! every few seconds.
+//! every few seconds. On the same beat it reads again the link sets that
+//! step 4 could not read ([`read_unread_links`]), because a file's names
+//! can change while they are read.
 //!
 //! Such a folder's entries are hidden until its descriptor is read, and the
 //! later steps can take seconds, so the descriptors come first. The link step
@@ -308,9 +310,8 @@ pub fn walk_folders<R: VolumeReads>(
 /// A descriptor read that fails leaves its folder with none, which hides the
 /// folder's entries, and [`VolumeIndex::unread_folder_count`] counts it.
 /// A size or date read that fails skips that file. A link read that fails, or
-/// a link in a folder the index does not hold yet, skips that file too, and is
-/// counted in `IndexStats::link_reconciles_dropped`, because the file's names
-/// may then be stale until the next rescan.
+/// a link in a folder the index does not hold yet, keeps the file's names
+/// until [`read_unread_links`] reads them.
 ///
 /// # Errors
 ///
@@ -459,19 +460,58 @@ pub fn settle_batch<R: VolumeReads>(
         });
     }
 
+    if !read_links(index, reads, relink, &mut cancelled) {
+        return Ok(settled);
+    }
+
+    settled.wants_compact = wants_compact;
+    Ok(settled)
+}
+
+/// Reads again, with the index unlocked, the names that earlier reads could
+/// not: the files [`VolumeIndex::links_to_read`] gives for `round`.
+/// `cancelled` is asked before each file.
+pub fn read_unread_links<R: VolumeReads>(
+    index: &impl SharedIndex,
+    reads: &mut R,
+    round: u32,
+    cancelled: impl FnMut() -> bool,
+) {
+    let files = index.read(|i| i.links_to_read(round));
+    if !files.is_empty() {
+        read_links(index, reads, files, cancelled);
+    }
+}
+
+/// Reads every name of each of `files` and reconciles the index to them in
+/// one write. A file whose names could not all be read, or that has a name
+/// in a folder the index does not hold yet, keeps its names and is read
+/// again later ([`VolumeIndex::note_unread_links`]), because a partial set
+/// would delete the names left out. Returns `false` when `cancelled`
+/// stopped it, and then applies nothing.
+fn read_links<R: VolumeReads>(
+    index: &impl SharedIndex,
+    reads: &mut R,
+    files: Vec<Frn>,
+    mut cancelled: impl FnMut() -> bool,
+) -> bool {
     let mut resolved: Vec<(Frn, Vec<LinkTarget>)> = Vec::new();
-    let mut dropped = 0u64;
-    for frn in relink {
+    let mut unread = Vec::new();
+    let mut gone = Vec::new();
+    for frn in files {
         if cancelled() {
-            return Ok(settled);
+            return false;
         }
         let links = match reads.links(frn) {
             Ok(Some(links)) if !links.is_empty() => links,
             // Gone: leave the entry alone, the journal's delete record removes
             // it. Never reconcile to an empty set, which deletes the file.
-            Ok(_) => continue,
+            Ok(_) => {
+                gone.push(frn);
+                continue;
+            }
             Err(_) => {
-                dropped += 1;
+                unread.push(frn);
                 continue;
             }
         };
@@ -493,24 +533,21 @@ pub fn settle_batch<R: VolumeReads>(
                 })
                 .collect::<Option<Vec<_>>>()
         });
-        // A folder not indexed yet: reconciling to a partial set would delete
-        // the links that could not be resolved.
         match targets {
             Some(targets) => resolved.push((frn, targets)),
-            None => dropped += 1,
+            None => unread.push(frn),
         }
     }
-    if dropped > 0 || !resolved.is_empty() {
+    if !resolved.is_empty() || !unread.is_empty() || !gone.is_empty() {
         index.write(|i| {
-            i.note_link_reconciles_dropped(dropped);
+            i.note_unread_links(&unread);
+            i.forget_unread_links(&gone);
             for (frn, targets) in &resolved {
                 i.reconcile_links(*frn, targets);
             }
         });
     }
-
-    settled.wants_compact = wants_compact;
-    Ok(settled)
+    true
 }
 
 /// At most this many files of a volume are re-read while a program holds
@@ -683,8 +720,8 @@ impl OpenSizes {
 #[cfg(test)]
 mod tests {
     use super::{
-        Batch, FileLink, FileStat, Listed, OpenFiles, VolumeReads, Walk, WalkFailed, settle_batch,
-        walk_folders,
+        Batch, FileLink, FileStat, Listed, OpenFiles, VolumeReads, Walk, WalkFailed,
+        read_unread_links, settle_batch, walk_folders,
     };
     use crate::alarm::Watched;
     use crate::index::volume::{Room, make_room};
@@ -912,7 +949,7 @@ mod tests {
         settle(&index, &mut reads, &records, false).expect("settles");
 
         assert_eq!(paths(&index), set(&["m", r"m\s", r"m\s\f.txt"]));
-        assert_eq!(index.borrow().stats().link_reconciles_dropped, 0);
+        assert_eq!(index.borrow().unread_link_count(), 0);
     }
 
     /// A folder that moves out of a folder the Include rules left out is
@@ -1009,10 +1046,12 @@ mod tests {
         assert!(matches!(failed, Err(WalkFailed { folder, .. }) if folder == m));
     }
 
-    /// A link read that fails leaves the file's names as they are and is
-    /// counted. Mapped to an empty link set, it would erase a live file.
+    /// A link read that fails leaves the file's names as they are, and the
+    /// next read that succeeds applies the names the file has then. Mapped
+    /// to an empty link set, the failure would erase a live file; forgotten,
+    /// it would leave the old name until a rescan.
     #[test]
-    fn a_link_read_that_fails_leaves_the_file_and_is_counted() {
+    fn a_link_read_that_fails_keeps_the_names_until_a_later_read() {
         let file = id(200);
         let index = index_of(&[(file, ROOT, "a.txt", false)]);
         let mut reads = Fake::default();
@@ -1022,7 +1061,13 @@ mod tests {
         settle(&index, &mut reads, &[change], false).expect("settles");
 
         assert_eq!(paths(&index), set(&["a.txt"]));
-        assert_eq!(index.borrow().stats().link_reconciles_dropped, 1);
+        assert_eq!(index.borrow().unread_link_count(), 1);
+
+        reads.links.insert(file, Ok(vec![link(ROOT, "b.txt")]));
+        read_unread_links(&index, &mut reads, 0, || false);
+
+        assert_eq!(paths(&index), set(&["b.txt"]));
+        assert_eq!(index.borrow().unread_link_count(), 0);
     }
 
     /// The size step adds a write's growth from the size the index held

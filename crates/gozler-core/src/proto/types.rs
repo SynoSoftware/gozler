@@ -842,13 +842,18 @@ pub struct VolumeStatus {
     pub delete_of_unknown: u64,
     #[serde(default)]
     pub stale_slots: u64,
-    /// Hard-link changes whose Win32 link-set walk could not complete (the
-    /// walk failed, or a link's folder is not indexed yet). See
-    /// `ApplyOutcome::needs_link_reconcile`: successful walks are reconciled
-    /// live; these are skipped and counted. Non-zero means a few names on this
-    /// volume may be stale until the next rescan.
+    /// Files whose names could not be read and that the index no longer
+    /// reads again (`IndexStats::link_reconciles_dropped`), so their names
+    /// may be stale until the next rescan.
     #[serde(default)]
     pub link_reconciles_dropped: u64,
+    /// Files whose names could not be read yet, which the service reads
+    /// again ([`VolumeIndex::unread_link_count`]); until then their names
+    /// may be stale. `None` from a service that does not report them.
+    ///
+    /// [`VolumeIndex::unread_link_count`]: crate::index::VolumeIndex::unread_link_count
+    #[serde(default)]
+    pub unread_links: Option<u64>,
     /// The folders whose descriptor is not read yet or whose read failed
     /// ([`VolumeIndex::unread_folder_count`]); 0 for a volume never indexed.
     /// Each such folder's entries are hidden from every user who does not
@@ -1096,6 +1101,7 @@ mod tests {
                 delete_of_unknown: 2 * i as u64,
                 stale_slots: 3 * i as u64,
                 link_reconciles_dropped: 4 * i as u64,
+                unread_links: (i % 2 == 0).then_some(6 * i as u64),
                 unread_folders: 5 * i as u64,
                 memory: Some(VolumeMemory {
                     entries: MemPair {

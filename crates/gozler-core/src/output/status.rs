@@ -118,15 +118,21 @@ pub fn write_status(s: &DaemonStatus, tz: &TimeZone, out: &mut impl Write) -> io
         }
         // The drift counters are the only outward sign that the index and
         // the volume have diverged, so each shows whenever it is not zero.
+        let mut links = Vec::new();
+        if let Some(unread) = v.unread_links.filter(|&n| n > 0) {
+            links.push(format!(
+                "{} whose names could not be read yet; the service reads them again, and until then some names may be stale",
+                plural(unread, "file", "files")
+            ));
+        }
         if v.link_reconciles_dropped > 0 {
-            detail(
-                out,
-                "Hard links",
-                &format!(
-                    "{} not reconciled; some names may be stale",
-                    plural(v.link_reconciles_dropped, "change", "changes")
-                ),
-            )?;
+            links.push(format!(
+                "{} whose names could not be read; their names may be stale until the next rescan",
+                plural(v.link_reconciles_dropped, "file", "files")
+            ));
+        }
+        for (at, line) in links.iter().enumerate() {
+            detail(out, if at == 0 { "Hard links" } else { "" }, line)?;
         }
         if v.unread_folders > 0 {
             detail(

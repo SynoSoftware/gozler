@@ -1074,6 +1074,7 @@ fn build_status(
                 delete_of_unknown: stats.delete_of_unknown,
                 stale_slots: stats.stale_slots,
                 link_reconciles_dropped: stats.link_reconciles_dropped,
+                unread_links: Some(index.unread_link_count() as u64),
                 unread_folders: read.unread_folders(),
                 memory: Some(VolumeMemory {
                     entries: pair(mem.entries),

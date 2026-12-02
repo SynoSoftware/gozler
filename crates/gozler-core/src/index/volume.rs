@@ -81,6 +81,18 @@ fn next_instance() -> u64 {
 /// but bounded; real NTFS trees are far shallower.
 pub(crate) const MAX_PATH_HOPS: usize = 4096;
 
+/// At most this many files wait for [`VolumeIndex::links_to_read`], so a
+/// storm of failed reads cannot grow the index.
+const MOST_UNREAD_LINKS: usize = 4096;
+
+/// A file whose names keep failing to read waits twice as long after each
+/// failure, this many times at most.
+const LINK_WAIT_DOUBLINGS: u32 = 6;
+
+/// At most this many files are read again in one round, because the tail
+/// reads no journal while it reads them.
+const MOST_LINK_READS: usize = 256;
+
 /// A compaction built off the exclusive lock, ready to install.
 ///
 /// Opaque: only [`VolumeIndex::plan_compaction`] makes one and only
@@ -157,11 +169,10 @@ pub struct IndexStats {
     pub placeholders_created: u64,
     pub delete_of_unknown: u64,
     pub stale_slots: u64,
-    /// Hard-link changes the daemon saw but could not reconcile: the link walk
-    /// failed, or a link's folder is not indexed yet. Such a walk is skipped
-    /// rather than reconciled to a partial set, so a few names may be stale
-    /// until the next rescan. A file that is gone is not counted, because its
-    /// delete record removes it.
+    /// Files whose names could not be read while the most files already
+    /// waited to be read again ([`VolumeIndex::note_unread_links`]), so the
+    /// index never reads them again and their names may be stale until the
+    /// next rescan.
     pub link_reconciles_dropped: u64,
 }
 
@@ -221,7 +232,7 @@ pub struct ApplyOutcome {
     /// [`settle_batch`](crate::index::settle::settle_batch) reads each FRN's
     /// real link set from the volume and applies it through
     /// [`VolumeIndex::reconcile_links`]. A walk that cannot complete is
-    /// counted in `IndexStats::link_reconciles_dropped`.
+    /// read again later ([`VolumeIndex::note_unread_links`]).
     pub needs_link_reconcile: Vec<Frn>,
     /// Folders the index did not hold until a rename brought them in, so
     /// their contents are missing, each once.
@@ -501,6 +512,10 @@ pub struct VolumeIndex {
     /// Where each folder link on the volume leads, by its file ID, as gozlerd
     /// read it from the disk ([`crate::links`]).
     folder_links: FxHashMap<Frn, ReparseTarget>,
+    /// The files whose names could not be read, each with how many reads
+    /// failed, so [`Self::links_to_read`] reads them again less often. A
+    /// rebuild reads every name, so it starts without them.
+    unread_links: FxHashMap<Frn, u8>,
     /// How many times a folder came or went, or a folder link was set or
     /// removed. With the folder renames and moves that the entries count, it
     /// makes [`Self::folder_mark`].
@@ -583,6 +598,7 @@ impl VolumeIndex {
             left_out: FxHashSet::default(),
             descriptors: DescriptorTable::default(),
             folder_links: FxHashMap::default(),
+            unread_links: FxHashMap::default(),
             folder_changes: 0,
             repeats: RepeatEvents::allocate(),
             writes: Writes::none(),
@@ -970,11 +986,69 @@ impl VolumeIndex {
             .check_written(&self.writes, writes, limits, time);
     }
 
-    /// Records that `n` hard-link walks could not complete and so were not
-    /// applied, so the gap is visible in `Status` rather than silent. The
-    /// successful walks are applied by [`Self::reconcile_links`].
-    pub fn note_link_reconciles_dropped(&mut self, n: u64) {
-        self.stats.link_reconciles_dropped += n;
+    /// Notes that the names of `files` could not be read, so
+    /// [`Self::links_to_read`] returns them until a read succeeds
+    /// ([`Self::reconcile_links`]) or finds the file gone
+    /// ([`Self::forget_unread_links`]). Once `MOST_UNREAD_LINKS` files wait,
+    /// the files already at the longest wait give up their places, so files
+    /// that never read cannot keep out those a retry would fix. A file given
+    /// up, or turned away while no file is at the longest wait, is counted in
+    /// `IndexStats::link_reconciles_dropped`.
+    pub fn note_unread_links(&mut self, files: &[Frn]) {
+        // One pass at most for each call, so a storm of failures while the
+        // list is full costs one pass, not one for each file.
+        let mut made_room = false;
+        for &frn in files {
+            if let Some(failures) = self.unread_links.get_mut(&frn) {
+                *failures = failures.saturating_add(1);
+                continue;
+            }
+            if self.unread_links.len() >= MOST_UNREAD_LINKS && !made_room {
+                made_room = true;
+                let before = self.unread_links.len();
+                self.unread_links
+                    .retain(|_, &mut failures| u32::from(failures) <= LINK_WAIT_DOUBLINGS);
+                self.stats.link_reconciles_dropped += (before - self.unread_links.len()) as u64;
+            }
+            if self.unread_links.len() < MOST_UNREAD_LINKS {
+                self.unread_links.insert(frn, 1);
+            } else {
+                self.stats.link_reconciles_dropped += 1;
+            }
+        }
+    }
+
+    /// The files of [`Self::note_unread_links`] to read again in `round`,
+    /// which the caller raises by one each time, at most
+    /// `MOST_LINK_READS` of them. A file whose read failed n times is read
+    /// every 2^(n-1)th round, doubling at most `LINK_WAIT_DOUBLINGS` times,
+    /// so a file that stays unreadable costs little. Each file's rounds are
+    /// offset by its file ID, so the files with the longest wait do not all
+    /// come due in one round.
+    pub fn links_to_read(&self, round: u32) -> Vec<Frn> {
+        self.unread_links
+            .iter()
+            .filter(|&(&frn, &failures)| {
+                let wait = 1u32 << u32::from(failures - 1).min(LINK_WAIT_DOUBLINGS);
+                round.wrapping_add(frn.0 as u32).is_multiple_of(wait)
+            })
+            .map(|(&frn, _)| frn)
+            .take(MOST_LINK_READS)
+            .collect()
+    }
+
+    /// Stops reading the names of `files` again: they are gone, and the
+    /// journal's delete record removes them.
+    pub fn forget_unread_links(&mut self, files: &[Frn]) {
+        for frn in files {
+            self.unread_links.remove(frn);
+        }
+    }
+
+    /// How many files [`Self::links_to_read`] reads again: their names may
+    /// be stale until it reads them.
+    pub fn unread_link_count(&self) -> usize {
+        self.unread_links.len()
     }
 
     /// Sets the security descriptor of folder `frn`. This is the one way a
@@ -1255,6 +1329,7 @@ impl VolumeIndex {
     /// Reconciles the hard-link set of `frn` to exactly `actual` (the daemon's
     /// `FindFirstFileNameW` result). An empty `actual` deletes the file.
     pub fn reconcile_links(&mut self, frn: Frn, actual: &[LinkTarget]) {
+        self.unread_links.remove(&frn);
         let kept;
         let actual = match self.include.clone() {
             Some(rules) => {
