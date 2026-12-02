@@ -86,9 +86,10 @@ bench's are the heap.
    of 10; `PER_USER` and the cap stay.
 7. **The index shrinks, with no data lost:**
    - The folder-only values (`first_child`, `descriptor`, `below`, 16 bytes
-     an entry) move to a folder table of one 16-byte row per folder. Each
-     entry gets a 4-byte `folder` column, the row of its folder values or
-     none. A row is made when an entry first gets a child, a count or a
+     an entry) move to a folder table of one row per folder, 20 bytes with
+     the folder's change time (`rc:`). Each entry gets a 4-byte `folder`
+     column, the row of its folder values or, for an entry without a row,
+     its change time. A row is made when an entry first gets a child, a count or a
      descriptor, and freed when the entry is removed.
    - The folder lookup table (`dir_children`) keeps only each folder's entry
      number, and hashes its parent and folded name from the columns, as

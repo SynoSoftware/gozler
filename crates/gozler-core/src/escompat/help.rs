@@ -352,7 +352,8 @@ const NOTES: &[(&str, &[(Reader, &str)])] = &[
             (
                 Reader::Both,
                 "Unknown sizes and dates never match numeric or date comparisons, even \
-                 after `!`. Use `size:unknown`, `dm:unknown` or `dc:unknown` to find them. \
+                 after `!`. Use `size:unknown`, `dm:unknown`, `dc:unknown` or `rc:unknown` to \
+                 find them. \
                  A folder whose size is only partly known also matches `size:unknown`.",
             ),
             (

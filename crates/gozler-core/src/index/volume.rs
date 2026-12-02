@@ -30,9 +30,9 @@ use super::descriptors::{DescriptorTable, Listable, SeenBy};
 use super::repeats::RepeatEvents;
 use super::settle::{Batch, SharedIndex};
 use super::store::{
-    Alloc, ChangeMark, CompactedNames, ComponentBytes, Counts, EntryFlags, EntryTable, FrnMap,
-    Grow, IdWidth, LinkTargets, MTIME_UNKNOWN, NameId, NamePair, NameRanks, NameStore, Pages,
-    SIZE_UNKNOWN, TargetRef, moved, shrink_vec,
+    Alloc, ChangeMark, ChangeTime, CompactedNames, ComponentBytes, Counts, EntryFlags, EntryTable,
+    FrnMap, Grow, IdWidth, LinkTargets, MTIME_UNKNOWN, NameId, NamePair, NameRanks, NameStore,
+    Pages, SIZE_UNKNOWN, TargetRef, moved, shrink_vec,
 };
 use super::writes::{PendingWrite, Writes};
 use crate::alarm::Watched;
@@ -758,6 +758,9 @@ impl VolumeIndex {
 
         if let Some(head) = self.head_of(file.frn) {
             self.set_chain_stat(head, file.size, file.mtime_ft, file.created_ft);
+            if let Some(changed) = file.changed_ft {
+                self.set_chain_change_time(head, changed, false);
+            }
         }
         self.set_attributes(file.frn, file.attributes);
     }
@@ -822,9 +825,20 @@ impl VolumeIndex {
             let frn = rec.frn;
             let mut ops = ops_for(rec);
             let mut security_changed = false;
+            // Reason bits accumulate while a handle stays open, so every later
+            // record of a created file carries FILE_CREATE too. A folder takes
+            // a record's time only when the record really adds, removes or
+            // moves a name in it, which the file's names before and after the
+            // record tell.
+            let names = moves_folder_date(rec);
+            let before = if names {
+                self.places(self.head_of(frn))
+            } else {
+                SmallVec::new()
+            };
             // Also for a name the Include rules leave out: its folder's date
             // moved all the same.
-            if moves_folder_date(rec) {
+            if names {
                 outcome.needs_stat.push(rec.parent_frn);
             }
             let screen = match &mut screening {
@@ -833,11 +847,19 @@ impl VolumeIndex {
             };
             match screen {
                 Screen::Apply => {}
-                Screen::Drop => continue,
+                Screen::Drop => {
+                    if names {
+                        self.touch_folders(&before, self.head_of(frn), rec.time);
+                    }
+                    continue;
+                }
                 Screen::Relink => {
                     // The link reconcile judges each name by the stored
                     // attributes, so they must be the record's.
-                    self.set_attributes(frn, rec.attributes);
+                    if let Some(head) = self.head_of(frn) {
+                        self.set_chain_attributes(head, rec.attributes);
+                        self.set_chain_change_time(head, rec.time, false);
+                    }
                     outcome.needs_link_reconcile.push(frn);
                     continue;
                 }
@@ -845,6 +867,8 @@ impl VolumeIndex {
             }
             self.writes
                 .count(rec, batch.name_keys[at], &mut outcome.writes);
+            let mark = self.entries.change_mark();
+            let stats = ops.contains(&UsnOp::StatDirty);
             for op in ops {
                 match op {
                     UsnOp::Upsert => {
@@ -907,8 +931,20 @@ impl VolumeIndex {
             // change and a reparse point change each write one. They are set
             // before the descriptor test, which reads them: a ReFS junction
             // whose reparse point is removed becomes a folder to read.
-            self.set_attributes(frn, rec.attributes);
-            if let Some(head) = self.head_of(frn)
+            let head = self.head_of(frn);
+            if names {
+                self.touch_folders(&before, head, rec.time);
+            }
+            if let Some(head) = head {
+                self.set_chain_attributes(head, rec.attributes);
+                // A kept search learns of the change from the note the record
+                // already made, or from the one the stat it asks for makes
+                // when the size or date modified moved. Only a change with
+                // neither, such as new permissions, needs a note of its own.
+                let note = !stats && self.entries.change_mark() == mark;
+                self.set_chain_change_time(head, rec.time, note);
+            }
+            if let Some(head) = head
                 && (security_changed || self.entries.descriptor(head).is_none())
             {
                 // Until the new descriptor is read, the folder's entries are
@@ -1497,8 +1533,15 @@ impl VolumeIndex {
     /// Sets the attributes of a record's `FILE_ATTRIBUTE_*` bits on every link
     /// of `frn`, which all name one file. A no-op if the FRN is unknown.
     fn set_attributes(&mut self, frn: Frn, bits: u32) {
+        if let Some(head) = self.head_of(frn) {
+            self.set_chain_attributes(head, bits);
+        }
+    }
+
+    /// [`Self::set_attributes`] for the file whose chain starts at `head`.
+    fn set_chain_attributes(&mut self, head: EntryIdx, bits: u32) {
         let attributes = PackedAttributes::from_record(bits);
-        let mut cur = self.head_of(frn).unwrap_or(NIL);
+        let mut cur = head;
         while cur != NIL {
             // Every journal record carries the attributes, which seldom
             // change, so a note of each record would fill the change note.
@@ -1507,6 +1550,62 @@ impl VolumeIndex {
                 self.entries.note_change(cur, false);
             }
             cur = self.entries.next_link(cur);
+        }
+    }
+
+    /// Sets `time`, a FILETIME, as the date recently changed of every link of
+    /// the file whose chain starts at `head`: the time Windows reports at a
+    /// build, and each journal record's time after it. With `note`, each
+    /// link whose whole second changed is noted as changed.
+    fn set_chain_change_time(&mut self, head: EntryIdx, time: i64, note: bool) {
+        let time = ChangeTime::from_filetime(time);
+        let mut cur = head;
+        while cur != NIL {
+            if self.entries.change_time(cur) != time {
+                self.entries.set_change_time(cur, time);
+                if note {
+                    self.entries.note_change(cur, false);
+                }
+            }
+            cur = self.entries.next_link(cur);
+        }
+    }
+
+    /// The folder and name of each link of the file whose chain starts at
+    /// `head`.
+    fn places(&self, head: Option<EntryIdx>) -> SmallVec<[(EntryIdx, NameId); 2]> {
+        let mut places = SmallVec::new();
+        let mut cur = head.unwrap_or(NIL);
+        while cur != NIL {
+            places.push((self.entries.parent(cur), self.entries.name_id(cur)));
+            cur = self.entries.next_link(cur);
+        }
+        places
+    }
+
+    /// Gives `time`, a record's FILETIME, to each folder that gained or lost
+    /// a name of the file between `before`, its [`Self::places`] before the
+    /// record, and its chain at `head` now. A name keeps its id while the
+    /// record applies, because the name store gives new names new ids.
+    fn touch_folders(&mut self, before: &[(EntryIdx, NameId)], head: Option<EntryIdx>, time: i64) {
+        let after = self.places(head);
+        let time = ChangeTime::from_filetime(time);
+        let gone = before.iter().filter(|place| !after.contains(place));
+        let added = after.iter().filter(|place| !before.contains(place));
+        for &(folder, _) in gone.chain(added) {
+            self.touch_folder(folder, time);
+        }
+    }
+
+    /// Gives `time` to `folder` when it is later than the folder's own. No
+    /// note: the record or link change that names the folder also asks for
+    /// its stat, whose new date modified notes it.
+    fn touch_folder(&mut self, folder: EntryIdx, time: ChangeTime) {
+        if folder != NIL
+            && !self.entries.is_tombstone(folder)
+            && time > self.entries.change_time(folder)
+        {
+            self.entries.set_change_time(folder, time);
         }
     }
 
@@ -2318,11 +2417,12 @@ impl VolumeIndex {
         // size, date and attributes the chain already knows. Nothing stats a
         // link that reconciliation adds, so without this a new hard link, or
         // the new name of a renamed link, has no size, date or attributes.
-        let (size, mtime, created, attributes) = current.first().map_or(
+        let (size, mtime, created, change_time, attributes) = current.first().map_or(
             (
                 SIZE_UNKNOWN,
                 MTIME_UNKNOWN,
                 MTIME_UNKNOWN,
+                ChangeTime::UNKNOWN,
                 PackedAttributes::default(),
             ),
             |&e| {
@@ -2330,6 +2430,7 @@ impl VolumeIndex {
                     self.entries.size(e),
                     self.entries.mtime(e),
                     self.entries.created(e).unwrap_or(MTIME_UNKNOWN),
+                    self.entries.change_time(e),
                     self.entries.attributes(e),
                 )
             },
@@ -2357,13 +2458,19 @@ impl VolumeIndex {
                     attributes,
                 );
                 self.entries.set_created(idx, created);
+                self.entries.set_change_time(idx, change_time);
+                // A folder that gains or loses a name takes the file's date
+                // recently changed, which the record of that change set.
+                self.touch_folder(target.parent, change_time);
                 kept.push(idx);
             }
         }
 
         for (i, &e) in current.iter().enumerate() {
             if !used[i] {
+                let folder = self.entries.parent(e);
                 self.remove_entry(e);
+                self.touch_folder(folder, change_time);
             }
         }
 
@@ -2912,6 +3019,11 @@ impl<'a> EntryView<'a> {
     pub fn created(&self) -> Option<i64> {
         let c = self.index.entries.created(self.idx)?;
         (c != MTIME_UNKNOWN).then_some(c)
+    }
+    /// The date recently changed, a FILETIME of a whole second, `None` while
+    /// unknown.
+    pub fn change_time(&self) -> Option<i64> {
+        self.index.entries.change_time(self.idx).filetime()
     }
     pub fn attributes(&self) -> Attributes {
         self.packed_attributes().unpack(self.is_dir())

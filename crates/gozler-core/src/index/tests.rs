@@ -342,6 +342,7 @@ fn layout_pass_never_leaks_a_retenanted_record() {
         size: Some(10),
         mtime_ft: Some(555),
         created_ft: None,
+        changed_ft: None,
         security: None,
         names: vec![crate::layout::LayoutName {
             parent_frn: root_frn(),
@@ -689,6 +690,54 @@ fn a_freed_folder_row_carries_nothing_to_the_next_folder() {
         create(child, next, "child.txt", false),
     ]));
     assert_eq!(idx.folder_descriptor(next), None);
+}
+
+/// An entry without a folder row keeps its date recently changed in its
+/// `folder` value, and the date moves into the row when the entry gets one;
+/// otherwise a folder's date turns unknown at its first child. The build
+/// seeds the date, and after it each journal record gives its time to the
+/// file and, only when it really adds or removes a name, to the folder.
+#[test]
+fn the_date_recently_changed_follows_the_build_and_each_record() {
+    use crate::output::FILETIME_UNIX_EPOCH;
+    use crate::usn::record::USN_REASON_DATA_EXTEND;
+    let second = |s: i64| FILETIME_UNIX_EPOCH + s * 10_000_000;
+    let changed = |idx: &VolumeIndex, f: Frn| idx.entry(idx.head_of(f).unwrap()).change_time();
+    let at = |s: i64, rec: ParsedUsnRecord| ParsedUsnRecord {
+        time: second(s),
+        ..rec
+    };
+    let root = root_frn();
+    let (folder, file, other) = (frn(100), frn(101), frn(102));
+    let mut idx = new_index();
+    idx.insert_listed(&LayoutFile {
+        changed_ft: Some(second(1_000)),
+        ..listed(folder, root, "docs", true)
+    });
+    idx.insert_listed(&LayoutFile {
+        changed_ft: Some(second(1_100)),
+        ..listed(file, folder, "a.txt", false)
+    });
+    assert_eq!(changed(&idx, folder), Some(second(1_000)));
+    assert_eq!(changed(&idx, file), Some(second(1_100)));
+
+    let write = record(file, folder, "a.txt", false, USN_REASON_DATA_EXTEND);
+    idx.apply_batch(&settle::Batch::of(&[at(2_000, write)]));
+    assert_eq!(changed(&idx, file), Some(second(2_000)));
+    assert_eq!(changed(&idx, folder), Some(second(1_000)));
+
+    let added = create(other, folder, "b.txt", false);
+    idx.apply_batch(&settle::Batch::of(&[at(3_000, added)]));
+    assert_eq!(changed(&idx, other), Some(second(3_000)));
+    assert_eq!(changed(&idx, folder), Some(second(3_000)));
+
+    // Later records of the handle that created the file carry FILE_CREATE
+    // too, and add no name to the folder.
+    let reason = USN_REASON_FILE_CREATE | USN_REASON_DATA_EXTEND;
+    let written = record(other, folder, "b.txt", false, reason);
+    idx.apply_batch(&settle::Batch::of(&[at(4_000, written)]));
+    assert_eq!(changed(&idx, other), Some(second(4_000)));
+    assert_eq!(changed(&idx, folder), Some(second(3_000)));
 }
 
 /// The folder links' targets share one text, which is written again once
@@ -1210,6 +1259,7 @@ fn listed(f: Frn, folder: Frn, name: &str, is_dir: bool) -> LayoutFile {
         size: (!is_dir).then_some(0),
         mtime_ft: Some(0),
         created_ft: None,
+        changed_ft: None,
         security: None,
         names: vec![crate::layout::LayoutName {
             parent_frn: folder,
@@ -1510,6 +1560,7 @@ proptest! {
                 size: None,
                 mtime_ft: None,
                 created_ft: None,
+                changed_ft: None,
                 security: None,
                 names: vec![crate::layout::LayoutName {
                     parent_frn: r.parent_frn,
@@ -1677,6 +1728,7 @@ fn enrich_with_renamed_directory_never_orphans_children() {
         size: None,
         mtime_ft: Some(555),
         created_ft: None,
+        changed_ft: None,
         security: None,
         names: vec![crate::layout::LayoutName {
             parent_frn: root_frn(),

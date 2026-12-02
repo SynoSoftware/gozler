@@ -32,7 +32,6 @@ struct RawDirEntry {
     #[allow(dead_code)]
     last_access_time: I64,
     last_write_time: I64,
-    #[allow(dead_code)]
     change_time: I64,
     end_of_file: I64,
     #[allow(dead_code)]
@@ -81,6 +80,7 @@ pub fn walk_listing_buffer(folder: Frn, buf: &[u8]) -> Result<Vec<LayoutFile>, L
                     .then(|| raw.end_of_file.get().max(0) as u64),
                 mtime_ft: Some(raw.last_write_time.get()),
                 created_ft: Some(raw.creation_time.get()),
+                changed_ft: Some(raw.change_time.get()),
                 security: None,
                 names: vec![LayoutName {
                     parent_frn: folder,
@@ -243,7 +243,7 @@ mod tests {
             };
             buf.extend_from_slice(&next.to_le_bytes());
             buf.extend_from_slice(&0u32.to_le_bytes());
-            for time in [e.mtime - 1, 0, e.mtime, 0] {
+            for time in [e.mtime - 1, 0, e.mtime, e.mtime.wrapping_add(1)] {
                 buf.extend_from_slice(&time.to_le_bytes());
             }
             buf.extend_from_slice(&e.size.to_le_bytes());
@@ -363,6 +363,7 @@ mod tests {
                     size: None,
                     mtime_ft: Some(133_800_000_000_000_000),
                     created_ft: Some(133_799_999_999_999_999),
+                    changed_ft: Some(133_800_000_000_000_001),
                     security: None,
                     names: vec![name("src")],
                 },
@@ -372,6 +373,7 @@ mod tests {
                     size: Some(4096),
                     mtime_ft: Some(133_800_000_000_000_000),
                     created_ft: Some(133_799_999_999_999_999),
+                    changed_ft: Some(133_800_000_000_000_001),
                     security: None,
                     names: vec![name("a.txt")],
                 },

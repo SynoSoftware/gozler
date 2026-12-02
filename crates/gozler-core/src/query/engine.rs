@@ -34,7 +34,7 @@ use super::wildcard::{CodePointBuf, OneName, Wildcard};
 use crate::attributes::PackedAttributes;
 use crate::fold::fold_accents;
 use crate::index::repeats::RepeatTest;
-use crate::index::store::{ChangeMark, NameId, NamePair};
+use crate::index::store::{ChangeMark, ChangeTime, NameId, NamePair};
 use crate::index::volume::SubtreeWalk;
 use crate::index::writes::{Low, Values, Written};
 use crate::index::{EntryView, SeenBy, VolumeIndex};
@@ -307,6 +307,10 @@ pub(super) enum Check {
     Size(SizeRange),
     DateModified(DateRange),
     DateCreated(DateRange),
+    /// The range starts almost a second before the query's, because the index
+    /// keeps a time as the start of its second: a time matches when the
+    /// query's range holds any part of its second.
+    DateChanged(DateRange),
     Unknown(Metadata),
     Length {
         target: LengthTarget,
@@ -1360,6 +1364,10 @@ impl Check {
             Test::Written { range } => Check::Written(*range),
             Test::DateModified(range) => Check::DateModified(*range),
             Test::DateCreated(range) => Check::DateCreated(*range),
+            Test::DateChanged(range) => Check::DateChanged(DateRange {
+                min: range.min.saturating_sub(ChangeTime::TICKS - 1),
+                max: range.max,
+            }),
             Test::Kind(kind) => Check::Kind(*kind),
             Test::Attributes(attributes) => {
                 let (packed, folder) = attributes.pack();
@@ -1373,9 +1381,11 @@ impl Check {
     fn cost(&self) -> u8 {
         match self {
             Check::Kind(_) | Check::Attributes { .. } => 0,
-            Check::Size(_) | Check::DateModified(_) | Check::DateCreated(_) | Check::Unknown(_) => {
-                1
-            }
+            Check::Size(_)
+            | Check::DateModified(_)
+            | Check::DateCreated(_)
+            | Check::DateChanged(_)
+            | Check::Unknown(_) => 1,
             Check::Length { .. } | Check::Depth(_) | Check::Repeats { .. } => 3,
             Check::Child { .. }
             | Check::ChildCount { .. }
@@ -1419,12 +1429,14 @@ impl Check {
             Check::Size(range) => range.contains(entry.size()?),
             Check::DateModified(range) => range.contains(entry.mtime()?),
             Check::DateCreated(range) => range.contains(entry.created()?),
+            Check::DateChanged(range) => range.contains(entry.change_time()?),
             Check::Unknown(field) => match field {
                 Metadata::Size => {
                     entry.size().is_none() || entry.is_dir() && subject.folder_sizes_at_least
                 }
                 Metadata::DateModified => entry.mtime().is_none(),
                 Metadata::DateCreated => entry.created().is_none(),
+                Metadata::DateChanged => entry.change_time().is_none(),
             },
             Check::Extension(exts) => extension(entry.name(), entry.is_dir())
                 .is_some_and(|ext| is_one_of(exts, ext, &mut scratch.extension)),
@@ -2880,6 +2892,9 @@ fn visit_candidates<const READS_PATH: bool>(
             Check::DateCreated(range) => visit_where::<READS_PATH>(scan, scope, |entry| {
                 entry.created().is_some_and(|date| range.contains(date))
             }),
+            Check::DateChanged(range) => visit_where::<READS_PATH>(scan, scope, |entry| {
+                entry.change_time().is_some_and(|date| range.contains(date))
+            }),
             Check::Attributes { packed, folder } => {
                 visit_where::<READS_PATH>(scan, scope, |entry| {
                     entry.packed_attributes().contains(packed) && (entry.is_dir() || !folder)
@@ -2922,6 +2937,7 @@ fn column_check(query: &CompiledQuery) -> Option<&Check> {
                 Check::Size(_)
                     | Check::DateModified(_)
                     | Check::DateCreated(_)
+                    | Check::DateChanged(_)
                     | Check::Attributes { .. }
                     | Check::Kind(_)
             )
@@ -4621,6 +4637,7 @@ mod tests {
             size: Some(size),
             mtime_ft: Some(1000),
             created_ft: None,
+            changed_ft: None,
             security: None,
             names: vec![LayoutName {
                 parent_frn,
@@ -5644,6 +5661,72 @@ mod tests {
         texts(&out)
     }
 
+    /// `rc:` tests the date recently changed, not the date modified, in the
+    /// scan that reads one column and beside another term, a range that
+    /// starts inside the stored second still finds it, and only
+    /// `rc:unknown` finds a file whose date recently changed is unknown.
+    #[test]
+    fn rc_tests_the_date_recently_changed() {
+        use crate::layout::{LayoutFile, LayoutName};
+        use crate::output::FILETIME_UNIX_EPOCH;
+        let second = |s: i64| FILETIME_UNIX_EPOCH + s * 10_000_000;
+        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
+        for (f, name, changed) in [
+            (100, "changed.txt", Some(second(2_000))),
+            (101, "unknown.txt", None),
+        ] {
+            idx.insert_layout(&LayoutFile {
+                frn: frn(f),
+                attributes: 0x20,
+                size: Some(1),
+                mtime_ft: Some(second(1_000)),
+                created_ft: None,
+                changed_ft: changed,
+                security: None,
+                names: vec![LayoutName {
+                    parent_frn: NTFS_ROOT_FRN,
+                    name: name.as_bytes().to_vec(),
+                    dos_only: false,
+                }],
+            });
+        }
+        let changed = |at: i64| {
+            let range = DateRange {
+                min: second(at),
+                max: second(at),
+            };
+            term(false, Test::DateChanged(range))
+        };
+        assert_eq!(
+            paths_of(&idx, query_of(vec![vec![changed(2_000)]])),
+            [r"C:\changed.txt"]
+        );
+        assert_eq!(
+            paths_of(
+                &idx,
+                query_of(vec![vec![changed(2_000), term(false, name("none"))]])
+            ),
+            [r"C:\changed.txt"]
+        );
+        assert!(paths_of(&idx, query_of(vec![vec![changed(1_000)]])).is_empty());
+        // The index keeps 2,000 s for a change at, say, 2,000.95 s, which a
+        // range from 2,000.9 s holds.
+        let late_in_the_second = Test::DateChanged(DateRange {
+            min: second(2_000) + 9_000_000,
+            max: i64::MAX,
+        });
+        assert_eq!(
+            paths_of(&idx, query_of(vec![vec![term(false, late_in_the_second)]])),
+            [r"C:\changed.txt"]
+        );
+        let unknown = term(false, Test::Unknown(Metadata::DateChanged));
+        let file = term(false, Test::Kind(Kind::File));
+        assert_eq!(
+            paths_of(&idx, query_of(vec![vec![unknown], vec![file]])),
+            [r"C:\unknown.txt"]
+        );
+    }
+
     #[test]
     fn ordered_terms_reject_reversed_and_overlapping_matches() {
         let mut idx = sample_index();
@@ -6235,6 +6318,7 @@ mod tests {
             size,
             mtime_ft: mtime,
             created_ft: None,
+            changed_ft: None,
             security: None,
             names: links
                 .iter()

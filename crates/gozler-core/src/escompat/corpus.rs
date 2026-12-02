@@ -923,6 +923,7 @@ fn index(mount: &str, entries: &'static [Entry]) -> VolumeIndex {
             size,
             mtime_ft: day.map(|d| d * TICKS_PER_DAY),
             created_ft: None,
+            changed_ft: None,
             security: None,
             names,
         });

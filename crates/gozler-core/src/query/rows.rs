@@ -2532,6 +2532,7 @@ mod tests {
             size: Some(11),
             mtime_ft: Some(5),
             created_ft: None,
+            changed_ft: None,
             security: None,
             names: vec![link(100), link(102)],
         });

@@ -146,6 +146,9 @@ pub struct LayoutFile {
     pub mtime_ft: Option<i64>,
     /// `CreationTime`, from the same place as [`Self::mtime_ft`].
     pub created_ft: Option<i64>,
+    /// `ChangeTime`, when Windows last changed the file in any way, from the
+    /// same place; `None` also when the info entry ends before it.
+    pub changed_ft: Option<i64>,
     /// `None` when the info entry ends before `Usn`, and for a listing.
     pub security: Option<LayoutSecurity>,
     /// Every hard-link name of this file, in chain order (including DOS-only
@@ -313,7 +316,8 @@ struct RawNameEntry {
 }
 
 /// Prefix of `FILE_LAYOUT_INFO_ENTRY.BasicInformation` through
-/// `LastWriteTime` (24 bytes): the dates this parser reads.
+/// `LastWriteTime` (24 bytes): the dates this parser reads before
+/// `ChangeTime`, which it reads on its own ([`INFO_CHANGE_TIME_OFFSET`]).
 #[derive(FromBytes, KnownLayout, Immutable, Unaligned)]
 #[repr(C)]
 struct RawInfoPrefix {
@@ -323,6 +327,11 @@ struct RawInfoPrefix {
     last_access_time: I64,
     last_write_time: I64,
 }
+
+/// Offset of `ChangeTime` in `FILE_LAYOUT_INFO_ENTRY`, right after
+/// [`RawInfoPrefix`]. An entry that declares fewer bytes than `ChangeTime`
+/// needs still gives the dates before it.
+const INFO_CHANGE_TIME_OFFSET: usize = 24;
 
 /// `FILE_LAYOUT_INFO_ENTRY.SecurityId` and `Usn` (12 bytes), at
 /// [`INFO_SECURITY_OFFSET`].
@@ -474,6 +483,7 @@ fn parse_file(
     // --- extra info (dates, security ID and USN) ---------------------------
     let mut mtime_ft = None;
     let mut created_ft = None;
+    let mut changed_ft = None;
     let mut security = None;
     if entry.extra_info_offset.get() != 0 {
         let info_off = follow_offset(
@@ -496,6 +506,14 @@ fn parse_file(
             let info: RawInfoPrefix = read_struct(buf, info_off, "FILE_LAYOUT_INFO_ENTRY")?;
             mtime_ft = Some(info.last_write_time.get());
             created_ft = Some(info.creation_time.get());
+        }
+        if available >= INFO_CHANGE_TIME_OFFSET + size_of::<I64>() {
+            let changed: I64 = read_struct(
+                buf,
+                info_off + INFO_CHANGE_TIME_OFFSET,
+                "FILE_LAYOUT_INFO_ENTRY.ChangeTime",
+            )?;
+            changed_ft = Some(changed.get());
         }
         if available >= INFO_ENTRY_LEGACY_LEN {
             let ids: RawInfoSecurity = read_struct(
@@ -561,6 +579,7 @@ fn parse_file(
         size,
         mtime_ft,
         created_ft,
+        changed_ft,
         security,
         names,
     })
@@ -1117,6 +1136,18 @@ mod tests {
         patch_u32(&mut buf, ENTRY_EXTRA_INFO_LENGTH, 16);
         let parsed = walk_layout_buffer(&buf).expect("short info entry parses");
         assert_eq!(parsed[0].mtime_ft, None);
+    }
+
+    /// `ChangeTime` follows `LastWriteTime`, so an entry that ends between
+    /// them gives the date modified without the change time. Reading both
+    /// as one struct would lose the date modified of such an entry.
+    #[test]
+    fn info_entry_that_ends_before_change_time_keeps_the_date_modified() {
+        let mut buf = build_layout_buffer(std::slice::from_ref(&one_file()));
+        patch_u32(&mut buf, ENTRY_EXTRA_INFO_LENGTH, 31);
+        let parsed = walk_layout_buffer(&buf).expect("short info entry parses");
+        assert_eq!(parsed[0].mtime_ft, Some(133_800_000_000_000_000));
+        assert_eq!(parsed[0].changed_ft, None);
     }
 
     // ---------------------------------------------------------------------

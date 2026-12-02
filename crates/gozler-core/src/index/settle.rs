@@ -769,6 +769,7 @@ mod tests {
             size: (!is_dir).then_some(0),
             mtime_ft: Some(0),
             created_ft: None,
+            changed_ft: None,
             security: None,
             names: vec![LayoutName {
                 parent_frn: folder,

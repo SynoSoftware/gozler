@@ -16,6 +16,7 @@
 use super::descriptors::DescriptorId;
 use crate::attributes::PackedAttributes;
 use crate::links::ReparseTarget;
+use crate::output::FILETIME_UNIX_EPOCH;
 use crate::types::{EntryIdx, Frn, NIL};
 use allocator_api2::alloc::{Allocator, Global};
 use core::num::NonZeroU32;
@@ -998,6 +999,33 @@ pub(crate) const SIZE_UNKNOWN: u64 = u64::MAX;
 /// Sentinel mtime meaning "unknown".
 pub(crate) const MTIME_UNKNOWN: i64 = i64::MIN;
 
+/// When Windows last changed a file or folder in any way: its data, name,
+/// folder, attributes, permissions or links. The index holds it in whole
+/// seconds since 1970-01-01 UTC, so it fits an entry's 4-byte `folder` value
+/// ([`FolderOrTime`]); 0 is unknown, which orders before every known time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ChangeTime(u32);
+
+impl ChangeTime {
+    pub(crate) const UNKNOWN: ChangeTime = ChangeTime(0);
+    /// The FILETIME ticks in one step of a time: a second.
+    pub(crate) const TICKS: i64 = 10_000_000;
+    /// The latest time a `folder` value holds, in 2097.
+    const LATEST: u32 = u32::MAX - ROWS;
+
+    /// `filetime` in whole seconds. A time before 1970 is unknown, and a time
+    /// after [`Self::LATEST`] becomes that time.
+    pub(crate) fn from_filetime(filetime: i64) -> ChangeTime {
+        let seconds = filetime.saturating_sub(FILETIME_UNIX_EPOCH) / Self::TICKS;
+        ChangeTime(seconds.clamp(0, i64::from(Self::LATEST)) as u32)
+    }
+
+    /// The time as the FILETIME its second starts at, `None` while unknown.
+    pub(crate) fn filetime(self) -> Option<i64> {
+        (self != Self::UNKNOWN).then(|| i64::from(self.0) * Self::TICKS + FILETIME_UNIX_EPOCH)
+    }
+}
+
 /// The width of a volume's file IDs, which its filesystem decides: NTFS IDs
 /// fit in 64 bits, keyed by their record number, and ReFS IDs take 128 bits,
 /// whose low bytes repeat across folders, so they are keyed whole.
@@ -1109,7 +1137,7 @@ pub const CREATED_ENTRY_BYTES: u64 = size_of::<i64>() as u64;
 
 /// The values only a folder has, in a row of the folder table that its
 /// entry's `folder` column names. Most entries are files, so these values
-/// take 4 bytes an entry and 16 a folder, not 16 an entry.
+/// take 4 bytes an entry and 20 a folder, not 20 an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Folder {
     /// Head of the folder's CHILD chain. With `next_child`/`prev_child` this
@@ -1124,9 +1152,12 @@ struct Folder {
     /// How many files and folders the folder holds below it, kept beside its
     /// size sum (see `VolumeIndex::compute_folder_sizes`).
     below: Counts,
+    /// The date recently changed of the row's entry, which an entry without
+    /// a row keeps in its `folder` value instead.
+    change_time: ChangeTime,
 }
 
-const _: () = assert!(size_of::<Folder>() == 16);
+const _: () = assert!(size_of::<Folder>() == 20);
 
 impl Folder {
     /// What an entry without a row reads: no child, no descriptor, nothing
@@ -1138,11 +1169,54 @@ impl Folder {
             files: 0,
             folders: 0,
         },
+        change_time: ChangeTime::UNKNOWN,
     };
 }
 
-/// The `folder` value of an entry that has no row in the folder table.
-const NO_FOLDER: u32 = u32::MAX;
+/// How many rows the folder table can hold: an entry's `folder` value below
+/// it names a row, and one from it up holds a [`ChangeTime`].
+const ROWS: u32 = 1 << 28;
+
+/// An entry's value in the `folder` column: its row in the folder table, or,
+/// while it has none, its [`ChangeTime`]. Most entries are files without a
+/// row, so their date recently changed takes no byte of its own; an entry
+/// with a row keeps it in the row. Rows take the low values, so finding an
+/// entry's row costs one comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FolderOrTime(u32);
+
+/// What a [`FolderOrTime`] holds.
+enum Held {
+    Row(u32),
+    Time(ChangeTime),
+}
+
+impl FolderOrTime {
+    /// The value of an entry without a row whose time is unknown.
+    const UNKNOWN: FolderOrTime = FolderOrTime(ROWS);
+
+    /// # Panics
+    ///
+    /// When `row` is not below [`ROWS`], which only a volume with that many
+    /// folders reaches.
+    fn row(row: u32) -> FolderOrTime {
+        assert!(row < ROWS, "a volume holds fewer folders than ROWS");
+        FolderOrTime(row)
+    }
+
+    fn time(time: ChangeTime) -> FolderOrTime {
+        FolderOrTime(ROWS + time.0)
+    }
+
+    #[inline]
+    fn held(self) -> Held {
+        if self.0 < ROWS {
+            Held::Row(self.0)
+        } else {
+            Held::Time(ChangeTime(self.0 - ROWS))
+        }
+    }
+}
 
 /// Struct-of-arrays entry storage. Every column is indexed by [`EntryIdx`];
 /// one entry exists per link name, so a hard-linked file has several entries
@@ -1173,8 +1247,7 @@ pub(crate) struct EntryTable {
     /// [`Folder::first_child`].
     next_child: Buf<EntryIdx>,
     prev_child: Buf<EntryIdx>,
-    /// Each entry's row in `folders`, or [`NO_FOLDER`].
-    folder: Buf<u32>,
+    folder: Buf<FolderOrTime>,
     folders: Buf<Folder>,
     /// The rows of `folders` that no entry holds.
     free_folders: Buf<u32>,
@@ -1228,8 +1301,9 @@ impl SlotNote {
 }
 
 /// The moment an open search found its matches, for
-/// [`EntryTable::changed_since`].
-#[derive(Clone, Copy, Debug)]
+/// [`EntryTable::changed_since`]. Two equal marks have no change noted
+/// between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ChangeMark {
     changes: u64,
     path_changes: u64,
@@ -1298,8 +1372,8 @@ impl EntryTable {
             self.prev_same[i] = NIL;
             self.next_child[i] = NIL;
             self.prev_child[i] = NIL;
-            // `tombstone` freed the slot's folder row.
-            debug_assert_eq!(self.folder[i], NO_FOLDER);
+            // `tombstone` freed the slot's folder row and forgot its time.
+            debug_assert_eq!(self.folder[i], FolderOrTime::UNKNOWN);
             idx
         } else {
             let idx = self.frn.len() as EntryIdx;
@@ -1318,7 +1392,7 @@ impl EntryTable {
             push_step(&mut self.prev_same, NIL);
             push_step(&mut self.next_child, NIL);
             push_step(&mut self.prev_child, NIL);
-            push_step(&mut self.folder, NO_FOLDER);
+            push_step(&mut self.folder, FolderOrTime::UNKNOWN);
             idx
         }
     }
@@ -1346,8 +1420,8 @@ impl EntryTable {
         self.prev_child[i] = NIL;
         // The row goes back empty, so the next entry that takes it gets no
         // other folder's descriptor or counts.
-        let row = std::mem::replace(&mut self.folder[i], NO_FOLDER);
-        if row != NO_FOLDER {
+        let held = std::mem::replace(&mut self.folder[i], FolderOrTime::UNKNOWN);
+        if let Held::Row(row) = held.held() {
             self.folders[row as usize] = Folder::EMPTY;
             push_step(&mut self.free_folders, row);
         }
@@ -1444,29 +1518,52 @@ impl EntryTable {
     /// has none.
     #[inline]
     fn folder_of(&self, idx: EntryIdx) -> &Folder {
-        match self.folder[idx as usize] {
-            NO_FOLDER => &Folder::EMPTY,
-            row => &self.folders[row as usize],
+        match self.folder[idx as usize].held() {
+            Held::Row(row) => &self.folders[row as usize],
+            Held::Time(_) => &Folder::EMPTY,
         }
     }
-    /// The row of `idx` to change, made when it has none.
+    /// The row of `idx` to change, made when it has none. A new row takes
+    /// over the time its entry's `folder` value held.
     fn folder_mut(&mut self, idx: EntryIdx) -> &mut Folder {
         let i = idx as usize;
-        if self.folder[i] == NO_FOLDER {
-            self.folder[i] = match self.free_folders.pop() {
-                Some(row) => row,
-                None => {
-                    push_step(&mut self.folders, Folder::EMPTY);
-                    (self.folders.len() - 1) as u32
-                }
-            };
-        }
-        &mut self.folders[self.folder[i] as usize]
+        let row = match self.folder[i].held() {
+            Held::Row(row) => row,
+            Held::Time(time) => {
+                let row = match self.free_folders.pop() {
+                    Some(row) => row,
+                    None => {
+                        push_step(&mut self.folders, Folder::EMPTY);
+                        (self.folders.len() - 1) as u32
+                    }
+                };
+                self.folders[row as usize].change_time = time;
+                self.folder[i] = FolderOrTime::row(row);
+                row
+            }
+        };
+        &mut self.folders[row as usize]
     }
     /// Whether `idx` has no row: then a value equal to [`Folder::EMPTY`]'s
     /// needs none.
     fn lacks_folder(&self, idx: EntryIdx) -> bool {
-        self.folder[idx as usize] == NO_FOLDER
+        matches!(self.folder[idx as usize].held(), Held::Time(_))
+    }
+    /// The entry's date recently changed.
+    #[inline]
+    pub(crate) fn change_time(&self, idx: EntryIdx) -> ChangeTime {
+        match self.folder[idx as usize].held() {
+            Held::Row(row) => self.folders[row as usize].change_time,
+            Held::Time(time) => time,
+        }
+    }
+    #[inline]
+    pub(crate) fn set_change_time(&mut self, idx: EntryIdx, time: ChangeTime) {
+        let i = idx as usize;
+        match self.folder[i].held() {
+            Held::Row(row) => self.folders[row as usize].change_time = time,
+            Held::Time(_) => self.folder[i] = FolderOrTime::time(time),
+        }
     }
     #[inline]
     pub(crate) fn below(&self, idx: EntryIdx) -> Counts {
@@ -1649,11 +1746,13 @@ impl EntryTable {
         // free ones; a dead slot holds no row.
         let held = self.folders.len() - self.free_folders.len();
         let mut folders = Buf::with_capacity_in(with_headroom(held), alloc_of(&self.folders));
-        for row in self.folder.iter_mut().filter(|row| **row != NO_FOLDER) {
-            let mut folder = self.folders[*row as usize];
-            folder.first_child = moved(&remap, folder.first_child);
-            *row = folders.len() as u32;
-            folders.push(folder);
+        for value in self.folder.iter_mut() {
+            if let Held::Row(row) = value.held() {
+                let mut folder = self.folders[row as usize];
+                folder.first_child = moved(&remap, folder.first_child);
+                *value = FolderOrTime::row(folders.len() as u32);
+                folders.push(folder);
+            }
         }
         self.folders = folders;
         self.free_folders.clear();

@@ -221,6 +221,11 @@ pub enum Test {
     /// [`Test::DateModified`]. Only an index with Dates created on holds
     /// the dates. From protocol 13.
     DateCreated(DateRange),
+    /// The date recently changed is in this range, resolved as for
+    /// [`Test::DateModified`]: when Windows last changed the entry in any
+    /// way, to the second. An addition within protocol 22, so an older
+    /// gozlerd skips it.
+    DateChanged(DateRange),
     /// The entry has every one of these attributes. From protocol 6.
     Attributes(Attributes),
     Unknown(Metadata),
@@ -282,6 +287,8 @@ pub enum Metadata {
     Size,
     DateModified,
     DateCreated,
+    /// An addition within protocol 22, so an older gozlerd skips its term.
+    DateChanged,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,12 +329,14 @@ impl Test {
             Test::Kind(Kind::Folder) => function(Function::Folder),
             Test::DateModified(_) => function(Function::Date(DateField::Modified)),
             Test::DateCreated(_) => function(Function::Date(DateField::Created)),
+            Test::DateChanged(_) => function(Function::Date(DateField::Changed)),
             Test::Attributes(_) => function(Function::Attributes),
             Test::Unknown(metadata) => {
                 let tested = match metadata {
                     Metadata::Size => Function::Size,
                     Metadata::DateModified => Function::Date(DateField::Modified),
                     Metadata::DateCreated => Function::Date(DateField::Created),
+                    Metadata::DateChanged => Function::Date(DateField::Changed),
                 };
                 function(tested) + "unknown"
             }
@@ -352,7 +361,11 @@ impl ParsedQuery {
         self.clauses.iter().flat_map(|c| &c.terms).any(|t| {
             matches!(
                 t.test,
-                Test::Size(_) | Test::DateModified(_) | Test::DateCreated(_) | Test::Unknown(_)
+                Test::Size(_)
+                    | Test::DateModified(_)
+                    | Test::DateCreated(_)
+                    | Test::DateChanged(_)
+                    | Test::Unknown(_)
             )
         })
     }
@@ -561,6 +574,14 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         example: "today",
         help: "Date created, with the values of `dm:`; needs Dates created, on the window's \
                Settings > Drives and service page",
+    },
+    SearchFunction {
+        names: &["rc", "recentchange", "date-recently-changed"],
+        function: Function::Date(DateField::Changed),
+        example: "today",
+        help: "Date recently changed: the last time Windows changed the file or folder in \
+               any way, such as its contents, name, folder, attributes or permissions; takes \
+               the values of `dm:`",
     },
     SearchFunction {
         names: &["path", "full-path"],
@@ -1133,6 +1154,7 @@ fn operand(word: &Word, options: &ParseOptions) -> Result<Operand, QueryError> {
                     return Ok(Operand::Text(Test::Unknown(match field {
                         DateField::Modified => Metadata::DateModified,
                         DateField::Created => Metadata::DateCreated,
+                        DateField::Changed => Metadata::DateChanged,
                     })));
                 }
                 let start = options.query_start.ok_or(QueryError::NoQueryStart(field))?;
@@ -1140,6 +1162,7 @@ fn operand(word: &Word, options: &ParseOptions) -> Result<Operand, QueryError> {
                 return Ok(Operand::Text(match field {
                     DateField::Modified => Test::DateModified(range),
                     DateField::Created => Test::DateCreated(range),
+                    DateField::Changed => Test::DateChanged(range),
                 }));
             }
             Some(Function::Path) => {

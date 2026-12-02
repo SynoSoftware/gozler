@@ -1,5 +1,5 @@
-//! The date resolver: a `dm:` or `dc:` value turned into the UTC bounds the
-//! daemon compares, from the query start and its time zone.
+//! The date resolver: a `dm:`, `dc:` or `rc:` value turned into the UTC
+//! bounds the daemon compares, from the query start and its time zone.
 //!
 //! Calendar periods run between local midnights, with weeks starting on the
 //! user's first day of the week, so a daylight-saving change can make a day
@@ -27,6 +27,8 @@ pub enum DateField {
     Modified,
     /// `dc:`
     Created,
+    /// `rc:`
+    Changed,
 }
 
 impl DateField {
@@ -35,6 +37,7 @@ impl DateField {
         match self {
             DateField::Modified => "dm:",
             DateField::Created => "dc:",
+            DateField::Changed => "rc:",
         }
     }
 }

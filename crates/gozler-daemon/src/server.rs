@@ -2028,6 +2028,7 @@ mod tests {
                 size: Some(size),
                 mtime_ft: Some(5),
                 created_ft: None,
+                changed_ft: None,
                 security: None,
                 names: vec![LayoutName {
                     parent_frn: NTFS_ROOT_FRN,
@@ -2057,6 +2058,7 @@ mod tests {
             size: Some(5),
             mtime_ft: Some(5),
             created_ft: None,
+            changed_ft: None,
             security: None,
             names: vec![LayoutName {
                 parent_frn: Frn(101),
@@ -2626,6 +2628,7 @@ mod tests {
                 size: Some(size),
                 mtime_ft: Some(5),
                 created_ft: None,
+                changed_ft: None,
                 security: None,
                 names: links
                     .iter()
