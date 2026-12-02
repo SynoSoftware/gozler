@@ -60,7 +60,8 @@ const QUERY_PAGE_BACKLOG: usize = 4;
 /// Idle/half-open connections are dropped after this long with no request, so a
 /// connected-but-silent client cannot block a task forever. The one-shot CLI
 /// client always writes immediately after connecting, well within this window.
-/// A held wear request is exempt (see `wear::hold`).
+/// A held wear request is exempt (see `wear::hold`), and a connection with a
+/// reply out waits [`WRITE_TIMEOUT`] instead (see [`handle_connection`]).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A connection whose client takes none of a reply for this long is dropped,
 /// so a client that stops reading cannot hold its result set and its
@@ -335,10 +336,14 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
     let mut decoder = gozler_core::proto::FrameDecoder::new(MAX_CLIENT_FRAME);
     let mut read_buf = vec![0u8; 16 * 1024];
     let mut unidentified_logged = false;
+    // Reap idle/half-open connections: a connected client that never sends a
+    // request is dropped after IDLE_TIMEOUT, freeing its task/buffer/pipe. Once
+    // a reply is out the wait is WRITE_TIMEOUT: the pipe can still hold the
+    // reply's last page, which a client printing to a paused console takes
+    // late, and the disconnect that follows the timeout discards it.
+    let mut wait = IDLE_TIMEOUT;
     loop {
-        // Reap idle/half-open connections: a connected client that never sends a
-        // request is dropped after IDLE_TIMEOUT, freeing its task/buffer/pipe.
-        let n = match tokio::time::timeout(IDLE_TIMEOUT, server.read(&mut read_buf)).await {
+        let n = match tokio::time::timeout(wait, server.read(&mut read_buf)).await {
             Ok(r) => r?,
             Err(_) => return Ok(()),
         };
@@ -387,7 +392,10 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
                     Access::Sees(visibility),
                 ) => {
                     match crate::wear::hold(server, &shared.volumes, visibility, *request).await? {
-                        crate::wear::Held::Answered => continue,
+                        crate::wear::Held::Answered => {
+                            wait = WRITE_TIMEOUT;
+                            continue;
+                        }
                         crate::wear::Held::Left => return Ok(()),
                     }
                 }
@@ -485,6 +493,7 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
             if client_left {
                 return Ok(());
             }
+            wait = WRITE_TIMEOUT;
         }
     }
 }
