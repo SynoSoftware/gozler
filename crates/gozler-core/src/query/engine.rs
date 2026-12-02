@@ -15,6 +15,7 @@
 //! [`super::ResultRows`] reads again when a page is built.
 
 use super::dates::DateRange;
+use super::need::Need;
 use super::order::{
     KeyValue, OrderFields, SortRecord, compare, folder_ranks, known_value, packed_folder_rank,
     primary_key,
@@ -379,8 +380,12 @@ pub(super) enum Matcher {
     /// Compiled case-insensitive unless the query matches case, when it
     /// tests the folded text like every other matcher. Only the pattern's
     /// non-ASCII runs are folded ([`folded_pattern`]), because folding its
-    /// ASCII would turn `\D` into `\d`.
-    Regex(Regex),
+    /// ASCII would turn `\D` into `\d`. A text that lacks the pattern's
+    /// `need` is turned away before the pattern runs.
+    Regex {
+        regex: Regex,
+        need: Option<Need>,
+    },
     Ordered {
         terms: Vec<OrderedTerm>,
         /// The query's match mode, which `terms` read for each term.
@@ -940,7 +945,7 @@ impl CompiledClause {
     /// at most [`MAX_PREFILTER_LITERALS`], when each of its terms is a
     /// positive name term or name wildcard, which gives one, an `ext:` term,
     /// which gives `.ext` for each value, or a name `regex:`, which gives
-    /// what its matches start with ([`regex_literals`]). A literal that
+    /// what its matches start with or hold ([`regex_literals`]). A literal that
     /// holds another is left out, because every name that contains it
     /// contains the other, and the literals that remain then count
     /// anywhere.
@@ -956,8 +961,9 @@ impl CompiledClause {
                 return None;
             }
             match &term.check {
-                Check::Text(Target::Name, Matcher::Regex(regex)) => {
-                    literals.extend(regex_literals(regex)?.into_iter().map(Literal::anywhere));
+                Check::Text(Target::Name, Matcher::Regex { regex, need }) => {
+                    let found = regex_literals(regex, need.as_ref())?;
+                    literals.extend(found.into_iter().map(Literal::anywhere));
                 }
                 Check::Text(Target::Name, matcher) => literals.push(matcher.name_literal()?),
                 // An empty value stands for names with no extension, which
@@ -1249,12 +1255,14 @@ impl Check {
             } else {
                 std::borrow::Cow::Owned(folded_pattern(pattern))
             };
-            RegexBuilder::new(&pattern)
+            let regex = RegexBuilder::new(&pattern)
                 .case_insensitive(!match_case)
                 .size_limit(REGEX_SIZE_LIMIT)
                 .dfa_size_limit(REGEX_CACHE_LIMIT)
                 .build()
-                .map_err(|e| QueryError::Malformed(Malformed::Regex(e.to_string())))
+                .map_err(|e| QueryError::Malformed(Malformed::Regex(e.to_string())))?;
+            let need = Need::of(&regex, match_case);
+            Ok::<_, QueryError>(Matcher::Regex { regex, need })
         };
         Ok(match test {
             Test::Name(s) => Check::Text(Target::Name, Matcher::Contains(finder(s))),
@@ -1267,8 +1275,8 @@ impl Check {
             Test::PathStart(s) => Check::Text(Target::Path, Matcher::Start(text(s))),
             Test::NameWildcard(s) => Check::Text(Target::Name, Matcher::Wildcard(wildcard(s))),
             Test::PathWildcard(s) => Check::Text(Target::Path, Matcher::Wildcard(wildcard(s))),
-            Test::NameRegex(s) => Check::Text(Target::Name, Matcher::Regex(regex(s)?)),
-            Test::PathRegex(s) => Check::Text(Target::Path, Matcher::Regex(regex(s)?)),
+            Test::NameRegex(s) => Check::Text(Target::Name, regex(s)?),
+            Test::PathRegex(s) => Check::Text(Target::Path, regex(s)?),
             Test::Ordered {
                 terms,
                 term_match,
@@ -1379,7 +1387,7 @@ impl Check {
                 | Matcher::WordStart(_)
                 | Matcher::Start(_) => 2,
                 Matcher::Wildcard(_) => 3,
-                Matcher::Regex(_) => 5,
+                Matcher::Regex { .. } => 5,
                 Matcher::Ordered { .. } => 4,
             },
             Check::Extension(_) => 4,
@@ -1564,13 +1572,30 @@ fn holds_between(range: SizeRange, least: u64, most: u64) -> Option<bool> {
     }
 }
 
+/// Literals one of which every match of `regex`, whose [`Need`] is `need`,
+/// holds: what its matches start with ([`prefix_literals`]) or the pieces
+/// its need gives ([`Need::needles`]), whichever are fewer and then longer.
+/// `regex:\d+_report` gives `_report`, which no match starts with, and
+/// `regex:\.(jpg|png)$` gives `.jpg` and `.png`, longer than its pieces
+/// `jpg` and `png`. `None` when neither gives a set without an empty one.
+fn regex_literals(regex: &Regex, need: Option<&Need>) -> Option<Vec<Vec<u8>>> {
+    [need.and_then(Need::needles), prefix_literals(regex)]
+        .into_iter()
+        .flatten()
+        .filter(|literals| !literals.is_empty() && literals.iter().all(|l| !l.is_empty()))
+        .min_by_key(|literals| {
+            let shortest = literals.iter().map(Vec::len).min();
+            (literals.len(), std::cmp::Reverse(shortest))
+        })
+}
+
 /// The literals one of which every match of `regex` starts with, folded as
 /// names are, from [`regex_syntax`]'s prefix extractor; `None` when it finds
 /// no finite set, such as for `.*x`. The pattern is read case-insensitively,
 /// and each case's spelling folds to the one the folded name holds. A
 /// literal the extractor cut inside a character keeps only its whole
 /// characters, so its folded form is still a prefix of the match.
-fn regex_literals(regex: &Regex) -> Option<Vec<Vec<u8>>> {
+fn prefix_literals(regex: &Regex) -> Option<Vec<Vec<u8>>> {
     use regex_syntax::hir::literal::{ExtractKind, Extractor};
     let hir = regex_syntax::ParserBuilder::new()
         .case_insensitive(true)
@@ -1659,7 +1684,7 @@ impl Matcher {
             Matcher::WholeWord(finder) => Some((finder.needle(), TermMatch::WholeWords)),
             Matcher::WordStart(finder) => Some((finder.needle(), TermMatch::WordStart)),
             Matcher::Start(start) => Some((start.as_slice(), TermMatch::NameStart)),
-            Matcher::Wildcard(_) | Matcher::Regex(_) | Matcher::Ordered { .. } => None,
+            Matcher::Wildcard(_) | Matcher::Regex { .. } | Matcher::Ordered { .. } => None,
         }
     }
 
@@ -1670,7 +1695,9 @@ impl Matcher {
             Matcher::WordStart(finder) => contains_at_word_start(finder, text),
             Matcher::Start(start) => text.starts_with(start),
             Matcher::Wildcard(wildcard) => wildcard.matches_into(text, code_points),
-            Matcher::Regex(regex) => regex.is_match(text),
+            Matcher::Regex { regex, need } => {
+                need.as_ref().is_none_or(|need| need.holds(text)) && regex.is_match(text)
+            }
             Matcher::Ordered { terms, .. } => ordered_parts(terms, text, |_| {}),
         }
     }
@@ -1689,7 +1716,7 @@ impl Matcher {
             }
             Matcher::Start(_)
             | Matcher::Wildcard(_)
-            | Matcher::Regex(_)
+            | Matcher::Regex { .. }
             | Matcher::Ordered { .. } => None,
         }
     }
@@ -1710,7 +1737,7 @@ impl Matcher {
     /// a link would find every entry below its target.
     fn reads_links(&self) -> bool {
         match self {
-            Matcher::Regex(_) => false,
+            Matcher::Regex { .. } => false,
             Matcher::Wildcard(wildcard) => wildcard.has_separator(),
             _ => self.literal().is_some_and(|text| text.contains(&b'\\')),
         }
@@ -1720,13 +1747,13 @@ impl Matcher {
     /// that passes this path matcher contains, so it lies inside one component
     /// of that path: the literal of a literal's or a wildcard's last component,
     /// or the longest part between separators of each literal that a regular
-    /// expression's matches start with ([`regex_literals`]). `None` when no
-    /// such set exists, as for `.*x` or `^\\`.
+    /// expression's matches start with or hold ([`regex_literals`]). `None`
+    /// when no such set exists, as for `.*x` or `^\\`.
     fn path_needles(&self) -> Option<Vec<Vec<u8>>> {
         let last_component = match self {
-            Matcher::Regex(regex) => {
+            Matcher::Regex { regex, need } => {
                 let mut parts = Vec::new();
-                for literal in regex_literals(regex)? {
+                for literal in regex_literals(regex, need.as_ref())? {
                     let longest = literal.split(|&b| b == b'\\').max_by_key(|p| p.len());
                     parts.push(longest.unwrap_or_default().to_vec());
                 }
@@ -1751,7 +1778,7 @@ impl Matcher {
                 Some(finder.needle())
             }
             Matcher::Start(start) => Some(start),
-            Matcher::Wildcard(_) | Matcher::Regex(_) | Matcher::Ordered { .. } => None,
+            Matcher::Wildcard(_) | Matcher::Regex { .. } | Matcher::Ordered { .. } => None,
         }
     }
     /// Appends to `parts` each part of `text` that this matcher matches, as
@@ -1782,7 +1809,7 @@ impl Matcher {
                 }
             }
             Matcher::Wildcard(wildcard) => wildcard.literal_parts(text, code_points, parts),
-            Matcher::Regex(regex) => parts.extend(regex.find_iter(text).map(|m| m.range())),
+            Matcher::Regex { regex, .. } => parts.extend(regex.find_iter(text).map(|m| m.range())),
             Matcher::Ordered { terms, .. } => {
                 let before = parts.len();
                 if !ordered_parts(terms, text, |range| parts.push(range)) {
@@ -4206,18 +4233,19 @@ mod tests {
     }
 
     proptest! {
-        /// A name `regex:` scans the names for what its matches start with,
-        /// and finds what testing every entry finds: over letters with case
-        /// and accent spellings, alternations, classes, optional and
-        /// repeated parts and anchors. A literal folded or cut wrongly would
-        /// hide matches without any error.
+        /// A name `regex:` scans the names for what its matches start with
+        /// or hold, and finds what testing every entry finds: over letters
+        /// with case and accent spellings, alternations, classes, optional
+        /// and repeated parts and anchors. A literal folded or cut wrongly
+        /// would hide matches without any error.
         #[test]
         fn a_regex_prefilter_finds_what_testing_every_entry_finds(
-            names in prop::collection::vec("[aAbKkéÉßs.]{1,6}", 1..12),
+            names in prop::collection::vec("[aAbKkéÉßs.0-9]{1,6}", 1..12),
             pattern in prop::collection::vec(
                 prop::sample::select(vec![
                     "a", "b", "k", "K", "é", "É", "e", "ß", "ss", "s", r"\.", ".", "^", "$",
-                    "(a|b)", "(é|k)", "[ab]", "[éK]", "a?", "b*", "k+", "(?:ss|ß)",
+                    "(a|b)", "(é|k)", "[ab]", "[éK]", "a?", "b*", "k+", "(?:ss|ß)", r"\d",
+                    "kab", "(kab|ssa)",
                 ]),
                 1..5,
             ),
@@ -4245,6 +4273,49 @@ mod tests {
             };
             let found = sorted(scan(&idx, r"C:\", &query, None, &seen, &never));
             prop_assert_eq!(found, sorted(every));
+        }
+
+        /// Every text a `regex:` matches holds its [`Need`], and its folded
+        /// form holds one of the need's needles, so turning a text away
+        /// before the pattern runs, or scanning the names for the needles,
+        /// hides no match. Both sides of the test above test the need, so
+        /// only this one sees a piece the text does not hold. The names
+        /// hold letters whose case spellings fold to another letter (the
+        /// Kelvin sign, the long s, sharp s, dotted and dotless i), a
+        /// ligature, accents precomposed and not, modifier letters and
+        /// Hangul.
+        #[test]
+        fn a_regex_matches_only_text_that_holds_its_need(
+            name in "[aAbkKsSiIıİ\u{212A}\u{17F}ßẞéÉ\u{301}ﬁᴬª가각x_0-9]{0,10}",
+            pattern in prop::collection::vec(
+                prop::sample::select(vec![
+                    "a", "k", "K", "s", "ss", "ß", "ẞ", "i", "ı", "İ", "é", "e\u{301}", "fi",
+                    "ﬁ", "가", "\u{212A}", "\u{17F}", "x_", "abc", "kab", r"\d", "[0-9]+", "[ab]",
+                    "[kK]", ".", "a?", "(ab|ks)", "(?:ss|ß)", "k+", "^", "$", r"\b", "(?-i)K",
+                    "(?i)k",
+                ]),
+                1..6,
+            ),
+            match_case: bool,
+        ) {
+            let Ok(Check::Text(_, Matcher::Regex { regex, need })) =
+                Check::new(&Test::NameRegex(pattern.concat()), match_case)
+            else {
+                return Ok(());
+            };
+            let folded = fold_accents(name.as_bytes());
+            let text = if match_case { name.as_bytes() } else { folded.as_slice() };
+            if let Some(need) = need.filter(|_| regex.is_match(text)) {
+                prop_assert!(need.holds(text), "{:?} {:?}", pattern.concat(), name);
+                if let Some(needles) = need.needles() {
+                    prop_assert!(
+                        needles.iter().any(|n| memmem::find(&folded, n).is_some()),
+                        "{:?} {:?}",
+                        pattern.concat(),
+                        name
+                    );
+                }
+            }
         }
     }
 

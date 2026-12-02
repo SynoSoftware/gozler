@@ -180,6 +180,15 @@ fn bench_query(c: &mut Criterion<measure::Measure>) {
         ("medium(report)", "report"),
         ("common(document)", "document"),
         ("wildcard(*.dll)", "*.dll"),
+        // No literal starts each match, so only what every match holds
+        // drives the name scan.
+        (r"regex(\d+_report)", r"regex:\d+_report"),
+        // A full-path pattern: its pieces pick the folders to walk below,
+        // and each candidate's path is searched for them before it runs.
+        (
+            r"regex(bin_x64_05\\kernel32)",
+            r"regex:bin_x64_05\\kernel32",
+        ),
         ("two-term(report txt)", "report txt"),
         // No name term drives the name scan, so the candidates are the
         // folders whose names hold `bin_x64_03`, the term's last part, and
