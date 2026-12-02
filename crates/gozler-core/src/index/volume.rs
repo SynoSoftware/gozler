@@ -2670,8 +2670,17 @@ impl Iterator for SubtreeWalk<'_> {
                     self.cur = sib;
                     break;
                 }
+                // A consistent tree climbs back to `root` in as many steps
+                // as the walk went down. Needing more means a parent link
+                // and a child chain disagree, which only corrupt links give,
+                // and climbing on would loop here forever under the index's
+                // read lock, which also holds off the journal writer.
+                if self.level <= 1 {
+                    self.cur = NIL;
+                    break;
+                }
                 at = self.entries.parent(at);
-                self.level = self.level.saturating_sub(1);
+                self.level -= 1;
                 if at == self.root || at == NIL {
                     self.cur = NIL;
                     break;
