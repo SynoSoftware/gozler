@@ -316,6 +316,10 @@ impl ResultSnapshot {
             if stop.load(atomic::Ordering::Relaxed) {
                 return Err(Stopped.into());
             }
+            // The hold reads every row, so they are in RAM first, as a page's
+            // rows are (`SnapshotRows::page`); a copy would double the memory
+            // of a broad search's rows.
+            answer.rows.touch();
             let (matches, seen_by) = {
                 let held = volume.read();
                 let index: &VolumeIndex = &held.index;
@@ -411,6 +415,8 @@ impl ResultSnapshot {
             if stop.load(atomic::Ordering::Relaxed) {
                 return Err(Stopped);
             }
+            // Copied before the hold, as a page's rows are (`SnapshotRows::page`).
+            let mut slots = self.slots[v].clone();
             let held = volume.read();
             let index: &VolumeIndex = &held.index;
             if !held.complete
@@ -428,7 +434,6 @@ impl ResultSnapshot {
             }
             writes_partial |= index.writes().is_part_of_hour();
             let seen_by = viewer.seen_by(index);
-            let mut slots = self.slots[v].clone();
             slots.grow(index.slot_count());
             {
                 let mut matches = answer.matches_now(index, query, &seen_by);
@@ -726,44 +731,54 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
     /// that made the result snapshot, changed since that search: a file
     /// matches that is no row, or a row no longer matches or names another
     /// file now. Under each volume's read lock it tests only the entries
-    /// that changed since the search, and finds them among the rows by
-    /// their slots. A change that the changed entries cannot tell, such as
-    /// a renamed folder under a search of full paths, counts as a change.
+    /// that changed since the search; with the lock released, it finds them
+    /// among the rows by their slots, because the rows' slots are ordinary
+    /// memory that Windows may have paged out. A change that the changed
+    /// entries cannot tell, such as a renamed folder under a search of full
+    /// paths, counts as a change.
     pub fn check_matches(&mut self, query: &CompiledQuery) {
         let snapshot = self.snapshot;
         for (v, volume) in self.volumes.iter().enumerate() {
             let answer = &snapshot.answers[v];
-            let held = volume.read();
-            let index: &VolumeIndex = &held.index;
-            let Some((entries, _)) = answer.changed_since(index, query) else {
-                self.matches_changed = true;
-                return;
-            };
-            if entries.is_empty() {
-                continue;
-            }
-            // The pages that follow reuse what the viewer sees.
-            let reader = &mut self.readers[v];
-            let guid = volume.mounts().guid;
-            reader.begin_page(index, answer, guid, self.viewer, &mut self.names);
-            let (seen_by, _) = (reader.view.as_ref()).expect("begin_page asked the viewer");
-            let mut matches = answer.matches_now(index, query, seen_by);
-            let slots = &snapshot.slots[v];
-            // The rows that changed and still match.
-            let mut still = Vec::new();
-            for idx in entries {
-                match (slots.contains(idx), matches(idx)) {
-                    (true, true) => still.push(idx),
-                    (false, false) => {}
-                    (true, false) | (false, true) => {
-                        self.matches_changed = true;
-                        return;
-                    }
+            // Each changed entry and whether it matches now, and those of
+            // the matching ones whose slot a new entry took.
+            let (now, reused) = {
+                let held = volume.read();
+                let index: &VolumeIndex = &held.index;
+                let Some((entries, _)) = answer.changed_since(index, query) else {
+                    self.matches_changed = true;
+                    return;
+                };
+                if entries.is_empty() {
+                    continue;
                 }
-            }
-            if !still.is_empty() && answer.any_reused(index, &still) {
-                self.matches_changed = true;
-                return;
+                // The pages that follow reuse what the viewer sees.
+                let reader = &mut self.readers[v];
+                let guid = volume.mounts().guid;
+                reader.begin_page(index, answer, guid, self.viewer, &mut self.names);
+                let (seen_by, _) = (reader.view.as_ref()).expect("begin_page asked the viewer");
+                let mut matches = answer.matches_now(index, query, seen_by);
+                let now: Vec<(EntryIdx, bool)> =
+                    entries.into_iter().map(|idx| (idx, matches(idx))).collect();
+                let matching: Vec<EntryIdx> = (now.iter())
+                    .filter(|(_, m)| *m)
+                    .map(|&(idx, _)| idx)
+                    .collect();
+                (now, answer.reused_among(index, &matching))
+            };
+            let slots = &snapshot.slots[v];
+            for (idx, matches) in now {
+                let changed = match (slots.contains(idx), matches) {
+                    // A row that still matches, unless a new entry took its
+                    // slot since its file ID was read.
+                    (true, true) => reused.as_ref().is_none_or(|r| r.contains(&idx)),
+                    (false, false) => false,
+                    (true, false) | (false, true) => true,
+                };
+                if changed {
+                    self.matches_changed = true;
+                    return;
+                }
             }
         }
     }
@@ -786,9 +801,27 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
         let snapshot = self.snapshot;
         let page_end = self.end.min(self.next.saturating_add(page_rows as u64));
         let mut reads = vec![false; self.volumes.len()];
-        for at in self.next..page_end {
-            reads[snapshot.volume_of(at)] = true;
-        }
+        // The page's rows and the volume of each, copied before any lock is
+        // taken: a snapshot is ordinary memory, which Windows may have paged
+        // out, and a read of it under a lock makes the journal tail and every
+        // other request wait for the disk (DESIGN.md: Answering under load).
+        let mut taken = vec![0; self.volumes.len()];
+        let tags: Vec<u8> = (self.next..page_end)
+            .map(|at| {
+                let v = snapshot.volume_of(at);
+                reads[v] = true;
+                taken[v] += 1;
+                u8::try_from(v).expect("into_snapshot checked the volume count")
+            })
+            .collect();
+        let copies: Vec<RowList> = (snapshot.answers.iter().zip(&self.readers).zip(&taken))
+            .map(|((answer, reader), &rows)| {
+                let mut copy = RowList::Narrow(Vec::new());
+                (answer.rows).copy_range(reader.next..reader.next + rows, &mut copy);
+                copy
+            })
+            .collect();
+        let mut copied = vec![0; self.volumes.len()];
         let held: Vec<Option<V::Index<'_>>> = self
             .volumes
             .iter()
@@ -806,12 +839,13 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
             let guid = volume.mounts().guid;
             reader.begin_page(index, answer, guid, self.viewer, &mut self.names);
         }
-        while self.next < page_end {
-            let v = snapshot.volume_of(self.next);
+        for &tag in &tags {
+            let v = usize::from(tag);
+            let row = copies[v].get(copied[v]);
+            copied[v] += 1;
             let answer = &snapshot.answers[v];
             let reader = &mut self.readers[v];
             let index: &VolumeIndex = held[v].as_deref().expect("the page holds the row's volume");
-            let row = answer.rows.get(reader.next);
             let (seen_by, folders) =
                 (reader.view.as_mut()).expect("begin_page asked the viewer and made the copy");
             let folder = if reader.scope_gone {

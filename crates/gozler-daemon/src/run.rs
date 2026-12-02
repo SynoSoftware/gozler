@@ -5,6 +5,8 @@
 use anyhow::{Context, Result};
 use tokio::sync::watch;
 
+use gozler_core::index::Pages;
+
 use crate::supervisor::Supervisor;
 use crate::{bootstrap, server};
 
@@ -14,6 +16,7 @@ use crate::{bootstrap, server};
 /// bootstrap gets results flagged incomplete, not "the daemon is not running".
 /// Each volume is `Bootstrapping` until its tail has built its index.
 pub(crate) fn start_engine() -> Result<Supervisor> {
+    lock_program();
     let enumerated = bootstrap::enumerate_all()?;
     Supervisor::spawn(
         enumerated,
@@ -63,37 +66,36 @@ pub(crate) fn allocator_committed() -> u64 {
         .unwrap_or(0)
 }
 
-/// Returns to Windows all the memory that startup indexing freed, its
-/// enumeration buffers and slack, once no volume is `Bootstrapping`, so
-/// [`keep_resident`] does not keep that memory in RAM.
+/// Returns to Windows, at once, the memory the calling thread freed and
+/// every free page the allocator holds: a tail calls it after each build,
+/// whose enumeration buffers and slack it frees, and the supervisor once no
+/// volume is `Bootstrapping`. mimalloc 3 gives back only the calling
+/// thread's freed pages, so each thread that does large work calls it.
 pub(crate) fn return_bootstrap_memory() {
     // SAFETY: mi_collect takes no pointers and is documented safe to call
     // from any thread at any time.
     unsafe { libmimalloc_sys::mi_collect(true) };
 }
 
-/// What [`keep_resident`] adds to gozlerd's private bytes: the pages of its
-/// program and its libraries, which the private bytes do not count.
-const PROGRAM_PAGES: u64 = 32 << 20;
+/// Where every index of gozlerd takes its memory: pages locked in RAM, so a
+/// search never waits for the pagefile while it holds an index's read lock,
+/// which would make the journal tail and every other request wait behind it,
+/// and so no file name in an index reaches the pagefile. Nothing else of
+/// gozlerd is locked but its program ([`lock_program`]).
+pub(crate) const INDEX_PAGES: Pages = Pages::growing_in_place(&gozler_winfs::LockedPages);
 
-/// Keeps everything gozlerd holds in RAM: its private bytes and
-/// [`PROGRAM_PAGES`] become its hard working-set minimum, so Windows does not
-/// page the indexes out under memory pressure. A search that meets a paged-out
-/// index reads it back from the disk one page at a time while it holds the
-/// index's read lock, and the journal tail and every other request wait
-/// behind it, so a search of milliseconds takes as long as the disk needs.
-/// The supervisor calls it on every scan, so the minimum follows the indexes
-/// as they grow and shrink. Returns the minimum set.
-///
-/// # Errors
-/// Fails when the counters cannot be read, or when Windows refuses the
-/// minimum, as it may for more memory than it can spare.
-pub(crate) fn keep_resident() -> Result<u64, gozler_winfs::WinError> {
-    let minimum = gozler_winfs::self_memory()?
-        .private_bytes
-        .saturating_add(PROGRAM_PAGES);
-    gozler_winfs::pin_working_set(minimum)?;
-    Ok(minimum)
+/// Locks gozlerd's program in RAM, so a request after a long idle time does
+/// not wait for its code to be read back, and logs the outcome. When
+/// Windows refuses, the working-set minimum keeps room for the program
+/// instead (`gozler_winfs::lock_program`).
+fn lock_program() {
+    match gozler_winfs::lock_program() {
+        Ok(bytes) => tracing::info!(program_mb = bytes >> 20, "keeping the program in RAM"),
+        Err(e) => tracing::warn!(
+            error = %e,
+            "Windows does not keep the program in RAM; a request after a long idle time may wait for the disk"
+        ),
+    }
 }
 
 /// Console entry: start indexing, serve on the pipe, and stop on Ctrl+C.

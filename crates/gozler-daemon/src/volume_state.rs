@@ -230,7 +230,11 @@ impl VolumeState {
             mounts,
             filesystem,
             indexed: RwLock::new(Indexed {
-                index: VolumeIndex::with_ids(NTFS_ROOT_FRN, filesystem.ids()),
+                index: VolumeIndex::with_ids(
+                    NTFS_ROOT_FRN,
+                    filesystem.ids(),
+                    crate::run::INDEX_PAGES,
+                ),
                 metadata_pending: false,
                 journal_max_bytes: None,
                 built: false,

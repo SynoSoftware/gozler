@@ -135,11 +135,11 @@ fn arb_ids() -> impl Strategy<Value = Ids> {
 /// placeholder root the daemon gives a volume before its first build.
 #[test]
 fn the_filesystem_decides_the_width_of_the_ids() {
-    let mut ntfs = VolumeIndex::with_ids(NTFS_ROOT_FRN, IdWidth::Narrow);
+    let mut ntfs = VolumeIndex::with_ids(NTFS_ROOT_FRN, IdWidth::Narrow, Pages::HEAP);
     ntfs.insert_enum(&create(frn(100), root_frn(), "a", false));
     assert!(!ntfs.has_wide_ids());
     assert_eq!(ntfs.memory().frn_map_kind, "sparse");
-    let refs = VolumeIndex::with_ids(NTFS_ROOT_FRN, IdWidth::Wide);
+    let refs = VolumeIndex::with_ids(NTFS_ROOT_FRN, IdWidth::Wide, Pages::HEAP);
     assert!(refs.has_wide_ids());
     assert_eq!(refs.memory().frn_map_kind, "wide");
 }
@@ -670,6 +670,53 @@ fn the_descriptor_column_follows_each_folder() {
         create(metadata, extend, "$RmMetadata", true),
     ]));
     assert!(outcome.needs_descriptor.is_empty(), "{outcome:?}");
+}
+
+/// A removed folder's row in the folder table goes to the next folder that
+/// needs one, which may be in another slot. Unless the removal empties the
+/// row, that folder shows its names to every user who could list the removed
+/// one, until the service reads its own descriptor.
+#[test]
+fn a_freed_folder_row_carries_nothing_to_the_next_folder() {
+    let root = root_frn();
+    let mut idx = new_index();
+    let (gone, next, child) = (frn(100), frn(101), frn(102));
+    idx.apply_batch(&settle::Batch::of(&[create(gone, root, "gone", true)]));
+    idx.set_folder_descriptor(gone, b"gone");
+    idx.apply_batch(&settle::Batch::of(&[delete(gone)]));
+    idx.apply_batch(&settle::Batch::of(&[
+        create(next, root, "next", true),
+        create(child, next, "child.txt", false),
+    ]));
+    assert_eq!(idx.folder_descriptor(next), None);
+}
+
+/// The folder links' targets share one text, which is written again once
+/// most of it belongs to removed links. A row that kept its old place in the
+/// text would then name another link's bytes, and a search through that
+/// link would scan the wrong folder.
+#[test]
+fn a_link_keeps_its_target_when_the_targets_text_is_written_again() {
+    use crate::links::ReparseTarget;
+    let mut links = store::LinkTargets::new(store::Pages::HEAP);
+    let target = |n: u64| {
+        let path = format!(r"D:\{n}\{}", "x".repeat(200));
+        if n.is_multiple_of(2) {
+            ReparseTarget::Absolute(path)
+        } else {
+            ReparseTarget::Relative(path)
+        }
+    };
+    for n in 0..100 {
+        assert!(links.set(frn(100 + n), &target(n)));
+    }
+    for n in (0..100).filter(|n| n % 10 != 0) {
+        assert!(links.remove(frn(100 + n)));
+    }
+    for n in (0..100).step_by(10) {
+        assert_eq!(links.get(frn(100 + n)), Some(target(n)));
+    }
+    assert_eq!(links.iter().count(), 10);
 }
 
 /// A user who may change a folder's permissions can change them in a loop,
@@ -2115,7 +2162,7 @@ proptest! {
         first in prop::collection::vec("[aAbB~ ]{0,3}", 0..30),
         changes in prop::collection::vec(name_change_strategy(), 0..40),
     ) {
-        let mut names = store::NameStore::new();
+        let mut names = store::NameStore::new(store::Pages::HEAP);
         // One id for each reference held.
         let mut held: Vec<store::NameId> =
             first.iter().map(|n| names.intern(n.as_bytes())).collect();
@@ -2179,7 +2226,7 @@ fn a_reparse_folder_is_read_on_ntfs_and_not_on_refs() {
         (Ids::Ntfs, IdWidth::Narrow, true),
         (Ids::Refs, IdWidth::Wide, false),
     ] {
-        let mut idx = VolumeIndex::with_ids(ids.root(), width);
+        let mut idx = VolumeIndex::with_ids(ids.root(), width, Pages::HEAP);
         let (plain, junction) = (ids.id(100), ids.id(101));
         idx.insert_listed(&listed(plain, ids.root(), "plain", true));
         idx.insert_listed(&LayoutFile {

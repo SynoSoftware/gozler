@@ -9,6 +9,8 @@ authors.workspace = true
 publish = false
 
 [target.'cfg(windows)'.dependencies]
+# The index's locked pages are an `Allocator` (`locked`).
+allocator-api2.workspace = true
 jiff.workspace = true
 windows-sys.workspace = true
 # widestring intentionally unused: UTF-16 conversions here are short, well-formed

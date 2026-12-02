@@ -435,7 +435,7 @@ pub(crate) enum Outcome {
     SettingsApplied,
     /// The service's status, its version, and the gozlerd.exe files around
     /// it.
-    Status(DaemonStatus, String, Programs),
+    Status(DaemonStatus, String, Box<Programs>),
     /// The rows an export has written so far.
     ExportProgress {
         rows: u64,

@@ -16,14 +16,14 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// The bytes the index allocates for each entry: 123 measured.
-const INDEX_BYTES_PER_ENTRY: u64 = 135;
-/// The most heap the empty search's first chunk holds at once: 274,723
+/// The bytes the index allocates for each entry: 106 measured.
+const INDEX_BYTES_PER_ENTRY: u64 = 117;
+/// The most heap the empty search's first chunk holds at once: 291,156
 /// measured, most of it the 16,384 rows.
-const EMPTY_SEARCH_PEAK: usize = 302_000;
+const EMPTY_SEARCH_PEAK: usize = 320_000;
 /// The most heap the first chunk of `report`, a word in most names, holds:
-/// 805,262 measured, most of it up to twice 16,384 kept records.
-const BROAD_SEARCH_PEAK: usize = 886_000;
+/// 543,134 measured, most of it the 16,384 rows and a bit for each slot.
+const BROAD_SEARCH_PEAK: usize = 598_000;
 
 /// The system heap, counting the bytes it holds now and the most at once.
 struct Counting;
@@ -41,6 +41,7 @@ fn grew(bytes: usize) {
 // the sizes of the blocks `System` gave or took back.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's guarantees for `layout`, passed on unchanged.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
             grew(layout.size());
@@ -49,6 +50,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's guarantees for `layout`, passed on unchanged.
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
             grew(layout.size());
@@ -57,11 +59,15 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` came from `System` with `layout`, as the caller
+        // guarantees, because every block of this allocator is one of its.
         unsafe { System.dealloc(ptr, layout) };
         HELD.fetch_sub(layout.size(), Relaxed);
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: as for `dealloc`, and the caller's guarantees for
+        // `new_size`, passed on unchanged.
         let moved = unsafe { System.realloc(ptr, layout, new_size) };
         if !moved.is_null() {
             if new_size >= layout.size() {

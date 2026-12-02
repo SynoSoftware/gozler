@@ -296,8 +296,8 @@ impl VolumeIndex {
         let frn = self.entries.frn(e);
         let next = self.entries.next_link(e);
         match self.head_of(frn) {
-            Some(head) if head == e && next == NIL => self.by_frn.remove(frn),
-            Some(head) if head == e => self.by_frn.set(frn, next),
+            Some(head) if head == e && next == NIL => self.by_frn.remove(frn, &self.entries),
+            Some(head) if head == e => self.by_frn.set(frn, next, &self.entries),
             Some(head) => {
                 let mut prev = head;
                 while self.entries.next_link(prev) != e && self.entries.next_link(prev) != NIL {

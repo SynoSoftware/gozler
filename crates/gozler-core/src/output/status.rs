@@ -28,27 +28,40 @@ pub fn write_status(s: &DaemonStatus, tz: &TimeZone, out: &mut impl Write) -> io
             bytes(s.process_private_bytes),
             bytes(s.process_working_set),
         )?;
-        // Where the private bytes go: the indexes and the result snapshots
-        // live in the allocator, which also holds other data and freed
-        // memory it has not returned yet; the rest of the private bytes are
-        // outside it.
+        // Where the private bytes go: the indexes take pages of their own,
+        // locked in RAM; the result snapshots live in the allocator, which
+        // also holds other data and freed memory it has not returned yet;
+        // the rest of the private bytes are outside both. A daemon that
+        // reports no index pages keeps its indexes in the allocator.
         if s.allocator_committed > 0 {
-            let indexes: u64 = s
-                .volumes
-                .iter()
-                .filter_map(|v| v.memory.as_ref())
-                .map(|m| m.total().alloc)
-                .sum();
-            let known = indexes.saturating_add(s.result_snapshots_bytes);
+            let (indexes, locked, in_allocator) = match s.index_pages {
+                Some(pages) => {
+                    let locked = if pages.locked == pages.held {
+                        ", all locked in RAM".to_owned()
+                    } else {
+                        format!(", {} of them locked in RAM", bytes(pages.locked))
+                    };
+                    (pages.held, locked, 0)
+                }
+                None => {
+                    let indexes: u64 = (s.volumes.iter())
+                        .filter_map(|v| v.memory.as_ref())
+                        .map(|m| m.total().alloc)
+                        .sum();
+                    (indexes, String::new(), indexes)
+                }
+            };
+            let known = in_allocator.saturating_add(s.result_snapshots_bytes);
             writeln!(
                 out,
-                "  indexes {}, result snapshots {}, other allocator memory {}, outside the allocator {}",
+                "  indexes {}{locked}; result snapshots {}, other allocator memory {}, outside the allocator {}",
                 bytes(indexes),
                 bytes(s.result_snapshots_bytes),
                 bytes(s.allocator_committed.saturating_sub(known)),
                 bytes(
-                    s.process_private_bytes
+                    (s.process_private_bytes)
                         .saturating_sub(s.allocator_committed)
+                        .saturating_sub(indexes - in_allocator)
                 ),
             )?;
         }

@@ -8,6 +8,8 @@
 //! reach an entry through them (`query::through`). [`parse_reparse_data`]
 //! reads a link's target from the disk's bytes.
 
+use crate::index::Pages;
+use crate::index::store::Buf;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use zerocopy::little_endian::{U16, U32};
@@ -232,6 +234,50 @@ pub(crate) fn below<'p>(path: &'p str, folder: &str) -> Option<&'p str> {
         .nth(depth - 1)?;
     let same = crate::fold::fold(&path.as_bytes()[..end]) == crate::fold::fold(folder.as_bytes());
     same.then(|| &path[end..])
+}
+
+/// A [`Links`] table kept in a source of [`Pages`], such as gozlerd's
+/// locked pages, so that a table kept between requests stays in RAM and no
+/// path in it reaches the pagefile: each link's path and target, one after
+/// another, each after its length.
+#[derive(Debug)]
+pub struct StoredLinks(Buf<u8>);
+
+/// The bytes before each path of [`StoredLinks`] that hold its length,
+/// little-endian.
+const STORED_LEN_BYTES: usize = 4;
+
+impl StoredLinks {
+    pub fn new(links: &Links, pages: Pages) -> Self {
+        let paths = || links.folders.iter().flat_map(|l| [&l.link, &l.target]);
+        let size = paths().map(|path| STORED_LEN_BYTES + path.len()).sum();
+        let mut bytes = pages.buf_with(size);
+        for path in paths() {
+            let len = u32::try_from(path.len()).expect("a path is far shorter than 4 GiB");
+            bytes.extend_from_slice(&len.to_le_bytes());
+            bytes.extend_from_slice(path.as_bytes());
+        }
+        Self(bytes)
+    }
+
+    /// The table, read back in its order.
+    pub fn links(&self) -> Links {
+        fn take(rest: &mut &[u8]) -> String {
+            let (len, tail) = rest.split_at(STORED_LEN_BYTES);
+            let len = u32::from_le_bytes(len.try_into().expect("split at its size"));
+            let (path, tail) = tail.split_at(len as usize);
+            *rest = tail;
+            String::from_utf8(path.to_vec()).expect("new stores the bytes of a String")
+        }
+        let mut folders = Vec::new();
+        let mut rest: &[u8] = &self.0;
+        while !rest.is_empty() {
+            let link = take(&mut rest);
+            let target = take(&mut rest);
+            folders.push(FolderLink { link, target });
+        }
+        folders.into()
+    }
 }
 
 /// Whether `path` is a drive's root name, such as `V:`.

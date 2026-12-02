@@ -364,7 +364,7 @@ pub(crate) fn build_index(
     // Read from the volume on every filesystem: NTFS gives record 5, and
     // ReFS gives its own, so neither root is assumed.
     let root = Frn(root_folder_id(guid_path).context("reading the root folder's file ID")?);
-    let mut index = VolumeIndex::with_ids(root, filesystem.ids());
+    let mut index = VolumeIndex::with_ids(root, filesystem.ids(), crate::run::INDEX_PAGES);
     index.keep_created(rules.dates_created);
 
     let read_start = Instant::now();
@@ -399,7 +399,11 @@ pub(crate) fn build_index(
             (read_start.elapsed().as_secs_f64(), None, None)
         }
         Filesystem::Ntfs => {
-            let mut progress = MftProgress::new(mft_records(handle).ok());
+            let records = mft_records(handle).ok();
+            if let Some(records) = records {
+                index.reserve_records(records);
+            }
+            let mut progress = MftProgress::new(records);
             report(progress.snapshot(&index));
             let mut buf = vec![0u8; IO_BUFFER_BYTES];
             let mut security = HashMap::new();
@@ -463,6 +467,8 @@ pub(crate) fn build_index(
     if enum_secs.is_some() {
         index.record_size_pass_stopped();
     }
+    // The read buffers and the build's tables are freed on this thread.
+    crate::run::return_bootstrap_memory();
     Ok(Some(BuiltIndex {
         index,
         read_secs,

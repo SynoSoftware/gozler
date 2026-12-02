@@ -700,6 +700,10 @@ pub struct DaemonStatus {
     pub allocator_committed: u64,
     /// The bytes the result snapshots the daemon keeps hold.
     pub result_snapshots_bytes: u64,
+    /// The pages the indexes take their memory from, which are not in the
+    /// allocator; `None` from a daemon whose indexes are in the allocator.
+    #[serde(default)]
+    pub index_pages: Option<IndexPages>,
     /// The Include settings the daemon applies; `None` from a daemon before
     /// protocol 8.
     #[serde(default)]
@@ -714,6 +718,15 @@ pub struct DaemonStatus {
     /// holds ([`Request::Status`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<Links>,
+}
+
+/// The bytes the daemon's indexes hold from Windows in pages of their own,
+/// and the bytes of them locked in RAM; the difference is what Windows
+/// refused to lock, which a search may wait for the disk to read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexPages {
+    pub held: u64,
+    pub locked: u64,
 }
 
 /// What a client sees in its searches, which gozlerd decides from the
@@ -1128,6 +1141,10 @@ mod tests {
             process_private_bytes: 987_654_321,
             allocator_committed: 876_543_210,
             result_snapshots_bytes: 32_000_000,
+            index_pages: Some(IndexPages {
+                held: 300_000_000,
+                locked: 290_000_000,
+            }),
             include: Some(crate::include::IndexSettings::default()),
             left_out: vec![LeftOutVolume {
                 guid: r"\\?\Volume{d}\".into(),

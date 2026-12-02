@@ -24,7 +24,7 @@
 
 use core::num::NonZeroU32;
 
-use super::store::{ComponentBytes, hash_bytes};
+use super::store::{Alloc, Buf, ComponentBytes, Pages, hash_bytes, reserve_step};
 
 /// One distinct descriptor of one index instance. IDs start at 1 and are
 /// only ever added while the instance lives, so an ID names the same bytes
@@ -42,21 +42,25 @@ impl DescriptorId {
     }
 }
 
-/// What one descriptor costs the table besides its bytes: its box and its
+/// What one descriptor costs the table besides its bytes: its end and its
 /// lookup bucket.
-const PER_ID: u64 = (size_of::<Box<[u8]>>() + size_of::<DescriptorId>() + 1) as u64;
+const PER_ID: u64 = (size_of::<u32>() + size_of::<DescriptorId>() + 1) as u64;
 
 /// How many bytes the table may grow past twice what its last
 /// [`DescriptorTable::collect`] kept before it asks for the next one.
 const SLACK: u64 = 1 << 20;
 
-/// Every distinct descriptor of one index, by [`DescriptorId`].
-#[derive(Debug, Default)]
+/// Every distinct descriptor of one index, by [`DescriptorId`], in the
+/// index's pages: every filtered request reads them under the index's read
+/// lock ([`Self::listable`]).
+#[derive(Debug)]
 pub(crate) struct DescriptorTable {
-    /// The bytes of each ID, at [`DescriptorId::slot`].
-    bytes: Vec<Box<[u8]>>,
+    /// The bytes of every ID, one after another, in ID order.
+    bytes: Buf<u8>,
+    /// Where the bytes of each ID end in `bytes`, at [`DescriptorId::slot`].
+    ends: Buf<u32>,
     /// The IDs, hashed by their bytes, so equal bytes always get the same ID.
-    by_bytes: hashbrown::HashTable<DescriptorId>,
+    by_bytes: hashbrown::HashTable<DescriptorId, Alloc>,
     /// What every ID costs: its bytes plus [`PER_ID`].
     held: u64,
     /// `held` right after the last [`Self::collect`]: what the folders used
@@ -64,27 +68,50 @@ pub(crate) struct DescriptorTable {
     kept: u64,
 }
 
+/// The bytes of the ID at `slot`, from a table's `bytes` and `ends`.
+fn bytes_in<'a>(bytes: &'a [u8], ends: &[u32], slot: usize) -> &'a [u8] {
+    let start = slot
+        .checked_sub(1)
+        .map_or(0, |before| ends[before] as usize);
+    &bytes[start..ends[slot] as usize]
+}
+
 impl DescriptorTable {
-    /// The ID of `descriptor`, added when the table does not hold it yet.
-    pub(crate) fn id_of(&mut self, descriptor: &[u8]) -> DescriptorId {
-        let hash = hash_bytes(descriptor);
-        if let Some(&id) = self
-            .by_bytes
-            .find(hash, |&id| &*self.bytes[id.slot()] == descriptor)
-        {
-            return id;
+    pub(crate) fn new(pages: Pages) -> Self {
+        Self {
+            bytes: pages.buf(),
+            ends: pages.buf(),
+            by_bytes: pages.table(),
+            held: 0,
+            kept: 0,
         }
-        self.bytes.push(descriptor.into());
-        self.held += descriptor.len() as u64 + PER_ID;
-        let id = u32::try_from(self.bytes.len())
-            .ok()
+    }
+
+    /// The ID of `descriptor`, added when the table does not hold it yet;
+    /// `None` when the table is full, with 4 GiB of distinct descriptors or
+    /// 2^32 of them, which no measured volume nears.
+    pub(crate) fn id_of(&mut self, descriptor: &[u8]) -> Option<DescriptorId> {
+        let hash = hash_bytes(descriptor);
+        if let Some(&id) = self.by_bytes.find(hash, |&id| self.bytes(id) == descriptor) {
+            return Some(id);
+        }
+        let end = u32::try_from(self.bytes.len() + descriptor.len()).ok()?;
+        let id = (u32::try_from(self.ends.len() + 1).ok())
             .and_then(NonZeroU32::new)
-            .map(DescriptorId)
-            .expect("a volume has fewer than 2^32 distinct descriptors");
-        let bytes = &self.bytes;
-        self.by_bytes
-            .insert_unique(hash, id, |&i| hash_bytes(&bytes[i.slot()]));
-        id
+            .map(DescriptorId)?;
+        reserve_step(&mut self.bytes, descriptor.len());
+        self.bytes.extend_from_slice(descriptor);
+        reserve_step(&mut self.ends, 1);
+        self.ends.push(end);
+        self.held += descriptor.len() as u64 + PER_ID;
+        let Self {
+            bytes,
+            ends,
+            by_bytes,
+            ..
+        } = self;
+        by_bytes.insert_unique(hash, id, |&i| hash_bytes(bytes_in(bytes, ends, i.slot())));
+        Some(id)
     }
 
     /// Whether the table has grown enough since the last [`Self::collect`]
@@ -95,15 +122,24 @@ impl DescriptorTable {
         self.held > 2 * self.kept + SLACK
     }
 
-    /// Keeps only the descriptors that `column` names, under new IDs, and
-    /// rewrites `column` to them. Every ID given out before changes meaning,
-    /// so the caller must make sure that nothing keeps one.
-    pub(crate) fn collect(&mut self, column: &mut [Option<DescriptorId>]) {
-        let mut kept = DescriptorTable::default();
-        let mut new_ids: Vec<Option<DescriptorId>> = vec![None; self.bytes.len()];
-        for id in column.iter_mut().flatten() {
-            let slot = id.slot();
-            *id = *new_ids[slot].get_or_insert_with(|| kept.id_of(&self.bytes[slot]));
+    /// Keeps only the descriptors that `column` names, under new IDs in a
+    /// new table in `pages`, and rewrites `column` to them. Every ID given
+    /// out before changes meaning, so the caller must make sure that nothing
+    /// keeps one. The kept descriptors fit, because they fitted before.
+    pub(crate) fn collect<'a>(
+        &mut self,
+        column: impl Iterator<Item = &'a mut Option<DescriptorId>>,
+        pages: Pages,
+    ) {
+        let mut kept = DescriptorTable::new(pages);
+        let mut new_ids: Vec<Option<DescriptorId>> = vec![None; self.ends.len()];
+        for id in column {
+            let Some(old) = *id else { continue };
+            let new = &mut new_ids[old.slot()];
+            if new.is_none() {
+                *new = kept.id_of(self.bytes(old));
+            }
+            *id = *new;
         }
         kept.kept = kept.held;
         *self = kept;
@@ -111,21 +147,21 @@ impl DescriptorTable {
 
     /// Asks `may_list` once for every descriptor of the table.
     pub(crate) fn listable(&self, may_list: &dyn Fn(&[u8]) -> bool) -> Listable {
-        Listable(self.bytes.iter().map(|bytes| may_list(bytes)).collect())
+        Listable(
+            (0..self.ends.len())
+                .map(|slot| may_list(bytes_in(&self.bytes, &self.ends, slot)))
+                .collect(),
+        )
     }
 
     /// The bytes of `id`, which this table gave out.
     pub(crate) fn bytes(&self, id: DescriptorId) -> &[u8] {
-        &self.bytes[id.slot()]
+        bytes_in(&self.bytes, &self.ends, id.slot())
     }
 
     pub(crate) fn memory(&self) -> ComponentBytes {
-        let held: u64 = self.bytes.iter().map(|b| b.len() as u64).sum();
-        ComponentBytes::of_vec(&self.bytes)
-            + ComponentBytes {
-                used: held,
-                allocated: held,
-            }
+        ComponentBytes::of_buf(&self.bytes)
+            + ComponentBytes::of_buf(&self.ends)
             + ComponentBytes::of_hash_table::<DescriptorId>(
                 self.by_bytes.len(),
                 self.by_bytes.capacity(),

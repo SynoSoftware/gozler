@@ -235,6 +235,7 @@ mod tests {
             process_private_bytes: 0,
             allocator_committed: 0,
             result_snapshots_bytes: 0,
+            index_pages: None,
             include: None,
             left_out: Vec::new(),
             caller_sees: CallerSees::EveryFile,

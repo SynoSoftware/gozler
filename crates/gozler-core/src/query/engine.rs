@@ -3094,7 +3094,7 @@ fn for_each_name_containing(
     }
     let hay = index.folded_bytes();
     let finder = memmem::Finder::new(needle);
-    // Both the hits and `pairs[id].folded.off` ascend, so each hit is looked
+    // Both the hits and `pairs[id].folded` ascend, so each hit is looked
     // up from the name of the last one ([`name_at`]).
     let mut cursor = 0usize;
     let mut at = 0usize;
@@ -3106,13 +3106,14 @@ fn for_each_name_containing(
         // each name it is in, and finding the rest only to drop them was
         // most of the pass. `max` moves past an empty needle, which matches
         // at every position.
-        let name = pairs[cursor].folded;
-        let next_name = (name.off as usize + usize::from(name.len) + 1).max(pos + 1);
+        let start = pairs[cursor].folded as usize;
+        let len = index.folded_name_of(cursor as NameId).len();
+        let next_name = (start + len + 1).max(pos + 1);
         // The NUL around a name is no letter or digit, so it reads as the
         // edge of the name, as the edge of a text does in [`occurrences`].
         let counts = match term_match {
             TermMatch::Anywhere => true,
-            TermMatch::NameStart => pos == name.off as usize,
+            TermMatch::NameStart => pos == start,
             TermMatch::WordStart => Occurrence::at(hay, pos, needle.len()).is_word_start(),
             TermMatch::WholeWords => Occurrence::at(hay, pos, needle.len()).is_whole_word(),
         };
@@ -3140,7 +3141,7 @@ fn for_each_name_containing(
 /// in a few probes, where a step through each name read the offsets of
 /// every name beside the arena.
 fn name_at(pairs: &[NamePair], from: usize, pos: u32) -> usize {
-    let starts_by = |i: usize| i < pairs.len() && pairs[i].folded.off <= pos;
+    let starts_by = |i: usize| i < pairs.len() && pairs[i].folded <= pos;
     if !starts_by(from + 1) {
         return from;
     }
@@ -3153,7 +3154,7 @@ fn name_at(pairs: &[NamePair], from: usize, pos: u32) -> usize {
         let probe = lo + stride;
         if !starts_by(probe) {
             let end = probe.min(pairs.len());
-            return lo + pairs[lo + 1..end].partition_point(|p| p.folded.off <= pos);
+            return lo + pairs[lo + 1..end].partition_point(|p| p.folded <= pos);
         }
         lo = probe;
         stride *= 2;
@@ -4343,10 +4344,7 @@ mod tests {
             idx.insert_enum(&enum_rec(frn(100 + i as u64), NTFS_ROOT_FRN, name, false));
         }
         let pairs = idx.name_pairs();
-        let folded = |id: usize| {
-            let name = pairs[id].folded;
-            &idx.folded_bytes()[name.off as usize..][..usize::from(name.len)]
-        };
+        let folded = |id: usize| idx.folded_name_of(id as NameId);
         for needle in [&b"e"[..], b"ee", b"zz", b"the end", b"q"] {
             let mut found = Vec::new();
             for_each_name_containing(&idx, needle, TermMatch::Anywhere, |id| {

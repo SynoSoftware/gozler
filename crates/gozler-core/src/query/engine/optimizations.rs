@@ -13,7 +13,6 @@
 use super::*;
 use crate::index::NTFS_ROOT_FRN;
 use crate::index::settle::Batch;
-use crate::index::store::NameRef;
 use crate::links::FolderLink;
 use crate::query::parse::{ParseOptions, parse_query, parse_query_with};
 use crate::usn::record::{
@@ -394,7 +393,7 @@ fn assert_each_name_held_once(index: &VolumeIndex) -> usize {
         let folded = fold_accents(name);
         folded_bytes += folded.len() as u64 + 1;
         if folded != *name {
-            raw_bytes += name.len() as u64 + 1;
+            raw_bytes += name.len() as u64 + 2;
         }
     }
     let memory = index.memory();
@@ -405,18 +404,18 @@ fn assert_each_name_held_once(index: &VolumeIndex) -> usize {
     );
     assert_eq!(
         memory.arena_raw.used, raw_bytes,
-        "raw name bytes, each name with its NUL"
+        "raw name bytes, each name with its length"
     );
     names.len()
 }
 
 /// The entry columns ([`crate::index::store::EntryTable`]) cost 8 bytes of
-/// file ID and 63 bytes of the other columns an entry, 8 of them a folder's
-/// counts of files and folders. Each byte more costs 10 MB on a volume of
-/// 10 million files.
+/// file ID and 51 bytes of the other columns an entry, 4 of them the row of
+/// its folder values, and the folder table 16 bytes a folder. Each byte more
+/// costs 10 MB on a volume of 10 million files.
 #[test]
 #[ignore = "optimization check: build.ps1 -Timing optimizations"]
-fn an_entry_costs_71_bytes_of_columns() {
+fn an_entry_costs_59_bytes_of_columns() {
     let index = &VOLUME.index;
     let bytes = index.memory().entries.used;
     let entries = index.len() as u64;
@@ -424,12 +423,16 @@ fn an_entry_costs_71_bytes_of_columns() {
         "entry columns: {bytes} bytes for {entries} entries, {:.2} an entry",
         bytes as f64 / entries as f64
     );
-    assert!(bytes <= 71 * entries);
+    let folders = index
+        .live_entries()
+        .filter(|&e| index.entry(e).is_dir())
+        .count() as u64;
+    assert!(bytes <= 59 * entries + 16 * folders);
 }
 
 /// Each distinct name is interned once, its raw form shares its folded bytes
-/// when they are equal, and the tables for each name cost 37 bytes: its pair
-/// 16, its reference count 4, its chain head 4, its rank 4, its place in the
+/// when they are equal, and the tables for each name cost 29 bytes: its pair
+/// 8, its reference count 4, its chain head 4, its rank 4, its place in the
 /// rank order 4, and its intern table slot 5.
 #[test]
 #[ignore = "optimization check: build.ps1 -Timing optimizations"]
@@ -441,7 +444,7 @@ fn each_name_is_held_once() {
         "name tables: {tables} bytes for {names} names, {:.2} a name",
         tables as f64 / names as f64
     );
-    assert!(tables <= 37 * names);
+    assert!(tables <= 29 * names);
 }
 
 /// After [`VolumeIndex::optimize_storage`], the file ID map is a list
@@ -486,7 +489,9 @@ fn the_index_keeps_its_private_bytes_budget() {
 }
 
 /// A compaction drops the names that renames and deletes left in the
-/// arenas with no entry bearing them.
+/// arenas with no entry bearing them, and gives each arena room for its
+/// live names and no more: sized from the old arena, the dead bytes stay
+/// allocated, and sized too small, the arena doubles as names go in.
 #[test]
 #[ignore = "optimization check: build.ps1 -Timing optimizations"]
 fn compaction_drops_the_names_of_removed_files() {
@@ -496,6 +501,15 @@ fn compaction_drops_the_names_of_removed_files() {
         .expect("the churn leaves enough dead names for a compaction");
     index.apply_compaction(plan);
     assert_each_name_held_once(&index);
+    let memory = index.memory();
+    for (arena, bytes) in [("raw", memory.arena_raw), ("folded", memory.arena_folded)] {
+        assert!(
+            bytes.allocated <= bytes.used + bytes.used / 64 + 64,
+            "the {arena} arena holds {} bytes in {}",
+            bytes.used,
+            bytes.allocated
+        );
+    }
 }
 
 /// The empty search, which a full export runs, reserves a record for each
@@ -643,11 +657,8 @@ fn the_name_scan_gallops_to_a_far_hit() {
     const APART: u32 = 10_000;
     let pairs: Vec<NamePair> = (0..NAMES)
         .map(|id| NamePair {
-            raw: NameRef::default(),
-            folded: NameRef {
-                off: id * 10,
-                len: 9,
-            },
+            raw: 0,
+            folded: id * 10,
         })
         .collect();
     let hits: Vec<u32> = (0..NAMES / APART)
@@ -659,7 +670,7 @@ fn the_name_scan_gallops_to_a_far_hit() {
         || {
             timed(|| {
                 hits.iter().fold(0, |mut name, &pos| {
-                    while name + 1 < pairs.len() && pairs[name + 1].folded.off <= pos {
+                    while name + 1 < pairs.len() && pairs[name + 1].folded <= pos {
                         name += 1;
                     }
                     name

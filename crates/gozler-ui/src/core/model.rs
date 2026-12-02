@@ -3506,7 +3506,10 @@ impl Model {
                 self.failure = None;
                 self.status = Some(status);
                 self.service_version = Some(version);
-                self.programs = programs;
+                self.programs = *programs;
+                for list in List::ALL {
+                    self.explain_incomplete(list);
+                }
                 // The fix's end shows with this status.
                 self.fix.service_answered();
                 let completed =
@@ -4880,13 +4883,14 @@ pub(crate) mod tests {
                     process_private_bytes: 0,
                     allocator_committed: 0,
                     result_snapshots_bytes: 0,
+                    index_pages: None,
                     include: None,
                     left_out: Vec::new(),
                     caller_sees: CallerSees::EveryFile,
                     links: None,
                 },
                 "0.4.0".to_owned(),
-                Programs::UNKNOWN,
+                Box::new(Programs::UNKNOWN),
             ),
         }
     }

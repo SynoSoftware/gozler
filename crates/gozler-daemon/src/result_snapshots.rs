@@ -16,9 +16,11 @@ use gozler_core::proto::ResultSnapshotId;
 use gozler_core::query::{CompiledQuery, ResultSnapshot};
 
 /// A result snapshot nobody read for this long is dropped, whenever the
-/// table is used: a person who looks away for a few minutes keeps
-/// scrolling without a new search, and no timer is needed.
-const EXPIRY: Duration = Duration::from_secs(10 * 60);
+/// table is used: a person who looks away for a moment keeps scrolling
+/// without a new search, and no timer is needed. A broad search's snapshot
+/// holds 16 bytes a match, 35 MB for every entry of a 2.3-million-entry
+/// volume, so a window left alone holds none for long.
+const EXPIRY: Duration = Duration::from_secs(2 * 60);
 
 /// The result snapshots one user keeps: the window's and one other
 /// client's.

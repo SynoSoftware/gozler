@@ -25,7 +25,10 @@ memchr = "2.7"
 rustc-hash = "2"
 # raw-entry hash table for the name intern set: keys live in the arena, the
 # table stores only ids, so interning costs 4 bytes per unique name.
-hashbrown = { version = "0.16", default-features = false, features = ["inline-more"] }
+hashbrown = { version = "0.16", default-features = false, features = ["inline-more", "allocator-api2"] }
+# The index takes its buffers from an allocator it is given: gozlerd's locked
+# pages, or the heap in tests (`index::Pages`).
+allocator-api2 = "0.2"
 rayon = "1"
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
@@ -71,9 +74,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync"
 # query path now keeps rows and allocates per page, and the gain on it is not
 # measured again.
 mimalloc = "0.1"
-# mi_collect: return freed bootstrap memory to the OS before gozlerd keeps
-# its memory in RAM (the minimum follows the private bytes, so purge first),
-# and return freed memory on each supervisor scan (`run::return_freed_memory`).
+# mi_collect: return the memory a build or a request freed to the OS, on the
+# thread that freed it, and on each supervisor scan (`run::return_freed_memory`).
 libmimalloc-sys = { version = "0.1", features = ["extended"] }
 windows-service = "0.8"
 # ui: the window's Win32 calls, with the COM interfaces that windows-sys lacks

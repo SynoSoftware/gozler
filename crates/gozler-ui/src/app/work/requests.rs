@@ -226,7 +226,7 @@ fn run(
                 // The hello names the service as `gozlerd <version>`.
                 let server = client.server();
                 let version = server.strip_prefix("gozlerd ").unwrap_or(server);
-                Outcome::Status(status, version.to_owned(), programs.clone())
+                Outcome::Status(status, version.to_owned(), Box::new(programs.clone()))
             }),
             Ask::Rows(_, ask) => rows(&mut client, &ask, Some(reply)).map(Outcome::Rows),
             Ask::Program(ask) | Ask::FolderSizes(_, ask) | Ask::Refresh(ask) => {

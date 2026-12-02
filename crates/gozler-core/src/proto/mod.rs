@@ -27,10 +27,10 @@ pub use frame::{
     encode_response_frame,
 };
 pub use types::{
-    Alarm, Alarmed, CallerSees, DaemonStatus, Disk, FileIdentity, ItemWrites, LeftOutVolume,
-    MAX_CLIENT_FRAME, MAX_SERVER_FRAME, MemPair, OLDEST_PROTO_VERSION, PAGE_ROWS, PIPE_NAME,
-    PROTO_VERSION, ProtoError, QueryResults, QueryTotals, RepeatingFolder, RepeatsAfter, Request,
-    Response, ResultItem, ResultSnapshotId, Returns, Rows, SERVICE_NAME, SearchRequest,
+    Alarm, Alarmed, CallerSees, DaemonStatus, Disk, FileIdentity, IndexPages, ItemWrites,
+    LeftOutVolume, MAX_CLIENT_FRAME, MAX_SERVER_FRAME, MemPair, OLDEST_PROTO_VERSION, PAGE_ROWS,
+    PIPE_NAME, PROTO_VERSION, ProtoError, QueryResults, QueryTotals, RepeatingFolder, RepeatsAfter,
+    Request, Response, ResultItem, ResultSnapshotId, Returns, Rows, SERVICE_NAME, SearchRequest,
     SnapshotRowsRequest, SortSnapshotRequest, Unread, VolumeMemory, VolumeStatus, Want, WearLimits,
     WearReply, WearRequest, WritesStatus,
 };

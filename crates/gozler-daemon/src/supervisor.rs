@@ -412,8 +412,8 @@ struct Fleet {
     discovery: Option<(mpsc::Receiver<Listing>, Instant)>,
     /// When the daemon started, until no volume is `Bootstrapping`.
     starting: Option<Instant>,
-    /// Whether Windows kept gozlerd's memory in RAM at the last scan
-    /// ([`crate::run::keep_resident`]); `None` before the first try.
+    /// Whether Windows locked every page of the indexes in RAM at the last
+    /// scan ([`crate::run::INDEX_PAGES`]); `None` before the first scan.
     resident: Option<bool>,
     /// Where the volumes' removal notifications post.
     signals: Arc<StopFlag>,
@@ -750,9 +750,10 @@ impl Fleet {
     }
 
     /// Once no volume is `Bootstrapping`, logs the startup totals and returns
-    /// the memory startup indexing freed, one time only; from then on, keeps
-    /// what gozlerd holds in RAM ([`crate::run::keep_resident`]), and logs
-    /// only when Windows starts or stops allowing it.
+    /// the memory startup indexing freed, one time only. On every scan, tries
+    /// again to lock the index pages that Windows refused to lock
+    /// ([`crate::run::INDEX_PAGES`]), and logs only when Windows starts or
+    /// stops locking all of them.
     fn settle_memory(&mut self) {
         if let Some(started) = self.starting {
             let volumes = self.volumes.current();
@@ -772,17 +773,24 @@ impl Fleet {
             crate::run::return_bootstrap_memory();
             self.starting = None;
         }
-        let kept = crate::run::keep_resident();
-        if self.resident == Some(kept.is_ok()) {
+        let mut held = gozler_winfs::LockedPages::held();
+        if held.locked < held.committed {
+            gozler_winfs::LockedPages::lock_rest();
+            held = gozler_winfs::LockedPages::held();
+        }
+        let all = held.locked == held.committed;
+        if self.resident == Some(all) {
             return;
         }
-        self.resident = Some(kept.is_ok());
-        match kept {
-            Ok(minimum) => tracing::info!(minimum_mb = minimum >> 20, "keeping the indexes in RAM"),
-            Err(e) => tracing::warn!(
-                error = %e,
-                "Windows does not keep the indexes in RAM; a search may wait for the disk"
-            ),
+        self.resident = Some(all);
+        if all {
+            tracing::info!(locked_mb = held.locked >> 20, "keeping the indexes in RAM");
+        } else {
+            tracing::warn!(
+                locked_mb = held.locked >> 20,
+                unlocked_mb = (held.committed - held.locked) >> 20,
+                "Windows does not keep all of the indexes in RAM; a search may wait for the disk"
+            );
         }
     }
 

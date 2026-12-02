@@ -30,9 +30,9 @@ use super::descriptors::{DescriptorTable, Listable, SeenBy};
 use super::repeats::RepeatEvents;
 use super::settle::{Batch, SharedIndex};
 use super::store::{
-    ChangeMark, CompactedNames, ComponentBytes, Counts, EntryFlags, EntryTable, FrnMap, Grow,
-    IdWidth, MTIME_UNKNOWN, NameId, NamePair, NameRanks, NameStore, SIZE_UNKNOWN, grown_map,
-    hash_bytes, moved, shrink_vec,
+    Alloc, ChangeMark, CompactedNames, ComponentBytes, Counts, EntryFlags, EntryTable, FrnMap,
+    Grow, IdWidth, LinkTargets, MTIME_UNKNOWN, NameId, NamePair, NameRanks, NameStore, Pages,
+    SIZE_UNKNOWN, TargetRef, moved, shrink_vec,
 };
 use super::writes::{PendingWrite, Writes};
 use crate::alarm::Watched;
@@ -116,7 +116,7 @@ pub struct Replaced(#[allow(dead_code)] Compaction);
 
 enum Compaction {
     /// New name arenas, which carry the ranks, merged when they were stale.
-    Arenas(CompactedNames),
+    Arenas(Box<CompactedNames>),
     /// Merged ranks over the current arenas.
     Ranks(NameRanks),
 }
@@ -270,7 +270,7 @@ pub struct Room {
     /// placeholder for its folder.
     entries: usize,
     names: usize,
-    /// The names' bytes, each with its NUL.
+    /// The names' bytes.
     name_bytes: usize,
     folders: usize,
     /// The highest record number among the records' files and folders.
@@ -307,11 +307,11 @@ impl Room {
         if self.entries == 0 {
             // The one name every placeholder shares.
             self.names += 1;
-            self.name_bytes += PLACEHOLDER_NAME.len() + 1;
+            self.name_bytes += PLACEHOLDER_NAME.len();
         }
         self.entries += 2;
         self.names += 1;
-        self.name_bytes += name.len() + 1;
+        self.name_bytes += name.len();
         self.folders += usize::from(is_dir);
         self.highest = self
             .highest
@@ -325,33 +325,45 @@ impl Room {
 /// searches keep reading, and only its swap holds the exclusive lock. The
 /// batch applied next then finds the room. What `room` did not count, the
 /// batch still grows in place, under the lock.
+///
+/// In [`Pages`] whose buffers grow in place, a buffer needs no copy, so only
+/// the hash tables, which grow by a rehash into a new table, are grown here.
 pub fn make_room(index: &impl SharedIndex, room: &Room) {
     if room.entries == 0 {
         return;
     }
+    let in_place = index.read(|i| i.pages.grows_in_place());
     let names = Part {
         index,
         part: |i| &i.names,
         part_mut: |i| &mut i.names,
     };
-    NameStore::grow_buffers(&names, room.names, room.name_bytes);
+    if !in_place {
+        NameStore::grow_buffers(&names, room.names, room.name_bytes);
+    }
+    NameStore::grow_intern_table(&names, room.names);
     let entries = Part {
         index,
         part: |i| &i.entries,
         part_mut: |i| &mut i.entries,
     };
-    EntryTable::grow_buffers(&entries, room.entries);
+    if !in_place {
+        EntryTable::grow_buffers(&entries, room.entries, room.folders);
+    }
     let whole = Part {
         index,
         part: |i| i,
         part_mut: |i| i,
     };
     whole.buffer(
-        |i| i.by_frn.grown(room.entries, room.highest),
+        |i| match &i.by_frn {
+            FrnMap::Dense(_) if in_place => None,
+            map => map.grown(room.entries, room.highest, &i.entries),
+        },
         |i| &mut i.by_frn,
     );
     whole.buffer(
-        |i| grown_map(&i.dir_children, room.folders),
+        |i| i.grown_scope_index(room.folders),
         |i| &mut i.dir_children,
     );
 }
@@ -385,8 +397,28 @@ impl<I: SharedIndex, S> Grow<S> for Part<'_, I, S> {
 /// a function of the two fields, so a caller can read them while it changes
 /// another field of the index.
 fn head_in(by_frn: &FrnMap, entries: &EntryTable, frn: Frn) -> Option<EntryIdx> {
-    let head = by_frn.get(frn)?;
+    let head = by_frn.get(frn, entries)?;
     (entries.frn(head) == frn).then_some(head)
+}
+
+/// The hash the scope index ([`VolumeIndex::child_dir`]) files a folder
+/// under: of its parent and its folded name.
+fn dir_hash(parent: EntryIdx, folded: &[u8]) -> u64 {
+    use core::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    parent.hash(&mut h);
+    folded.hash(&mut h);
+    h.finish()
+}
+
+/// [`dir_hash`] of folder `idx` as `entries` and `names` hold it now; a
+/// function of the two fields, so the scope index can rehash while it is
+/// changed.
+fn dir_hash_of(entries: &EntryTable, names: &NameStore, idx: EntryIdx) -> u64 {
+    dir_hash(
+        entries.parent(idx),
+        names.folded_bytes_of(entries.name_id(idx)),
+    )
 }
 
 /// An index with its list of folders copied into themselves taken out, so a
@@ -471,6 +503,9 @@ enum UpsertResult {
 
 /// One indexed volume.
 pub struct VolumeIndex {
+    /// Where every buffer below takes its memory, but the small tables from
+    /// `include` on.
+    pages: Pages,
     entries: EntryTable,
     names: NameStore,
     by_frn: FrnMap,
@@ -486,21 +521,18 @@ pub struct VolumeIndex {
     /// Entries structurally mutated since the last [`Self::take_write_count`].
     #[cfg(test)]
     dirty: u64,
-    /// Persistent `(parent entry, hash of folded name) → entry` index over
-    /// real DIRECTORIES only, maintained on every mutation. Turns `-path`
-    /// scope resolution into an O(depth) walk instead of an O(all-entries)
-    /// scan. Keyed by the folded name's [`hash_bytes`] (insert, remove and
-    /// lookup must agree, or the index silently loses directories) rather
-    /// than owned name bytes: the bytes live once in the interned name store.
-    /// Lookups verify the candidate's actual folded name, so a hash collision
-    /// can never resolve a scope to the wrong directory. Directories are far
-    /// rarer than files, so this stays small; placeholders and
-    /// root/lost+found are excluded (they are never a scope component).
-    /// Values are a 1-inline SmallVec: a genuine 64-bit hash collision
-    /// between two sibling directories is astronomically rare, but when it
-    /// happens both live here and `child_dir` disambiguates by comparing the
-    /// actual folded names.
-    dir_children: FxHashMap<(EntryIdx, u64), SmallVec<[EntryIdx; 1]>>,
+    /// Persistent `(parent entry, folded name) → entry` index over real
+    /// DIRECTORIES only, maintained on every mutation. Turns `-path` scope
+    /// resolution into an O(depth) walk instead of an O(all-entries) scan.
+    /// It stores only each folder's entry, filed under [`dir_hash`] of the
+    /// folder's parent and folded name, which it reads from the columns, as
+    /// `NameStore::by_bytes` stores only name ids: insert, remove and every
+    /// rehash read the same fields, so an entry's fields change only while
+    /// it is out of the table. Lookups verify the candidate's parent and
+    /// folded name, so a hash collision can never resolve a scope to the
+    /// wrong directory. Placeholders and root/lost+found are excluded (they
+    /// are never a scope component).
+    dir_children: hashbrown::HashTable<EntryIdx, Alloc>,
     /// The Include rules the index was cut down to, which every journal
     /// batch is checked against; `None` while they keep every entry.
     include: Option<Arc<VolumeRules>>,
@@ -511,7 +543,7 @@ pub struct VolumeIndex {
     descriptors: DescriptorTable,
     /// Where each folder link on the volume leads, by its file ID, as gozlerd
     /// read it from the disk ([`crate::links`]).
-    folder_links: FxHashMap<Frn, ReparseTarget>,
+    folder_links: LinkTargets,
     /// The files whose names could not be read, each with how many reads
     /// failed, so [`Self::links_to_read`] reads them again less often. A
     /// rebuild reads every name, so it starts without them.
@@ -533,27 +565,27 @@ pub struct VolumeIndex {
 }
 
 impl VolumeIndex {
-    /// [`Self::with_ids`] with the width of `root`, for a caller with no
-    /// filesystem to go by, such as a test or a bench.
+    /// [`Self::with_ids`] with the width of `root`, on the heap, for a caller
+    /// with no filesystem to go by, such as a test or a bench.
     pub fn new(root: Frn) -> Self {
         let ids = if root.is_wide() {
             IdWidth::Wide
         } else {
             IdWidth::Narrow
         };
-        Self::with_ids(root, ids)
+        Self::with_ids(root, ids, Pages::HEAP)
     }
 
     /// Builds an empty index of a volume whose file IDs are `ids` wide, with
     /// the volume's root folder, whose file ID is `root`, and a lost+found
-    /// root. Narrow IDs take 8 bytes each and an FRN map keyed by record
-    /// number, which starts sparse and which [`Self::optimize_storage`]
-    /// makes dense when that is smaller; wide IDs take 16 bytes and a map
-    /// keyed by the whole ID.
-    pub fn with_ids(root: Frn, ids: IdWidth) -> Self {
-        let mut entries = EntryTable::new(ids);
-        let mut names = NameStore::new();
-        let mut by_frn = FrnMap::new(ids);
+    /// root, in `pages`. Narrow IDs take 8 bytes each and an FRN map keyed
+    /// by record number, which starts sparse and which
+    /// [`Self::reserve_records`] or [`Self::optimize_storage`] makes dense;
+    /// wide IDs take 16 bytes and a map keyed by the whole ID.
+    pub fn with_ids(root: Frn, ids: IdWidth, pages: Pages) -> Self {
+        let mut entries = EntryTable::new(ids, pages);
+        let mut names = NameStore::new(pages);
+        let mut by_frn = FrnMap::new(ids, pages);
 
         let root_name = names.intern(b"");
         let root_idx = entries.alloc(
@@ -566,7 +598,7 @@ impl VolumeIndex {
             PackedAttributes::default(),
             NIL,
         );
-        by_frn.set(root, root_idx);
+        by_frn.set(root, root_idx, &entries);
 
         // Lost+found: synthetic, not in the FRN map (never a USN target).
         let lf_name = names.intern(LOST_FOUND_NAME);
@@ -582,6 +614,7 @@ impl VolumeIndex {
         );
 
         let mut this = Self {
+            pages,
             entries,
             names,
             by_frn,
@@ -593,11 +626,11 @@ impl VolumeIndex {
             folder_sizes: FolderSizes::Unknown,
             #[cfg(test)]
             dirty: 0,
-            dir_children: FxHashMap::default(),
+            dir_children: pages.table(),
             include: None,
             left_out: FxHashSet::default(),
-            descriptors: DescriptorTable::default(),
-            folder_links: FxHashMap::default(),
+            descriptors: DescriptorTable::new(pages),
+            folder_links: LinkTargets::new(pages),
             unread_links: FxHashMap::default(),
             folder_changes: 0,
             repeats: RepeatEvents::allocate(),
@@ -1056,14 +1089,17 @@ impl VolumeIndex {
     /// it is read again. A `frn` that is not a folder, or not in the index,
     /// is ignored. When the table has grown, it also collects it, which gives
     /// the index a new instance, so running searches and result snapshots on
-    /// the volume start again.
+    /// the volume start again. When the table is full, the folder has no
+    /// descriptor, as one whose permissions could not be read: its entries
+    /// stay hidden from users who do not see every file, `--status` counts
+    /// it, and every other folder keeps its own.
     pub fn set_folder_descriptor(&mut self, frn: Frn, descriptor: &[u8]) {
         let Some(head) = self.head_of(frn) else {
             return;
         };
         if self.entries.flags(head).contains(EntryFlags::DIR) {
             let id = self.descriptors.id_of(descriptor);
-            if self.entries.descriptor(head) != Some(id) {
+            if self.entries.descriptor(head) != id {
                 // The descriptor decides who sees the folder's entries.
                 let mut child = self.entries.first_child(head);
                 while child != NIL {
@@ -1071,7 +1107,7 @@ impl VolumeIndex {
                     child = self.entries.next_child(child);
                 }
             }
-            self.entries.set_descriptor(head, Some(id));
+            self.entries.set_descriptor(head, id);
             if self.descriptors.wants_collection() {
                 self.collect_descriptors();
             }
@@ -1085,7 +1121,8 @@ impl VolumeIndex {
     /// a new instance, which tells a request that what it learned of the old
     /// IDs no longer holds.
     fn collect_descriptors(&mut self) {
-        self.descriptors.collect(self.entries.descriptors_mut());
+        self.descriptors
+            .collect(self.entries.descriptors_mut(), self.pages);
         self.instance = next_instance();
     }
 
@@ -1256,16 +1293,23 @@ impl VolumeIndex {
     }
 
     /// Records where folder `frn` leads, or with `None` that it is no folder
-    /// link any more.
-    pub fn set_folder_link(&mut self, frn: Frn, target: Option<ReparseTarget>) {
-        if self.folder_links.get(&frn) == target.as_ref() {
-            return;
+    /// link any more. Returns false when the index has no room left for the
+    /// target, 4 GiB of targets: the folder is then no folder link to a
+    /// search, as one whose reparse data could not be read, and every other
+    /// link still works.
+    pub fn set_folder_link(&mut self, frn: Frn, target: Option<ReparseTarget>) -> bool {
+        if self.folder_links.get(frn) == target {
+            return true;
         }
-        match target {
-            Some(target) => self.folder_links.insert(frn, target),
-            None => self.folder_links.remove(&frn),
+        let stored = match target {
+            Some(target) => self.folder_links.set(frn, &target),
+            None => {
+                self.folder_links.remove(frn);
+                true
+            }
         };
         self.folder_changes += 1;
+        stored
     }
 
     /// The volume's folder links, mounted at `mount_prefix` (`C:\`), with
@@ -1284,7 +1328,7 @@ impl VolumeIndex {
         let mut path = Vec::new();
         self.folder_links
             .iter()
-            .filter_map(|(&frn, target)| {
+            .filter_map(|(frn, target)| {
                 path.clear();
                 let head = self.head_of(frn)?;
                 if let Some(may_list) = may_list {
@@ -1301,8 +1345,8 @@ impl VolumeIndex {
                 }
                 let link = format!("{root}\\{}", crate::wtf8::to_string_lossy(&path));
                 let target = match target {
-                    ReparseTarget::Absolute(target) => target.clone(),
-                    ReparseTarget::Relative(relative) => {
+                    TargetRef::Absolute(target) => target.to_owned(),
+                    TargetRef::Relative(relative) => {
                         crate::winpath::absolute(relative, &crate::winpath::parent_of(&link))
                     }
                 };
@@ -1579,13 +1623,12 @@ impl VolumeIndex {
     /// one whose name equals `name` apart from case wins.
     pub fn child_dir(&self, parent: EntryIdx, name: &[u8]) -> Option<EntryIdx> {
         let folded_name = fold_accents(name);
-        let key = (parent, hash_bytes(&folded_name));
-        let mut found = self
-            .dir_children
-            .get(&key)?
-            .iter()
+        let mut found = (self.dir_children)
+            .iter_hash(dir_hash(parent, &folded_name))
             .copied()
-            .filter(|&d| self.folded_name(d) == folded_name.as_slice());
+            .filter(|&d| {
+                self.entries.parent(d) == parent && self.folded_name(d) == folded_name.as_slice()
+            });
         let first = found.next()?;
         let Some(second) = found.next() else {
             return Some(first);
@@ -1696,7 +1739,9 @@ impl VolumeIndex {
     /// The model-op-tape proptest asserts this after every applied op.
     #[cfg(test)]
     pub fn dir_index_matches_rebuild(&self) -> bool {
-        let mut fresh: FxHashMap<(EntryIdx, u64), SmallVec<[EntryIdx; 1]>> = FxHashMap::default();
+        // Each real folder once, under the hash of its fields now: with the
+        // count equal, the table holds nothing else.
+        let mut folders = 0;
         for idx in self.entries.iter_live() {
             let flags = self.entries.flags(idx);
             if !flags.contains(EntryFlags::DIR)
@@ -1706,21 +1751,13 @@ impl VolumeIndex {
             {
                 continue;
             }
-            let key = (self.entries.parent(idx), hash_bytes(self.folded_name(idx)));
-            fresh.entry(key).or_default().push(idx);
+            folders += 1;
+            let hash = dir_hash_of(&self.entries, &self.names, idx);
+            if self.dir_children.find(hash, |&d| d == idx).is_none() {
+                return false;
+            }
         }
-        if fresh.len() != self.dir_children.len() {
-            return false;
-        }
-        fresh.iter().all(|(k, want)| {
-            self.dir_children.get(k).is_some_and(|got| {
-                let mut a: Vec<_> = want.to_vec();
-                let mut b: Vec<_> = got.to_vec();
-                a.sort_unstable();
-                b.sort_unstable();
-                a == b
-            })
-        })
+        folders == self.dir_children.len()
     }
 
     /// Collects the reconstructed path of every real entry as a lossy `String`
@@ -1976,7 +2013,7 @@ impl VolumeIndex {
     /// moves its children to lost+found, takes it and its size from the
     /// folders above it, releases its name and frees its slot.
     fn remove_entry(&mut self, idx: EntryIdx) {
-        let was_link = self.folder_links.remove(&self.entries.frn(idx)).is_some();
+        let was_link = self.folder_links.remove(self.entries.frn(idx));
         if was_link || self.entries.flags(idx).contains(EntryFlags::DIR) {
             self.folder_changes += 1;
         }
@@ -2028,10 +2065,15 @@ impl VolumeIndex {
         {
             return;
         }
-        let key = (self.entries.parent(idx), hash_bytes(self.folded_name(idx)));
-        let slot = self.dir_children.entry(key).or_default();
-        if !slot.contains(&idx) {
-            slot.push(idx);
+        let Self {
+            dir_children,
+            entries,
+            names,
+            ..
+        } = self;
+        let hash = dir_hash_of(entries, names, idx);
+        if dir_children.find(hash, |&d| d == idx).is_none() {
+            dir_children.insert_unique(hash, idx, |&d| dir_hash_of(entries, names, d));
         }
     }
 
@@ -2043,12 +2085,9 @@ impl VolumeIndex {
         if !self.entries.flags(idx).contains(EntryFlags::DIR) {
             return;
         }
-        let key = (self.entries.parent(idx), hash_bytes(self.folded_name(idx)));
-        if let Some(slot) = self.dir_children.get_mut(&key) {
-            slot.retain(|&mut d| d != idx);
-            if slot.is_empty() {
-                self.dir_children.remove(&key);
-            }
+        let hash = dir_hash_of(&self.entries, &self.names, idx);
+        if let Ok(held) = self.dir_children.find_entry(hash, |&d| d == idx) {
+            held.remove();
         }
     }
 
@@ -2061,7 +2100,7 @@ impl VolumeIndex {
     ) -> UpsertResult {
         // Record number reused by a different FRN: reclaim the stale chain
         // first, so the parent resolved below is never a slot it frees.
-        if let Some(head) = self.by_frn.get(frn)
+        if let Some(head) = self.by_frn.get(frn, &self.entries)
             && self.entries.frn(head) != frn
         {
             self.reclaim_stale_slot(head);
@@ -2076,7 +2115,7 @@ impl VolumeIndex {
             self.resolve_or_placeholder_parent(parent_frn)
         };
 
-        if let Some(head) = self.by_frn.get(frn) {
+        if let Some(head) = self.by_frn.get(frn, &self.entries) {
             if self.entries.next_link(head) == NIL {
                 self.rewrite_entry(head, parent_idx, name, is_dir);
                 return UpsertResult::Ok;
@@ -2093,7 +2132,7 @@ impl VolumeIndex {
             MTIME_UNKNOWN,
             PackedAttributes::default(),
         );
-        self.by_frn.set(frn, idx);
+        self.by_frn.set(frn, idx, &self.entries);
         UpsertResult::Ok
     }
 
@@ -2164,14 +2203,14 @@ impl VolumeIndex {
     fn reclaim_stale_slot(&mut self, head: EntryIdx) {
         let stale = self.entries.frn(head);
         self.tombstone_chain(head);
-        self.by_frn.remove(stale);
+        self.by_frn.remove(stale, &self.entries);
         self.stats.stale_slots += 1;
     }
 
     /// Resolves a parent FRN to its entry, synthesizing a placeholder under
     /// lost+found if the parent has not been seen yet.
     fn resolve_or_placeholder_parent(&mut self, parent_frn: Frn) -> EntryIdx {
-        if let Some(idx) = self.by_frn.get(parent_frn) {
+        if let Some(idx) = self.by_frn.get(parent_frn, &self.entries) {
             if self.entries.frn(idx) == parent_frn {
                 return idx;
             }
@@ -2187,20 +2226,20 @@ impl VolumeIndex {
             MTIME_UNKNOWN,
             PackedAttributes::default(),
         );
-        self.by_frn.set(parent_frn, idx);
+        self.by_frn.set(parent_frn, idx, &self.entries);
         self.stats.placeholders_created += 1;
         idx
     }
 
     fn delete_frn(&mut self, frn: Frn) -> bool {
-        let Some(head) = self.by_frn.get(frn) else {
+        let Some(head) = self.by_frn.get(frn, &self.entries) else {
             return false;
         };
         if self.entries.frn(head) != frn {
             return false;
         }
         self.tombstone_chain(head);
-        self.by_frn.remove(frn);
+        self.by_frn.remove(frn, &self.entries);
         true
     }
 
@@ -2242,14 +2281,14 @@ impl VolumeIndex {
             MTIME_UNKNOWN,
             PackedAttributes::default(),
         );
-        if let Some(head) = self.by_frn.get(frn) {
+        if let Some(head) = self.by_frn.get(frn, &self.entries) {
             let mut tail = head;
             while self.entries.next_link(tail) != NIL {
                 tail = self.entries.next_link(tail);
             }
             self.entries.set_next_link(tail, idx);
         } else {
-            self.by_frn.set(frn, idx);
+            self.by_frn.set(frn, idx, &self.entries);
         }
     }
 
@@ -2263,7 +2302,7 @@ impl VolumeIndex {
         // Collect the current chain if it is really this FRN's; a chain of the
         // record's previous tenant is reclaimed before the map is overwritten.
         let mut current: SmallVec<[EntryIdx; 4]> = SmallVec::new();
-        if let Some(head) = self.by_frn.get(frn) {
+        if let Some(head) = self.by_frn.get(frn, &self.entries) {
             if self.entries.frn(head) == frn {
                 let mut cur = head;
                 while cur != NIL {
@@ -2332,7 +2371,7 @@ impl VolumeIndex {
             let next = if w + 1 < kept.len() { kept[w + 1] } else { NIL };
             self.entries.set_next_link(kept[w], next);
         }
-        self.by_frn.set(frn, kept[0]);
+        self.by_frn.set(frn, kept[0], &self.entries);
     }
 
     /// Builds a compaction WITHOUT mutating the index, or `None` if neither
@@ -2354,9 +2393,9 @@ impl VolumeIndex {
         let ranks = self.names.ranks_stale().then(|| self.names.plan_ranks());
         if self.names.should_compact() {
             let ranks = ranks.as_ref().unwrap_or(self.names.ranks());
-            return Some(CompactPlan(Compaction::Arenas(
+            return Some(CompactPlan(Compaction::Arenas(Box::new(
                 self.names.plan_compact(ranks),
-            )));
+            ))));
         }
         ranks.map(|ranks| CompactPlan(Compaction::Ranks(ranks)))
     }
@@ -2389,16 +2428,13 @@ impl VolumeIndex {
         Replaced(Compaction::Arenas(compacted))
     }
 
-    /// Per-component heap accounting for this index. O(directories) for the
-    /// exact `dir_children` key bytes; everything else is O(1) reads of
+    /// Per-component heap accounting for this index: O(1) reads of
     /// len/capacity. Called on `Status`, not on any hot path.
     pub fn memory(&self) -> IndexMemory {
-        // Spilled SmallVecs (hash collisions) are so rare their heap is
-        // ignored.
-        let dir_children = ComponentBytes::of_hash_table::<(
-            (EntryIdx, u64),
-            SmallVec<[EntryIdx; 1]>,
-        )>(self.dir_children.len(), self.dir_children.capacity());
+        let dir_children = ComponentBytes::of_hash_table::<EntryIdx>(
+            self.dir_children.len(),
+            self.dir_children.capacity(),
+        );
         IndexMemory {
             entries: self.entries.memory(),
             arena_raw: self.names.raw_mem(),
@@ -2422,10 +2458,16 @@ impl VolumeIndex {
     pub fn shrink_to_fit(&mut self) {
         self.entries.shrink_with_headroom();
         self.names.shrink_with_headroom();
-        self.dir_children.shrink_to_fit();
+        let Self {
+            dir_children,
+            entries,
+            names,
+            ..
+        } = self;
+        dir_children.shrink_to_fit(|&d| dir_hash_of(entries, names, d));
         if let FrnMap::Dense(v) = &mut self.by_frn {
             // The dense map grows only when the journal brings a record number
-            // past its end, which the MFT does rarely, and then by an eighth.
+            // past its end, which the MFT does rarely, and then by a 64th.
             shrink_vec(v);
         }
     }
@@ -2437,8 +2479,32 @@ impl VolumeIndex {
     /// and then the index takes a new instance (`compact_entries`).
     pub fn optimize_storage(&mut self) {
         self.compact_entries();
-        self.by_frn.densify_if_smaller();
+        self.by_frn.densify_if_smaller(self.pages);
         self.shrink_to_fit();
+    }
+
+    /// Sizes the file-ID map of an empty NTFS index for a volume whose MFT
+    /// holds `records` records, before a build: the map is dense from the
+    /// start, so the build holds no hash map of every record. A ReFS index,
+    /// whose map is keyed by the whole ID, is left as it is.
+    pub fn reserve_records(&mut self, records: u64) {
+        self.by_frn.reserve_records(records, self.pages);
+    }
+
+    /// A new scope index with room for `folders` more, filled from this one,
+    /// or `None` when it has the room or the allocation fails.
+    fn grown_scope_index(&self, folders: usize) -> Option<hashbrown::HashTable<EntryIdx, Alloc>> {
+        let table = &self.dir_children;
+        if table.capacity() - table.len() >= folders {
+            return None;
+        }
+        let hash = |&d: &EntryIdx| dir_hash_of(&self.entries, &self.names, d);
+        let mut grown = hashbrown::HashTable::new_in(*table.allocator());
+        grown.try_reserve(table.len() + folders, hash).ok()?;
+        for &d in table.iter() {
+            grown.insert_unique(hash(&d), d, hash);
+        }
+        Some(grown)
     }
 
     /// Ranks every name by its folded bytes, so a search sorts its matches by
@@ -2466,13 +2532,21 @@ impl VolumeIndex {
         self.lost_found = moved(&remap, self.lost_found);
         self.names.remap_heads(&remap);
         self.by_frn.remap(&remap);
-        self.dir_children = std::mem::take(&mut self.dir_children)
-            .into_iter()
-            .map(|((parent, hash), dirs)| {
-                let dirs = dirs.into_iter().map(|d| moved(&remap, d)).collect();
-                ((moved(&remap, parent), hash), dirs)
-            })
+        // A folder's hash holds its parent's index, which moved, so each
+        // folder is filed again.
+        let folders: Vec<EntryIdx> = (self.dir_children.drain())
+            .map(|d| moved(&remap, d))
             .collect();
+        let Self {
+            dir_children,
+            entries,
+            names,
+            ..
+        } = self;
+        for d in folders {
+            let hash = dir_hash_of(entries, names, d);
+            dir_children.insert_unique(hash, d, |&x| dir_hash_of(entries, names, x));
+        }
     }
 
     // -- folded-arena query support --------------------------------------
@@ -2519,7 +2593,7 @@ impl VolumeIndex {
         self.names.name_key(id)
     }
 
-    /// The interned pairs, indexed by [`NameId`], `folded.off` ascending: the
+    /// The interned pairs, indexed by [`NameId`], `folded` ascending: the
     /// scan's merge-walk maps ascending hit offsets to ids with a forward
     /// cursor over this.
     #[inline]

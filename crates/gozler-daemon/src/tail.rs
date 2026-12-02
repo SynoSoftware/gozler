@@ -667,7 +667,9 @@ fn rescan(
     // Before the index is shared, so no search sees it without its links.
     let reparse_folders = built.index.reparse_folders();
     for (frn, target) in read_folder_links(state, handle, &reparse_folders, stop) {
-        built.index.set_folder_link(frn, target);
+        if !built.index.set_folder_link(frn, target) {
+            tracing::warn!(volume = %state.mount_prefix(), ?frn, "folder link not kept: the volume's link targets are full");
+        }
     }
     if stop.load(Ordering::Relaxed) {
         return None;
@@ -762,7 +764,9 @@ fn refresh_folder_links(
     let targets = read_folder_links(state, handle, &changed, stop);
     let mut index = state.index_mut();
     for (frn, target) in targets {
-        index.set_folder_link(frn, target);
+        if !index.set_folder_link(frn, target) {
+            tracing::warn!(volume = %state.mount_prefix(), ?frn, "folder link not kept: the volume's link targets are full");
+        }
     }
 }
 

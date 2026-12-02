@@ -54,7 +54,7 @@ use crate::links::Reached;
 use crate::scope::{Scope, VolumeMounts};
 use crate::types::{EntryIdx, Frn, SortDir, SortKey, SortSpec};
 use core::cmp::Ordering;
-use core::ops::Deref;
+use core::ops::{Deref, Range};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
@@ -88,6 +88,11 @@ struct WideRow {
 const _: () = assert!(size_of::<NarrowRow>() == size_of::<SortRecord>());
 const _: () = assert!(align_of::<NarrowRow>() == align_of::<SortRecord>());
 const _: () = assert!(size_of::<WideRow>() == 24);
+
+/// The most rows of each volume one hold of the locks reads, which a page
+/// copies before it takes them: few, so the copy adds little memory to a
+/// page of [`crate::proto::PAGE_ROWS`].
+const HOLD_ROWS: usize = 1024;
 
 /// One volume's rows, at the width of its file IDs.
 enum RowList {
@@ -140,6 +145,43 @@ impl RowList {
 
     fn is_wide(&self) -> bool {
         matches!(self, RowList::Wide(_))
+    }
+
+    /// Makes `copy` the rows of `range`, at their width.
+    fn copy_range(&self, range: Range<usize>, copy: &mut RowList) {
+        match (self, copy) {
+            (RowList::Narrow(rows), RowList::Narrow(copy)) => {
+                copy.clear();
+                copy.extend_from_slice(&rows[range]);
+            }
+            (RowList::Wide(rows), RowList::Wide(copy)) => {
+                copy.clear();
+                copy.extend_from_slice(&rows[range]);
+            }
+            (_, copy) => {
+                *copy = match self {
+                    RowList::Narrow(rows) => RowList::Narrow(rows[range].to_vec()),
+                    RowList::Wide(rows) => RowList::Wide(rows[range].to_vec()),
+                }
+            }
+        }
+    }
+
+    /// Reads one row on each page of memory the rows take, so that Windows
+    /// has the rows in RAM before a reader that reads all of them takes an
+    /// index's lock; a page Windows trims again in between costs one read
+    /// from the disk.
+    fn touch(&self) {
+        fn touch_pages<T: Copy>(rows: &[T]) {
+            let step = (4096 / size_of::<T>()).max(1);
+            for row in rows.iter().step_by(step) {
+                std::hint::black_box(*row);
+            }
+        }
+        match self {
+            RowList::Narrow(rows) => touch_pages(rows),
+            RowList::Wide(rows) => touch_pages(rows),
+        }
     }
 
     /// The rows less those of the entries in `left_out`, with room for
@@ -350,16 +392,18 @@ impl VolumeRows {
         move |idx| test.matches(idx, scope)
     }
 
-    /// Whether a new entry took over the slot of one of `rows`, entries of
-    /// rows on `index` held under its read lock, since the rows' file IDs
-    /// were read, so that row names a file that is gone; also when the index
-    /// no longer knows.
-    pub(super) fn any_reused(&self, index: &VolumeIndex, rows: &[EntryIdx]) -> bool {
-        let Some(mut reused) = index.reused_since(self.reuse_mark) else {
-            return true;
-        };
-        let rows: FxHashSet<EntryIdx> = rows.iter().copied().collect();
-        reused.any(|idx| rows.contains(&idx))
+    /// The entries of `entries`, on `index` held under its read lock, whose
+    /// slot a new entry took over since the rows' file IDs were read, so that
+    /// a row of that slot names a file that is gone; `None` when the index no
+    /// longer knows.
+    pub(super) fn reused_among(
+        &self,
+        index: &VolumeIndex,
+        entries: &[EntryIdx],
+    ) -> Option<FxHashSet<EntryIdx>> {
+        let reused = index.reused_since(self.reuse_mark)?;
+        let entries: FxHashSet<EntryIdx> = entries.iter().copied().collect();
+        Some(reused.filter(|idx| entries.contains(idx)).collect())
     }
 
     /// Every match's [`MatchSums`], when the search asked for them.
@@ -468,6 +512,10 @@ struct VolumeReader {
     /// The folded full path of the folder of the next row, for
     /// [`Merge::ComparePaths`].
     folder_path: Option<(FolderId, Vec<u8>)>,
+    /// The rows a hold of the index's lock reads, from `copied_from` on,
+    /// copied before it ([`Self::copy_rows`]).
+    copied: RowList,
+    copied_from: usize,
 }
 
 impl Reply {
@@ -487,6 +535,8 @@ impl Reply {
                 folders: None,
                 scope_memo: FxHashMap::default(),
                 folder_path: None,
+                copied: RowList::Narrow(Vec::new()),
+                copied_from: 0,
             })
             .collect();
         let sort = volumes
@@ -540,6 +590,11 @@ impl Reply {
         }
     }
 
+    /// How many rows the reply has read, sent or left out, of every volume.
+    fn rows_read(&self) -> usize {
+        self.volumes.iter().map(|v| v.next).sum()
+    }
+
     /// Whether the next page reads the index of volume `v`, the `v`th answer
     /// given to [`Self::new`]: a volume with rows left, and of volumes that
     /// follow each other only the one whose turn it is, so that a page never
@@ -560,6 +615,10 @@ impl Reply {
         page_rows: usize,
         mut push: impl FnMut(RowView<'_>, &ResultNames) -> bool,
     ) -> bool {
+        // Every row left, so a test's page leaves out as many as it meets.
+        for volume in &mut self.volumes {
+            volume.copy_rows(usize::MAX);
+        }
         let guids = vec![""; indexes.len()];
         self.fill_placed(indexes, &guids, page_rows, |_, _, row, names| {
             push(row, names)
@@ -619,7 +678,8 @@ impl Reply {
                 volume.next += 1;
                 continue;
             }
-            let (idx, file_id) = volume.answer.rows.get(volume.next);
+            let (idx, file_id) =
+                (volume.row(volume.next)).expect("find_head found the row in the copy");
             let entry = index.entry(idx);
             let row = RowView {
                 folder,
@@ -669,6 +729,10 @@ impl Reply {
                     if volume.find_head(index, names, total) {
                         return Next::Volume(v);
                     }
+                    if volume.has_rows() {
+                        // The rows it left out used up the page's copy.
+                        return Next::NotHeld;
+                    }
                 }
                 if volume.past_cut > 0 {
                     return Next::End;
@@ -686,6 +750,10 @@ impl Reply {
                     total,
                 );
             if !found {
+                if volumes[v].has_rows() {
+                    // The rows it left out used up the page's copy.
+                    return Next::NotHeld;
+                }
                 if volumes[v].past_cut > 0 {
                     return Next::End;
                 }
@@ -785,11 +853,30 @@ impl VolumeReader {
         self.next < self.answer.rows.len()
     }
 
+    /// Copies the next `rows` rows, before a hold of the index's lock: the
+    /// rows are ordinary memory, which Windows may have paged out, and a read
+    /// of them under the lock makes the journal tail and every other request
+    /// wait for the disk (DESIGN.md: Answering under load).
+    fn copy_rows(&mut self, rows: usize) {
+        let end = self.answer.rows.len().min(self.next.saturating_add(rows));
+        (self.answer.rows).copy_range(self.next..end, &mut self.copied);
+        self.copied_from = self.next;
+    }
+
+    /// The row at `at`, when the copy holds it.
+    fn row(&self, at: usize) -> Option<(EntryIdx, Frn)> {
+        let i = at.checked_sub(self.copied_from)?;
+        (i < self.copied.len()).then(|| self.copied.get(i))
+    }
+
     /// Finds the next row that the page can send, leaving out each row before
     /// it that it cannot, which `total` stops counting. Returns whether one
-    /// is left.
+    /// is left in the page's copy: rows can be left past it.
     fn find_head(&mut self, index: &VolumeIndex, names: &mut ResultNames, total: &mut u64) -> bool {
         while self.head.is_none() && self.has_rows() {
+            let Some(row) = self.row(self.next) else {
+                break;
+            };
             let folders = self
                 .folders
                 .as_mut()
@@ -797,7 +884,7 @@ impl VolumeReader {
             self.head = row_folder(
                 index,
                 &self.seen_by,
-                self.answer.rows.get(self.next),
+                row,
                 self.answer.scope,
                 &mut self.scope_memo,
                 folders,
@@ -860,7 +947,9 @@ impl VolumeReader {
     fn live<'a>(&'a self, index: &'a VolumeIndex) -> Live<'a> {
         Live {
             index,
-            idx: self.answer.rows.get(self.next).0,
+            idx: (self.row(self.next))
+                .expect("find_head found the row in the copy")
+                .0,
             volume: self.answer.mount_prefix.as_bytes(),
             seen_by: &self.seen_by,
         }
@@ -1205,20 +1294,46 @@ impl<V: IndexedVolume> ResultRows<V> {
 
     /// [`Self::page`], which also hands `push` each row's volume and its
     /// place in that volume's rows.
+    ///
+    /// It reads in holds of the locks of [`HOLD_ROWS`] rows at most, each
+    /// volume's rows copied before the hold ([`VolumeReader::copy_rows`]),
+    /// until it read `page_rows` rows, sent or left out.
     fn page_placed(
         &mut self,
         page_rows: usize,
-        push: impl FnMut(usize, usize, RowView<'_>, &ResultNames) -> bool,
+        mut push: impl FnMut(usize, usize, RowView<'_>, &ResultNames) -> bool,
     ) -> bool {
-        let held: Vec<Option<V::Index<'_>>> = self
-            .volumes
-            .iter()
-            .enumerate()
-            .map(|(v, volume)| self.reply.reads_volume(v).then(|| volume.read().index))
-            .collect();
-        let indexes: Vec<Option<&VolumeIndex>> = held.iter().map(Option::as_deref).collect();
-        let guids: Vec<&str> = self.volumes.iter().map(|v| v.mounts().guid).collect();
-        self.reply.fill_placed(&indexes, &guids, page_rows, push)
+        let mut to_read = page_rows;
+        loop {
+            let rows = to_read.min(HOLD_ROWS);
+            let reads: Vec<bool> = (0..self.volumes.len())
+                .map(|v| self.reply.reads_volume(v))
+                .collect();
+            for (volume, _) in (self.reply.volumes.iter_mut().zip(&reads)).filter(|(_, r)| **r) {
+                volume.copy_rows(rows);
+            }
+            let read_before = self.reply.rows_read();
+            let mut refused = false;
+            let left = {
+                let held: Vec<Option<V::Index<'_>>> = (self.volumes.iter().zip(&reads))
+                    .map(|(volume, &reads)| reads.then(|| volume.read().index))
+                    .collect();
+                let indexes: Vec<Option<&VolumeIndex>> =
+                    held.iter().map(Option::as_deref).collect();
+                let guids: Vec<&str> = self.volumes.iter().map(|v| v.mounts().guid).collect();
+                self.reply
+                    .fill_placed(&indexes, &guids, rows, |v, at, row, names| {
+                        let sent = push(v, at, row, names);
+                        refused |= !sent;
+                        sent
+                    })
+            };
+            let read = self.reply.rows_read() - read_before;
+            to_read = to_read.saturating_sub(read);
+            if !left || refused || to_read == 0 || read == 0 {
+                return left;
+            }
+        }
     }
 
     /// The matches, less every row left out so far: the total each page

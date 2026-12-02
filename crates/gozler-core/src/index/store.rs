@@ -15,48 +15,112 @@
 
 use super::descriptors::DescriptorId;
 use crate::attributes::PackedAttributes;
+use crate::links::ReparseTarget;
 use crate::types::{EntryIdx, Frn, NIL};
+use allocator_api2::alloc::{Allocator, Global};
 use core::num::NonZeroU32;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+/// The allocator an index's buffers take their memory from.
+pub type Alloc = &'static (dyn Allocator + Sync);
+
+/// One buffer of an index, in the index's [`Pages`].
+pub(crate) type Buf<T> = allocator_api2::vec::Vec<T, Alloc>;
+
+/// Where an index takes the memory of its buffers: its entry columns, the
+/// folder table, the name arenas and tables, and its lookup tables. gozlerd
+/// gives memory that stays in RAM (`gozler_winfs::LockedPages`), so neither
+/// a search under the index's lock waits for the pagefile nor a file name
+/// reaches it; tests and benches give the heap.
+#[derive(Clone, Copy)]
+pub struct Pages {
+    alloc: Alloc,
+    /// A buffer grows in place, with no copy, so [`super::volume::make_room`]
+    /// makes no copy of it ahead of a batch.
+    in_place: bool,
+}
+
+impl Pages {
+    /// The heap, where a buffer grows by a copy.
+    pub const HEAP: Pages = Pages {
+        alloc: &Global,
+        in_place: false,
+    };
+
+    /// Memory from `alloc`, whose buffers grow in place.
+    pub const fn growing_in_place(alloc: Alloc) -> Pages {
+        Pages {
+            alloc,
+            in_place: true,
+        }
+    }
+
+    pub(crate) fn grows_in_place(self) -> bool {
+        self.in_place
+    }
+
+    pub(crate) fn buf<T>(self) -> Buf<T> {
+        Buf::new_in(self.alloc)
+    }
+
+    pub(crate) fn buf_with<T>(self, capacity: usize) -> Buf<T> {
+        Buf::with_capacity_in(capacity, self.alloc)
+    }
+
+    pub(crate) fn table<T>(self) -> hashbrown::HashTable<T, Alloc> {
+        hashbrown::HashTable::new_in(self.alloc)
+    }
+}
+
+impl core::fmt::Debug for Pages {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pages")
+            .field("in_place", &self.in_place)
+            .finish()
+    }
+}
+
+/// The allocator `buf` takes its memory from, for a buffer made beside it,
+/// such as its grown copy.
+fn alloc_of<T>(buf: &Buf<T>) -> Alloc {
+    *buf.allocator()
+}
+
 /// Interned-name handle: an index into the name store's tables.
 pub(crate) type NameId = u32;
 
-/// A slice of a `NameStore` byte buffer: byte offset + byte length. Names are
-/// capped at 64 KiB (an NTFS component is ≤ 255 UTF-16 units, so ≤ 765 WTF-8
-/// bytes) and the arenas are assumed to stay under 2 GiB (bit 31 of `off` is
-/// a buffer selector; nothing enforces the bound, `push` truncates if it ever
-/// did not hold), so `u32`/`u16` are ample.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(crate) struct NameRef {
-    /// Byte offset into the arena. Bit 31 (`RAW_IN_FOLDED`) on a RAW ref means
-    /// the raw bytes live in the FOLDED arena (the name folds to itself, so
-    /// one copy serves both).
-    pub off: u32,
-    /// Byte length of the name (excludes the NUL separator).
-    pub len: u16,
-}
-
-/// Bit 31 of `NameRef::off` on a raw ref: the bytes live in the folded arena.
+/// Bit 31 of [`NamePair::raw`]: the name folds to itself, so one copy in
+/// the folded arena serves as both its folded and its original-case bytes.
 const RAW_IN_FOLDED: u32 = 1 << 31;
 
-/// One interned name: a handle into the raw and folded buffers.
+/// How many bytes before a separately stored original-case name hold its
+/// length, little-endian.
+const RAW_LEN_BYTES: usize = 2;
+
+/// One interned name: where its bytes start in the two arenas. The arenas
+/// are assumed to stay under 2 GiB, because bit 31 of `raw` is
+/// [`RAW_IN_FOLDED`].
+///
+/// A name's folded bytes end, before their NUL, where the next name's
+/// start, because each name appends its folded bytes once, in id order. A
+/// separately stored original-case name starts with its length
+/// ([`RAW_LEN_BYTES`]), because only the names that do not fold to
+/// themselves have one, so no next offset bounds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(crate) struct NamePair {
-    /// Original-case bytes for display and path reconstruction. May carry
-    /// [`RAW_IN_FOLDED`] in `off`.
-    pub raw: NameRef,
-    /// Case-folded bytes for the query scan, always in the folded arena.
-    pub folded: NameRef,
+    /// Where the original-case name's length starts in the raw arena, or
+    /// [`RAW_IN_FOLDED`].
+    pub raw: u32,
+    /// Where the folded bytes start in the folded arena.
+    pub folded: u32,
 }
 
 // Per-entry SoA columns are multiplied by millions of files and per-name
 // tables by millions of unique names: a silent layout regression (a widened
 // column, `EntryFlags` past a `u8`) costs hundreds of MB on a 10M-file volume
 // with no other signal. Pin the sizes.
-const _: () = assert!(size_of::<NameRef>() == 8);
-const _: () = assert!(size_of::<NamePair>() == 16);
+const _: () = assert!(size_of::<NamePair>() == 8);
 const _: () = assert!(size_of::<EntryFlags>() == 1);
 const _: () = assert!(size_of::<PackedAttributes>() == 2);
 const _: () = assert!(size_of::<EntryIdx>() == 4);
@@ -66,12 +130,12 @@ const _: () = assert!(size_of::<NameId>() == 4);
 /// id remap for every kept name. Built by [`NameStore::plan_compact`], applied
 /// with [`NameStore::install_compacted`].
 pub(crate) struct CompactedNames {
-    raw: Vec<u8>,
-    folded: Vec<u8>,
-    pairs: Vec<NamePair>,
-    refcount: Vec<u32>,
-    head: Vec<EntryIdx>,
-    by_bytes: hashbrown::HashTable<NameId>,
+    raw: Buf<u8>,
+    folded: Buf<u8>,
+    pairs: Buf<NamePair>,
+    refcount: Buf<u32>,
+    head: Buf<EntryIdx>,
+    by_bytes: hashbrown::HashTable<NameId, Alloc>,
     ranks: NameRanks,
     /// `remap[old_id]` = new id, or [`NIL`] for a dropped (refcount-0) name.
     remap: Vec<NameId>,
@@ -81,15 +145,15 @@ pub(crate) struct CompactedNames {
 /// name, so a sort compares numbers instead of names. Names whose folded
 /// bytes are equal share a rank, because the result order compares folded
 /// names.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct NameRanks {
     /// The rank of each name id, from 1; `None` for a name added after the
     /// ranks were made, which [`NameStore::name_key`] places by a binary
     /// search.
-    rank: Vec<Option<NonZeroU32>>,
+    rank: Buf<Option<NonZeroU32>>,
     /// The ranked name ids in rank order. A ranked name that died stays here,
     /// with its bytes zero-filled, until the next merge or compaction.
-    by_rank: Vec<NameId>,
+    by_rank: Buf<NameId>,
     /// Live names without a rank. With `dead_ranked`, the cue to merge the
     /// ranks again ([`NameStore::ranks_stale`]).
     unranked: usize,
@@ -97,33 +161,44 @@ pub(crate) struct NameRanks {
     dead_ranked: usize,
 }
 
-/// The interned name store: every distinct name once, in two NUL-separated
-/// byte buffers (original-case `raw`, case-folded `folded`), plus per-name
-/// tables indexed by [`NameId`].
+impl NameRanks {
+    fn new(pages: Pages) -> Self {
+        NameRanks {
+            rank: pages.buf(),
+            by_rank: pages.buf(),
+            unranked: 0,
+            dead_ranked: 0,
+        }
+    }
+}
+
+/// The interned name store: every distinct name once, in two byte buffers
+/// (original-case `raw`, case-folded `folded`), plus per-name tables indexed
+/// by [`NameId`].
 ///
-/// NUL cannot occur in an NTFS name, so the separators, and the zero-fill
-/// written over a dead name's bytes when its last reference drops, mean a
-/// substring search over the contiguous `folded` buffer can never match
-/// across a boundary or inside a dead name. `pairs[id].folded.off` is
-/// ascending in `id` (appends only grow the buffer and compaction preserves
-/// order), which is what lets a scan map hit offsets back to ids with a
-/// forward merge-walk instead of a per-hit binary search.
+/// NUL cannot occur in an NTFS name, so the NUL after each folded name, and
+/// the zero-fill written over a dead name's bytes when its last reference
+/// drops, mean a substring search over the contiguous `folded` buffer can
+/// never match across a boundary or inside a dead name. `pairs[id].folded`
+/// is ascending in `id` (appends only grow the buffer and compaction
+/// preserves order), which is what lets a scan map hit offsets back to ids
+/// with a forward merge-walk instead of a per-hit binary search.
 ///
 /// When a name case-folds to itself (most real-world names do), the raw bytes
 /// are NOT stored: the raw ref points into the folded arena via
 /// [`RAW_IN_FOLDED`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct NameStore {
-    raw: Vec<u8>,
-    folded: Vec<u8>,
-    pairs: Vec<NamePair>,
+    raw: Buf<u8>,
+    folded: Buf<u8>,
+    pairs: Buf<NamePair>,
     /// Live references per name; 0 = dead, awaiting compaction.
-    refcount: Vec<u32>,
+    refcount: Buf<u32>,
     /// Head of the same-name entry chain (see `EntryTable::next_same`).
-    head: Vec<EntryIdx>,
+    head: Buf<EntryIdx>,
     /// raw bytes → id. Stores only the id (4 bytes/name); key bytes live in
     /// the arenas and are compared through `raw_bytes`.
-    by_bytes: hashbrown::HashTable<NameId>,
+    by_bytes: hashbrown::HashTable<NameId, Alloc>,
     /// Dead bytes in `raw` + `folded`, the compaction cue.
     garbage: usize,
     ranks: NameRanks,
@@ -143,50 +218,51 @@ fn with_headroom(len: usize) -> usize {
     len + len / 64 + 64
 }
 
-/// Shrinks a Vec to [`with_headroom`] of its length, by moving it into a
-/// fresh allocation. `Vec::shrink_to` reallocates in place, and mimalloc
+/// Shrinks a buffer to [`with_headroom`] of its length, by moving it into a
+/// fresh allocation. A shrink in place reallocates on the heap, and mimalloc
 /// keeps the whole block when the new size is at least half the old one
-/// (`mi_realloc`), so a column with an eighth of slack would keep all of it
-/// while its capacity, which `--status` reports, said less.
-pub(crate) fn shrink_vec<T>(v: &mut Vec<T>) {
+/// (`mi_realloc`), so a column with slack would keep all of it while its
+/// capacity, which `--status` reports, said less.
+pub(crate) fn shrink_vec<T>(v: &mut Buf<T>) {
     let target = with_headroom(v.len());
     if v.capacity() > target {
-        let mut fresh = Vec::with_capacity(target);
+        let mut fresh = Buf::with_capacity_in(target, alloc_of(v));
         fresh.append(v);
         *v = fresh;
     }
 }
 
 /// The capacity a buffer of `len` elements grows to when it lacks room for
-/// `additional` more: an eighth more instead of `Vec`'s doubling, because
-/// once live growth passes the headroom [`shrink_vec`] leaves, doubling would
-/// pin up to twice the buffer's size for the daemon's lifetime. Growth stays
-/// amortized O(1).
-fn eighth_capacity(len: usize, additional: usize) -> usize {
-    len + additional.max(len / 8 + 64)
+/// `additional` more: the [`with_headroom`] step, a 64th more, instead of
+/// `Vec`'s doubling. gozlerd's buffers grow in place, so a larger step saves
+/// no copy, and its slack would be committed, locked RAM that nothing reads,
+/// committed and locked under the write lock. Growth stays amortized O(1);
+/// a heap buffer, in tests and benches, copies more often.
+fn grown_capacity(len: usize, additional: usize) -> usize {
+    len + additional.max(len / 64 + 64)
 }
 
 /// Makes room for `additional` more elements in place, to
-/// [`eighth_capacity`]. A journal batch normally finds the room made off the
+/// [`grown_capacity`]. A journal batch normally finds the room made off the
 /// write lock ([`grown_vec`]), so this growth under the lock is the fallback
 /// for a batch that needs more than its [`super::volume::Room`] counted.
-fn reserve_eighth<T>(v: &mut Vec<T>, additional: usize) {
+pub(crate) fn reserve_step<T>(v: &mut Buf<T>, additional: usize) {
     if v.capacity() - v.len() < additional {
-        v.reserve_exact(eighth_capacity(v.len(), additional) - v.len());
+        v.reserve_exact(grown_capacity(v.len(), additional) - v.len());
     }
 }
 
 /// A copy of `v` with room for `additional` more elements, at the capacity
-/// [`reserve_eighth`] would give it, made while searches keep reading.
+/// [`reserve_step`] would give it, made while searches keep reading.
 /// `None` when `v` has the room, or when the allocation fails: the batch then
 /// grows `v` in place, as it would without this copy.
-fn grown_vec<T: Copy>(v: &Vec<T>, additional: usize) -> Option<Vec<T>> {
+fn grown_vec<T: Copy>(v: &Buf<T>, additional: usize) -> Option<Buf<T>> {
     if v.capacity() - v.len() >= additional {
         return None;
     }
-    let mut grown = Vec::new();
+    let mut grown = Buf::new_in(alloc_of(v));
     grown
-        .try_reserve_exact(eighth_capacity(v.len(), additional))
+        .try_reserve_exact(grown_capacity(v.len(), additional))
         .ok()?;
     grown.extend_from_slice(v);
     Some(grown)
@@ -223,9 +299,9 @@ pub(crate) trait Grow<S> {
     );
 }
 
-/// [`Vec::push`] that grows by [`reserve_eighth`].
-fn push_eighth<T>(v: &mut Vec<T>, value: T) {
-    reserve_eighth(v, 1);
+/// `push` that grows by [`reserve_step`].
+fn push_step<T>(v: &mut Buf<T>, value: T) {
+    reserve_step(v, 1);
     v.push(value);
 }
 
@@ -237,7 +313,7 @@ pub(crate) fn moved(remap: &[EntryIdx], idx: EntryIdx) -> EntryIdx {
 /// Moves each live slot of `column` to its place in `remap`, through `map`,
 /// and drops the rest. A slot only moves down, so one forward pass is safe.
 fn compact_column<T: Copy>(
-    column: &mut Vec<T>,
+    column: &mut Buf<T>,
     remap: &[EntryIdx],
     live: usize,
     map: impl Fn(T) -> T,
@@ -250,28 +326,50 @@ fn compact_column<T: Copy>(
     column.truncate(live);
 }
 
+/// `NameStore::folded_bytes_of` over explicit tables, for the closures
+/// below. `id` is the last name in `pairs` while it is interned, so its
+/// bytes end at the arena's end.
+#[inline]
+fn folded_in<'a>(pairs: &[NamePair], folded: &'a [u8], id: NameId) -> &'a [u8] {
+    let at = id as usize;
+    let end = pairs
+        .get(at + 1)
+        .map_or(folded.len(), |next| next.folded as usize);
+    &folded[pairs[at].folded as usize..end - 1]
+}
+
 /// `NameStore::raw_bytes` over explicit tables: the intern table's rehash
 /// closures need to hash names while `by_bytes` is mutably borrowed, so they
 /// borrow the byte tables disjointly and go through this.
-fn raw_bytes_in<'a>(
-    pairs: &'a [NamePair],
-    raw: &'a [u8],
-    folded: &'a [u8],
-    id: NameId,
-) -> &'a [u8] {
+#[inline]
+fn raw_bytes_in<'a>(pairs: &[NamePair], raw: &'a [u8], folded: &'a [u8], id: NameId) -> &'a [u8] {
     let r = pairs[id as usize].raw;
-    let buf = if r.off & RAW_IN_FOLDED != 0 {
-        folded
-    } else {
-        raw
-    };
-    let off = (r.off & !RAW_IN_FOLDED) as usize;
-    &buf[off..off + r.len as usize]
+    if r & RAW_IN_FOLDED != 0 {
+        return folded_in(pairs, folded, id);
+    }
+    let at = r as usize;
+    let len = usize::from(u16::from_le_bytes([raw[at], raw[at + 1]]));
+    &raw[at + RAW_LEN_BYTES..at + RAW_LEN_BYTES + len]
+}
+
+/// Whether name `id` keeps its original-case bytes apart from its folded
+/// ones.
+fn raw_apart(pairs: &[NamePair], id: NameId) -> bool {
+    pairs[id as usize].raw & RAW_IN_FOLDED == 0
 }
 
 impl NameStore {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new(pages: Pages) -> Self {
+        Self {
+            raw: pages.buf(),
+            folded: pages.buf(),
+            pairs: pages.buf(),
+            refcount: pages.buf(),
+            head: pages.buf(),
+            by_bytes: pages.table(),
+            garbage: 0,
+            ranks: NameRanks::new(pages),
+        }
     }
 
     /// Number of name ids ever allocated (live + dead-awaiting-compaction).
@@ -292,19 +390,16 @@ impl NameStore {
         let folded_bytes = crate::fold::fold_accents(name);
         let folded = Self::push(&mut self.folded, &folded_bytes);
         let raw = if folded_bytes.as_slice() == name {
-            NameRef {
-                off: folded.off | RAW_IN_FOLDED,
-                len: folded.len,
-            }
+            RAW_IN_FOLDED
         } else {
-            Self::push(&mut self.raw, name)
+            Self::push_raw(&mut self.raw, name)
         };
 
         let id = self.pairs.len() as NameId;
-        push_eighth(&mut self.pairs, NamePair { raw, folded });
-        push_eighth(&mut self.refcount, 1);
-        push_eighth(&mut self.head, NIL);
-        push_eighth(&mut self.ranks.rank, None);
+        push_step(&mut self.pairs, NamePair { raw, folded });
+        push_step(&mut self.refcount, 1);
+        push_step(&mut self.head, NIL);
+        push_step(&mut self.ranks.rank, None);
         self.ranks.unranked += 1;
         let Self {
             by_bytes,
@@ -319,14 +414,26 @@ impl NameStore {
         id
     }
 
-    fn push(buf: &mut Vec<u8>, bytes: &[u8]) -> NameRef {
+    /// Appends folded `bytes` and their NUL to the folded arena `buf`, and
+    /// returns where they start.
+    fn push(buf: &mut Buf<u8>, bytes: &[u8]) -> u32 {
+        let off = buf.len() as u32;
+        reserve_step(buf, bytes.len() + 1);
+        buf.extend_from_slice(bytes);
+        buf.push(0);
+        off
+    }
+
+    /// Appends the length of original-case `bytes` and the bytes to the raw
+    /// arena `buf`, and returns where they start.
+    fn push_raw(buf: &mut Buf<u8>, bytes: &[u8]) -> u32 {
         let len = u16::try_from(bytes.len())
             .expect("every name source caps a name at 255 UTF-16 units, far below 64 KiB");
         let off = buf.len() as u32;
-        reserve_eighth(buf, bytes.len() + 1);
+        reserve_step(buf, RAW_LEN_BYTES + bytes.len());
+        buf.extend_from_slice(&len.to_le_bytes());
         buf.extend_from_slice(bytes);
-        buf.push(0);
-        NameRef { off, len }
+        off
     }
 
     /// The raw (original-case) bytes of `id`.
@@ -338,8 +445,7 @@ impl NameStore {
     /// The folded bytes of `id`.
     #[inline]
     pub(crate) fn folded_bytes_of(&self, id: NameId) -> &[u8] {
-        let r = self.pairs[id as usize].folded;
-        &self.folded[r.off as usize..r.off as usize + r.len as usize]
+        folded_in(&self.pairs, &self.folded, id)
     }
 
     /// The whole folded buffer, for a contiguous query scan.
@@ -348,7 +454,7 @@ impl NameStore {
         &self.folded
     }
 
-    /// All interned pairs, indexed by id; `folded.off` ascending. The scan's
+    /// All interned pairs, indexed by id; `folded` ascending. The scan's
     /// merge-walk indexes this directly.
     #[inline]
     pub(crate) fn pairs(&self) -> &[NamePair] {
@@ -386,7 +492,6 @@ impl NameStore {
             self.head[i] == NIL,
             "a name died while entries still chain to it"
         );
-        let pair = self.pairs[i];
         let hash = hash_bytes(self.raw_bytes(id));
         if let Ok(entry) = self.by_bytes.find_entry(hash, |&cand| cand == id) {
             entry.remove();
@@ -396,18 +501,18 @@ impl NameStore {
             Some(_) => self.ranks.dead_ranked += 1,
         }
         // Zero the folded bytes (the scan haystack) and, if separately
-        // stored, the raw bytes. Garbage counts both plus separators.
-        let f = pair.folded;
-        for b in &mut self.folded[f.off as usize..f.off as usize + f.len as usize] {
-            *b = 0;
-        }
-        self.garbage += f.len as usize + 1;
-        if pair.raw.off & RAW_IN_FOLDED == 0 {
-            let r = pair.raw;
-            for b in &mut self.raw[r.off as usize..r.off as usize + r.len as usize] {
-                *b = 0;
-            }
-            self.garbage += r.len as usize + 1;
+        // stored, the raw bytes; their lengths stay readable, the folded one
+        // from the offsets and the raw one before its bytes. Garbage counts
+        // both, with the NUL and the length.
+        let folded_len = self.folded_bytes_of(id).len();
+        let at = self.pairs[i].folded as usize;
+        self.folded[at..at + folded_len].fill(0);
+        self.garbage += folded_len + 1;
+        if raw_apart(&self.pairs, id) {
+            let raw_len = self.raw_bytes(id).len();
+            let at = self.pairs[i].raw as usize + RAW_LEN_BYTES;
+            self.raw[at..at + raw_len].fill(0);
+            self.garbage += RAW_LEN_BYTES + raw_len;
         }
     }
 
@@ -426,19 +531,31 @@ impl NameStore {
     /// drops the dead names from their order. The caller applies the result
     /// with [`Self::install_compacted`].
     pub(crate) fn plan_compact(&self, ranks: &NameRanks) -> CompactedNames {
-        let live = self.refcount.iter().filter(|&&c| c > 0).count();
+        // The live names and their bytes, each with its NUL or its length,
+        // so the arenas are sized from what they will hold: `garbage` counts
+        // the dead bytes of both arenas together, so neither can be sized
+        // from it.
+        let (mut live, mut folded_bytes, mut raw_bytes) = (0, 0, 0);
+        for (id, _) in (self.refcount.iter().enumerate()).filter(|(_, rc)| **rc > 0) {
+            live += 1;
+            folded_bytes += self.folded_bytes_of(id as NameId).len() + 1;
+            if raw_apart(&self.pairs, id as NameId) {
+                raw_bytes += RAW_LEN_BYTES + self.raw_bytes(id as NameId).len();
+            }
+        }
         // With the headroom `shrink_vec` leaves, so the next new name does
         // not grow every table at once.
+        let alloc = alloc_of(&self.pairs);
         let mut c = CompactedNames {
-            raw: Vec::with_capacity(with_headroom(self.raw.len().saturating_sub(self.garbage))),
-            folded: Vec::with_capacity(self.folded.len()),
-            pairs: Vec::with_capacity(with_headroom(live)),
-            refcount: Vec::with_capacity(with_headroom(live)),
-            head: Vec::with_capacity(with_headroom(live)),
-            by_bytes: hashbrown::HashTable::with_capacity(with_headroom(live)),
+            raw: Buf::with_capacity_in(with_headroom(raw_bytes), alloc),
+            folded: Buf::with_capacity_in(with_headroom(folded_bytes), alloc),
+            pairs: Buf::with_capacity_in(with_headroom(live), alloc),
+            refcount: Buf::with_capacity_in(with_headroom(live), alloc),
+            head: Buf::with_capacity_in(with_headroom(live), alloc),
+            by_bytes: hashbrown::HashTable::with_capacity_in(with_headroom(live), alloc),
             ranks: NameRanks {
-                rank: Vec::with_capacity(with_headroom(live)),
-                by_rank: Vec::with_capacity(ranks.by_rank.len() - ranks.dead_ranked),
+                rank: Buf::with_capacity_in(with_headroom(live), alloc),
+                by_rank: Buf::with_capacity_in(ranks.by_rank.len() - ranks.dead_ranked, alloc),
                 unranked: 0,
                 dead_ranked: 0,
             },
@@ -448,15 +565,11 @@ impl NameStore {
             if rc == 0 {
                 continue;
             }
-            let pair = self.pairs[i];
             let folded = Self::push(&mut c.folded, self.folded_bytes_of(i as NameId));
-            let raw = if pair.raw.off & RAW_IN_FOLDED != 0 {
-                NameRef {
-                    off: folded.off | RAW_IN_FOLDED,
-                    len: folded.len,
-                }
+            let raw = if raw_apart(&self.pairs, i as NameId) {
+                Self::push_raw(&mut c.raw, self.raw_bytes(i as NameId))
             } else {
-                Self::push(&mut c.raw, self.raw_bytes(i as NameId))
+                RAW_IN_FOLDED
             };
             let id = c.pairs.len() as NameId;
             c.remap[i] = id;
@@ -527,8 +640,9 @@ impl NameStore {
             .collect();
         added.par_sort_unstable_by(|&a, &b| folded(a).cmp(folded(b)));
 
+        let alloc = alloc_of(&self.pairs);
         let live_ranked = self.ranks.by_rank.len() - self.ranks.dead_ranked;
-        let mut by_rank = Vec::with_capacity(live_ranked + added.len());
+        let mut by_rank = Buf::with_capacity_in(live_ranked + added.len(), alloc);
         let mut ranked = self
             .ranks
             .by_rank
@@ -547,7 +661,7 @@ impl NameStore {
         // With the headroom `shrink_vec` leaves, so the next intern does not
         // copy the whole column under the write lock.
         let names = self.pairs.len();
-        let mut rank = Vec::with_capacity(with_headroom(names));
+        let mut rank = Buf::with_capacity_in(with_headroom(names), alloc);
         rank.resize(names, None);
         let mut current = 0u32;
         let mut previous: Option<&[u8]> = None;
@@ -561,7 +675,8 @@ impl NameStore {
         NameRanks {
             rank,
             by_rank,
-            ..NameRanks::default()
+            unranked: 0,
+            dead_ranked: 0,
         }
     }
 
@@ -644,35 +759,35 @@ impl NameStore {
     }
 
     pub(crate) fn raw_mem(&self) -> ComponentBytes {
-        ComponentBytes::of_vec(&self.raw)
+        ComponentBytes::of_buf(&self.raw)
     }
 
     pub(crate) fn folded_mem(&self) -> ComponentBytes {
-        ComponentBytes::of_vec(&self.folded)
+        ComponentBytes::of_buf(&self.folded)
     }
 
     /// Per-name table bytes (pairs + refcounts + chain heads + ranks + intern
     /// table).
     pub(crate) fn tables_mem(&self) -> ComponentBytes {
-        ComponentBytes::of_vec(&self.pairs)
-            + ComponentBytes::of_vec(&self.refcount)
-            + ComponentBytes::of_vec(&self.head)
-            + ComponentBytes::of_vec(&self.ranks.rank)
-            + ComponentBytes::of_vec(&self.ranks.by_rank)
+        ComponentBytes::of_buf(&self.pairs)
+            + ComponentBytes::of_buf(&self.refcount)
+            + ComponentBytes::of_buf(&self.head)
+            + ComponentBytes::of_buf(&self.ranks.rank)
+            + ComponentBytes::of_buf(&self.ranks.by_rank)
             + ComponentBytes::of_hash_table::<NameId>(self.by_bytes.len(), self.by_bytes.capacity())
     }
 
     /// Rewrites every chain head through an entry compaction's `remap`
     /// ([`EntryTable::compact`]).
     pub(crate) fn remap_heads(&mut self, remap: &[EntryIdx]) {
-        for head in &mut self.head {
+        for head in self.head.iter_mut() {
             *head = moved(remap, *head);
         }
     }
 
     /// Returns growth slack to the OS, keeping ~1.6% headroom. Called once
-    /// post-bootstrap: the buffers grew by [`reserve_eighth`], so up to a
-    /// ninth of their allocation, and all of the intern table's power-of-two
+    /// post-bootstrap: the buffers grew by [`reserve_step`], so up to a
+    /// 65th of their allocation, and all of the intern table's power-of-two
     /// overshoot, can be slack. NOT an exact-fit shrink: a Vec shrunk to
     /// exactly its length reallocates, copying the whole buffer, on the very
     /// next journal append. The headroom absorbs live churn instead.
@@ -695,25 +810,31 @@ impl NameStore {
 
     /// Makes room through `grow` for `names` new names of `bytes` bytes in
     /// all, each buffer that lacks it in turn, as [`Self::intern`] would grow
-    /// them.
+    /// them: each name with its length in the raw arena and its NUL in the
+    /// folded one. The intern table is [`Self::grow_intern_table`]'s.
     pub(crate) fn grow_buffers(grow: &impl Grow<Self>, names: usize, bytes: usize) {
-        grow.buffer(|s| grown_vec(&s.raw, bytes), |s| &mut s.raw);
-        grow.buffer(|s| grown_vec(&s.folded, bytes), |s| &mut s.folded);
+        let raw = bytes + names * RAW_LEN_BYTES;
+        grow.buffer(|s| grown_vec(&s.raw, raw), |s| &mut s.raw);
+        grow.buffer(|s| grown_vec(&s.folded, bytes + names), |s| &mut s.folded);
         grow.buffer(|s| grown_vec(&s.pairs, names), |s| &mut s.pairs);
         grow.buffer(|s| grown_vec(&s.refcount, names), |s| &mut s.refcount);
         grow.buffer(|s| grown_vec(&s.head, names), |s| &mut s.head);
         grow.buffer(|s| grown_vec(&s.ranks.rank, names), |s| &mut s.ranks.rank);
+    }
+
+    /// Makes room through `grow` for `names` new names in the intern table.
+    pub(crate) fn grow_intern_table(grow: &impl Grow<Self>, names: usize) {
         grow.buffer(|s| s.grown_intern_table(names), |s| &mut s.by_bytes);
     }
 
     /// A new intern table with room for `names` more, filled from
     /// `by_bytes`, or `None` when it has the room or the allocation fails.
-    fn grown_intern_table(&self, names: usize) -> Option<hashbrown::HashTable<NameId>> {
+    fn grown_intern_table(&self, names: usize) -> Option<hashbrown::HashTable<NameId, Alloc>> {
         if self.by_bytes.capacity() - self.by_bytes.len() >= names {
             return None;
         }
         let hash = |&id: &NameId| hash_bytes(self.raw_bytes(id));
-        let mut grown = hashbrown::HashTable::new();
+        let mut grown = hashbrown::HashTable::new_in(*self.by_bytes.allocator());
         grown.try_reserve(self.by_bytes.len() + names, hash).ok()?;
         for &id in self.by_bytes.iter() {
             grown.insert_unique(hash(&id), id, hash);
@@ -786,10 +907,18 @@ pub struct ComponentBytes {
 
 impl ComponentBytes {
     pub(crate) fn of_vec<T>(v: &Vec<T>) -> Self {
+        Self::of_items::<T>(v.len(), v.capacity())
+    }
+
+    pub(crate) fn of_buf<T>(v: &Buf<T>) -> Self {
+        Self::of_items::<T>(v.len(), v.capacity())
+    }
+
+    fn of_items<T>(len: usize, capacity: usize) -> Self {
         let w = size_of::<T>() as u64;
         ComponentBytes {
-            used: v.len() as u64 * w,
-            allocated: v.capacity() as u64 * w,
+            used: len as u64 * w,
+            allocated: capacity as u64 * w,
         }
     }
 
@@ -884,14 +1013,8 @@ pub enum IdWidth {
 /// only corrupt data holds, widens rather than lose its high half.
 #[derive(Debug)]
 enum FrnColumn {
-    Narrow(Vec<u64>),
-    Wide(Vec<u128>),
-}
-
-impl Default for FrnColumn {
-    fn default() -> Self {
-        FrnColumn::Narrow(Vec::new())
-    }
+    Narrow(Buf<u64>),
+    Wide(Buf<u128>),
 }
 
 impl FrnColumn {
@@ -921,8 +1044,8 @@ impl FrnColumn {
     fn push(&mut self, frn: Frn) {
         self.widen_for(frn);
         match self {
-            FrnColumn::Narrow(v) => push_eighth(v, narrow(frn)),
-            FrnColumn::Wide(v) => push_eighth(v, frn.0),
+            FrnColumn::Narrow(v) => push_step(v, narrow(frn)),
+            FrnColumn::Wide(v) => push_step(v, frn.0),
         }
     }
 
@@ -945,14 +1068,16 @@ impl FrnColumn {
         if let FrnColumn::Narrow(v) = self
             && frn.is_wide()
         {
-            *self = FrnColumn::Wide(v.iter().map(|&id| id.into()).collect());
+            let mut wide = Buf::with_capacity_in(v.capacity(), alloc_of(v));
+            wide.extend(v.iter().map(|&id| u128::from(id)));
+            *self = FrnColumn::Wide(wide);
         }
     }
 
     fn memory(&self) -> ComponentBytes {
         match self {
-            FrnColumn::Narrow(v) => ComponentBytes::of_vec(v),
-            FrnColumn::Wide(v) => ComponentBytes::of_vec(v),
+            FrnColumn::Narrow(v) => ComponentBytes::of_buf(v),
+            FrnColumn::Wide(v) => ComponentBytes::of_buf(v),
         }
     }
 
@@ -982,42 +1107,78 @@ pub struct Counts {
 /// of an element of the created column of `EntryTable`.
 pub const CREATED_ENTRY_BYTES: u64 = size_of::<i64>() as u64;
 
+/// The values only a folder has, in a row of the folder table that its
+/// entry's `folder` column names. Most entries are files, so these values
+/// take 4 bytes an entry and 16 a folder, not 16 an entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Folder {
+    /// Head of the folder's CHILD chain. With `next_child`/`prev_child` this
+    /// makes a scope subtree enumerable, which turns a folder-scoped query
+    /// from an O(volume) scan with a per-candidate ancestry check into an
+    /// O(subtree) walk.
+    first_child: EntryIdx,
+    /// The folder's security descriptor; `None` for a folder whose
+    /// descriptor is not read. A row's value never outlives its entry,
+    /// because it decides who sees the names in the folder.
+    descriptor: Option<DescriptorId>,
+    /// How many files and folders the folder holds below it, kept beside its
+    /// size sum (see `VolumeIndex::compute_folder_sizes`).
+    below: Counts,
+}
+
+const _: () = assert!(size_of::<Folder>() == 16);
+
+impl Folder {
+    /// What an entry without a row reads: no child, no descriptor, nothing
+    /// below.
+    const EMPTY: Folder = Folder {
+        first_child: NIL,
+        descriptor: None,
+        below: Counts {
+            files: 0,
+            folders: 0,
+        },
+    };
+}
+
+/// The `folder` value of an entry that has no row in the folder table.
+const NO_FOLDER: u32 = u32::MAX;
+
 /// Struct-of-arrays entry storage. Every column is indexed by [`EntryIdx`];
 /// one entry exists per link name, so a hard-linked file has several entries
 /// sharing an [`Frn`], chained through `next_link`. Entries sharing an
 /// interned name are chained through `next_same`/`prev_same` (head in
 /// [`NameStore`]); [`super::volume`] keeps those chains exact.
-#[derive(Debug, Default)]
+///
+/// The values only a folder has live in the folder table ([`Folder`]). An
+/// entry gets a row when it first gets a child, a count below it or a
+/// descriptor, and keeps it until it is removed, so a file that corrupt data
+/// names as a folder still keeps its children.
+#[derive(Debug)]
 pub(crate) struct EntryTable {
     frn: FrnColumn,
-    parent: Vec<EntryIdx>,
-    name_id: Vec<NameId>,
-    flags: Vec<EntryFlags>,
-    size: Vec<u64>,
-    /// How many files and folders a folder holds below it, kept beside its
-    /// size sum (see `VolumeIndex::compute_folder_sizes`); none for a file.
-    below: Vec<Counts>,
-    mtime: Vec<i64>,
+    parent: Buf<EntryIdx>,
+    name_id: Buf<NameId>,
+    flags: Buf<EntryFlags>,
+    size: Buf<u64>,
+    mtime: Buf<i64>,
     /// Each entry's date created, [`MTIME_UNKNOWN`] while unknown, held
     /// only while Dates created is on, because it costs 8 bytes an entry.
-    created: Option<Vec<i64>>,
-    attributes: Vec<PackedAttributes>,
-    next_link: Vec<EntryIdx>,
-    next_same: Vec<EntryIdx>,
-    prev_same: Vec<EntryIdx>,
-    /// Head of this entry's CHILD chain (meaningful for directories; NIL for
-    /// files). With `next_child`/`prev_child` this makes a scope subtree
-    /// enumerable, which turns a folder-scoped query from an O(volume) scan
-    /// with a per-candidate ancestry check into an O(subtree) walk.
-    first_child: Vec<EntryIdx>,
-    /// Doubly-linked sibling chain, kept exact like `next_same`.
-    next_child: Vec<EntryIdx>,
-    prev_child: Vec<EntryIdx>,
-    /// Each folder's security descriptor; `None` for a file and for a folder
-    /// whose descriptor is not read. A slot's value never outlives its
-    /// entry, because it decides who sees the names in the folder.
-    descriptor: Vec<Option<DescriptorId>>,
-    free: Vec<EntryIdx>,
+    created: Option<Buf<i64>>,
+    attributes: Buf<PackedAttributes>,
+    next_link: Buf<EntryIdx>,
+    next_same: Buf<EntryIdx>,
+    prev_same: Buf<EntryIdx>,
+    /// Doubly-linked sibling chain, kept exact like `next_same`; its head is
+    /// [`Folder::first_child`].
+    next_child: Buf<EntryIdx>,
+    prev_child: Buf<EntryIdx>,
+    /// Each entry's row in `folders`, or [`NO_FOLDER`].
+    folder: Buf<u32>,
+    folders: Buf<Folder>,
+    /// The rows of `folders` that no entry holds.
+    free_folders: Buf<u32>,
+    free: Buf<EntryIdx>,
     live: usize,
     /// The slots [`Self::alloc`] gave to a new entry after another had died
     /// there, so a search that released the index can tell which of its
@@ -1075,13 +1236,32 @@ pub(crate) struct ChangeMark {
 }
 
 impl EntryTable {
-    pub(crate) fn new(ids: IdWidth) -> Self {
+    pub(crate) fn new(ids: IdWidth, pages: Pages) -> Self {
         Self {
             frn: match ids {
-                IdWidth::Narrow => FrnColumn::Narrow(Vec::new()),
-                IdWidth::Wide => FrnColumn::Wide(Vec::new()),
+                IdWidth::Narrow => FrnColumn::Narrow(pages.buf()),
+                IdWidth::Wide => FrnColumn::Wide(pages.buf()),
             },
-            ..Self::default()
+            parent: pages.buf(),
+            name_id: pages.buf(),
+            flags: pages.buf(),
+            size: pages.buf(),
+            mtime: pages.buf(),
+            created: None,
+            attributes: pages.buf(),
+            next_link: pages.buf(),
+            next_same: pages.buf(),
+            prev_same: pages.buf(),
+            next_child: pages.buf(),
+            prev_child: pages.buf(),
+            folder: pages.buf(),
+            folders: pages.buf(),
+            free_folders: pages.buf(),
+            free: pages.buf(),
+            live: 0,
+            reused: SlotNote::default(),
+            changed: SlotNote::default(),
+            path_changes: 0,
         }
     }
 
@@ -1108,7 +1288,6 @@ impl EntryTable {
             self.name_id[i] = name_id;
             self.flags[i] = flags;
             self.size[i] = size;
-            self.below[i] = Counts::default();
             self.mtime[i] = mtime;
             if let Some(created) = &mut self.created {
                 created[i] = MTIME_UNKNOWN;
@@ -1117,31 +1296,29 @@ impl EntryTable {
             self.next_link[i] = next_link;
             self.next_same[i] = NIL;
             self.prev_same[i] = NIL;
-            self.first_child[i] = NIL;
             self.next_child[i] = NIL;
             self.prev_child[i] = NIL;
-            self.descriptor[i] = None;
+            // `tombstone` freed the slot's folder row.
+            debug_assert_eq!(self.folder[i], NO_FOLDER);
             idx
         } else {
             let idx = self.frn.len() as EntryIdx;
             self.frn.push(frn);
-            push_eighth(&mut self.parent, parent);
-            push_eighth(&mut self.name_id, name_id);
-            push_eighth(&mut self.flags, flags);
-            push_eighth(&mut self.size, size);
-            push_eighth(&mut self.below, Counts::default());
-            push_eighth(&mut self.mtime, mtime);
+            push_step(&mut self.parent, parent);
+            push_step(&mut self.name_id, name_id);
+            push_step(&mut self.flags, flags);
+            push_step(&mut self.size, size);
+            push_step(&mut self.mtime, mtime);
             if let Some(created) = &mut self.created {
-                push_eighth(created, MTIME_UNKNOWN);
+                push_step(created, MTIME_UNKNOWN);
             }
-            push_eighth(&mut self.attributes, attributes);
-            push_eighth(&mut self.next_link, next_link);
-            push_eighth(&mut self.next_same, NIL);
-            push_eighth(&mut self.prev_same, NIL);
-            push_eighth(&mut self.first_child, NIL);
-            push_eighth(&mut self.next_child, NIL);
-            push_eighth(&mut self.prev_child, NIL);
-            push_eighth(&mut self.descriptor, None);
+            push_step(&mut self.attributes, attributes);
+            push_step(&mut self.next_link, next_link);
+            push_step(&mut self.next_same, NIL);
+            push_step(&mut self.prev_same, NIL);
+            push_step(&mut self.next_child, NIL);
+            push_step(&mut self.prev_child, NIL);
+            push_step(&mut self.folder, NO_FOLDER);
             idx
         }
     }
@@ -1162,15 +1339,19 @@ impl EntryTable {
         self.next_same[i] = NIL;
         self.prev_same[i] = NIL;
         debug_assert!(
-            self.first_child[i] == NIL,
+            self.first_child(idx) == NIL,
             "tombstoning a directory that still has chained children"
         );
-        self.first_child[i] = NIL;
         self.next_child[i] = NIL;
         self.prev_child[i] = NIL;
-        self.below[i] = Counts::default();
-        self.descriptor[i] = None;
-        self.free.push(idx);
+        // The row goes back empty, so the next entry that takes it gets no
+        // other folder's descriptor or counts.
+        let row = std::mem::replace(&mut self.folder[i], NO_FOLDER);
+        if row != NO_FOLDER {
+            self.folders[row as usize] = Folder::EMPTY;
+            push_step(&mut self.free_folders, row);
+        }
+        push_step(&mut self.free, idx);
         self.live -= 1;
     }
 
@@ -1259,9 +1440,37 @@ impl EntryTable {
     pub(crate) fn size(&self, idx: EntryIdx) -> u64 {
         self.size[idx as usize]
     }
+    /// The folder values of `idx`: its row, or [`Folder::EMPTY`] when it
+    /// has none.
+    #[inline]
+    fn folder_of(&self, idx: EntryIdx) -> &Folder {
+        match self.folder[idx as usize] {
+            NO_FOLDER => &Folder::EMPTY,
+            row => &self.folders[row as usize],
+        }
+    }
+    /// The row of `idx` to change, made when it has none.
+    fn folder_mut(&mut self, idx: EntryIdx) -> &mut Folder {
+        let i = idx as usize;
+        if self.folder[i] == NO_FOLDER {
+            self.folder[i] = match self.free_folders.pop() {
+                Some(row) => row,
+                None => {
+                    push_step(&mut self.folders, Folder::EMPTY);
+                    (self.folders.len() - 1) as u32
+                }
+            };
+        }
+        &mut self.folders[self.folder[i] as usize]
+    }
+    /// Whether `idx` has no row: then a value equal to [`Folder::EMPTY`]'s
+    /// needs none.
+    fn lacks_folder(&self, idx: EntryIdx) -> bool {
+        self.folder[idx as usize] == NO_FOLDER
+    }
     #[inline]
     pub(crate) fn below(&self, idx: EntryIdx) -> Counts {
-        self.below[idx as usize]
+        self.folder_of(idx).below
     }
     #[inline]
     pub(crate) fn mtime(&self, idx: EntryIdx) -> i64 {
@@ -1291,7 +1500,7 @@ impl EntryTable {
     }
     #[inline]
     pub(crate) fn first_child(&self, idx: EntryIdx) -> EntryIdx {
-        self.first_child[idx as usize]
+        self.folder_of(idx).first_child
     }
     #[inline]
     pub(crate) fn next_child(&self, idx: EntryIdx) -> EntryIdx {
@@ -1304,7 +1513,7 @@ impl EntryTable {
 
     #[inline]
     pub(crate) fn descriptor(&self, idx: EntryIdx) -> Option<DescriptorId> {
-        self.descriptor[idx as usize]
+        self.folder_of(idx).descriptor
     }
 
     #[inline]
@@ -1325,7 +1534,9 @@ impl EntryTable {
     }
     #[inline]
     pub(crate) fn set_below(&mut self, idx: EntryIdx, below: Counts) {
-        self.below[idx as usize] = below;
+        if below != Folder::EMPTY.below || !self.lacks_folder(idx) {
+            self.folder_mut(idx).below = below;
+        }
     }
     #[inline]
     pub(crate) fn set_mtime(&mut self, idx: EntryIdx, mtime: i64) {
@@ -1348,7 +1559,11 @@ impl EntryTable {
     /// starts holds every date as unknown.
     pub(crate) fn keep_created(&mut self, keep: bool) {
         match (keep, &self.created) {
-            (true, None) => self.created = Some(vec![MTIME_UNKNOWN; self.capacity()]),
+            (true, None) => {
+                let mut created = Buf::with_capacity_in(self.capacity(), alloc_of(&self.mtime));
+                created.resize(self.capacity(), MTIME_UNKNOWN);
+                self.created = Some(created);
+            }
             (false, Some(_)) => self.created = None,
             _ => {}
         }
@@ -1371,7 +1586,9 @@ impl EntryTable {
     }
     #[inline]
     pub(crate) fn set_first_child(&mut self, idx: EntryIdx, child: EntryIdx) {
-        self.first_child[idx as usize] = child;
+        if child != NIL || !self.lacks_folder(idx) {
+            self.folder_mut(idx).first_child = child;
+        }
     }
     #[inline]
     pub(crate) fn set_next_child(&mut self, idx: EntryIdx, next: EntryIdx) {
@@ -1383,11 +1600,14 @@ impl EntryTable {
     }
     #[inline]
     pub(crate) fn set_descriptor(&mut self, idx: EntryIdx, descriptor: Option<DescriptorId>) {
-        self.descriptor[idx as usize] = descriptor;
+        if descriptor.is_some() || !self.lacks_folder(idx) {
+            self.folder_mut(idx).descriptor = descriptor;
+        }
     }
-    /// Every slot's descriptor, for a rewrite of all of them at once.
-    pub(crate) fn descriptors_mut(&mut self) -> &mut [Option<DescriptorId>] {
-        &mut self.descriptor
+    /// Every folder's descriptor, for a rewrite of all of them at once. A
+    /// free row holds none.
+    pub(crate) fn descriptors_mut(&mut self) -> impl Iterator<Item = &mut Option<DescriptorId>> {
+        self.folders.iter_mut().map(|folder| &mut folder.descriptor)
     }
 
     /// Whether a removed entry left a slot that [`Self::compact`] would
@@ -1415,7 +1635,6 @@ impl EntryTable {
         compact_column(&mut self.name_id, &remap, live, |id| id);
         compact_column(&mut self.flags, &remap, live, |flags| flags);
         compact_column(&mut self.size, &remap, live, |size| size);
-        compact_column(&mut self.below, &remap, live, |below| below);
         compact_column(&mut self.mtime, &remap, live, |mtime| mtime);
         if let Some(created) = &mut self.created {
             compact_column(created, &remap, live, |created| created);
@@ -1424,10 +1643,21 @@ impl EntryTable {
         compact_column(&mut self.next_link, &remap, live, link);
         compact_column(&mut self.next_same, &remap, live, link);
         compact_column(&mut self.prev_same, &remap, live, link);
-        compact_column(&mut self.first_child, &remap, live, link);
         compact_column(&mut self.next_child, &remap, live, link);
         compact_column(&mut self.prev_child, &remap, live, link);
-        compact_column(&mut self.descriptor, &remap, live, |id| id);
+        // The rows that entries hold, in the entries' order, without the
+        // free ones; a dead slot holds no row.
+        let held = self.folders.len() - self.free_folders.len();
+        let mut folders = Buf::with_capacity_in(with_headroom(held), alloc_of(&self.folders));
+        for row in self.folder.iter_mut().filter(|row| **row != NO_FOLDER) {
+            let mut folder = self.folders[*row as usize];
+            folder.first_child = moved(&remap, folder.first_child);
+            *row = folders.len() as u32;
+            folders.push(folder);
+        }
+        self.folders = folders;
+        self.free_folders.clear();
+        compact_column(&mut self.folder, &remap, live, |row| row);
         self.free.clear();
         // The kept slots name slots that moved; no mark from before outlives
         // the compaction, because it gives the index a new instance.
@@ -1442,25 +1672,25 @@ impl EntryTable {
 
     pub(crate) fn memory(&self) -> ComponentBytes {
         self.frn.memory()
-            + ComponentBytes::of_vec(&self.parent)
-            + ComponentBytes::of_vec(&self.name_id)
-            + ComponentBytes::of_vec(&self.flags)
-            + ComponentBytes::of_vec(&self.size)
-            + ComponentBytes::of_vec(&self.below)
-            + ComponentBytes::of_vec(&self.mtime)
+            + ComponentBytes::of_buf(&self.parent)
+            + ComponentBytes::of_buf(&self.name_id)
+            + ComponentBytes::of_buf(&self.flags)
+            + ComponentBytes::of_buf(&self.size)
+            + ComponentBytes::of_buf(&self.mtime)
             + self
                 .created
                 .as_ref()
-                .map_or(ComponentBytes::default(), ComponentBytes::of_vec)
-            + ComponentBytes::of_vec(&self.attributes)
-            + ComponentBytes::of_vec(&self.next_link)
-            + ComponentBytes::of_vec(&self.next_same)
-            + ComponentBytes::of_vec(&self.prev_same)
-            + ComponentBytes::of_vec(&self.first_child)
-            + ComponentBytes::of_vec(&self.next_child)
-            + ComponentBytes::of_vec(&self.prev_child)
-            + ComponentBytes::of_vec(&self.descriptor)
-            + ComponentBytes::of_vec(&self.free)
+                .map_or(ComponentBytes::default(), ComponentBytes::of_buf)
+            + ComponentBytes::of_buf(&self.attributes)
+            + ComponentBytes::of_buf(&self.next_link)
+            + ComponentBytes::of_buf(&self.next_same)
+            + ComponentBytes::of_buf(&self.prev_same)
+            + ComponentBytes::of_buf(&self.next_child)
+            + ComponentBytes::of_buf(&self.prev_child)
+            + ComponentBytes::of_buf(&self.folder)
+            + ComponentBytes::of_buf(&self.folders)
+            + ComponentBytes::of_buf(&self.free_folders)
+            + ComponentBytes::of_buf(&self.free)
     }
 
     /// Returns growth slack to the OS, keeping headroom so live churn does not
@@ -1472,7 +1702,6 @@ impl EntryTable {
         shrink_vec(&mut self.name_id);
         shrink_vec(&mut self.flags);
         shrink_vec(&mut self.size);
-        shrink_vec(&mut self.below);
         shrink_vec(&mut self.mtime);
         if let Some(created) = &mut self.created {
             shrink_vec(created);
@@ -1481,25 +1710,27 @@ impl EntryTable {
         shrink_vec(&mut self.next_link);
         shrink_vec(&mut self.next_same);
         shrink_vec(&mut self.prev_same);
-        shrink_vec(&mut self.first_child);
         shrink_vec(&mut self.next_child);
         shrink_vec(&mut self.prev_child);
-        shrink_vec(&mut self.descriptor);
+        shrink_vec(&mut self.folder);
+        shrink_vec(&mut self.folders);
+        shrink_vec(&mut self.free_folders);
         shrink_vec(&mut self.free);
     }
 
-    /// Makes room through `grow` for `entries` new entries, each column that
-    /// lacks it in turn, as [`Self::alloc`] would grow them. A new entry
-    /// takes a free slot first, so only the entries past the free slots need
+    /// Makes room through `grow` for `entries` new entries, `folders` of
+    /// them folders, each column that lacks it in turn, as [`Self::alloc`]
+    /// would grow them. A new entry takes a free slot first, and a new
+    /// folder a free row, so only the entries and folders past those need
     /// room.
-    pub(crate) fn grow_buffers(grow: &impl Grow<Self>, entries: usize) {
+    pub(crate) fn grow_buffers(grow: &impl Grow<Self>, entries: usize, folders: usize) {
         let slots = |t: &Self| entries.saturating_sub(t.free.len());
+        let rows = |t: &Self| folders.saturating_sub(t.free_folders.len());
         grow.buffer(|t| t.frn.grown(slots(t)), |t| &mut t.frn);
         grow.buffer(|t| grown_vec(&t.parent, slots(t)), |t| &mut t.parent);
         grow.buffer(|t| grown_vec(&t.name_id, slots(t)), |t| &mut t.name_id);
         grow.buffer(|t| grown_vec(&t.flags, slots(t)), |t| &mut t.flags);
         grow.buffer(|t| grown_vec(&t.size, slots(t)), |t| &mut t.size);
-        grow.buffer(|t| grown_vec(&t.below, slots(t)), |t| &mut t.below);
         grow.buffer(|t| grown_vec(&t.mtime, slots(t)), |t| &mut t.mtime);
         grow.buffer(
             |t| grown_vec(t.created.as_ref()?, slots(t)).map(Some),
@@ -1513,10 +1744,6 @@ impl EntryTable {
         grow.buffer(|t| grown_vec(&t.next_same, slots(t)), |t| &mut t.next_same);
         grow.buffer(|t| grown_vec(&t.prev_same, slots(t)), |t| &mut t.prev_same);
         grow.buffer(
-            |t| grown_vec(&t.first_child, slots(t)),
-            |t| &mut t.first_child,
-        );
-        grow.buffer(
             |t| grown_vec(&t.next_child, slots(t)),
             |t| &mut t.next_child,
         );
@@ -1524,10 +1751,8 @@ impl EntryTable {
             |t| grown_vec(&t.prev_child, slots(t)),
             |t| &mut t.prev_child,
         );
-        grow.buffer(
-            |t| grown_vec(&t.descriptor, slots(t)),
-            |t| &mut t.descriptor,
-        );
+        grow.buffer(|t| grown_vec(&t.folder, slots(t)), |t| &mut t.folder);
+        grow.buffer(|t| grown_vec(&t.folders, rows(t)), |t| &mut t.folders);
     }
 }
 
@@ -1535,64 +1760,81 @@ impl EntryTable {
 /// before [`FrnMap::set`] switches it to the sparse backing.
 const DENSE_GROWTH_SLACK: u64 = 1 << 16;
 
-/// Whether a dense [`FrnMap`] of `len` records grows to hold `record`, rather
-/// than switch to the sparse backing.
-fn dense_reaches(len: usize, record: u64) -> bool {
-    record <= len as u64 * 2 + DENSE_GROWTH_SLACK
+/// Whether dense map `v` grows to hold `record`, rather than switch to the
+/// sparse backing: a record it was sized for ([`FrnMap::reserve_records`]),
+/// or one not far past its end.
+fn dense_reaches(v: &Buf<EntryIdx>, record: u64) -> bool {
+    record < v.capacity() as u64 || record <= v.len() as u64 * 2 + DENSE_GROWTH_SLACK
+}
+
+/// The hash a wide [`FrnMap`] files the entry of `frn` under, and
+/// [`LinkTargets`] the row of `frn`.
+fn hash_id(frn: Frn) -> u64 {
+    use core::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    frn.0.hash(&mut h);
+    h.finish()
 }
 
 /// Maps a file ID to its chain-head [`EntryIdx`].
 ///
 /// On NTFS the map is keyed by the 48-bit MFT record number, not the full
 /// ID, so slot reuse is detectable: the caller re-checks the stored entry's
-/// full ID and, on a sequence mismatch, treats the slot as free. Bootstrap
-/// builds the `Sparse` variant (record numbers arrive before their density is
-/// known); [`FrnMap::densify_if_smaller`] swaps to `Dense` at publish when the
+/// full ID and, on a sequence mismatch, treats the slot as free. A build
+/// that knows the MFT's record count starts it `Dense`
+/// ([`FrnMap::reserve_records`]); otherwise it builds the `Sparse` variant
+/// (record numbers arrive before their density is known), and
+/// [`FrnMap::densify_if_smaller`] swaps to `Dense` at publish when the
 /// record space is compact. A ReFS ID has no record number, so a ReFS
 /// volume's map is `Wide`, keyed by the whole ID, and the re-check always
 /// finds the same ID.
+///
+/// The `Wide` map reads the IDs from the entries' `frn` column, which each
+/// lookup and change is given.
 #[derive(Debug)]
 pub(crate) enum FrnMap {
-    /// `Vec` indexed by record number; [`NIL`] marks an empty slot.
-    Dense(Vec<EntryIdx>),
+    /// Indexed by record number; [`NIL`] marks an empty slot.
+    Dense(Buf<EntryIdx>),
     /// Fallback for sparse / arbitrary record-number spaces.
     Sparse(FxHashMap<u64, EntryIdx>),
-    /// Keyed by the whole 128-bit ID.
-    Wide(FxHashMap<u128, EntryIdx>),
+    /// Each file's entry, under the hash of its whole 128-bit ID, which the
+    /// `frn` column holds, so the map stores no ID of its own.
+    Wide(hashbrown::HashTable<EntryIdx, Alloc>),
 }
 
 impl FrnMap {
     /// An empty map for IDs `ids` wide: `Wide` for wide IDs, and otherwise a
     /// record-number map, which starts sparse because it is safe for any
     /// record-number space.
-    pub(crate) fn new(ids: IdWidth) -> Self {
+    pub(crate) fn new(ids: IdWidth, pages: Pages) -> Self {
         match ids {
-            IdWidth::Wide => FrnMap::Wide(FxHashMap::default()),
+            IdWidth::Wide => FrnMap::Wide(pages.table()),
             IdWidth::Narrow => FrnMap::Sparse(FxHashMap::default()),
         }
     }
 
     #[inline]
-    pub(crate) fn get(&self, frn: Frn) -> Option<EntryIdx> {
+    pub(crate) fn get(&self, frn: Frn, entries: &EntryTable) -> Option<EntryIdx> {
         match self {
             FrnMap::Dense(v) => v
                 .get(frn.record_number() as usize)
                 .copied()
                 .filter(|&i| i != NIL),
             FrnMap::Sparse(m) => m.get(&frn.record_number()).copied(),
-            FrnMap::Wide(m) => m.get(&frn.0).copied(),
+            FrnMap::Wide(m) => m.find(hash_id(frn), |&i| entries.frn(i) == frn).copied(),
         }
     }
 
-    /// Maps `frn` to `idx`. A dense map switches to the sparse backing for
-    /// a record number far past its end: a real MFT grows a little at a time,
-    /// but a corrupt journal record can carry any 48-bit number, and growing
-    /// the `Vec` to it would abort the daemon on a failed allocation.
+    /// Maps `frn` to `idx`, an entry of `frn`. A dense map switches to the
+    /// sparse backing for a record number far past its end: a real MFT grows
+    /// a little at a time, but a corrupt journal record can carry any 48-bit
+    /// number, and growing the buffer to it would abort the daemon on a
+    /// failed allocation.
     #[inline]
-    pub(crate) fn set(&mut self, frn: Frn, idx: EntryIdx) {
+    pub(crate) fn set(&mut self, frn: Frn, idx: EntryIdx, entries: &EntryTable) {
         let record = frn.record_number();
         if let FrnMap::Dense(v) = self
-            && !dense_reaches(v.len(), record)
+            && !dense_reaches(v, record)
         {
             let records = v.iter().enumerate().filter(|&(_, &i)| i != NIL);
             *self = FrnMap::Sparse(records.map(|(r, &i)| (r as u64, i)).collect());
@@ -1601,7 +1843,7 @@ impl FrnMap {
             FrnMap::Dense(v) => {
                 let r = record as usize;
                 if r >= v.len() {
-                    reserve_eighth(v, r + 1 - v.len());
+                    reserve_step(v, r + 1 - v.len());
                     v.resize(r + 1, NIL);
                 }
                 v[r] = idx;
@@ -1610,7 +1852,13 @@ impl FrnMap {
                 m.insert(record, idx);
             }
             FrnMap::Wide(m) => {
-                m.insert(frn.0, idx);
+                let hash = hash_id(frn);
+                match m.find_mut(hash, |&i| entries.frn(i) == frn) {
+                    Some(held) => *held = idx,
+                    None => {
+                        m.insert_unique(hash, idx, |&i| hash_id(entries.frn(i)));
+                    }
+                }
             }
         }
     }
@@ -1619,17 +1867,28 @@ impl FrnMap {
     /// of record number `highest`, as [`Self::set`] would grow it; `None` when
     /// the map has the room or the allocation fails. A record number that
     /// [`Self::set`] would not store densely is left to it.
-    pub(crate) fn grown(&self, keys: usize, highest: u64) -> Option<FrnMap> {
+    pub(crate) fn grown(&self, keys: usize, highest: u64, entries: &EntryTable) -> Option<FrnMap> {
         match self {
             FrnMap::Dense(v) => {
                 let record = usize::try_from(highest).ok()?;
-                if record < v.len() || !dense_reaches(v.len(), highest) {
+                if record < v.len() || !dense_reaches(v, highest) {
                     return None;
                 }
                 grown_vec(v, record + 1 - v.len()).map(FrnMap::Dense)
             }
             FrnMap::Sparse(m) => grown_map(m, keys).map(FrnMap::Sparse),
-            FrnMap::Wide(m) => grown_map(m, keys).map(FrnMap::Wide),
+            FrnMap::Wide(m) => {
+                if m.capacity() - m.len() >= keys {
+                    return None;
+                }
+                let hash = |&i: &EntryIdx| hash_id(entries.frn(i));
+                let mut grown = hashbrown::HashTable::new_in(*m.allocator());
+                grown.try_reserve(m.len() + keys, hash).ok()?;
+                for &i in m.iter() {
+                    grown.insert_unique(hash(&i), i, hash);
+                }
+                Some(FrnMap::Wide(grown))
+            }
         }
     }
 
@@ -1643,7 +1902,7 @@ impl FrnMap {
     }
 
     #[inline]
-    pub(crate) fn remove(&mut self, frn: Frn) {
+    pub(crate) fn remove(&mut self, frn: Frn, entries: &EntryTable) {
         match self {
             FrnMap::Dense(v) => {
                 if let Some(slot) = v.get_mut(frn.record_number() as usize) {
@@ -1654,13 +1913,40 @@ impl FrnMap {
                 m.remove(&frn.record_number());
             }
             FrnMap::Wide(m) => {
-                m.remove(&frn.0);
+                if let Ok(held) = m.find_entry(hash_id(frn), |&i| entries.frn(i) == frn) {
+                    held.remove();
+                }
             }
         }
     }
 
-    /// Switches a sparse map to the dense backing when a `Vec` indexed by
-    /// record number would cost less than the hash map's bucket array.
+    /// Makes a record-number map that holds no more than the root dense, in
+    /// `pages`, with room for a volume of `records` MFT records, so a build
+    /// holds no hash map of every record and does not grow the map. A count
+    /// whose room Windows cannot give is ignored; the build then sizes the
+    /// map as it goes.
+    pub(crate) fn reserve_records(&mut self, records: u64, pages: Pages) {
+        let FrnMap::Sparse(m) = self else { return };
+        let Ok(records) = usize::try_from(records) else {
+            return;
+        };
+        let mut v = pages.buf();
+        if m.len() > 1 || v.try_reserve_exact(records).is_err() {
+            return;
+        }
+        for (&record, &idx) in m.iter() {
+            let r = record as usize;
+            if r >= v.len() {
+                v.resize(r + 1, NIL);
+            }
+            v[r] = idx;
+        }
+        *self = FrnMap::Dense(v);
+    }
+
+    /// Switches a sparse map to the dense backing, in `pages`, when a buffer
+    /// indexed by record number would cost less than the hash map's bucket
+    /// array.
     ///
     /// MFT record numbers are dense by construction (record N sits at byte
     /// N x 1024 of the MFT, and NTFS reuses freed records before extending),
@@ -1671,13 +1957,14 @@ impl FrnMap {
     ///
     /// Called once per volume when it goes live: bootstrap has seen every
     /// record by then, so `max key` is the true bound, and `set` still grows
-    /// the Vec if the journal later mints a higher record number.
-    pub(crate) fn densify_if_smaller(&mut self) {
+    /// the buffer if the journal later mints a higher record number.
+    pub(crate) fn densify_if_smaller(&mut self, pages: Pages) {
         let FrnMap::Sparse(m) = self else { return };
         let Some(&max) = m.keys().max() else { return };
         let dense_bytes = (u128::from(max) + 1) * size_of::<EntryIdx>() as u128;
         if dense_bytes < u128::from(hash_map_memory(m).allocated) {
-            let mut v = vec![NIL; max as usize + 1];
+            let mut v = pages.buf_with(max as usize + 1);
+            v.resize(max as usize + 1, NIL);
             for (&record, &idx) in m.iter() {
                 v[record as usize] = idx;
             }
@@ -1686,12 +1973,13 @@ impl FrnMap {
     }
 
     /// Rewrites every entry through an entry compaction's `remap`
-    /// ([`EntryTable::compact`]).
+    /// ([`EntryTable::compact`]). A wide map's hashes stay, because they
+    /// hash the IDs, which move with their entries.
     pub(crate) fn remap(&mut self, remap: &[EntryIdx]) {
         match self {
             FrnMap::Dense(v) => v.iter_mut().for_each(|idx| *idx = moved(remap, *idx)),
             FrnMap::Sparse(m) => m.values_mut().for_each(|idx| *idx = moved(remap, *idx)),
-            FrnMap::Wide(m) => m.values_mut().for_each(|idx| *idx = moved(remap, *idx)),
+            FrnMap::Wide(m) => m.iter_mut().for_each(|idx| *idx = moved(remap, *idx)),
         }
     }
 
@@ -1706,13 +1994,135 @@ impl FrnMap {
 
     pub(crate) fn memory(&self) -> ComponentBytes {
         match self {
-            FrnMap::Dense(v) => ComponentBytes::of_vec(v),
+            FrnMap::Dense(v) => ComponentBytes::of_buf(v),
             FrnMap::Sparse(m) => hash_map_memory(m),
-            FrnMap::Wide(m) => hash_map_memory(m),
+            FrnMap::Wide(m) => ComponentBytes::of_hash_table::<EntryIdx>(m.len(), m.capacity()),
         }
     }
 }
 
 fn hash_map_memory<K>(m: &FxHashMap<K, EntryIdx>) -> ComponentBytes {
     ComponentBytes::of_hash_table::<(K, EntryIdx)>(m.len(), m.capacity())
+}
+
+/// Where each folder link of an index leads, by the link's file ID, in the
+/// index's pages, because a target is a path: a path in pageable memory
+/// could reach the pagefile.
+#[derive(Debug)]
+pub(crate) struct LinkTargets {
+    /// Each link's row, filed by [`hash_id`] of its file ID.
+    rows: hashbrown::HashTable<LinkRow, Alloc>,
+    /// The text of every target, one after another, at its row's `start`.
+    text: Buf<u8>,
+    /// The bytes of `text` that no row names any more.
+    garbage: usize,
+}
+
+/// One folder link of [`LinkTargets`].
+#[derive(Clone, Copy, Debug)]
+struct LinkRow {
+    frn: Frn,
+    start: u32,
+    len: u32,
+    /// The target is a relative symbolic link's path
+    /// ([`ReparseTarget::Relative`]).
+    relative: bool,
+}
+
+impl LinkTargets {
+    pub(crate) fn new(pages: Pages) -> Self {
+        Self {
+            rows: pages.table(),
+            text: pages.buf(),
+            garbage: 0,
+        }
+    }
+
+    /// Where folder link `frn` leads, or `None` when it is no folder link.
+    pub(crate) fn get(&self, frn: Frn) -> Option<ReparseTarget> {
+        let row = self.rows.find(hash_id(frn), |r| r.frn == frn)?;
+        Some(self.target(row).to_target())
+    }
+
+    /// Every folder link and where it leads, borrowed, so a caller copies
+    /// only the targets it keeps.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (Frn, TargetRef<'_>)> {
+        self.rows.iter().map(|row| (row.frn, self.target(row)))
+    }
+
+    /// Records that folder link `frn` leads to `target`, or with false that
+    /// it is no folder link, because the targets already take 4 GiB, which
+    /// only a volume of tens of thousands of links with paths of thousands
+    /// of characters reaches.
+    pub(crate) fn set(&mut self, frn: Frn, target: &ReparseTarget) -> bool {
+        self.remove(frn);
+        let (path, relative) = match target {
+            ReparseTarget::Absolute(path) => (path, false),
+            ReparseTarget::Relative(path) => (path, true),
+        };
+        if u32::try_from(self.text.len() + path.len()).is_err() {
+            return false;
+        }
+        let (start, len) = (self.text.len() as u32, path.len() as u32);
+        reserve_step(&mut self.text, path.len());
+        self.text.extend_from_slice(path.as_bytes());
+        let row = LinkRow {
+            frn,
+            start,
+            len,
+            relative,
+        };
+        self.rows
+            .insert_unique(hash_id(frn), row, |r| hash_id(r.frn));
+        true
+    }
+
+    /// Forgets folder link `frn`; false when it was none. Once more than
+    /// half of the text is no target's, the text is written again.
+    pub(crate) fn remove(&mut self, frn: Frn) -> bool {
+        let Ok(found) = self.rows.find_entry(hash_id(frn), |r| r.frn == frn) else {
+            return false;
+        };
+        let (row, _) = found.remove();
+        self.garbage += row.len as usize;
+        if self.garbage > 4096 && self.garbage * 2 > self.text.len() {
+            let mut text =
+                Buf::with_capacity_in(self.text.len() - self.garbage, alloc_of(&self.text));
+            for row in self.rows.iter_mut() {
+                let at = row.start as usize;
+                row.start = text.len() as u32;
+                text.extend_from_slice(&self.text[at..at + row.len as usize]);
+            }
+            self.text = text;
+            self.garbage = 0;
+        }
+        true
+    }
+
+    fn target(&self, row: &LinkRow) -> TargetRef<'_> {
+        let at = row.start as usize;
+        let path = core::str::from_utf8(&self.text[at..at + row.len as usize])
+            .expect("set stores the bytes of a String");
+        if row.relative {
+            TargetRef::Relative(path)
+        } else {
+            TargetRef::Absolute(path)
+        }
+    }
+}
+
+/// A [`ReparseTarget`] that [`LinkTargets`] holds, borrowed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum TargetRef<'a> {
+    Absolute(&'a str),
+    Relative(&'a str),
+}
+
+impl TargetRef<'_> {
+    pub(crate) fn to_target(self) -> ReparseTarget {
+        match self {
+            TargetRef::Absolute(path) => ReparseTarget::Absolute(path.to_owned()),
+            TargetRef::Relative(path) => ReparseTarget::Relative(path.to_owned()),
+        }
+    }
 }

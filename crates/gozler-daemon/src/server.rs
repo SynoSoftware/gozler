@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use gozler_core::include::IndexSettings;
 use gozler_core::index::volume::FolderMark;
 use gozler_core::index::{PathStatus, VolumeIndex};
-use gozler_core::links::{FolderLink, Links};
+use gozler_core::links::{FolderLink, Links, StoredLinks};
 use gozler_core::proto::{
     CallerSees, DaemonStatus, DecodeError, Decoded, MAX_CLIENT_FRAME, MemPair,
     OLDEST_PROTO_VERSION, PIPE_NAME, PROTO_VERSION, ProtoError, Request, Response,
@@ -435,6 +435,9 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
                 }
                 .serve(&access, decoded);
                 timing.log_if_slow(sending);
+                // mimalloc 3 frees a thread's pages only on that thread; the
+                // purge after the request then gives them back to Windows.
+                crate::run::return_freed_memory();
                 match access {
                     Access::Refused(Refusal::Unidentified(error)) => Some(error),
                     _ => None,
@@ -1100,6 +1103,7 @@ fn build_status(
         process_private_bytes: self_mem.private_bytes,
         allocator_committed: crate::run::allocator_committed(),
         result_snapshots_bytes: snapshots.bytes(Instant::now()),
+        index_pages: Some(index_pages()),
         include: Some((*include.applied()).clone()),
         left_out: include.left_out(),
         caller_sees,
@@ -1107,9 +1111,22 @@ fn build_status(
     }
 }
 
+/// What the indexes' pages hold now ([`crate::run::INDEX_PAGES`]).
+fn index_pages() -> gozler_core::proto::IndexPages {
+    let held = gozler_winfs::LockedPages::held();
+    gozler_core::proto::IndexPages {
+        held: held.committed,
+        locked: held.locked,
+    }
+}
+
 /// The folder links table of a user who sees every file, kept from one
 /// request to the next: [`folder_links`] reads the path and the target of
-/// every link, and every search needs the table before it compiles.
+/// every link, and every search needs the table before it compiles. It is
+/// kept in the index pages ([`crate::run::INDEX_PAGES`]), because its paths
+/// are file names, which must not reach the pagefile. Requests share one
+/// copy of it on the heap while one of them holds it, and the next request
+/// reads a new copy.
 #[derive(Default)]
 struct LinkTable {
     kept: Mutex<Option<KeptLinks>>,
@@ -1123,7 +1140,9 @@ struct KeptLinks {
     volumes: Weak<Vec<Arc<VolumeState>>>,
     /// Each volume's mark, in `VolumeSet` order.
     marks: Vec<FolderMark>,
-    links: Arc<Links>,
+    links: StoredLinks,
+    /// The copy that requests hold now, if any.
+    shared: Weak<Links>,
 }
 
 impl LinkTable {
@@ -1144,17 +1163,22 @@ impl LinkTable {
         let marks: Vec<FolderMark> = (volumes.iter())
             .map(|volume| volume.read().index().folder_mark())
             .collect();
-        if let Some(held) = kept.as_ref()
+        if let Some(held) = kept.as_mut()
             && std::ptr::eq(held.volumes.as_ptr(), Arc::as_ptr(volumes))
             && held.marks == marks
         {
-            return held.links.clone();
+            return held.shared.upgrade().unwrap_or_else(|| {
+                let links = Arc::new(held.links.links());
+                held.shared = Arc::downgrade(&links);
+                links
+            });
         }
         let links = Arc::new(folder_links(volumes, viewer));
         *kept = Some(KeptLinks {
             volumes: Arc::downgrade(volumes),
             marks,
-            links: links.clone(),
+            links: StoredLinks::new(&links, crate::run::INDEX_PAGES),
+            shared: Arc::downgrade(&links),
         });
         links
     }
