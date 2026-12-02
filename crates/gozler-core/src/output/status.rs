@@ -138,10 +138,20 @@ pub fn write_status(s: &DaemonStatus, tz: &TimeZone, out: &mut impl Write) -> io
                 ),
             )?;
         }
+        if let Some(orphans) = v.orphans.filter(|&n| n > 0) {
+            detail(
+                out,
+                "Paths",
+                &format!(
+                    "{} with no full path, below a folder the index does not hold; searches leave such entries out",
+                    plural(orphans, "entry", "entries")
+                ),
+            )?;
+        }
+        // Not `placeholders_created`: a build makes and fills most of them.
         let drift: Vec<String> = [
             (v.stale_slots, "stale slot", "stale slots"),
             (v.delete_of_unknown, "unknown delete", "unknown deletes"),
-            (v.placeholders_created, "placeholder", "placeholders"),
         ]
         .into_iter()
         .filter(|&(n, _, _)| n > 0)

@@ -1061,6 +1061,7 @@ fn build_status(
                 metadata_pending: read.metadata_pending(),
                 journal_max_bytes: read.journal_max_bytes(),
                 placeholders_created: stats.placeholders_created,
+                orphans: Some(index.orphan_count() as u64),
                 delete_of_unknown: stats.delete_of_unknown,
                 stale_slots: stats.stale_slots,
                 link_reconciles_dropped: stats.link_reconciles_dropped,

@@ -150,6 +150,10 @@ pub enum Anomaly {
 /// steadily is the signal that something is wrong.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexStats {
+    /// Placeholders made since the index was made. A build makes one for
+    /// each entry it reads before that entry's folder, and the folder's
+    /// record fills it, so this counts far more than drift;
+    /// [`VolumeIndex::orphan_count`] tells what is still missing.
     pub placeholders_created: u64,
     pub delete_of_unknown: u64,
     pub stale_slots: u64,
@@ -599,6 +603,18 @@ impl VolumeIndex {
     /// search's total and is left out only when its page is read.
     pub fn has_orphans(&self) -> bool {
         self.entries.first_child(self.lost_found) != NIL
+    }
+
+    /// How many entries have no full path because a folder above them is
+    /// not in the index: the entries below lost+found, less the placeholders
+    /// that stand in for those folders. A search leaves them out.
+    pub fn orphan_count(&self) -> usize {
+        if !self.has_orphans() {
+            return 0;
+        }
+        self.orphans()
+            .filter(|&idx| !self.is_synthetic(idx))
+            .count()
     }
 
     pub fn root(&self) -> EntryIdx {

@@ -401,6 +401,7 @@ mod win {
                 metadata_pending,
                 journal_max_bytes: None,
                 placeholders_created: 0,
+                orphans: None,
                 delete_of_unknown: 0,
                 stale_slots: 0,
                 link_reconciles_dropped: 0,

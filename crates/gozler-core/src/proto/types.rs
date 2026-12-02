@@ -825,8 +825,19 @@ pub struct VolumeStatus {
     /// Index drift counters. Non-zero values are not errors on their own (a
     /// missed delete or a slot reuse is normal on a busy volume), but they are
     /// the only outward sign that the index and the volume have diverged.
+    ///
+    /// `placeholders_created` counts every placeholder since the index was
+    /// made, also the many a build makes and fills, so `orphans` tells what
+    /// is still missing.
     #[serde(default)]
     pub placeholders_created: u64,
+    /// Entries with no full path because a folder above them is not in the
+    /// index ([`VolumeIndex::orphan_count`]); a search leaves them out.
+    /// `None` from a service that does not report them.
+    ///
+    /// [`VolumeIndex::orphan_count`]: crate::index::VolumeIndex::orphan_count
+    #[serde(default)]
+    pub orphans: Option<u64>,
     #[serde(default)]
     pub delete_of_unknown: u64,
     #[serde(default)]
@@ -1081,6 +1092,7 @@ mod tests {
                 metadata_pending: i % 2 == 0,
                 journal_max_bytes: (i % 2 == 1).then_some(64 << 20),
                 placeholders_created: i as u64,
+                orphans: (i % 2 == 1).then_some(7 * i as u64),
                 delete_of_unknown: 2 * i as u64,
                 stale_slots: 3 * i as u64,
                 link_reconciles_dropped: 4 * i as u64,

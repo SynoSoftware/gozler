@@ -206,6 +206,7 @@ fn orphan_gets_placeholder_then_reparents_when_parent_arrives() {
     assert_eq!(idx.stats().placeholders_created, 1);
     // The child is stranded under lost+found, so it is not a "real" path yet.
     assert!(path_of_frn(&idx, frn(101)).is_none());
+    assert_eq!(idx.orphan_count(), 1, "the child, not its placeholder");
 
     // Parent's own record arrives: the placeholder is filled in place.
     idx.insert_enum(&create(frn(100), root_frn(), "parent", true));
@@ -213,6 +214,8 @@ fn orphan_gets_placeholder_then_reparents_when_parent_arrives() {
         path_of_frn(&idx, frn(101)).as_deref(),
         Some("parent\\child.txt")
     );
+    // The placeholder still counts as made, but nothing is missing.
+    assert_eq!(idx.orphan_count(), 0);
     assert_eq!(
         path_set(&idx),
         BTreeSet::from(["parent".to_string(), "parent\\child.txt".to_string()])
