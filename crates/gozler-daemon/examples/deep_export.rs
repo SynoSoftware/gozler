@@ -279,7 +279,7 @@ fn main() {
     let mut rows = ResultRows::search(
         vec![&volume],
         &query,
-        None,
+        &[],
         wanted.spec(),
         Viewer::Everything,
         &AtomicBool::new(false),

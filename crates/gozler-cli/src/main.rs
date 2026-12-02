@@ -114,6 +114,7 @@ mod win {
     use gozler_client::{CancelToken, Client, ClientError, folder_is_missing};
     use gozler_core::escompat::{
         Answer, CLI_PROGRAM, Count, EsPlan, ExitCode, Report, ScopeFolder, build_search,
+        drop_scopes,
     };
     use gozler_core::links::Links;
     use gozler_core::output::{ResultWriter, write_status};
@@ -204,14 +205,40 @@ mod win {
 
     fn search(mut plan: EsPlan) -> Result<ExitCode, Failure> {
         resolve_drive_relative(&mut plan)?;
-        let time_zone = gozler_winfs::local_time_zone();
         let start = QueryStart {
             week_start: jiff::civil::Weekday::Monday
                 .wrapping_add(gozler_winfs::first_day_of_week()),
             now: jiff::Timestamp::now(),
-            time_zone: time_zone.clone(),
+            time_zone: gozler_winfs::local_time_zone(),
         };
-        let request = build_search(&plan, &working_dir()?, &start).map_err(Failure::Query)?;
+        let cwd = working_dir()?;
+        // Of several scope folders, one that does not exist is left out and
+        // named in a warning; a single one, or every one, is refused below.
+        // A search refused after that names them before the refusal, which
+        // otherwise reads as the only folder that failed.
+        let folders_missing = drop_scopes(&mut plan, &cwd, folder_is_missing);
+        send_search(plan, &cwd, &start, &folders_missing).inspect_err(|failure| {
+            if matches!(
+                failure,
+                Failure::MissingFolder(_) | Failure::Client(ClientError::Refused { .. })
+            ) {
+                for folder in &folders_missing {
+                    eprintln!("{CLI_PROGRAM}: {folder} does not exist");
+                }
+            }
+        })
+    }
+
+    /// Sends the search of `plan`, made absolute against `cwd`, and writes
+    /// its answer. `folders_missing` are the scope folders already left out,
+    /// which the answer names.
+    fn send_search(
+        plan: EsPlan,
+        cwd: &str,
+        start: &QueryStart,
+        folders_missing: &[String],
+    ) -> Result<ExitCode, Failure> {
+        let request = build_search(&plan, cwd, start).map_err(Failure::Query)?;
         if let Some(folder) = request.scope.as_deref().filter(|f| folder_is_missing(f)) {
             return Err(Failure::MissingFolder(folder.to_string()));
         }
@@ -231,31 +258,45 @@ mod win {
 
         let mut connection = connect(plan.insecure_no_server_check)?;
         if let Some(timeout) = plan.timeout {
-            wait_for_scope(&mut connection, request.scope.as_deref(), timeout)?;
+            let scopes: Vec<&str> = (request.scope.iter().chain(&request.more_scopes))
+                .map(String::as_str)
+                .collect();
+            wait_for_scope(&mut connection, &scopes, timeout)?;
         }
 
         let mut answer = Answer::new(&plan, &request.query);
+        answer.folders_missing = folders_missing.to_vec();
         // The request goes to the daemon; a skipped part is named as typed.
         let query = request.query.clone();
         // An older gozlerd names a request field it does not know only as
-        // `Search`, and `my_permissions` is the one such field gozler sends.
-        let my_permissions = request.my_permissions;
+        // `Search`. gozler sends two such fields, each only when it is set,
+        // so the refusal names the options that set them.
+        let unknown_to_older: Vec<&str> = [
+            (request.my_permissions, "--my-permissions"),
+            (!request.more_scopes.is_empty(), "several -path folders"),
+        ]
+        .into_iter()
+        .filter_map(|(sent, option)| sent.then_some(option))
+        .collect();
         let typed = |failure: Failure| match failure {
             Failure::Client(ClientError::Refused {
                 code: ProtoError::UnknownRequest,
                 message,
-            }) if my_permissions && message == "Search" => Failure::Client(ClientError::Refused {
-                code: ProtoError::UnknownRequest,
-                message: "--my-permissions".to_owned(),
-            }),
+            }) if !unknown_to_older.is_empty() && message == "Search" => {
+                Failure::Client(ClientError::Refused {
+                    code: ProtoError::UnknownRequest,
+                    message: unknown_to_older.join(" or "),
+                })
+            }
             failure => failure,
         };
         if let Some(count) = plan.count {
-            let (totals, skipped) = connection
+            let (totals, left_out) = connection
                 .totals(request)
                 .map_err(|error| typed(error.into()))?;
             answer.add_totals(&totals);
-            answer.skipped = typed_parts(&query, &skipped);
+            answer.skipped = typed_parts(&query, &left_out.skipped);
+            answer.folders_left_out = left_out.folders;
             let value = match count {
                 Count::Results => totals.count,
                 Count::TotalSize => totals.size,
@@ -272,14 +313,16 @@ mod win {
                 None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
             };
             let destination = plan.export.as_deref().unwrap_or("stdout");
+            let time_zone = start.time_zone.clone();
             let mut writer = ResultWriter::new(plan.result_format(), time_zone, out);
-            let skipped = connection
+            let left_out = connection
                 .query(request, |page| {
                     answer.add_page(&page);
                     output(writer.page(page), destination)
                 })
                 .map_err(typed)?;
-            answer.skipped = typed_parts(&query, &skipped);
+            answer.skipped = typed_parts(&query, &left_out.skipped);
+            answer.folders_left_out = left_out.folders;
             output(writer.finish(), destination)?;
         }
         for warning in answer.warnings() {
@@ -303,10 +346,9 @@ mod win {
     /// [`build_search`] resolves every other form.
     fn resolve_drive_relative(plan: &mut EsPlan) -> Result<(), Failure> {
         let folders = plan
-            .scope
-            .as_mut()
+            .scopes
+            .iter_mut()
             .map(ScopeFolder::path_mut)
-            .into_iter()
             .chain(plan.parent.as_mut())
             .chain(plan.folders.iter_mut().map(|folder| &mut folder.path));
         for folder in folders.filter(|folder| is_drive_relative(folder)) {
@@ -317,25 +359,33 @@ mod win {
         Ok(())
     }
 
-    /// Waits up to `timeout` for every volume that `scope` selects to become
-    /// complete. A volume still incomplete then is no failure: the query runs
-    /// anyway, and its results say so with exit 2.
+    /// Waits up to `timeout` for every volume that `scopes` select to become
+    /// complete; no scope selects every volume. A volume still incomplete
+    /// then is no failure: the query runs anyway, and its results say so with
+    /// exit 2.
     fn wait_for_scope(
         connection: &mut Client,
-        scope: Option<&str>,
+        scopes: &[&str],
         timeout: Duration,
     ) -> Result<(), Failure> {
         let deadline = Instant::now() + timeout;
         let mut links = Links::default();
+        let reached: Vec<Option<&str>> = if scopes.is_empty() {
+            vec![None]
+        } else {
+            scopes.iter().copied().map(Some).collect()
+        };
         loop {
-            let status = connection.status(scope.map(|_| links.fingerprint()))?;
+            let status = connection.status(scopes.first().map(|_| links.fingerprint()))?;
             if let Some(changed) = status.links {
                 links = changed;
             }
-            let effective = links.search_scope(scope);
-            let complete = Coverage::of(&status.volumes, effective.as_deref(), false)
-                .incomplete()
-                .is_none();
+            let complete = reached.iter().all(|&scope| {
+                let effective = links.search_scope(scope);
+                Coverage::of(&status.volumes, effective.as_deref(), false)
+                    .incomplete()
+                    .is_none()
+            });
             let left = deadline.saturating_duration_since(Instant::now());
             if complete || left.is_zero() {
                 return Ok(());

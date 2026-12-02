@@ -180,7 +180,7 @@ fn first_chunk_peak(index: &VolumeIndex, text: &str) -> usize {
     let mut rows = ResultRows::search(
         vec![volume],
         &query,
-        None,
+        &[],
         spec,
         Viewer::Everything,
         &AtomicBool::new(false),

@@ -144,7 +144,8 @@ its `/`.
 
 **Scope**:
 The folder `-path` names. A search finds the entries below it, on the volume
-whose mount prefix is the longest that starts it.
+whose mount prefix is the longest that starts it. With several `-path`
+folders, a search finds the entries below any of them.
 
 **Folder choice**:
 A folder that `--leave-out` leaves out of one search, or that `--leave-in`

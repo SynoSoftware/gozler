@@ -175,15 +175,18 @@ impl Links {
         path
     }
 
-    /// The folders whose entries a search below `folder`, a real path,
-    /// reaches: `folder`, and the target of each link below it or below a
-    /// folder reached so far, without a folder that lies in another, so
-    /// each entry lies below exactly one of them.
-    pub fn reached_from(&self, folder: &str) -> Vec<Reached> {
-        let mut reached = vec![Reached {
-            folder: folder.to_owned(),
-            linked: false,
-        }];
+    /// The folders whose entries a search below any of `folders`, real
+    /// paths, reaches: each of `folders`, and the target of each link below
+    /// one or below a folder reached so far, without a folder that lies in
+    /// another, so each entry lies below exactly one of them.
+    pub fn reached_from(&self, folders: &[String]) -> Vec<Reached> {
+        let starts = outermost(folders.iter().map(String::as_str), |folder| folder);
+        let mut reached: Vec<Reached> = (starts.into_iter())
+            .map(|folder| Reached {
+                folder: folder.to_owned(),
+                linked: false,
+            })
+            .collect();
         let mut at = 0;
         while let Some(from) = reached.get(at).map(|r| r.folder.clone()) {
             for link in (self.folders.iter()).filter(|l| below(&l.link, &from).is_some()) {
@@ -220,6 +223,30 @@ impl Links {
         (self.folders.iter())
             .any(|l| below(&l.link, folder).is_some() && below(&l.target, folder).is_none())
     }
+}
+
+/// `folders` without each whose `path` lies in another's or names the same
+/// folder, the first of them kept, so a search below any of the rest finds
+/// each entry once. A path is a full path, or the rest of a path below one
+/// volume's mount, where the empty path, the volume's root, holds every
+/// other. Names compare ignoring case, as the index looks folders up.
+pub fn outermost<'p, T: Copy>(
+    folders: impl IntoIterator<Item = T>,
+    path: impl Fn(T) -> &'p str,
+) -> Vec<T> {
+    let holds = |outer: T, inner: T| {
+        let outer = path(outer);
+        outer.is_empty() || below(path(inner), outer).is_some()
+    };
+    let mut kept: Vec<T> = Vec::new();
+    for folder in folders {
+        if kept.iter().any(|&outer| holds(outer, folder)) {
+            continue;
+        }
+        kept.retain(|&inner| !holds(folder, inner));
+        kept.push(folder);
+    }
+    kept
 }
 
 /// What follows `folder` in `path` (empty, or starting with `\`) when `path`

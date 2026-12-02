@@ -77,6 +77,7 @@ mod gozlerd {
                             match_case: false,
                         },
                         scope: Some(scope(&status, folder)?),
+                        more_scopes: Vec::new(),
                         returns: Returns::Totals,
                         my_permissions: false,
                     };

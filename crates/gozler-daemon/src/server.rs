@@ -32,8 +32,8 @@ use gozler_core::proto::{
     encode_snapshot_page,
 };
 use gozler_core::query::{
-    CompiledQuery, HeldVolume, IntoSnapshotError, ResultRows, ResultSnapshot, RowsSpec,
-    SnapshotRows, SortAgainError, Stopped, TotalsError, Viewer, search_totals,
+    CompiledQuery, FoldersLeftOut, HeldVolume, IntoSnapshotError, ResultRows, ResultSnapshot,
+    RowsSpec, SnapshotRows, SortAgainError, Stopped, TotalsError, Viewer, search_totals,
 };
 use gozler_core::scope::{Scope, VolumeMounts};
 use gozler_winfs::{PipeSecurity, build_pipe_security};
@@ -95,6 +95,12 @@ const CLAIM_RETRY_EVERY: Duration = Duration::from_secs(2);
 /// A request whose answer took gozlerd this long, not counting the time its
 /// client took to read the reply, logs what it waited for ([`Timing`]).
 const SLOW_REQUEST: Duration = Duration::from_secs(1);
+/// The most folders one search may search below, because each costs work
+/// that a local user could otherwise multiply: when a link leads out of a
+/// folder, the search tests a path term for each folder on every entry, and
+/// it compares each folder with every other to drop one that lies in
+/// another.
+const MAX_SCOPES: usize = 64;
 
 /// Runs the pipe server until stopped. Blocks on a tokio runtime.
 ///
@@ -748,9 +754,18 @@ impl Serving<'_> {
         if let Err(off) = include.applied().allows(&search.query) {
             return self.reply(refusal(off.to_string()));
         }
-        let scope = search.scope.as_deref();
+        let scopes: Vec<&str> = (search.scope.iter().chain(&search.more_scopes))
+            .map(String::as_str)
+            .collect();
+        if scopes.len() > MAX_SCOPES {
+            return self.reply(refusal(format!(
+                "the search names {} folders to search below; a search may name at most \
+                 {MAX_SCOPES}",
+                scopes.len()
+            )));
+        }
         let links = self.links.get(volumes, viewer);
-        let query = match CompiledQuery::with_links(&search.query, &links, scope) {
+        let query = match CompiledQuery::with_links(&search.query, &links, &scopes) {
             Ok(query) => query,
             Err(e) => return self.reply(refusal(e.to_string())),
         };
@@ -759,15 +774,15 @@ impl Serving<'_> {
         let targets = volumes.to_vec();
         match search.returns {
             Returns::Rows(wanted) => {
-                match ResultRows::search(targets, &query, scope, wanted.spec(), viewer, stop) {
-                    Ok(rows) => self.stream_rows(rows, &wanted),
+                match ResultRows::search(targets, &query, &scopes, wanted.spec(), viewer, stop) {
+                    Ok(rows) => {
+                        self.name_left_out(rows.folders_left_out());
+                        self.stream_rows(rows, &wanted);
+                    }
                     Err(not_indexed) => self.reply(refusal(not_indexed.to_string())),
                 }
             }
-            Returns::Totals => {
-                let totals = self.totals(targets, &query, scope, viewer);
-                self.reply(totals)
-            }
+            Returns::Totals => self.totals(targets, &query, &scopes, viewer),
             Returns::ResultSnapshot {
                 rows,
                 replaces,
@@ -789,11 +804,12 @@ impl Serving<'_> {
                     limit: None,
                     ..rows.spec()
                 };
-                match ResultRows::search(targets, &kept.query, scope, every_row, viewer, stop) {
+                match ResultRows::search(targets, &kept.query, &scopes, every_row, viewer, stop) {
                     // A stopped search is short and no one reads it, so it must
                     // not take the place of the user's last result snapshot.
                     Ok(_) if stop.load(Ordering::Relaxed) => {}
                     Ok(found) => {
+                        self.name_left_out(found.folders_left_out());
                         let made = self.make_snapshot(found, kept, replaces);
                         if let Some((snapshot, volumes)) = made {
                             let read = snapshot.read(volumes, rows.offset, rows.limit, viewer);
@@ -993,22 +1009,34 @@ impl Serving<'_> {
         }
     }
 
-    /// The reply to a [`Returns::Totals`] search, of the matches `viewer` sees,
-    /// or of every entry below a folder for every viewer ([`search_totals`]).
+    /// Answers a [`Returns::Totals`] search, of the matches `viewer` sees, or
+    /// of every entry below a folder for every viewer ([`search_totals`]).
     fn totals(
-        &self,
+        &mut self,
         volumes: Vec<Arc<VolumeState>>,
         query: &CompiledQuery,
-        scope: Option<&str>,
+        scopes: &[&str],
         viewer: Viewer<'_>,
-    ) -> Response {
-        match search_totals(volumes, query, scope, viewer, self.stop) {
-            Ok(totals) => Response::Totals(totals.into()),
+    ) {
+        let response = match search_totals(volumes, query, scopes, viewer, self.stop) {
+            Ok(totals) => {
+                self.name_left_out(&totals.folders_left_out);
+                Response::Totals(totals.into())
+            }
             Err(TotalsError::NotIndexed(not_indexed)) => refusal(not_indexed.to_string()),
             Err(TotalsError::Overflow(overflow)) => Response::Error {
                 code: ProtoError::Overflow,
                 message: overflow.to_string(),
             },
+        };
+        self.reply(response);
+    }
+
+    /// Names the scope folders a search left out before its answer, when it
+    /// left any out.
+    fn name_left_out(&mut self, left_out: &FoldersLeftOut) {
+        if !left_out.is_empty() {
+            self.reply(Response::FoldersLeftOut(left_out.clone()));
         }
     }
 }
@@ -1801,6 +1829,7 @@ mod tests {
         Request::Search(SearchRequest {
             query: parse_query_with(&q.query, options).expect("the test's query parses"),
             scope: q.scope,
+            more_scopes: Vec::new(),
             returns: Returns::Rows(Rows {
                 sort: q.sort,
                 offset: q.offset,
@@ -2009,6 +2038,7 @@ mod tests {
         Request::Search(SearchRequest {
             query: parse_query_with(query, ParseOptions::default()).expect("the query parses"),
             scope: scope.map(str::to_string),
+            more_scopes: Vec::new(),
             returns: Returns::Totals,
             my_permissions: false,
         })
@@ -2110,6 +2140,7 @@ mod tests {
         let made = Request::Search(SearchRequest {
             query: parse_query_with("", ParseOptions::default()).expect("parses"),
             scope: None,
+            more_scopes: Vec::new(),
             returns: Returns::ResultSnapshot {
                 rows: Rows {
                     sort: SortSpec::default_for(SortKey::Name),
@@ -2210,6 +2241,7 @@ mod tests {
             request_frame(&Request::Search(SearchRequest {
                 query: parse_query_with("", ParseOptions::default()).expect("parses"),
                 scope: None,
+                more_scopes: Vec::new(),
                 returns: Returns::ResultSnapshot {
                     rows: Rows {
                         sort: SortSpec::default_for(SortKey::Name),
@@ -2281,6 +2313,40 @@ mod tests {
                 Response::Error { code, .. } => assert_eq!(code, ProtoError::BadQuery),
                 other => panic!("a scope on no volume must be refused, got {other:?}"),
             }
+        }
+    }
+
+    /// Of several scope folders, one on no indexed volume is named before
+    /// the answer, which the others give, for rows and totals alike. A
+    /// refusal would hide what the other folders hold, and an answer that
+    /// does not name the folder would read as complete.
+    #[test]
+    fn a_scope_folder_on_no_indexed_volume_is_named_and_the_others_answer() {
+        let vols = set(&[live_volume(r"C:\")]);
+        let several = |request: Request| match request {
+            Request::Search(search) => Request::Search(SearchRequest {
+                scope: Some(r"E:\x".to_string()),
+                more_scopes: vec![r"C:\".to_string()],
+                ..search
+            }),
+            other => other,
+        };
+        for request in [search(query("System32")), totals_search("System32", None)] {
+            let frames = decode_frames(&reply_bytes(&vols, &several(request)));
+            assert!(
+                matches!(
+                    frames.first(),
+                    Some(Response::FoldersLeftOut(left_out)) if left_out.not_indexed == [r"E:\x"]
+                ),
+                "{frames:?}"
+            );
+            assert!(
+                matches!(
+                    frames.last(),
+                    Some(Response::Results(_) | Response::Totals(_))
+                ),
+                "{frames:?}"
+            );
         }
     }
 

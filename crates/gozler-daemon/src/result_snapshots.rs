@@ -221,7 +221,7 @@ mod tests {
         let found = ResultRows::search(
             vec![volume],
             &query,
-            None,
+            &[],
             spec,
             Viewer::Everything,
             &AtomicBool::new(false),

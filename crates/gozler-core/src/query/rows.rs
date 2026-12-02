@@ -39,8 +39,8 @@
 
 use super::CompiledQuery;
 use super::engine::{
-    EntryTest, IndexChanged, MatchSums, Origin, Reach, SizeOverflow, Totals, find_matches,
-    in_scope, resolve_scope, run_totals,
+    EntryTest, IndexChanged, LinkedScope, MatchSums, Origin, Reach, Roots, SizeOverflow, Totals,
+    find_matches, in_scope, resolve_scope, run_totals,
 };
 use super::order::{OrderFields, SortRecord, compare, compare_paths};
 use super::paths::{FolderCopy, FolderId, ResultNames, root_name};
@@ -50,12 +50,14 @@ use crate::fold::fold_accents;
 use crate::index::store::ChangeMark;
 use crate::index::writes::{Values, Written};
 use crate::index::{Counts, SeenBy, VolumeIndex};
-use crate::links::Reached;
+use crate::links::{Reached, outermost};
 use crate::scope::{Scope, VolumeMounts};
 use crate::types::{EntryIdx, Frn, SortDir, SortKey, SortSpec};
 use core::cmp::Ordering;
 use core::ops::{Deref, Range};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::sync::Arc;
 use std::sync::atomic::{self, AtomicBool};
 
@@ -300,8 +302,7 @@ pub(crate) struct VolumeRows {
     /// [`VolumeIndex::reuse_mark`] before the rows' file IDs were read: a
     /// slot reused since holds another file than its row's.
     reuse_mark: u64,
-    /// The scope folder and its file ID; `None` without a scope.
-    scope: Option<(EntryIdx, Frn)>,
+    scope: Roots,
     /// The matches after the rows that the limit cut off, less those removed
     /// before the rows were read.
     past_cut: u64,
@@ -340,7 +341,7 @@ impl VolumeRows {
             instance: index.instance(),
             reuse_mark: index.reuse_mark(),
             changes: self.changes,
-            scope: self.scope,
+            scope: self.scope.clone(),
             sort,
             sums: self.sums,
             mount_prefix: self.mount_prefix.clone(),
@@ -353,7 +354,8 @@ impl VolumeRows {
     /// search can tell: `index` is not the rows' index, more changed than it
     /// keeps a note of, the search's folder is gone, a folder was renamed or
     /// moved and the matches depend on the folders above them, or something
-    /// changed and the matches depend on other entries.
+    /// changed and the matches depend on other entries. One search folder
+    /// gone is enough.
     pub(super) fn changed_since(
         &self,
         index: &VolumeIndex,
@@ -367,10 +369,17 @@ impl VolumeRows {
         if entries.is_empty() {
             return Some((entries, paths));
         }
-        let reach = match self.scope {
-            Some((scope, frn)) if !index.holds(scope, frn) => return None,
-            Some(_) => query.reach().max(Reach::Folders),
-            None => query.reach(),
+        if self
+            .scope
+            .iter()
+            .any(|&(scope, frn)| !index.holds(scope, frn))
+        {
+            return None;
+        }
+        let reach = if self.scope.is_empty() {
+            query.reach()
+        } else {
+            query.reach().max(Reach::Folders)
         };
         match reach {
             Reach::Entry => Some((entries, paths)),
@@ -379,8 +388,21 @@ impl VolumeRows {
         }
     }
 
+    /// The search's folders that `index`, the rows' index held under its
+    /// read lock, still holds, which a row must be below to be sent; `None`
+    /// when the search had folders and every one is gone, so no row is
+    /// below one. A slot that a new entry took over holds another folder,
+    /// which no row may count as its search's.
+    pub(super) fn live_scope(&self, index: &VolumeIndex) -> Option<SmallVec<[EntryIdx; 1]>> {
+        let live: SmallVec<[EntryIdx; 1]> = (self.scope.iter())
+            .filter(|&&(scope, frn)| index.holds(scope, frn))
+            .map(|&(scope, _)| scope)
+            .collect();
+        (self.scope.is_empty() || !live.is_empty()).then_some(live)
+    }
+
     /// Whether an entry of `index`, held under its read lock, matches
-    /// `query` now below the search's folder, as `seen_by` sees it.
+    /// `query` now below one of the search's folders, as `seen_by` sees it.
     pub(super) fn matches_now<'a>(
         &'a self,
         index: &'a VolumeIndex,
@@ -388,8 +410,8 @@ impl VolumeRows {
         seen_by: &'a SeenBy,
     ) -> impl FnMut(EntryIdx) -> bool + 'a {
         let mut test = EntryTest::new(index, &self.mount_prefix, query, seen_by);
-        let scope = self.scope.map(|(scope, _)| scope);
-        move |idx| test.matches(idx, scope)
+        let scope: SmallVec<[EntryIdx; 1]> = self.scope.iter().map(|&(scope, _)| scope).collect();
+        move |idx| test.matches(idx, &scope)
     }
 
     /// The entries of `entries`, on `index` held under its read lock, whose
@@ -507,6 +529,9 @@ struct VolumeReader {
     head: Option<FolderId>,
     /// The folders of the rows read so far; made with the first page.
     folders: Option<FolderCopy>,
+    /// The search's folders that the page's index still holds
+    /// ([`VolumeRows::live_scope`]).
+    scope: SmallVec<[EntryIdx; 1]>,
     /// The page's memo of folders inside or outside the scope.
     scope_memo: FxHashMap<EntryIdx, bool>,
     /// The folded full path of the folder of the next row, for
@@ -533,6 +558,7 @@ impl Reply {
                 next: 0,
                 head: None,
                 folders: None,
+                scope: SmallVec::new(),
                 scope_memo: FxHashMap::default(),
                 folder_path: None,
                 copied: RowList::Narrow(Vec::new()),
@@ -808,12 +834,12 @@ fn merge_paths(dir: SortDir, volumes: &[VolumeReader]) -> Merge {
 
 impl VolumeReader {
     /// Starts a page under `index`'s read lock, of the volume whose GUID path
-    /// is `guid`. A volume whose index changed and one whose scope folder is
-    /// gone leave out every row left, which `total` stops counting, and the
-    /// reply does not wait for their matches past the limit. A gone scope
-    /// holds none of them, so `total` stops counting them too; for a changed
-    /// index the reply says its rows are incomplete. Returns whether the
-    /// index changed.
+    /// is `guid`. A volume whose index changed and one whose every scope
+    /// folder is gone leave out every row left, which `total` stops
+    /// counting, and the reply does not wait for their matches past the
+    /// limit. Gone scope folders hold none of them, so `total` stops counting
+    /// them too; for a changed index the reply says its rows are incomplete.
+    /// Returns whether the index changed.
     fn begin_page(
         &mut self,
         index: &VolumeIndex,
@@ -828,19 +854,21 @@ impl VolumeReader {
             return false;
         }
         let changed = index.instance() != self.answer.instance;
-        let scope_gone = self
-            .answer
-            .scope
-            .is_some_and(|(scope, frn)| !changed && !index.holds(scope, frn));
-        if changed || scope_gone {
+        let live = if changed {
+            None
+        } else {
+            self.answer.live_scope(index)
+        };
+        let Some(live) = live else {
             *total -= left;
-            if scope_gone {
+            if !changed {
                 *total -= self.past_cut;
             }
             self.next = self.answer.rows.len();
             self.past_cut = 0;
             return changed;
-        }
+        };
+        self.scope = live;
         self.folders
             .get_or_insert_with(|| {
                 FolderCopy::new(index, &self.answer.mount_prefix, Some(guid), names)
@@ -885,7 +913,7 @@ impl VolumeReader {
                 index,
                 &self.seen_by,
                 row,
-                self.answer.scope,
+                &self.scope,
                 &mut self.scope_memo,
                 folders,
                 names,
@@ -964,16 +992,16 @@ fn compared_path(names: &ResultNames, folder: FolderId) -> Vec<u8> {
 }
 
 /// The folder of the row `(idx, frn)` when a page can send it: its slot still
-/// holds the file, `seen_by` sees it now, the file is under `scope`, and its
-/// folder has a full path. A file can move into a folder the caller cannot
-/// list after the scan, and an export's pages can be read minutes later, so
-/// every page asks again. `scope_memo` keeps which folders are under the
-/// scope for the page.
+/// holds the file, `seen_by` sees it now, the file is below a folder of
+/// `scope` when it holds any, and its folder has a full path. A file can
+/// move into a folder the caller cannot list after the scan, and an export's
+/// pages can be read minutes later, so every page asks again. `scope_memo`
+/// keeps which folders are under the scope for the page.
 fn row_folder(
     index: &VolumeIndex,
     seen_by: &SeenBy,
     (idx, frn): (EntryIdx, Frn),
-    scope: Option<(EntryIdx, Frn)>,
+    scope: &[EntryIdx],
     scope_memo: &mut FxHashMap<EntryIdx, bool>,
     folders: &mut FolderCopy,
     names: &mut ResultNames,
@@ -981,9 +1009,7 @@ fn row_folder(
     if !index.holds(idx, frn) || !index.is_seen(idx, seen_by) {
         return None;
     }
-    if let Some((scope, _)) = scope
-        && !in_scope(index, idx, scope, scope_memo)
-    {
+    if !scope.is_empty() && !in_scope(index, idx, scope, scope_memo) {
         return None;
     }
     folders.entry_folder(index, idx, names)
@@ -1180,7 +1206,7 @@ pub enum TotalsError {
 }
 
 /// The totals of every match of a search, and whether they may be short.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchTotals {
     pub totals: Totals,
     /// As [`ResultRows::volumes_incomplete`].
@@ -1190,6 +1216,50 @@ pub struct SearchTotals {
     pub metadata_pending: bool,
     /// As [`ResultRows::writes_partial`].
     pub writes_partial: bool,
+    /// As [`ResultRows::folders_left_out`].
+    pub folders_left_out: FoldersLeftOut,
+}
+
+/// The scope folders that a search of several left out, as the request named
+/// them, while it answered for the others. A search of one folder leaves
+/// none out: it refuses a folder on no indexed volume, and answers no rows
+/// for a folder that its volume's index does not hold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldersLeftOut {
+    /// The folders on no indexed volume.
+    pub not_indexed: Vec<String>,
+    /// The folders on an indexed volume whose index does not hold them,
+    /// such as a folder that the Include settings leave out.
+    pub not_in_index: Vec<String>,
+}
+
+impl FoldersLeftOut {
+    /// The folders of `scope` among `not_indexed` and `not_in_index`, real
+    /// folders, as the request named them; none for a search of one folder.
+    /// A folder that only a link reaches is not the request's, so it is not
+    /// named.
+    fn of(scope: Option<&LinkedScope>, not_indexed: &[&str], not_in_index: &[&str]) -> Self {
+        let Some(scope) = scope.filter(|scope| scope.is_several()) else {
+            return Self::default();
+        };
+        let named = |real: &[&str]| {
+            let mut named: Vec<String> = Vec::new();
+            for given in real.iter().filter_map(|&real| scope.given_of(real)) {
+                if !named.iter().any(|known| known == given) {
+                    named.push(given.to_owned());
+                }
+            }
+            named
+        };
+        Self {
+            not_indexed: named(not_indexed),
+            not_in_index: named(not_in_index),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.not_indexed.is_empty() && self.not_in_index.is_empty()
+    }
 }
 
 /// The rows of a search over several volumes, merged in the result order and
@@ -1202,24 +1272,27 @@ pub struct ResultRows<V> {
     reply: Reply,
     sums: Option<MatchSums>,
     coverage: Coverage,
+    folders_left_out: FoldersLeftOut,
 }
 
 impl<V: IndexedVolume> ResultRows<V> {
-    /// Searches `volumes` below `scope`, an absolute folder, or everywhere
-    /// without one, for the rows `spec` asks for, as `viewer` sees them, and
-    /// drops the volumes it does not search. A volume whose index changed
-    /// between its two holds gives no rows, and the answer says it is
-    /// incomplete. Once `stop` is set, the search stops testing entries and
-    /// its answer is short; the caller sets it when no one waits for that
-    /// answer any more.
+    /// Searches `volumes` below any of `scopes`, absolute folders, or
+    /// everywhere without one, for the rows `spec` asks for, as `viewer` sees
+    /// them, and drops the volumes it does not search. Of several scopes, one
+    /// that is on none of `volumes`, or that its volume's index does not
+    /// hold, adds no rows and is named ([`Self::folders_left_out`]). A volume
+    /// whose index changed between its two holds gives no rows, and the
+    /// answer says it is incomplete. Once `stop` is set, the search stops
+    /// testing entries and its answer is short; the caller sets it when no
+    /// one waits for that answer any more.
     ///
     /// # Errors
     ///
-    /// [`NotIndexed`] when `scope` is on none of `volumes`.
+    /// [`NotIndexed`] when every scope is on none of `volumes`.
     pub fn search(
         volumes: Vec<V>,
         query: &CompiledQuery,
-        scope: Option<&str>,
+        scopes: &[&str],
         spec: RowsSpec,
         viewer: Viewer<'_>,
         stop: &AtomicBool,
@@ -1227,8 +1300,10 @@ impl<V: IndexedVolume> ResultRows<V> {
         // The offset applies after the volumes merge, so each volume keeps
         // the rows up to the limit's end.
         let per_volume_limit = spec.limit.map(|limit| spec.offset.saturating_add(limit));
-        let (found, mut coverage) = run_held(
-            targets(volumes, query.search_scope(scope).as_deref())?,
+        let linked = query.linked(scopes);
+        let (targets, not_indexed) = targets(volumes, linked.as_deref())?;
+        let (found, mut coverage, not_in_index) = run_held(
+            targets,
             query.match_case(),
             viewer,
             |index, mount_prefix, scope, seen_by| {
@@ -1274,7 +1349,13 @@ impl<V: IndexedVolume> ResultRows<V> {
             reply: Reply::new(answers, spec.offset, spec.limit),
             sums,
             coverage,
+            folders_left_out: FoldersLeftOut::of(linked.as_deref(), &not_indexed, &not_in_index),
         })
+    }
+
+    /// The scope folders that the search left out, which the answer names.
+    pub fn folders_left_out(&self) -> &FoldersLeftOut {
+        &self.folders_left_out
     }
 
     /// Reads the next page. It holds the read lock of each volume the page
@@ -1373,34 +1454,38 @@ impl<V: IndexedVolume> ResultRows<V> {
     }
 }
 
-/// The totals of every match of `query` over `volumes` below `scope`, an
-/// absolute folder, or everywhere without one, that `viewer` sees. Each
-/// volume sums its matches under one hold from the sizes its index holds, so
-/// no row is made. A query that matches every entry below a folder, as
-/// `-get-folder-size` asks, visits none: it adds the counts and the sizes
-/// the indexes keep for the folders the search reaches (`stored_totals`).
-/// **Owner decision:** that answer counts the entries `viewer` may not see
-/// too, because a count of only the visible ones walks the folder, as long
-/// as 2.6 s for `C:\Users`. `stop` is as in [`ResultRows::search`].
+/// The totals of every match of `query` over `volumes` below any of
+/// `scopes`, absolute folders, or everywhere without one, that `viewer`
+/// sees. Each volume sums its matches under one hold from the sizes its
+/// index holds, so no row is made. A query that matches every entry below
+/// folders, as `-get-folder-size` asks, visits none: it adds the counts and
+/// the sizes the indexes keep for the folders the search reaches, each
+/// entry once (`stored_totals`). **Owner decision:** that answer counts the
+/// entries `viewer` may not see too, because a count of only the visible
+/// ones walks the folder, as long as 2.6 s for `C:\Users`. `stop` is as in
+/// [`ResultRows::search`].
 ///
 /// # Errors
 ///
-/// [`TotalsError::NotIndexed`] when `scope` is on none of `volumes`, and
-/// [`TotalsError::Overflow`] when the summed size passes `u64::MAX`.
+/// [`TotalsError::NotIndexed`] when every scope is on none of `volumes`,
+/// and [`TotalsError::Overflow`] when the summed size passes `u64::MAX`.
 pub fn search_totals<V: IndexedVolume>(
     volumes: Vec<V>,
     query: &CompiledQuery,
-    scope: Option<&str>,
+    scopes: &[&str],
     viewer: Viewer<'_>,
     stop: &AtomicBool,
 ) -> Result<SearchTotals, TotalsError> {
-    if let Some(folders) = query.whole_folders(scope)
-        && let Some(stored) = stored_totals(&volumes, &folders, query.match_case())?
+    let linked = query.linked(scopes);
+    if let Some(scope) = linked.as_deref()
+        && query.matches_every_entry()
+        && let Some(stored) = stored_totals(&volumes, scope, query.match_case())?
     {
         return Ok(stored);
     }
-    let (per_volume, mut coverage) = run_held(
-        targets(volumes, query.search_scope(scope).as_deref())?,
+    let (targets, not_indexed) = targets(volumes, linked.as_deref())?;
+    let (per_volume, mut coverage, not_in_index) = run_held(
+        targets,
         query.match_case(),
         viewer,
         |index, mount_prefix, scope, seen_by| {
@@ -1418,33 +1503,47 @@ pub fn search_totals<V: IndexedVolume>(
         volumes_incomplete: coverage.volumes_incomplete,
         metadata_pending: coverage.metadata_pending,
         writes_partial: coverage.writes_partial,
+        folders_left_out: FoldersLeftOut::of(linked.as_deref(), &not_indexed, &not_in_index),
     })
 }
 
-/// The totals of every entry below `folders`, which lie in no other, and of
-/// each of them a link leads to, from the sums each volume's index keeps,
-/// with no walk: each folder's on the volume whose mount owns it, and the
-/// root's of a volume mounted below one. `None` when such an index keeps no
-/// sums yet, as before its first build ends, so the caller scans.
+/// The totals of every entry below the folders `scope` reaches, and of each
+/// of them a link leads to, from the sums each volume's index keeps, with no
+/// walk: each folder's on the volume whose mount owns it, and the root's of
+/// a volume mounted below one, each entry once. `None` when such an index
+/// keeps no sums yet, as before its first build ends, so the caller scans.
 ///
 /// # Errors
 ///
-/// [`TotalsError::NotIndexed`] when the first folder is on no volume, and
+/// [`TotalsError::NotIndexed`] when every folder is on no volume, and
 /// [`TotalsError::Overflow`] when the summed size passes `u64::MAX`.
 fn stored_totals<V: IndexedVolume>(
     volumes: &[V],
-    folders: &[Reached],
+    scope: &LinkedScope,
     match_case: bool,
 ) -> Result<Option<SearchTotals>, TotalsError> {
+    let folders = &scope.reached;
     let mounts: Vec<VolumeMounts> = volumes.iter().map(IndexedVolume::mounts).collect();
-    let routes: Vec<Scope> = (folders.iter())
-        .map(|r| Scope::of(Some(r.folder.as_str()), mounts.iter().copied()))
-        .collect();
-    let reaches = |at: usize, number: usize| {
-        routes[at].includes(Some(folders[at].folder.as_str()), number, mounts[number])
-    };
+    // For each volume: whether a folder holds all of it, and the folders
+    // below its mount, each with the rest of its path below the mount and
+    // whether a link leads to it.
+    let mut reads: Vec<(bool, Vec<(&Reached, &str)>)> = vec![(false, Vec::new()); volumes.len()];
+    let mut not_indexed = Vec::new();
+    for reached in folders {
+        let mut on_a_volume = false;
+        for (number, below) in routes(&mounts, &reached.folder) {
+            on_a_volume = true;
+            match below {
+                Some(rest) => reads[number].1.push((reached, rest)),
+                None => reads[number].0 = true,
+            }
+        }
+        if !on_a_volume {
+            not_indexed.push(reached.folder.as_str());
+        }
+    }
     if let Some(first) = folders.first()
-        && !(0..volumes.len()).any(|number| reaches(0, number))
+        && not_indexed.len() == folders.len()
     {
         return Err(NotIndexed {
             scope: first.folder.clone(),
@@ -1453,19 +1552,8 @@ fn stored_totals<V: IndexedVolume>(
     }
     let mut totals = Totals::default();
     let mut coverage = Coverage::default();
-    for (number, volume) in volumes.iter().enumerate() {
-        let mut whole = false;
-        let mut below = Vec::new();
-        for (at, route) in routes.iter().enumerate() {
-            match *route {
-                Scope::Folder {
-                    volume: owner,
-                    folder,
-                } if owner == number => below.push((folder, folders[at].linked)),
-                _ if reaches(at, number) => whole = true,
-                _ => {}
-            }
-        }
+    let mut not_in_index = Vec::new();
+    for (volume, (whole, below)) in volumes.iter().zip(reads) {
         if !whole && below.is_empty() {
             continue;
         }
@@ -1474,17 +1562,19 @@ fn stored_totals<V: IndexedVolume>(
         coverage.metadata_pending |= held.metadata_pending;
         let index: &VolumeIndex = &held.index;
         // A volume's root is never a row, so a link to it adds no folder.
-        let entries: Vec<(EntryIdx, bool)> = if whole {
-            vec![(index.root(), false)]
-        } else {
-            (below.iter())
-                .filter_map(|&(folder, linked)| {
-                    let entry = resolve_scope(index, folder.as_bytes(), match_case)?;
-                    Some((entry, linked && entry != index.root()))
-                })
-                .collect()
-        };
-        for (entry, linked) in entries {
+        let mut entries: Vec<(&str, EntryIdx, bool)> = Vec::new();
+        for (reached, rest) in below {
+            match resolve_scope(index, rest.as_bytes(), match_case) {
+                Some(entry) => entries.push((rest, entry, reached.linked && entry != index.root())),
+                None => not_in_index.push(reached.folder.as_str()),
+            }
+        }
+        if whole {
+            entries = vec![("", index.root(), false)];
+        } else if entries.len() > 1 {
+            entries = outermost(entries, |(rest, _, _)| rest);
+        }
+        for (_, entry, linked) in entries {
             let Some(contents) = index.contents(entry) else {
                 return Ok(None);
             };
@@ -1500,6 +1590,7 @@ fn stored_totals<V: IndexedVolume>(
         volumes_incomplete: coverage.volumes_incomplete,
         metadata_pending: coverage.metadata_pending,
         writes_partial: coverage.writes_partial,
+        folders_left_out: FoldersLeftOut::of(Some(scope), &not_indexed, &not_in_index),
     }))
 }
 
@@ -1517,83 +1608,138 @@ struct Coverage {
     writes_partial: bool,
 }
 
-/// What a search reads of one volume: all of it, or the folder below its
-/// mount that the scope names. [`run_held`] resolves the folder under the
-/// same hold as the scan; otherwise a rebuild between the two could swap the
-/// index and leave the resolved entry stale (wrong or empty results, or an
-/// out-of-bounds panic).
-enum VolScope<'s> {
-    All,
-    Folder(&'s str),
+/// What a search reads of one volume: the scope folders on it, and whether
+/// it reads all of the volume, because the search has no scope, a link
+/// leads out of a scope folder, or the volume is mounted below one.
+/// [`run_held`] resolves the folders under the same hold as the scan;
+/// otherwise a rebuild between the two could swap the index and leave the
+/// resolved entries stale (wrong or empty results, or an out-of-bounds
+/// panic).
+#[derive(Default)]
+struct Read<'s> {
+    whole: bool,
+    /// Each folder's real path, and the rest of it below the volume's mount.
+    folders: SmallVec<[(&'s str, &'s str); 1]>,
 }
 
-/// The volumes that `scope` reaches, by the rule the clients also wait by
-/// ([`Scope::of`]), each with what of it the search reads; the other volumes
-/// are dropped.
+/// The volumes of `mounts` that a search below `folder`, an absolute real
+/// folder, reads, by the rule the clients also wait by ([`Scope::of`]): the
+/// volume whose mount owns the folder, with the rest of the folder below
+/// that mount, and each volume mounted below the folder, whole (`None`).
+/// None for a folder on no indexed volume.
+fn routes<'f>(
+    mounts: &[VolumeMounts<'_>],
+    folder: &'f str,
+) -> impl Iterator<Item = (usize, Option<&'f str>)> {
+    let routed = Scope::of(Some(folder), mounts.iter().copied());
+    (mounts.iter().enumerate())
+        .filter(move |&(number, volume)| routed.includes(Some(folder), number, *volume))
+        .map(move |(number, _)| match routed {
+            Scope::Folder { volume, folder } if volume == number => (number, Some(folder)),
+            _ => (number, None),
+        })
+}
+
+/// The volumes that the folders of `scope` reach ([`routes`]), each with
+/// what of it the search reads, and the real folders on no volume; every
+/// volume, whole, without a scope. The other volumes are dropped.
+///
+/// # Errors
+///
+/// [`NotIndexed`] when every folder is on no volume.
+#[allow(clippy::type_complexity)]
 fn targets<'s, V: IndexedVolume>(
     volumes: Vec<V>,
-    scope: Option<&'s str>,
-) -> Result<Vec<(V, VolScope<'s>)>, NotIndexed> {
-    let routed = Scope::of(scope, volumes.iter().map(|v| v.mounts()));
-    let targets: Vec<_> = volumes
-        .into_iter()
-        .enumerate()
-        .filter_map(|(number, volume)| {
-            if !routed.includes(scope, number, volume.mounts()) {
-                return None;
-            }
-            let scoped = match routed {
-                Scope::Folder {
-                    volume: owner,
-                    folder,
-                } if owner == number => VolScope::Folder(folder),
-                _ => VolScope::All,
+    scope: Option<&'s LinkedScope>,
+) -> Result<(Vec<(V, Read<'s>)>, Vec<&'s str>), NotIndexed> {
+    let Some(scope) = scope else {
+        let whole = |v| {
+            let read = Read {
+                whole: true,
+                ..Read::default()
             };
-            Some((volume, scoped))
+            (v, read)
+        };
+        return Ok((volumes.into_iter().map(whole).collect(), Vec::new()));
+    };
+    let mounts: Vec<VolumeMounts> = volumes.iter().map(IndexedVolume::mounts).collect();
+    let mut reads: Vec<Option<Read<'s>>> = volumes.iter().map(|_| None).collect();
+    let mut not_indexed = Vec::new();
+    for real in &scope.real {
+        let mut on_a_volume = false;
+        for (number, below) in routes(&mounts, real) {
+            on_a_volume = true;
+            let read = reads[number].get_or_insert_with(Read::default);
+            match below {
+                Some(rest) => read.folders.push((real.as_str(), rest)),
+                None => read.whole = true,
+            }
+        }
+        if !on_a_volume {
+            not_indexed.push(real.as_str());
+        }
+    }
+    if not_indexed.len() == scope.real.len() {
+        return Err(NotIndexed {
+            scope: scope.real[0].clone(),
+        });
+    }
+    // A link out of a folder makes the search read every volume whole.
+    let targets = (volumes.into_iter().zip(reads))
+        .filter_map(|(volume, read)| {
+            let mut read = read.or_else(|| (!scope.walks).then(Read::default))?;
+            read.whole |= !scope.walks;
+            Some((volume, read))
         })
         .collect();
-    if let Some(scope) = scope
-        && targets.is_empty()
-    {
-        Err(NotIndexed {
-            scope: scope.to_owned(),
-        })
-    } else {
-        Ok(targets)
-    }
+    Ok((targets, not_indexed))
 }
 
 /// Runs `run` under one hold of each target's index, with its mount prefix,
-/// its scope folder resolved and what `viewer` sees of it, and returns each
-/// volume with that view and what `run` returned. A volume without the scope
-/// folder holds no match and is dropped; its state still counts.
-fn run_held<V: IndexedVolume, T>(
-    targets: Vec<(V, VolScope<'_>)>,
+/// its scope folders resolved and what `viewer` sees of it, and returns each
+/// volume with that view and what `run` returned, and the real scope folders
+/// that their volume's index does not hold. Two folders of one volume where
+/// one lies in the other, or that name one folder in two spellings, such as
+/// a drive letter and a volume GUID path, keep the outer one, so no entry is
+/// read twice. A volume that is not read whole and holds none of its scope
+/// folders holds no match and is dropped; its state still counts.
+#[allow(clippy::type_complexity)]
+fn run_held<'s, V: IndexedVolume, T>(
+    targets: Vec<(V, Read<'s>)>,
     match_case: bool,
     viewer: Viewer<'_>,
-    mut run: impl FnMut(&VolumeIndex, &str, Option<EntryIdx>, &SeenBy) -> T,
-) -> (Vec<(V, SeenBy, T)>, Coverage) {
+    mut run: impl FnMut(&VolumeIndex, &str, &[EntryIdx], &SeenBy) -> T,
+) -> (Vec<(V, SeenBy, T)>, Coverage, Vec<&'s str>) {
     let mut coverage = Coverage::default();
     let mut results = Vec::with_capacity(targets.len());
-    for (volume, scope) in targets {
+    let mut not_in_index = Vec::new();
+    for (volume, read) in targets {
         let held = volume.read();
         coverage.volumes_incomplete |= !held.complete;
         coverage.metadata_pending |= held.metadata_pending;
         let index: &VolumeIndex = &held.index;
         coverage.writes_partial |= index.writes().is_part_of_hour();
-        let scope = match scope {
-            VolScope::All => None,
-            VolScope::Folder(folder) => match resolve_scope(index, folder.as_bytes(), match_case) {
-                Some(entry) => Some(entry),
-                None => continue,
-            },
-        };
+        let mut found: SmallVec<[(&str, EntryIdx); 1]> = SmallVec::new();
+        for &(real, rest) in &read.folders {
+            match resolve_scope(index, rest.as_bytes(), match_case) {
+                Some(entry) => found.push((rest, entry)),
+                None => not_in_index.push(real),
+            }
+        }
+        if !read.whole && found.is_empty() {
+            continue;
+        }
+        if found.len() > 1 {
+            found = outermost(found, |(rest, _)| rest).into();
+        }
+        let roots: SmallVec<[EntryIdx; 1]> = found.iter().map(|&(_, entry)| entry).collect();
+        let scope: &[EntryIdx] = if read.whole { &[] } else { &roots };
         let seen_by = viewer.seen_by(index);
         let result = run(index, volume.mounts().display_prefix(), scope, &seen_by);
         drop(held);
         results.push((volume, seen_by, result));
     }
-    (results, coverage)
+    (results, coverage, not_in_index)
 }
 
 /// What [`run_query`] returns: the full match count, and the rows with their
@@ -1649,7 +1795,7 @@ pub fn run_query(
     let mut reply = ResultRows::search(
         vec![volume],
         query,
-        scope,
+        scope.as_slice(),
         spec,
         Viewer::Everything,
         &AtomicBool::new(false),
@@ -1781,7 +1927,7 @@ mod tests {
                 limit: None,
                 sums: false,
             };
-            let (snapshot, kept) = ResultRows::search(volumes.clone(), &query, None, first, Viewer::Everything, &AtomicBool::new(false))
+            let (snapshot, kept) = ResultRows::search(volumes.clone(), &query, &[],first, Viewer::Everything, &AtomicBool::new(false))
                 .expect("no scope")
                 .into_snapshot(&AtomicBool::new(false))
                 .expect("at most four volumes");
@@ -1820,7 +1966,7 @@ mod tests {
                     .collect();
 
                 let spec = RowsSpec { sort, offset: 0, limit: None, sums: false };
-                let mut reply = ResultRows::search(volumes.clone(), &query, None, spec, Viewer::Everything, &AtomicBool::new(false)).expect("no scope");
+                let mut reply = ResultRows::search(volumes.clone(), &query, &[],spec, Viewer::Everything, &AtomicBool::new(false)).expect("no scope");
                 let mut merged = Vec::new();
                 while reply.page(usize::MAX, |row, names| {
                     let mut path = Vec::new();
@@ -1931,7 +2077,7 @@ mod tests {
         let mut rows = ResultRows::search(
             volumes,
             &query,
-            None,
+            &[],
             spec,
             Viewer::Everything,
             &AtomicBool::new(false),
@@ -1980,7 +2126,7 @@ mod tests {
         let rows = ResultRows::search(
             vec![plain],
             &query,
-            None,
+            &[],
             spec,
             Viewer::Everything,
             &AtomicBool::new(false),
@@ -2058,7 +2204,7 @@ mod tests {
             ResultRows::search(
                 volumes.clone(),
                 &query,
-                None,
+                &[],
                 spec,
                 Viewer::Everything,
                 &AtomicBool::new(false),
@@ -2139,7 +2285,7 @@ mod tests {
         let rows = ResultRows::search(
             vec![volume.clone()],
             &query,
-            None,
+            &[],
             spec,
             Viewer::Everything,
             &AtomicBool::new(false),
@@ -2226,7 +2372,7 @@ mod tests {
             let rows = ResultRows::search(
                 vec![volume.clone()],
                 &query,
-                None,
+                &[],
                 spec,
                 viewer,
                 &AtomicBool::new(false),
@@ -2334,7 +2480,7 @@ mod tests {
                     .collect();
                 let spec = RowsSpec { sort, offset: 0, limit: None, sums: true };
                 let search = || {
-                    ResultRows::search(volumes.clone(), &query, None, spec, Viewer::Everything, &stop)
+                    ResultRows::search(volumes.clone(), &query, &[],spec, Viewer::Everything, &stop)
                         .expect("no scope")
                 };
                 let (snapshot, kept) = search().into_snapshot(&stop).expect("at most three volumes");
@@ -2465,9 +2611,15 @@ mod tests {
             limit: None,
             sums: true,
         };
-        let mut rows =
-            ResultRows::search(volumes, query, scope, spec, viewer, &AtomicBool::new(false))
-                .expect("on a volume");
+        let mut rows = ResultRows::search(
+            volumes,
+            query,
+            scope.as_slice(),
+            spec,
+            viewer,
+            &AtomicBool::new(false),
+        )
+        .expect("on a volume");
         let sums = rows.sums().expect("the search asked for sums");
         let mut found = Vec::new();
         while rows.page(usize::MAX, |row, names| {
@@ -2550,7 +2702,7 @@ mod tests {
             let kept = search_totals(
                 vec![plain(&index, &mounts)],
                 &every,
-                Some(scope),
+                &[scope],
                 Viewer::Everything,
                 &never,
             )
@@ -2562,10 +2714,102 @@ mod tests {
                 "{scope}"
             );
             let folder = resolve_scope(&index, &scope.as_bytes()[3..], false);
-            let scanned = run_totals(&index, r"C:\", &every, folder, &SeenBy::Everything, &never)
-                .expect("no overflow")
-                .totals;
+            let scanned = run_totals(
+                &index,
+                r"C:\",
+                &every,
+                folder.as_slice(),
+                &SeenBy::Everything,
+                &never,
+            )
+            .expect("no overflow")
+            .totals;
             assert_eq!(kept, scanned, "{scope}");
+        }
+    }
+
+    /// Of several scope folders, one named in two spellings, or inside
+    /// another, counts its entries once, in the rows, the kept sums and a
+    /// scan's totals alike; and a folder on no indexed volume, or that the
+    /// index does not hold, is named. Without it, `-path C:\x -path
+    /// \\?\Volume{…}\x` doubles every count, and a left-out folder reads as
+    /// a folder with no matches.
+    #[test]
+    fn several_folders_count_each_entry_once_and_name_those_left_out() {
+        let mut index = VolumeIndex::new(NTFS_ROOT_FRN);
+        let frn = |n: u64| Frn::ntfs(n, 1);
+        let entries = [
+            (100, NTFS_ROOT_FRN, "docs", None),
+            (101, frn(100), "sub", None),
+            (102, NTFS_ROOT_FRN, "other", None),
+            (200, frn(100), "a.txt", Some(5)),
+            (201, frn(101), "b.txt", Some(7)),
+            (202, frn(102), "c.txt", Some(11)),
+        ];
+        for (n, parent, name, size) in entries {
+            let is_file = name.contains('.');
+            index.insert_enum(&ParsedUsnRecord {
+                frn: frn(n),
+                parent_frn: parent,
+                reason: USN_REASON_FILE_CREATE,
+                attributes: if is_file { 0 } else { FILE_ATTRIBUTE_DIRECTORY },
+                name: name.as_bytes().to_vec(),
+                time: 0,
+            });
+            if let Some(size) = size {
+                index.set_stat(frn(n), size, 0);
+            }
+        }
+        index.compute_folder_sizes();
+        let mounts = [r"C:\".to_string()];
+        let volume = || PlainVolume {
+            index: &index,
+            mounts: VolumeMounts {
+                mounts: &mounts,
+                guid: r"\\?\Volume{0}\",
+            },
+        };
+        let scopes = [
+            r"C:\docs",
+            r"\\?\Volume{0}\docs",
+            r"C:\docs\sub",
+            r"C:\gone",
+            r"E:\x",
+        ];
+        let left_out = FoldersLeftOut {
+            not_indexed: vec![r"E:\x".to_string()],
+            not_in_index: vec![r"C:\gone".to_string()],
+        };
+        let never = AtomicBool::new(false);
+
+        let spec = RowsSpec {
+            sort: SortSpec::default(),
+            offset: 0,
+            limit: None,
+            sums: false,
+        };
+        let every = compiled("", false);
+        let rows = ResultRows::search(
+            vec![volume()],
+            &every,
+            &scopes,
+            spec,
+            Viewer::Everything,
+            &never,
+        )
+        .expect("on the volume");
+        assert_eq!(rows.total(), 3, "sub, a.txt and b.txt");
+        assert_eq!(rows.folders_left_out(), &left_out);
+
+        for (query, folders) in [(every, 1), (compiled("txt", false), 0)] {
+            let found = search_totals(vec![volume()], &query, &scopes, Viewer::Everything, &never)
+                .expect("on the volume");
+            let totals = found.totals;
+            assert_eq!(
+                (totals.files, totals.folders, totals.size),
+                (2, folders, 12)
+            );
+            assert_eq!(found.folders_left_out, left_out);
         }
     }
 
@@ -2620,7 +2864,7 @@ mod tests {
         ]);
         let scope = r"C:\docs";
         let parsed = crate::query::parse_query("").expect("parses");
-        let every = CompiledQuery::with_links(&parsed, &links, Some(scope)).expect("compiles");
+        let every = CompiledQuery::with_links(&parsed, &links, &[scope]).expect("compiles");
         let mounts = [r"C:\".to_string()];
 
         let (rows, total, sums) = rows_as(
@@ -2633,7 +2877,7 @@ mod tests {
         let totals = search_totals(
             vec![plain(&index, &mounts)],
             &every,
-            Some(scope),
+            &[scope],
             Viewer::Everything,
             &AtomicBool::new(false),
         )
@@ -2740,7 +2984,7 @@ mod tests {
             let found = search_totals(
                 vec![plain(&index, &mounts)],
                 &txt,
-                None,
+                &[],
                 viewer,
                 &AtomicBool::new(false),
             );
@@ -2753,7 +2997,7 @@ mod tests {
         let below_hidden = search_totals(
             vec![plain(&index, &mounts)],
             &every,
-            Some(hidden),
+            &[hidden],
             caller,
             &AtomicBool::new(false),
         )
@@ -2788,7 +3032,7 @@ mod tests {
         let mut rows = ResultRows::search(
             vec![volume.clone()],
             &txt,
-            None,
+            &[],
             spec,
             viewer,
             &AtomicBool::new(false),

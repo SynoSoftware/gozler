@@ -52,10 +52,8 @@ pub fn build_search(
             wants,
         }),
     };
-    let scope = plan.scope.as_ref().map(|scope| match scope {
-        ScopeFolder::Dir(dir) => absolute(dir, working_dir),
-        ScopeFolder::ParentOf(path) => parent_of(&absolute(path, working_dir)),
-    });
+    let mut folders = scope_folders(plan, working_dir).into_iter();
+    let scope = folders.next();
     let parent = plan.parent.as_ref().map(|dir| absolute(dir, working_dir));
     let mut search = Search::new(&SearchInput {
         text: &plan.query,
@@ -90,9 +88,50 @@ pub fn build_search(
             .push(Clause::single(Test::Folders(folders)));
     }
     Ok(SearchRequest {
+        more_scopes: folders.collect(),
         my_permissions: plan.my_permissions,
         ..search.request(returns)
     })
+}
+
+/// The absolute folders `plan` searches below, in the order typed.
+fn scope_folders(plan: &EsPlan, working_dir: &str) -> Vec<String> {
+    plan.scopes
+        .iter()
+        .map(|scope| match scope {
+            ScopeFolder::Dir(dir) => absolute(dir, working_dir),
+            ScopeFolder::ParentOf(path) => parent_of(&absolute(path, working_dir)),
+        })
+        .collect()
+}
+
+/// With several scope folders, takes out each that `skip` accepts, such as
+/// a folder that does not exist, so one folder that cannot be searched does
+/// not refuse the others, and returns them, absolute, in the order typed.
+/// When `skip` accepts every folder, the last stays, so that the search
+/// refuses it as it refuses a single folder of that kind, after the caller
+/// names the others.
+pub fn drop_scopes(
+    plan: &mut EsPlan,
+    working_dir: &str,
+    skip: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    if plan.scopes.len() < 2 {
+        return Vec::new();
+    }
+    let folders = scope_folders(plan, working_dir);
+    let mut skipped: Vec<bool> = folders.iter().map(|folder| skip(folder)).collect();
+    if skipped.iter().all(|&skipped| skipped) {
+        *skipped.last_mut().expect("several scope folders") = false;
+    }
+    let mut flags = skipped.iter();
+    plan.scopes
+        .retain(|_| !flags.next().expect("one flag for each scope folder"));
+    folders
+        .into_iter()
+        .zip(skipped)
+        .filter_map(|(folder, skipped)| skipped.then_some(folder))
+        .collect()
 }
 
 #[cfg(test)]
@@ -147,6 +186,53 @@ mod tests {
         }
         assert!(is_drive_relative("D:x") && is_drive_relative("D:"));
         assert!(!is_drive_relative(r"D:\x") && !is_drive_relative("x"));
+    }
+
+    /// Several scope folders travel as the scope and `more_scopes`, in the
+    /// order typed, and add no query term. One folder must not name
+    /// `more_scopes`, or an older gozlerd, which refuses a field it does not
+    /// know, refuses every search below a folder.
+    #[test]
+    fn several_scope_folders_are_the_scope_and_more_scopes() {
+        let sent = |tokens: &[&str]| {
+            let search = search_in(&plan(tokens), r"C:\work").expect("parses");
+            serde_json::to_value(crate::proto::Request::Search(search)).expect("serializes")
+        };
+        let one = sent(&["-path", r"C:\", "x"]);
+        assert_eq!(one.get("more_scopes"), None);
+        let several = sent(&[
+            "-path",
+            r"C:\",
+            "-path",
+            r"D:\b\",
+            "-parent-path",
+            r"C:\c\d.txt",
+            "x",
+        ]);
+        assert_eq!(several["scope"], r"C:\");
+        assert_eq!(
+            several["more_scopes"],
+            serde_json::json!([r"D:\b", r"C:\c"])
+        );
+        assert_eq!(several["query"], one["query"]);
+    }
+
+    /// One folder that does not exist must not refuse the others. When none
+    /// can be searched, the last stays, so that the search refuses it as it
+    /// refuses a single folder, and the others are returned to be named.
+    #[test]
+    fn a_scope_folder_that_cannot_be_searched_is_dropped_unless_all_are() {
+        let gone = |folder: &str| folder.ends_with("gone");
+        let mut several = plan(&["-path", r"C:\gone", "-path", "here", "-path", r"D:\gone"]);
+        assert_eq!(
+            drop_scopes(&mut several, r"C:\work", gone),
+            [r"C:\gone", r"D:\gone"]
+        );
+        assert_eq!(several.scopes, [ScopeFolder::Dir("here".to_string())]);
+
+        let mut all = plan(&["-path", r"C:\gone", "-path", r"D:\gone"]);
+        assert_eq!(drop_scopes(&mut all, r"C:\work", gone), [r"C:\gone"]);
+        assert_eq!(all.scopes, [ScopeFolder::Dir(r"D:\gone".to_string())]);
     }
 
     /// `-parent-path` searches below the folder that holds its path, and a

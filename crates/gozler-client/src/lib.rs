@@ -24,7 +24,7 @@
 mod client;
 
 #[cfg(windows)]
-pub use client::Client;
+pub use client::{Client, LeftOut};
 
 use gozler_core::escompat::SERVICE_PROGRAM;
 use gozler_core::proto::{ProtoError, SERVICE_NAME};

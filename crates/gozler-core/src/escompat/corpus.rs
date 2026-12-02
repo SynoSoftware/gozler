@@ -20,8 +20,8 @@ use crate::proto::{
     decode_response_frame, encode_page, encode_request,
 };
 use crate::query::{
-    CompiledQuery, HeldVolume, IndexedVolume, QueryError, QueryStart, ResultNames, ResultRows,
-    TotalsError, Viewer, search_totals,
+    CompiledQuery, FoldersLeftOut, HeldVolume, IndexedVolume, QueryError, QueryStart, ResultNames,
+    ResultRows, TotalsError, Viewer, search_totals,
 };
 use crate::scope::VolumeMounts;
 use crate::types::Frn;
@@ -616,6 +616,43 @@ fn rows() -> Vec<(&'static [&'static str], Printed)> {
         ),
         // Scope: -path searches below a folder, never the folder itself.
         (&["-path", r"C:\tmp"], prints(&[r"C:\tmp\unread.bin"])),
+        // Several folders find what is below any of them, on any volume.
+        (
+            &["-path", r"C:\tmp", "-path", r"D:\backup"],
+            prints(&[r"D:\backup\report.txt", r"C:\tmp\unread.bin"]),
+        ),
+        // A folder that the index does not hold is left out and named, and
+        // one whose name only begins like an indexed folder's is not below it.
+        (
+            &["-path", r"C:\repo\do", "-path", r"C:\tmp"],
+            prints_then(
+                &[r"C:\tmp\unread.bin"],
+                &[
+                    r"results may be incomplete: some folders were not searched: C:\repo\do is not in the index",
+                ],
+                2,
+            ),
+        ),
+        // A folder inside another adds no row twice.
+        (
+            &["-path", r"C:\repo\docs", "-path", r"C:\repo", "testing"],
+            prints(&[
+                r"C:\repo\docs\testing.md",
+                r"C:\repo\docs\agents\testing.md",
+            ]),
+        ),
+        // A folder on no indexed volume is left out and named, and the
+        // others are searched.
+        (
+            &["-path", r"E:\x", "-path", r"C:\tmp"],
+            prints_then(
+                &[r"C:\tmp\unread.bin"],
+                &[
+                    r"results may be incomplete: some folders were not searched: E:\x is not on an indexed volume",
+                ],
+                2,
+            ),
+        ),
         (
             &["-path", r"C:\repo", "testing"],
             prints(&[
@@ -976,27 +1013,34 @@ fn answer(volumes: &[Volume], search: &SearchRequest) -> Result<Vec<Response>, S
         panic!("a search decodes as the search it was");
     };
     let query = CompiledQuery::new(&search.query).map_err(|e| e.to_string())?;
-    let scope = search.scope.as_deref();
+    let scopes: Vec<&str> = (search.scope.iter().chain(&search.more_scopes))
+        .map(String::as_str)
+        .collect();
     let volumes: Vec<&Volume> = volumes.iter().collect();
+    // As gozlerd, which names the folders it left out before the answer.
+    let left_out = |left_out: &FoldersLeftOut| {
+        (!left_out.is_empty()).then(|| Response::FoldersLeftOut(left_out.clone()))
+    };
+    let mut replies = Vec::new();
     match &search.returns {
         Returns::Rows(wanted) => {
             let mut rows = ResultRows::search(
                 volumes,
                 &query,
-                scope,
+                &scopes,
                 wanted.spec(),
                 Viewer::Everything,
                 &AtomicBool::new(false),
             )
             .map_err(|e| e.to_string())?;
+            replies.extend(left_out(rows.folders_left_out()));
             let mut sent = SentFolders::default();
             let mut names = ResultNames::default();
-            let mut pages = Vec::new();
             loop {
                 let (frame, more) = encode_page(&mut rows, &wanted.wants, &mut sent, Vec::new());
-                pages.push(decode_response_frame(&frame[4..], &mut names).expect("decodes"));
+                replies.push(decode_response_frame(&frame[4..], &mut names).expect("decodes"));
                 if !more {
-                    return Ok(pages);
+                    return Ok(replies);
                 }
             }
         }
@@ -1005,12 +1049,14 @@ fn answer(volumes: &[Volume], search: &SearchRequest) -> Result<Vec<Response>, S
             let totals = search_totals(
                 volumes,
                 &query,
-                scope,
+                &scopes,
                 Viewer::Everything,
                 &AtomicBool::new(false),
             )
             .map_err(|e| e.to_string())?;
-            Ok(vec![Response::Totals(totals.into())])
+            replies.extend(left_out(&totals.folders_left_out));
+            replies.push(Response::Totals(totals.into()));
+            Ok(replies)
         }
     }
 }
@@ -1049,6 +1095,7 @@ fn print(volumes: &[Volume], args: &[&str]) -> Printed {
                 };
                 paths.push(value.to_string());
             }
+            Response::FoldersLeftOut(folders) => printed.folders_left_out = folders,
             other => panic!("unexpected reply to a query: {other:?}"),
         }
     }
@@ -1092,12 +1139,14 @@ fn every_row_prints_what_it_recorded() {
 #[test]
 fn a_total_counts_and_adds_up_every_row_of_the_same_query() {
     let volumes = fixture();
-    let queries: [&[&str]; 5] = [
+    let queries: [&[&str]; 6] = [
         &[],
         &["report"],
         &["*.md"],
         &["-path", ".."],
         &["-path", r"..\..\tmp"],
+        // The sums of a folder inside another count once.
+        &["-path", r"..\docs", "-path", "..", "-path", r"D:\backup"],
     ];
     for args in queries {
         let search = |extra: &[&str]| {
@@ -1148,7 +1197,7 @@ fn a_total_too_large_for_64_bits_is_refused() {
         search_totals(
             vec![&volume],
             &query,
-            search.scope.as_deref(),
+            &[],
             Viewer::Everything,
             &AtomicBool::new(false)
         ),

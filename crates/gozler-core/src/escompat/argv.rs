@@ -84,9 +84,9 @@ pub struct EsPlan {
     /// Search text: every non-switch token, joined with single spaces in
     /// command-line order, each token preserved as received.
     pub query: String,
-    /// The folder of `-path`, `-get-folder-size` or `-parent-path`, from
-    /// whichever comes last.
-    pub scope: Option<ScopeFolder>,
+    /// The folders of `-path`, `-get-folder-size` and `-parent-path`, in
+    /// command-line order. A search finds what is below any of them.
+    pub scopes: Vec<ScopeFolder>,
     /// `-parent DIR`, verbatim: only the entries directly in DIR.
     pub parent: Option<String>,
     /// The folders of `--leave-out` and `--leave-in`, verbatim, in
@@ -156,7 +156,7 @@ impl Default for EsPlan {
     fn default() -> Self {
         Self {
             query: String::new(),
-            scope: None,
+            scopes: Vec::new(),
             parent: None,
             folders: Vec::new(),
             limit: Limit::Default,
@@ -389,10 +389,10 @@ pub(super) enum SwitchAction {
     Timeout,
     /// `-no-result-error`: exit 9 when nothing matches.
     NoResultError,
-    /// `-path`: consume the next token as the scope, verbatim.
+    /// `-path`: consume the next token as a scope folder, verbatim.
     Scope,
     /// `-parent-path`: consume the next token as the path whose folder is
-    /// the scope, verbatim.
+    /// a scope folder, verbatim.
     ParentPath,
     /// `-parent`: consume the next token as the folder whose direct entries
     /// match, verbatim.
@@ -409,8 +409,8 @@ pub(super) enum SwitchAction {
     Export(Format),
     /// `-get-result-count` or `-get-total-size`: print this count.
     Count(Count),
-    /// `-get-folder-size`: consume the next token as the scope, verbatim,
-    /// and print the total size.
+    /// `-get-folder-size`: consume the next token as a scope folder,
+    /// verbatim, and print the total size.
     FolderSize,
     /// `/a` and attribute letters: add the query text they stand for.
     Attributes(AttributeSwitch),
@@ -508,7 +508,7 @@ pub(super) const SWITCHES: &[Switch] = &[
             action: SwitchAction::Scope,
         },
         group: Group::Search,
-        help: "Search only below DIR",
+        help: "Search only below DIR; repeat it to search several folders",
     },
     Switch {
         spelling: Spelling::Es {
@@ -1245,10 +1245,11 @@ fn apply_switch(
         }
         SwitchAction::NoResultError => plan.no_result_error = true,
         SwitchAction::Scope => {
-            plan.scope = Some(ScopeFolder::Dir(take_path(rest, token, action)?.to_owned()));
+            plan.scopes
+                .push(ScopeFolder::Dir(take_path(rest, token, action)?.to_owned()));
         }
         SwitchAction::ParentPath => {
-            plan.scope = Some(ScopeFolder::ParentOf(
+            plan.scopes.push(ScopeFolder::ParentOf(
                 take_path(rest, token, action)?.to_owned(),
             ));
         }
@@ -1264,7 +1265,8 @@ fn apply_switch(
         }
         SwitchAction::Count(count) => plan.count = Some(count),
         SwitchAction::FolderSize => {
-            plan.scope = Some(ScopeFolder::Dir(take_path(rest, token, action)?.to_owned()));
+            plan.scopes
+                .push(ScopeFolder::Dir(take_path(rest, token, action)?.to_owned()));
             plan.count = Some(Count::TotalSize);
         }
         SwitchAction::Refused(reason) => return Err(EsFatal::refused(token, reason)),
@@ -1465,7 +1467,7 @@ mod tests {
             parsed,
             EsPlan {
                 query: "report".to_string(),
-                scope: Some(ScopeFolder::Dir("C:\\some dir".to_string())),
+                scopes: vec![ScopeFolder::Dir("C:\\some dir".to_string())],
                 parent: None,
                 folders: Vec::new(),
                 limit: Limit::Rows(200),
@@ -1631,23 +1633,26 @@ mod tests {
         assert!(!csv_stdout.table_options().bom);
     }
 
-    /// `-get-folder-size DIR` is `-path DIR -get-total-size`, and the last
-    /// scope and the last count switch win, as with the other switches.
+    /// `-get-folder-size DIR` is `-path DIR -get-total-size`: each adds a
+    /// scope folder, and the last count switch wins.
     #[test]
     fn the_folder_size_is_the_total_size_below_a_folder() {
         let folder = plan(&["-get-folder-size", r"C:\repo"]);
         assert_eq!(
-            (folder.scope, folder.count),
+            (folder.scopes, folder.count),
             (
-                Some(ScopeFolder::Dir(r"C:\repo".to_string())),
+                vec![ScopeFolder::Dir(r"C:\repo".to_string())],
                 Some(Count::TotalSize)
             )
         );
         let last = plan(&["-get-folder-size", "a", "-path", "b", "-get-result-count"]);
         assert_eq!(
-            (last.scope, last.count),
+            (last.scopes, last.count),
             (
-                Some(ScopeFolder::Dir("b".to_string())),
+                vec![
+                    ScopeFolder::Dir("a".to_string()),
+                    ScopeFolder::Dir("b".to_string())
+                ],
                 Some(Count::Results)
             )
         );
@@ -1983,17 +1988,23 @@ mod tests {
 
     /// The folder switches keep their values as typed, for
     /// [`build_search`](crate::escompat::build_search) to make absolute; the
-    /// last of `-path` and `-parent-path` is the scope.
+    /// `-path` and `-parent-path` each add a scope folder, in order.
     #[test]
     fn folder_switches_are_taken_verbatim() {
         assert_eq!(
-            plan(&["-path", "rel\\dir"]).scope,
-            Some(ScopeFolder::Dir("rel\\dir".to_string()))
+            plan(&["-path", "rel\\dir"]).scopes,
+            [ScopeFolder::Dir("rel\\dir".to_string())]
         );
         let parents = plan(&["-path", "a", "-parent-path", "b/c", "-parent", "d"]);
         assert_eq!(
-            (parents.scope, parents.parent.as_deref()),
-            (Some(ScopeFolder::ParentOf("b/c".to_string())), Some("d"))
+            (parents.scopes, parents.parent.as_deref()),
+            (
+                vec![
+                    ScopeFolder::Dir("a".to_string()),
+                    ScopeFolder::ParentOf("b/c".to_string())
+                ],
+                Some("d")
+            )
         );
     }
 }

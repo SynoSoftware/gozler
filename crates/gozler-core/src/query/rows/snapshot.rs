@@ -54,6 +54,7 @@ use crate::types::{EntryIdx, Frn, SortKey, SortSpec};
 use core::cmp::Ordering;
 use core::ops::Range;
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use std::sync::atomic::{self, AtomicBool};
 
 /// Rows of the merged order between two checkpoints.
@@ -351,6 +352,7 @@ impl ResultSnapshot {
                 metadata_pending: self.metadata_pending,
                 writes_partial: self.writes_partial,
             },
+            folders_left_out: super::FoldersLeftOut::default(),
         })
     }
 
@@ -576,7 +578,7 @@ impl ResultSnapshot {
                 instance: answer.instance,
                 changes: first.changes,
                 reuse_mark: first.reuse_mark,
-                scope: answer.scope,
+                scope: answer.scope.clone(),
                 past_cut: 0,
                 sort,
                 sums: Some(first.sums),
@@ -649,7 +651,7 @@ impl ResultSnapshot {
                     next,
                     view: None,
                     scope_memo: FxHashMap::default(),
-                    scope_gone: false,
+                    scope: Some(SmallVec::new()),
                 })
                 .collect(),
             names: ResultNames::default(),
@@ -695,8 +697,10 @@ struct PlaceReader {
     view: Option<(SeenBy, FolderCopy)>,
     /// The page's memo of folders inside or outside the scope.
     scope_memo: FxHashMap<EntryIdx, bool>,
-    /// The search's folder is gone, so every row of the volume is.
-    scope_gone: bool,
+    /// The search's folders that the page's index still holds; `None` when
+    /// every one is gone, so every row of the volume is
+    /// ([`VolumeRows::live_scope`]).
+    scope: Option<SmallVec<[EntryIdx; 1]>>,
 }
 
 impl<V: IndexedVolume> SnapshotRows<'_, V> {
@@ -848,23 +852,21 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
             let v = usize::from(tag);
             let row = copies[v].get(copied[v]);
             copied[v] += 1;
-            let answer = &snapshot.answers[v];
             let reader = &mut self.readers[v];
             let index: &VolumeIndex = held[v].as_deref().expect("the page holds the row's volume");
             let (seen_by, folders) =
                 (reader.view.as_mut()).expect("begin_page asked the viewer and made the copy");
-            let folder = if reader.scope_gone {
-                None
-            } else {
-                row_folder(
+            let folder = match &reader.scope {
+                None => None,
+                Some(scope) => row_folder(
                     index,
                     seen_by,
                     row,
-                    answer.scope,
+                    scope,
                     &mut reader.scope_memo,
                     folders,
                     &mut self.names,
-                )
+                ),
             };
             let found = match folder {
                 Some(folder) => {
@@ -1062,8 +1064,6 @@ impl PlaceReader {
         });
         folders.forget_missing_paths();
         self.scope_memo.clear();
-        self.scope_gone = answer
-            .scope
-            .is_some_and(|(scope, frn)| !index.holds(scope, frn));
+        self.scope = answer.live_scope(index);
     }
 }

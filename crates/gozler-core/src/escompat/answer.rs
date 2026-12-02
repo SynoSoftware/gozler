@@ -5,7 +5,7 @@ use super::{CLI_PROGRAM, Count, EsPlan, ExitCode};
 use crate::output::ResultFormat;
 use crate::output::table::grouped;
 use crate::proto::{QueryResults, QueryTotals};
-use crate::query::ParsedQuery;
+use crate::query::{FoldersLeftOut, ParsedQuery};
 use crate::scope::leaves_matches_out;
 use crate::types::{EsColumn, SortKey};
 use std::fmt;
@@ -16,6 +16,12 @@ pub struct Answer {
     /// The parts of the query that gozlerd could not read, so it searched
     /// without them ([`Response::Skipped`](crate::proto::Response::Skipped)).
     pub skipped: Vec<String>,
+    /// The scope folders of several that do not exist, so gozler left them
+    /// out of the search.
+    pub folders_missing: Vec<String>,
+    /// The scope folders of several that gozlerd left out
+    /// ([`Response::FoldersLeftOut`](crate::proto::Response::FoldersLeftOut)).
+    pub folders_left_out: FoldersLeftOut,
     /// Every match, shown or not.
     pub total: u64,
     /// The rows the pages carried.
@@ -41,6 +47,8 @@ impl Answer {
     pub fn new(plan: &EsPlan, query: &ParsedQuery) -> Self {
         Answer {
             skipped: Vec::new(),
+            folders_missing: Vec::new(),
+            folders_left_out: FoldersLeftOut::default(),
             total: 0,
             shown: 0,
             volumes_incomplete: false,
@@ -79,6 +87,21 @@ impl Answer {
         let mut warnings = Vec::new();
         if !self.skipped.is_empty() {
             warnings.push(Warning::Skipped(self.skipped.join(", ")));
+        }
+        let left_out = &self.folders_left_out;
+        let folders: Vec<String> = (self.folders_missing.iter())
+            .map(|folder| format!("{folder} does not exist"))
+            .chain(
+                (left_out.not_indexed.iter())
+                    .map(|folder| format!("{folder} is not on an indexed volume")),
+            )
+            .chain(
+                (left_out.not_in_index.iter())
+                    .map(|folder| format!("{folder} is not in the index")),
+            )
+            .collect();
+        if !folders.is_empty() {
+            warnings.push(Warning::FoldersSkipped(folders.join("; ")));
         }
         if self.volumes_incomplete {
             warnings.push(Warning::Incomplete);
@@ -131,6 +154,9 @@ pub enum Warning {
     /// gozlerd searched without these parts of the query, which only a newer
     /// gozlerd reads; carries them as typed, joined.
     Skipped(String),
+    /// Some of several scope folders were not searched; carries each with
+    /// why, joined.
+    FoldersSkipped(String),
     /// A volume in scope is not ready (indexing, rescanning, offline or
     /// failed), or the search on it stopped at its time limit.
     Incomplete,
@@ -153,6 +179,7 @@ impl Warning {
     pub fn exit_code(self) -> ExitCode {
         match self {
             Warning::Skipped(_)
+            | Warning::FoldersSkipped(_)
             | Warning::Incomplete
             | Warning::SizesOrDatesUnknown
             | Warning::WritesPartial => ExitCode::Incomplete,
@@ -169,6 +196,10 @@ impl fmt::Display for Warning {
                 f,
                 "results may be incomplete: the running service skipped the parts of the \
                  query that only a newer service reads: {parts}"
+            ),
+            Warning::FoldersSkipped(folders) => write!(
+                f,
+                "results may be incomplete: some folders were not searched: {folders}"
             ),
             Warning::Incomplete => write!(
                 f,
@@ -205,6 +236,8 @@ mod tests {
     fn answer(total: u64, shown: u64, volumes_incomplete: bool) -> Answer {
         Answer {
             skipped: Vec::new(),
+            folders_missing: Vec::new(),
+            folders_left_out: FoldersLeftOut::default(),
             total,
             shown,
             volumes_incomplete,
@@ -233,6 +266,26 @@ mod tests {
         assert_eq!(answer(3, 0, false).exit_code(false).code(), 10);
         assert_eq!(answer(3, 3, false).exit_code(false).code(), 0);
         assert_eq!(answer(300, 20, true).exit_code(false).code(), 2);
+    }
+
+    /// A `-path` folder that was left out may hold matches, so the answer
+    /// names it and exits 2, also for no matches (9) or a cut list (10).
+    #[test]
+    fn a_folder_left_out_exits_2_and_is_named() {
+        let left_out = |total, shown| Answer {
+            folders_missing: vec![r"C:\gone".into()],
+            folders_left_out: FoldersLeftOut {
+                not_indexed: vec![r"E:\x".into()],
+                not_in_index: vec![r"C:\off".into()],
+            },
+            ..answer(total, shown, false)
+        };
+        assert_eq!(left_out(0, 0).exit_code(true).code(), 2);
+        assert_eq!(left_out(300, 20).exit_code(false).code(), 2);
+        assert_eq!(
+            left_out(0, 0).warnings()[0].to_string(),
+            r"results may be incomplete: some folders were not searched: C:\gone does not exist; E:\x is not on an indexed volume; C:\off is not in the index"
+        );
     }
 
     /// A count asks for no rows, yet it covers every match, so it never warns

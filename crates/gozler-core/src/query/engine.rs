@@ -45,6 +45,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -264,20 +265,58 @@ pub struct CompiledQuery {
     /// The request's query has no clause, so it matches every entry; the
     /// clause [`Self::with_links`] adds for a scope does not count.
     every_entry: bool,
-    /// The scope the query was compiled for ([`Self::with_links`]).
+    /// The scope folders the query was compiled for ([`Self::with_links`]).
     scope: Option<LinkedScope>,
     link_targets: Vec<LinkTarget>,
 }
 
-/// A scope as [`CompiledQuery::with_links`] resolved it.
-struct LinkedScope {
-    /// The scope as the request gave it.
-    given: String,
-    /// The folders a search below it reaches ([`Links::reached_from`]),
-    /// starting from the scope with each link on its path followed.
-    reached: Vec<Reached>,
-    /// The folder a search of it reads, or `None` to read every volume.
-    reads: Option<String>,
+/// The scope folders of a search, as [`CompiledQuery::with_links`]
+/// resolved them.
+#[derive(Clone)]
+pub(super) struct LinkedScope {
+    /// The folders as the request gave them.
+    given: Vec<String>,
+    /// The real folder of each of `given`, in its order: the folder with
+    /// each link on its path followed. It decides the volume the folder is
+    /// on.
+    pub(super) real: Vec<String>,
+    /// The folders a search below them reaches ([`Links::reached_from`]).
+    pub(super) reached: Vec<Reached>,
+    /// The search reads only the real folders; otherwise it reads every
+    /// volume.
+    pub(super) walks: bool,
+}
+
+impl LinkedScope {
+    /// The folders `given`, each with the links on its path followed. A
+    /// folder that a link below it leads out of makes the search read every
+    /// volume, unless a lone `parent:` of it, one of `parents`, keeps the
+    /// search to that folder: a link below it adds nothing directly in it.
+    fn new(given: &[&str], links: &Links, parents: &[&str]) -> Self {
+        let real: Vec<String> = given.iter().map(|folder| links.real_path(folder)).collect();
+        let walks = real.iter().all(|real| {
+            parents.contains(&real.trim_end_matches(['\\', '/'])) || !links.lead_out_of(real)
+        });
+        LinkedScope {
+            given: given.iter().map(|&folder| folder.to_owned()).collect(),
+            reached: links.reached_from(&real),
+            walks,
+            real,
+        }
+    }
+
+    /// Whether the search has several folders, so that it names each one it
+    /// leaves out and answers for the others.
+    pub(super) fn is_several(&self) -> bool {
+        self.given.len() > 1
+    }
+
+    /// The folder as the request gave it whose real folder is `real`; `None`
+    /// for a folder that only a link reaches.
+    pub(super) fn given_of(&self, real: &str) -> Option<&str> {
+        let at = self.real.iter().position(|folder| folder == real)?;
+        Some(&self.given[at])
+    }
 }
 
 /// Terms of which at least one must pass.
@@ -594,18 +633,17 @@ impl CompiledQuery {
         })
     }
 
-    /// [`Self::new`] for a search below `scope` that goes through `links`,
-    /// as gozlerd runs one: the scope and each `parent:` folder are their
-    /// real folders, and literal and wildcard path tests with a separator
-    /// also test the paths that reach an entry through the links. A scope that
-    /// holds a link to a folder outside it becomes a path test of that kind,
-    /// and the search reads every volume, unless a lone `parent:` of the
-    /// scope keeps it to the scope's real folder: a link below that folder
-    /// adds nothing directly in it.
+    /// [`Self::new`] for a search below any of `scopes` that goes through
+    /// `links`, as gozlerd runs one: each scope and each `parent:` folder
+    /// are their real folders, and literal and wildcard path tests with a
+    /// separator also test the paths that reach an entry through the links.
+    /// When a scope holds a link to a folder outside it, the search reads
+    /// every volume, and the scopes become one clause of path tests of that
+    /// kind, one for each scope (`LinkedScope::new`).
     pub fn with_links(
         parsed: &ParsedQuery,
         links: &Links,
-        scope: Option<&str>,
+        scopes: &[&str],
     ) -> Result<Self, QueryError> {
         let mut parsed = parsed.clone();
         for term in parsed.clauses.iter_mut().flat_map(|c| &mut c.terms) {
@@ -614,46 +652,34 @@ impl CompiledQuery {
             }
         }
         let mut query = Self::new(&parsed)?;
-        let real = scope.map(|scope| links.real_path(scope));
-        let parent_of_scope = real.as_deref().is_some_and(|real| {
-            let real = real.trim_end_matches(['\\', '/']);
-            parsed
-                .clauses
-                .iter()
-                .any(|clause| match clause.terms.as_slice() {
-                    [term] => {
-                        !term.negated
-                            && matches!(&term.test, Test::Parent(parent)
-                            if parent.trim_end_matches(['\\', '/']) == real)
-                    }
-                    _ => false,
+        if !scopes.is_empty() {
+            let parents: Vec<&str> = (parsed.clauses.iter())
+                .filter_map(|clause| match clause.terms.as_slice() {
+                    [term] if !term.negated => match &term.test {
+                        Test::Parent(parent) => Some(parent.trim_end_matches(['\\', '/'])),
+                        _ => None,
+                    },
+                    _ => None,
                 })
-        });
-        let reads = if parent_of_scope {
-            real.clone()
-        } else {
-            links.search_scope(scope)
-        };
-        if reads.is_none()
-            && let Some(scope) = scope
-        {
-            let real = links.real_path(scope);
-            let below = format!("{}\\", real.trim_end_matches('\\'));
-            // Internal scope enforcement does not use a user term's slot.
-            query.clauses.push(CompiledClause {
-                terms: vec![CompiledTerm {
-                    negated: false,
-                    check: Check::new(&Test::PathStart(below), query.match_case)?,
-                    through: None,
-                }],
-            });
-            query.names_decide_path = false;
+                .collect();
+            let scope = LinkedScope::new(scopes, links, &parents);
+            if !scope.walks {
+                // Internal scope enforcement does not use a user term's slot.
+                let terms = (scope.real.iter())
+                    .map(|real| {
+                        let below = format!("{}\\", real.trim_end_matches('\\'));
+                        Ok(CompiledTerm {
+                            negated: false,
+                            check: Check::new(&Test::PathStart(below), query.match_case)?,
+                            through: None,
+                        })
+                    })
+                    .collect::<Result<_, QueryError>>()?;
+                query.clauses.push(CompiledClause { terms });
+                query.names_decide_path = false;
+            }
+            query.scope = Some(scope);
         }
-        query.scope = scope.zip(real).map(|(given, real)| LinkedScope {
-            given: given.to_owned(),
-            reached: links.reached_from(&real),
-            reads,
-        });
         if links.is_empty() || !query.clauses.iter().flat_map(|c| &c.terms)
             .any(|term| matches!(&term.check, Check::Text(Target::Path, matcher) if matcher.reads_links())) {
             return Ok(query);
@@ -674,29 +700,25 @@ impl CompiledQuery {
         Ok(query)
     }
 
-    /// The folder a search below `scope` reads, or `None` for every volume:
-    /// for the scope the query was compiled for, the folder
-    /// [`Self::with_links`] chose, and any other scope as it is.
-    pub(super) fn search_scope(&self, scope: Option<&str>) -> Option<String> {
-        match (&self.scope, scope) {
-            (Some(compiled), Some(scope)) if compiled.given == scope => compiled.reads.clone(),
-            (_, scope) => scope.map(str::to_owned),
+    /// The scope folders `scopes` as a search with this query reads them:
+    /// as [`Self::with_links`] resolved them when they are the scopes it was
+    /// compiled for, and otherwise as they are, through no link. `None`
+    /// without a scope.
+    pub(super) fn linked(&self, scopes: &[&str]) -> Option<Cow<'_, LinkedScope>> {
+        if scopes.is_empty() {
+            return None;
         }
+        Some(match &self.scope {
+            Some(compiled) if compiled.given == scopes => Cow::Borrowed(compiled),
+            _ => Cow::Owned(LinkedScope::new(scopes, &Links::default(), &[])),
+        })
     }
 
-    /// The folders whose stored contents answer a totals search below
-    /// `scope` ([`VolumeIndex::contents`]), when the query matches every
-    /// entry: for the scope the query was compiled for, the folders a search
-    /// below it reaches through links, and any other scope as it is.
-    pub(super) fn whole_folders(&self, scope: Option<&str>) -> Option<Vec<Reached>> {
-        let scope = scope.filter(|_| self.every_entry)?;
-        match &self.scope {
-            Some(compiled) if compiled.given == scope => Some(compiled.reached.clone()),
-            _ => Some(vec![Reached {
-                folder: scope.to_owned(),
-                linked: false,
-            }]),
-        }
+    /// Whether the request's query has no clause, so a totals search below
+    /// folders is the sums the index keeps for them
+    /// ([`VolumeIndex::contents`]).
+    pub(super) fn matches_every_entry(&self) -> bool {
+        self.every_entry
     }
 
     /// Whether the query matches case, which its scope folder follows too.
@@ -2153,9 +2175,10 @@ impl<'a> Compared<'a> {
 /// holds it again for [`OrderedMatches::read_rows`], so the folder ranks of a
 /// path sort and the sort of millions of matches never hold the journal back.
 ///
-/// `scope` (if any) restricts results to descendants of that directory entry;
-/// [`super::ResultRows::search`] resolves the `-path` folder via
-/// [`resolve_scope`] and runs these steps. The matches are ordered per
+/// `scope`, when it holds folders, none in another, restricts results to
+/// the descendants of any of them; [`super::ResultRows::search`] resolves
+/// the `-path` folders via [`resolve_scope`] and runs these steps. The
+/// matches are ordered per
 /// `sort`, then the first `limit` become the rows; the rows' total counts
 /// every match. There is no offset: the search applies a request's offset
 /// after it merges the volumes, so an offset here would page each volume on
@@ -2178,7 +2201,7 @@ pub(crate) fn find_matches(
     index: &VolumeIndex,
     mount_prefix: &str,
     query: &CompiledQuery,
-    scope: Option<EntryIdx>,
+    scope: &[EntryIdx],
     sort: SortSpec,
     limit: Option<u32>,
     sums: bool,
@@ -2208,7 +2231,7 @@ pub(crate) fn find_matches(
         instance: index.instance(),
         reuse_mark: index.reuse_mark(),
         changes: index.change_mark(),
-        scope: scope.map(|s| (s, index.entry(s).frn())),
+        scope: scope.iter().map(|&s| (s, index.entry(s).frn())).collect(),
         sort,
         sums: sums.then(|| matched.sums(index, &records)),
         mount_prefix: mount_prefix.to_string(),
@@ -2357,12 +2380,16 @@ pub(super) struct Origin {
     /// [`VolumeIndex::change_mark`] at the scan, which a result snapshot
     /// keeps to tell whether its matches changed since.
     pub(super) changes: ChangeMark,
-    /// The scope folder and its file ID; `None` without a scope.
-    pub(super) scope: Option<(EntryIdx, Frn)>,
+    pub(super) scope: Roots,
     pub(super) sort: SortSpec,
     pub(super) sums: Option<MatchSums>,
     pub(super) mount_prefix: String,
 }
+
+/// The folders a search of one volume found its matches below, each with
+/// its file ID, so that a later read can tell whether it is still there;
+/// empty for the whole volume. No folder lies in another.
+pub(super) type Roots = SmallVec<[(EntryIdx, Frn); 1]>;
 
 /// The index changed between [`find_matches`] and
 /// [`OrderedMatches::read_rows`]: a rebuild replaced it, its entries got new
@@ -2537,7 +2564,7 @@ pub(super) fn run_totals(
     index: &VolumeIndex,
     mount_prefix: &str,
     query: &CompiledQuery,
-    scope: Option<EntryIdx>,
+    scope: &[EntryIdx],
     seen_by: &SeenBy,
     stop: &AtomicBool,
 ) -> Result<VolumeTotals, SizeOverflow> {
@@ -2667,7 +2694,7 @@ fn scan_with<'q, 'i>(
     walk_floor: usize,
 ) -> Scan<'q, 'i> {
     let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
-    scan.run(mount_prefix, scope, walk_floor);
+    scan.run(mount_prefix, scope.as_slice(), walk_floor);
     scan
 }
 
@@ -2677,7 +2704,7 @@ fn scan_with<'q, 'i>(
 fn visit_candidates<const READS_PATH: bool>(
     scan: &mut Scan<'_, '_>,
     mount_prefix: &str,
-    scope: Option<EntryIdx>,
+    scope: &[EntryIdx],
     walk_floor: usize,
 ) {
     let index = scan.index;
@@ -2695,28 +2722,33 @@ fn visit_candidates<const READS_PATH: bool>(
     }
     // `parent:` of the scope folder matches only the folder's children, so
     // the walk visits those alone, also for the volume root.
-    if let Some(root) = scope
+    if let &[root] = scope
         && scan.finds_only_children_of(root)
     {
-        scan.scope = (root != index.root()).then_some(root);
+        scan.scope = (root != index.root()).then_some(root).into_iter().collect();
         for idx in index.children(root) {
             if !index.is_synthetic(idx) {
-                scan.visit::<READS_PATH>(idx, None);
+                scan.visit::<READS_PATH>(idx, &[]);
             }
         }
         return;
     }
     // The volume root (`-path C:\`) holds the whole volume, so it is no scope;
     // as one it would walk the capped subtree and then pay an ancestry walk
-    // per match for nothing.
-    let scope = scope.filter(|&root| root != index.root());
-    scan.scope = scope;
+    // per match for nothing. No other folder lies beside it, because none
+    // lies in another.
+    let scope: &[EntryIdx] = if scope.contains(&index.root()) {
+        &[]
+    } else {
+        scope
+    };
+    scan.scope = scope.into();
 
     // The empty search over an index with no orphan matches every entry but
     // the root and lost+found, so a page of it sorted by name is the
     // entries of the first names in the order of their keys, and no entry
     // is tested.
-    if scope.is_none()
+    if scope.is_empty()
         && query.clauses.is_empty()
         && matches!(scan.seen_by, SeenBy::Everything)
         && !index.has_orphans()
@@ -2729,28 +2761,34 @@ fn visit_candidates<const READS_PATH: bool>(
         return;
     }
 
-    // Folder scope: walk the scope subtree via the child chains, so cost
-    // tracks the folder, not the volume. Membership is by construction, so
-    // the candidates are tested without the scope (its ancestry walk is the
-    // expensive part this path exists to avoid); every other predicate is
-    // identical to the scan paths below. A scope that grows costlier to walk
-    // than the scan aborts to the scan (see [`SUBTREE_WALK_MAX`]).
+    // Folder scope: walk each scope folder's subtree via the child chains,
+    // so cost tracks the folders, not the volume. Membership is by
+    // construction, so the candidates are tested without the scope (its
+    // ancestry walk is the expensive part this path exists to avoid); every
+    // other predicate is identical to the scan paths below. Scope folders
+    // that together grow costlier to walk than the scan abort to the scan
+    // (see [`SUBTREE_WALK_MAX`]). No folder lies in another, so no entry is
+    // walked twice.
     let mut prefilter_names: Option<Vec<NameId>> = None;
-    if let Some(root) = scope {
+    if !scope.is_empty() {
         let mut cap = walk_floor;
         let mut priced = false;
         let mut walked_all = true;
-        for (visited, idx) in scan.below(root).enumerate() {
-            if visited >= cap && !priced {
-                priced = true;
-                cap = cap.max(scan_cost(index, query, &mut prefilter_names));
-            }
-            if visited >= cap {
-                walked_all = false;
-                break;
-            }
-            if !index.is_synthetic(idx) && !scan.visit::<READS_PATH>(idx, None) {
-                return;
+        let mut visited = 0;
+        'walk: for &root in scope {
+            for idx in scan.below(root) {
+                if visited >= cap && !priced {
+                    priced = true;
+                    cap = cap.max(scan_cost(index, query, &mut prefilter_names));
+                }
+                if visited >= cap {
+                    walked_all = false;
+                    break 'walk;
+                }
+                visited += 1;
+                if !index.is_synthetic(idx) && !scan.visit::<READS_PATH>(idx, &[]) {
+                    return;
+                }
             }
         }
         if walked_all {
@@ -2825,7 +2863,7 @@ fn visit_candidates<const READS_PATH: bool>(
         // and a limited page sorted by name walks the names in key order.
         if !READS_PATH
             && scan.entry_clauses.is_empty()
-            && scope.is_none()
+            && scope.is_empty()
             && matches!(scan.seen_by, SeenBy::Everything)
             && !index.has_orphans()
         {
@@ -2874,7 +2912,7 @@ fn visit_candidates<const READS_PATH: bool>(
     // once: a list that grows holds its old and new buffers together. Other
     // scans grow the list, so a selective one does not commit a record for
     // every entry, and neither does a limited one.
-    if scope.is_none() && query.clauses.is_empty() && scan.keeps_every_match() {
+    if scope.is_empty() && query.clauses.is_empty() && scan.keeps_every_match() {
         scan.records.reserve_exact(index.len());
     }
     // A clause of one test of one column, such as `size:>1gb` or
@@ -2951,7 +2989,7 @@ fn column_check(query: &CompiledQuery) -> Option<&Check> {
 /// holds.
 fn visit_where<const READS_PATH: bool>(
     scan: &mut Scan<'_, '_>,
-    scope: Option<EntryIdx>,
+    scope: &[EntryIdx],
     passes: impl Fn(EntryView<'_>) -> bool,
 ) {
     let index = scan.index;
@@ -2994,7 +3032,7 @@ const NAME_WALK_SHARE: usize = 8;
 fn visit_named_entries<const READS_PATH: bool, const TESTS: bool>(
     scan: &mut Scan<'_, '_>,
     names: &[NameId],
-    scope: Option<EntryIdx>,
+    scope: &[EntryIdx],
 ) {
     let index = scan.index;
     if let Some(named) = slot_pass(index, names) {
@@ -3222,9 +3260,9 @@ struct Scan<'q, 'i> {
     /// How [`find_matches`] keeps its matches, which it sets before the
     /// walk; `None` keeps every match unkeyed.
     kept: Option<Kept>,
-    /// The folder the matches are in, set by [`visit_candidates`]; `None`
-    /// for the whole volume.
-    scope: Option<EntryIdx>,
+    /// The folders the matches are below, set by [`visit_candidates`];
+    /// empty for the whole volume.
+    scope: SmallVec<[EntryIdx; 1]>,
     /// [`CompiledQuery::deepest`], which no walk below an entry passes.
     deepest: Option<u32>,
     /// Set when the request is stopped, because its client left.
@@ -3358,18 +3396,19 @@ impl<'q, 'i> Scan<'q, 'i> {
             scratch,
             records: Vec::new(),
             kept: None,
-            scope: None,
+            scope: SmallVec::new(),
             deepest: query.deepest(),
             stop,
             time_limit: TimeLimit::start(),
         }
     }
 
-    /// Visits the candidates of the query below `scope`, or of the whole
-    /// volume mounted at `mount_prefix`, with a scope walked unconditionally
+    /// Visits the candidates of the query below the folders of `scope`, or
+    /// of the whole volume mounted at `mount_prefix` when it holds none,
+    /// with the folders walked unconditionally
     /// up to `walk_floor` entries ([`SUBTREE_WALK_MAX`]). Once the request is
     /// stopped or the scan passes its time limit, it tests no more entries.
-    fn run(&mut self, mount_prefix: &str, scope: Option<EntryIdx>, walk_floor: usize) {
+    fn run(&mut self, mount_prefix: &str, scope: &[EntryIdx], walk_floor: usize) {
         if self.component_bits.is_some() || self.query_paths.is_some() {
             visit_candidates::<true>(self, mount_prefix, scope, walk_floor);
         } else {
@@ -3425,7 +3464,7 @@ impl<'q, 'i> Scan<'q, 'i> {
     /// with component or path clauses sets `READS_PATH`, so the path tests
     /// are inlined into it; with it unset, a candidate calls them when the
     /// query has them, and the walk stays small for every other query.
-    fn visit<const READS_PATH: bool>(&mut self, idx: EntryIdx, scope: Option<EntryIdx>) -> bool {
+    fn visit<const READS_PATH: bool>(&mut self, idx: EntryIdx, scope: &[EntryIdx]) -> bool {
         if self.stopped() {
             return false;
         }
@@ -3444,7 +3483,7 @@ impl<'q, 'i> Scan<'q, 'i> {
         &mut self,
         idx: EntryIdx,
         id: NameId,
-        scope: Option<EntryIdx>,
+        scope: &[EntryIdx],
     ) -> bool {
         let stopped = if TESTS {
             self.stopped()
@@ -3568,7 +3607,7 @@ impl<'q, 'i> Scan<'q, 'i> {
     /// [`COMPONENT_WALK_SHARE`] of the volume, with some visited. A walk
     /// that stops ([`Self::stopped`]) ends there and returns `true`, so the
     /// scan keeps what it found.
-    fn visit_components(&mut self, bit: u8, needle: &[u8], scope: Option<EntryIdx>) -> bool {
+    fn visit_components(&mut self, bit: u8, needle: &[u8], scope: &[EntryIdx]) -> bool {
         let index = self.index;
         let query = self.query;
         let most = index.len() / COMPONENT_WALK_SHARE;
@@ -3627,7 +3666,7 @@ impl<'q, 'i> Scan<'q, 'i> {
         &mut self,
         term: &CompiledTerm,
         needles: &[Vec<u8>],
-        scope: Option<EntryIdx>,
+        scope: &[EntryIdx],
     ) -> bool {
         let index = self.index;
         let most = index.len() / COMPONENT_WALK_SHARE;
@@ -3687,11 +3726,11 @@ impl<'q, 'i> Scan<'q, 'i> {
     }
 
     /// Whether entry `idx` passes every clause that is left to test of it,
-    /// below `scope` when one is given, and the request sees it.
+    /// below a folder of `scope` when it holds any, and the request sees it.
     fn evaluate<const READS_PATH: bool>(
         &mut self,
         idx: EntryIdx,
-        scope: Option<EntryIdx>,
+        scope: &[EntryIdx],
     ) -> Option<()> {
         let index = self.index;
         let query = self.query;
@@ -3716,9 +3755,7 @@ impl<'q, 'i> Scan<'q, 'i> {
             }
         }
 
-        if let Some(root) = scope
-            && !in_scope(index, idx, root, &mut self.scope_memo)
-        {
+        if !scope.is_empty() && !in_scope(index, idx, scope, &mut self.scope_memo) {
             return None;
         }
 
@@ -3885,9 +3922,9 @@ impl<'q, 'i> EntryTest<'q, 'i> {
         }
     }
 
-    /// Whether slot `idx` holds an entry that matches below the folder
-    /// `scope`, or anywhere on the volume for `None`.
-    pub(super) fn matches(&mut self, idx: EntryIdx, scope: Option<EntryIdx>) -> bool {
+    /// Whether slot `idx` holds an entry that matches below a folder of
+    /// `scope`, or anywhere on the volume when it holds none.
+    pub(super) fn matches(&mut self, idx: EntryIdx, scope: &[EntryIdx]) -> bool {
         let index = self.scan.index;
         !self.matches_none
             && index.is_live(idx)
@@ -3908,15 +3945,17 @@ pub fn extension(name: &[u8], is_dir: bool) -> Option<&[u8]> {
     Some(&name[dot + 1..])
 }
 
-/// Is `node` a descendant of `root`? Memoized parent walk.
+/// Is `node` a descendant of one of `roots`, of which none lies in another?
+/// Memoized parent walk; each step compares the folder with every root.
 pub(super) fn in_scope(
     index: &VolumeIndex,
     node: EntryIdx,
-    root: EntryIdx,
+    roots: &[EntryIdx],
     memo: &mut FxHashMap<EntryIdx, bool>,
 ) -> bool {
-    // A scope excludes the folder itself (es: descendants only).
-    if node == root {
+    // A scope excludes the folder itself (es: descendants only), and no
+    // root lies below another.
+    if roots.contains(&node) {
         return false;
     }
     // Mirrors `VolumeIndex::path_of`: directory depths under 32 stay on the
@@ -3927,7 +3966,7 @@ pub(super) fn in_scope(
     // match.
     let mut cur = index.entry(node).parent();
     let verdict = loop {
-        if cur == root {
+        if roots.contains(&cur) {
             break true;
         }
         if cur == crate::types::NIL {
@@ -4404,7 +4443,7 @@ mod tests {
             let seen = SeenBy::Everything;
             let mut every = Scan::new(&idx, r"C:\", &query, &seen, &never);
             for entry in idx.live_entries().filter(|&e| !idx.is_synthetic(e)) {
-                every.visit::<false>(entry, None);
+                every.visit::<false>(entry, &[]);
             }
             let sorted = |scan: Scan<'_, '_>| {
                 let mut entries: Vec<_> = scan.records.iter().map(|r| r.idx()).collect();
@@ -4483,7 +4522,7 @@ mod tests {
             let seen = SeenBy::Everything;
             let mut every = Scan::new(&idx, r"C:\", &query, &seen, &never);
             for entry in idx.live_entries().filter(|&e| !idx.is_synthetic(e)) {
-                every.visit::<false>(entry, None);
+                every.visit::<false>(entry, &[]);
             }
             let sorted = |scan: Scan<'_, '_>| {
                 let mut entries: Vec<_> = scan.records.iter().map(|r| r.idx()).collect();
@@ -4777,16 +4816,9 @@ mod tests {
             let query = compiled(text);
             assert_eq!(found(&query, Some(r"C:\repo")), expected, "{text}");
             let never = AtomicBool::new(false);
-            let totals = run_totals(
-                &idx,
-                r"C:\",
-                &query,
-                Some(repo),
-                &SeenBy::Everything,
-                &never,
-            )
-            .expect("no size is known")
-            .totals;
+            let totals = run_totals(&idx, r"C:\", &query, &[repo], &SeenBy::Everything, &never)
+                .expect("no size is known")
+                .totals;
             assert_eq!(totals.count(), expected.len() as u64, "{text}");
         }
 
@@ -4804,7 +4836,7 @@ mod tests {
             target: r"C:\docs".into(),
         }]);
         let parsed = parse_query("depth:<=2").unwrap();
-        let query = CompiledQuery::with_links(&parsed, &links, Some(r"C:\repo")).unwrap();
+        let query = CompiledQuery::with_links(&parsed, &links, &[r"C:\repo"]).unwrap();
         assert_eq!(
             found(&query, Some(r"C:\repo")),
             [
@@ -4881,7 +4913,7 @@ mod tests {
         let never = AtomicBool::new(false);
         let mut scan = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
         scan.time_limit.deadline = Instant::now();
-        scan.run(r"C:\", None, SUBTREE_WALK_MAX);
+        scan.run(r"C:\", &[], SUBTREE_WALK_MAX);
         assert!(scan.time_limit.reached);
         assert!(
             (1..1000).contains(&scan.records.len()),
@@ -4908,7 +4940,7 @@ mod tests {
             let mut scan = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
             scan.kept = Some(Kept::new(sort, limit));
             scan.time_limit.deadline = Instant::now();
-            scan.run(r"C:\", None, SUBTREE_WALK_MAX);
+            scan.run(r"C:\", &[], SUBTREE_WALK_MAX);
             assert!(scan.time_limit.reached, "{limit:?}");
             let total = match &scan.kept.as_ref().expect("kept above").matched {
                 Matched::Records => scan.records.len(),
@@ -5016,7 +5048,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            Some(docs),
+            &[docs],
             &SeenBy::Everything,
             &AtomicBool::new(false),
         )
@@ -5324,11 +5356,15 @@ mod tests {
             target: r"C:\repo".into(),
         }]);
         let scope = Some(r"C:\docs");
-        let compiled =
-            |query: &str| CompiledQuery::with_links(&parse_query(query).unwrap(), &links, scope);
-        assert_eq!(compiled("readme").unwrap().search_scope(scope), None);
+        let compiled = |query: &str| {
+            CompiledQuery::with_links(&parse_query(query).unwrap(), &links, scope.as_slice())
+        };
+        let walks = |query: &CompiledQuery| {
+            (query.linked(scope.as_slice())).is_some_and(|linked| linked.walks)
+        };
+        assert!(!walks(&compiled("readme").unwrap()));
         let parent = compiled(r"parent:C:\docs").unwrap();
-        assert_eq!(parent.search_scope(scope).as_deref(), Some(r"C:\docs"));
+        assert!(walks(&parent));
         let sort = SortSpec::default_for(SortKey::Path);
         assert_eq!(
             texts(&run_query(&idx, r"C:\", &parent, scope, sort, None)),
@@ -5356,7 +5392,7 @@ mod tests {
                 })
                 .collect();
             parsed.clauses.push(Clause::single(Test::Folders(folders)));
-            let query = CompiledQuery::with_links(&parsed, &links, None).unwrap();
+            let query = CompiledQuery::with_links(&parsed, &links, &[]).unwrap();
             let sort = SortSpec::default_for(SortKey::Path);
             let mut found = texts(&run_query(&idx, r"C:\", &query, None, sort, None));
             found.sort();
@@ -5877,8 +5913,7 @@ mod tests {
             link: r"C:\docs\jump".into(),
             target: r"D:\target".into(),
         }]);
-        let query =
-            CompiledQuery::with_links(&ordered("para 50"), &links, Some(r"C:\docs")).unwrap();
+        let query = CompiledQuery::with_links(&ordered("para 50"), &links, &[r"C:\docs"]).unwrap();
         let out = run_query(&idx, r"C:\", &query, None, SortSpec::default(), None);
         assert_eq!(texts(&out), [r"C:\docs\Paracetamol 500mg"]);
     }
@@ -5903,7 +5938,7 @@ mod tests {
         ]);
         let found = |query: &str, scope: Option<&str>| {
             let parsed = parse_query(query).unwrap();
-            let query = CompiledQuery::with_links(&parsed, &links, scope).unwrap();
+            let query = CompiledQuery::with_links(&parsed, &links, scope.as_slice()).unwrap();
             let sort = SortSpec::default_for(SortKey::Path);
             texts(&run_query(&idx, r"C:\", &query, scope, sort, None))
         };
@@ -5918,7 +5953,7 @@ mod tests {
             },
         )
         .unwrap();
-        let query = CompiledQuery::with_links(&parsed, &links, None).unwrap();
+        let query = CompiledQuery::with_links(&parsed, &links, &[]).unwrap();
         assert_eq!(
             texts(&run_query(
                 &idx,
@@ -5991,7 +6026,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let query = CompiledQuery::with_links(&parsed, &links, None).unwrap();
+            let query = CompiledQuery::with_links(&parsed, &links, &[]).unwrap();
             let seen = SeenBy::Everything;
             let never = AtomicBool::new(false);
             let actual = scan(&index, r"C:\", &query, None, &seen, &never);
@@ -6000,7 +6035,7 @@ mod tests {
                 .live_entries()
                 .filter(|&entry| !index.is_synthetic(entry))
             {
-                full.visit::<false>(entry, None);
+                full.visit::<false>(entry, &[]);
             }
             let sorted = |scan: Scan<'_, '_>| {
                 let mut entries: Vec<_> = scan.records.iter().map(|record| record.idx()).collect();
@@ -6094,7 +6129,7 @@ mod tests {
             CompiledQuery::with_links(
                 &parse_query(&text(200, 56)).unwrap(),
                 &links,
-                Some(r"C:\scope")
+                &[r"C:\scope"]
             )
             .is_ok()
         );
@@ -6102,7 +6137,7 @@ mod tests {
             CompiledQuery::with_links(
                 &parse_query(&text(200, 57)).unwrap(),
                 &links,
-                Some(r"C:\scope")
+                &[r"C:\scope"]
             )
             .err(),
             Some(QueryError::TooManyTerms(257))
@@ -6230,7 +6265,7 @@ mod tests {
                 };
                 let page = run_query(&idx, r"C:\", &query, scoped.then_some(r"C:\repo"), SortSpec::default(), None);
                 let scope = scoped.then(|| resolve_scope(&idx, b"repo", false).expect("repo exists"));
-                let totals = run_totals(&idx, r"C:\", &query, scope, &SeenBy::Everything, &AtomicBool::new(false)).expect("no size is known").totals;
+                let totals = run_totals(&idx, r"C:\", &query, scope.as_slice(), &SeenBy::Everything, &AtomicBool::new(false)).expect("no size is known").totals;
                 prop_assert_eq!(totals.count(), page.total);
             }
 
@@ -6241,7 +6276,9 @@ mod tests {
             /// records, or names reused from the pricing that missed some,
             /// would change the answer only for big folders. Each finds what
             /// testing every entry finds, so a depth bound that stops the
-            /// walk too early is caught.
+            /// walk too early is caught. Several folders share the walk's
+            /// limit, so a walk that stops in the second folder, or a scan
+            /// that tests only the first, is caught too.
             #[test]
             fn a_scope_finds_the_same_walked_or_scanned(query in arb_query()) {
                 let idx = docs_index();
@@ -6249,27 +6286,30 @@ mod tests {
                     Err(QueryError::TooManyRegexes(_)) => return Ok(()),
                     compiled => compiled.expect("under the term cap, with valid regexes"),
                 };
-                let scope = resolve_scope(&idx, b"repo", false).expect("repo exists");
+                let folder = |path: &[u8]| resolve_scope(&idx, path, false).expect("the folder exists");
                 let never = AtomicBool::new(false);
-                let found = |floor| {
-                    let scan = scan_with(&idx, r"C:\", &query, Some(scope), &SeenBy::Everything, &never, floor);
-                    let mut found: Vec<EntryIdx> = scan.records.iter().map(|r| r.idx()).collect();
-                    found.sort_unstable();
-                    found
-                };
-                let walked = found(usize::MAX);
-                for floor in [0, 1, 2, 5] {
-                    prop_assert_eq!(&found(floor), &walked, "floor {}", floor);
-                }
-                let mut every = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
-                for entry in idx.live_entries() {
-                    if !idx.is_synthetic(entry) {
-                        every.visit::<false>(entry, Some(scope));
+                for scope in [vec![folder(b"repo")], vec![folder(b"docs"), folder(br"repo\src")]] {
+                    let found = |floor| {
+                        let mut scan = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
+                        scan.run(r"C:\", &scope, floor);
+                        let mut found: Vec<EntryIdx> = scan.records.iter().map(|r| r.idx()).collect();
+                        found.sort_unstable();
+                        found
+                    };
+                    let walked = found(usize::MAX);
+                    for floor in [0, 1, 2, 5] {
+                        prop_assert_eq!(&found(floor), &walked, "floor {} of {:?}", floor, scope);
                     }
+                    let mut every = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
+                    for entry in idx.live_entries() {
+                        if !idx.is_synthetic(entry) {
+                            every.visit::<false>(entry, &scope);
+                        }
+                    }
+                    let mut tested: Vec<EntryIdx> = every.records.iter().map(|r| r.idx()).collect();
+                    tested.sort_unstable();
+                    prop_assert_eq!(&walked, &tested, "{:?}", scope);
                 }
-                let mut tested: Vec<EntryIdx> = every.records.iter().map(|r| r.idx()).collect();
-                tested.sort_unstable();
-                prop_assert_eq!(&walked, &tested);
             }
 
             /// A search request arrives as JSON from the pipe, so any bytes
@@ -6284,6 +6324,7 @@ mod tests {
                 let request = Request::Search(SearchRequest {
                     query,
                     scope: None,
+                    more_scopes: Vec::new(),
                     returns: Returns::Totals,
                     my_permissions: false,
                 });
@@ -6296,7 +6337,7 @@ mod tests {
                 if let Ok(Decoded { request: Request::Search(search), .. }) = decode_request(&json)
                     && let Ok(query) = CompiledQuery::new(&search.query)
                 {
-                    let _ = run_totals(&docs_index(), r"C:\", &query, None, &SeenBy::Everything, &AtomicBool::new(false));
+                    let _ = run_totals(&docs_index(), r"C:\", &query, &[], &SeenBy::Everything, &AtomicBool::new(false));
                 }
             }
         }
@@ -6582,7 +6623,7 @@ mod tests {
                 idx,
                 "",
                 &parsed,
-                None,
+                &[],
                 SortSpec::default(),
                 limit,
                 true,
@@ -6625,7 +6666,7 @@ mod tests {
                 idx,
                 "",
                 &parsed,
-                None,
+                &[],
                 SortSpec::default(),
                 None,
                 false,
@@ -6661,7 +6702,7 @@ mod tests {
                 &idx,
                 "",
                 &parsed,
-                None,
+                &[],
                 sort,
                 Some(limit),
                 false,
@@ -6691,7 +6732,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            None,
+            &[],
             sort,
             None,
             false,
@@ -6727,7 +6768,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            None,
+            &[],
             SortSpec::default(),
             None,
             false,
@@ -6761,7 +6802,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            None,
+            &[],
             SortSpec::default_for(SortKey::Size),
             Some(1),
             false,
@@ -6809,7 +6850,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            None,
+            &[],
             sort,
             None,
             false,
@@ -6846,7 +6887,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            Some(docs),
+            &[docs],
             sort,
             None,
             false,
@@ -6881,7 +6922,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            None,
+            &[],
             sort,
             None,
             false,
@@ -6921,7 +6962,7 @@ mod tests {
             &idx,
             r"C:\",
             &parsed,
-            None,
+            &[],
             sort,
             None,
             false,
@@ -6971,7 +7012,7 @@ mod tests {
             &idx,
             r"C:\",
             &parsed,
-            None,
+            &[],
             sort,
             None,
             false,
@@ -7007,7 +7048,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            None,
+            &[],
             sort,
             None,
             false,
@@ -7044,7 +7085,7 @@ mod tests {
                             idx,
                             prefix,
                             &parsed,
-                            None,
+                            &[],
                             sort,
                             limit,
                             false,
@@ -7097,7 +7138,7 @@ mod tests {
                         idx,
                         prefix,
                         &parsed,
-                        None,
+                        &[],
                         sort,
                         Some(3),
                         false,
@@ -7131,7 +7172,7 @@ mod tests {
             &idx,
             "",
             &parsed,
-            None,
+            &[],
             SortSpec::default(),
             None,
             false,
@@ -7221,7 +7262,7 @@ mod tests {
 
             let parsed = compiled("");
             for sort in all_sorts() {
-                let ordered = find_matches(&idx, r"C:\", &parsed, None, sort, None, false, &SeenBy::Everything, &AtomicBool::new(false)).order();
+                let ordered = find_matches(&idx, r"C:\", &parsed, &[], sort, None, false, &SeenBy::Everything, &AtomicBool::new(false)).order();
                 let ranked = |record| Ranked { index: &idx, sort, record };
                 for &a in &ordered.records {
                     for &b in &ordered.records {
@@ -7492,7 +7533,7 @@ mod tests {
             index,
             "",
             &compiled(text),
-            None,
+            &[],
             sort,
             Some(limit),
             true,
@@ -7518,7 +7559,7 @@ mod tests {
             &idx,
             "",
             &compiled(""),
-            None,
+            &[],
             SortSpec::default(),
             Some(2),
             false,
@@ -7649,7 +7690,7 @@ mod tests {
             let seen = SeenBy::Everything;
             let mut every = Scan::new(&idx, r"C:\", &query, &seen, &never);
             for entry in idx.live_entries().filter(|&e| !idx.is_synthetic(e)) {
-                every.visit::<false>(entry, None);
+                every.visit::<false>(entry, &[]);
             }
             let sorted = |scan: Scan<'_, '_>| {
                 let mut entries: Vec<_> = scan.records.iter().map(|r| r.idx()).collect();

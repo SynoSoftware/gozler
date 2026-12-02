@@ -39,4 +39,4 @@ pub use argv::{
 };
 pub use exit::ExitCode;
 pub use help::{help, search_syntax, set_linked, version};
-pub use request::build_search;
+pub use request::{build_search, drop_scopes};

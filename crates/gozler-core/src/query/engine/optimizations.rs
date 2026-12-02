@@ -319,7 +319,7 @@ fn test_every_entry(index: &VolumeIndex, query: &CompiledQuery, scope: Option<En
     let mut scan = Scan::new(index, MOUNT, query, &seen, &never);
     for idx in index.live_entries() {
         if !index.is_synthetic(idx) {
-            scan.visit::<false>(idx, scope);
+            scan.visit::<false>(idx, scope.as_slice());
         }
     }
     scan.records.len()
@@ -333,7 +333,7 @@ fn walk_whole_folder(index: &VolumeIndex, query: &CompiledQuery, folder: EntryId
     let mut scan = Scan::new(index, MOUNT, query, &seen, &never);
     for idx in index.subtree_entries(folder) {
         if !index.is_synthetic(idx) {
-            scan.visit::<false>(idx, None);
+            scan.visit::<false>(idx, &[]);
         }
     }
     scan.records.len()
@@ -349,7 +349,7 @@ fn scan_every_name(index: &VolumeIndex, query: &CompiledQuery, scope: Option<Ent
     for_each_name_containing_any(index, &query.prefilter, |id| {
         for idx in index.name_chain(id) {
             if !index.is_synthetic(idx) {
-                scan.visit::<false>(idx, scope);
+                scan.visit::<false>(idx, scope.as_slice());
             }
         }
         true
@@ -371,7 +371,7 @@ fn origin(index: &VolumeIndex, sort: SortSpec) -> Origin {
         instance: index.instance(),
         reuse_mark: index.reuse_mark(),
         changes: index.change_mark(),
-        scope: None,
+        scope: Roots::new(),
         sort,
         sums: None,
         mount_prefix: MOUNT.to_owned(),
@@ -559,7 +559,7 @@ fn a_row_costs_16_bytes() {
         index,
         MOUNT,
         &query,
-        None,
+        &[],
         SortSpec::default(),
         None,
         false,
@@ -780,7 +780,7 @@ fn a_depth_bound_walks_only_its_levels() {
         target: format!(r"C:\{}", top_folder(1)),
     }]);
     let query =
-        CompiledQuery::with_links(&parsed, &links, Some(&scope)).expect("the query compiles");
+        CompiledQuery::with_links(&parsed, &links, &[scope.as_str()]).expect("the query compiles");
     let (found, expected) = assert_saves(
         "`folder: depth:<=3` in half the volume, with a link out of it",
         || timed(|| search(index, &query, None)),
@@ -831,7 +831,7 @@ fn a_path_term_walks_only_matching_folders() {
         ("a path term", CompiledQuery::new(&parsed)),
         (
             "a path term through a link",
-            CompiledQuery::with_links(&parsed, &links, None),
+            CompiledQuery::with_links(&parsed, &links, &[]),
         ),
     ] {
         let query = query.expect("the query compiles");

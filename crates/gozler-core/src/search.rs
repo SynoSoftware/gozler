@@ -113,6 +113,7 @@ impl Search {
         SearchRequest {
             query: self.query,
             scope: self.scope,
+            more_scopes: Vec::new(),
             returns,
             my_permissions: false,
         }

@@ -10,7 +10,7 @@ use gozler_core::proto::{
     QueryTotals, Request, Response, ResultSnapshotId, SERVICE_NAME, SearchRequest, WearReply,
     WearRequest, decode_response_frame, encode_request,
 };
-use gozler_core::query::ResultNames;
+use gozler_core::query::{FoldersLeftOut, ResultNames};
 use gozler_winfs::{ClientPipe, ServiceState};
 
 use crate::{CancelToken, ClientError, NotRunning};
@@ -61,6 +61,16 @@ fn missing_pipe() -> ClientError {
         Err(error) => NotRunning::Unknown(error.to_string()),
     };
     ClientError::NotRunning(why)
+}
+
+/// What the daemon left out of a search, which it says before the answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The parts of the request that it could not read
+    /// ([`Response::Skipped`]).
+    pub skipped: Vec<String>,
+    /// The scope folders that it left out ([`Response::FoldersLeftOut`]).
+    pub folders: FoldersLeftOut,
 }
 
 /// One connection to the daemon, which serves its requests one at a time.
@@ -199,15 +209,15 @@ impl Client {
 
     /// Runs a query and hands each results page to `page` as it arrives, so
     /// the caller shows the first rows while the daemon still sends the
-    /// rest. Stops at the first error `page` returns. Returns the parts of
-    /// the query that the daemon skipped ([`Response::Skipped`]).
+    /// rest. Stops at the first error `page` returns. Returns what the
+    /// daemon left out of the search.
     ///
     /// Fails with [`ClientError::Refused`] when the daemon refuses the query.
     pub fn query<E: From<ClientError>>(
         &mut self,
         request: SearchRequest,
         mut page: impl FnMut(QueryResults) -> Result<(), E>,
-    ) -> Result<Vec<String>, E> {
+    ) -> Result<LeftOut, E> {
         self.rows(Request::Search(request), |_| {}, |results, _| page(results))
     }
 
@@ -215,7 +225,7 @@ impl Client {
     /// `page` as [`Self::query`] does, each with the parts of the request
     /// that the daemon skipped, which arrive before the first page. A search
     /// for a result snapshot is answered first with its id, which goes to
-    /// `made`. Returns the parts of the request that the daemon skipped.
+    /// `made`. Returns what the daemon left out of the search.
     ///
     /// Fails with [`ClientError::Refused`] when the daemon refuses the
     /// request, with [`ProtoError::ResultSnapshotGone`] for a result snapshot
@@ -227,18 +237,19 @@ impl Client {
         request: Request,
         mut made: impl FnMut(ResultSnapshotId),
         mut page: impl FnMut(QueryResults, &[String]) -> Result<(), E>,
-    ) -> Result<Vec<String>, E> {
+    ) -> Result<LeftOut, E> {
         self.send(&request)?;
-        let mut skipped = Vec::new();
+        let mut left_out = LeftOut::default();
         loop {
             match self.next_response()? {
-                Response::Skipped { parts } => skipped = parts,
+                Response::Skipped { parts } => left_out.skipped = parts,
+                Response::FoldersLeftOut(folders) => left_out.folders = folders,
                 Response::ResultSnapshot { id, .. } => made(id),
                 Response::Results(results) => {
                     let more = results.more;
-                    page(results, &skipped)?;
+                    page(results, &left_out.skipped)?;
                     if !more {
-                        return Ok(skipped);
+                        return Ok(left_out);
                     }
                 }
                 Response::Error { code, message } => {
@@ -255,20 +266,21 @@ impl Client {
     }
 
     /// Runs a search that asks for [`Returns::Totals`], with the failures of
-    /// [`Self::query`], and returns the totals with the parts of the search
-    /// that the daemon skipped.
+    /// [`Self::query`], and returns the totals with what the daemon left out
+    /// of the search.
     ///
     /// [`Returns::Totals`]: gozler_core::proto::Returns::Totals
     pub fn totals(
         &mut self,
         request: SearchRequest,
-    ) -> Result<(QueryTotals, Vec<String>), ClientError> {
+    ) -> Result<(QueryTotals, LeftOut), ClientError> {
         self.send(&Request::Search(request))?;
-        let mut skipped = Vec::new();
+        let mut left_out = LeftOut::default();
         loop {
             match self.next_response()? {
-                Response::Skipped { parts } => skipped = parts,
-                Response::Totals(totals) => return Ok((totals, skipped)),
+                Response::Skipped { parts } => left_out.skipped = parts,
+                Response::FoldersLeftOut(folders) => left_out.folders = folders,
+                Response::Totals(totals) => return Ok((totals, left_out)),
                 Response::Error { code, message } => {
                     return Err(ClientError::Refused { code, message });
                 }
@@ -523,6 +535,7 @@ mod tests {
         let request = SearchRequest {
             query: gozler_core::query::parse_query("x").expect("a valid query"),
             scope: None,
+            more_scopes: Vec::new(),
             returns: gozler_core::proto::Returns::Totals,
             my_permissions: false,
         };

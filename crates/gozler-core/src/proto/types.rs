@@ -15,7 +15,7 @@ use crate::include::IndexSettings;
 use crate::index::Counts;
 use crate::index::writes::Marks;
 use crate::links::Links;
-use crate::query::{MatchSums, ParsedQuery, RowsSpec, SearchTotals};
+use crate::query::{FoldersLeftOut, MatchSums, ParsedQuery, RowsSpec, SearchTotals};
 use crate::scope::VolumeMounts;
 use crate::types::{Frn, IndexProgress, SortSpec, VolumePhase};
 
@@ -354,6 +354,12 @@ pub struct SearchRequest {
     /// already removed, as [`build_search`](crate::escompat::build_search)
     /// writes it.
     pub scope: Option<String>,
+    /// More scope folders, of the same form as `scope`: the search finds
+    /// the entries below any of them and `scope`. Sent only when set: an
+    /// older daemon refuses a field it does not know, so it refuses such a
+    /// search instead of answering it for `scope` alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub more_scopes: Vec<String>,
     pub returns: Returns,
     /// The search sees only the entries of the folders the caller's own
     /// token may list, also when the caller sees every file
@@ -478,6 +484,11 @@ pub enum Response {
     /// named by its [`Test`](crate::query::Test) variant, and a skipped
     /// [`Want`] by its own name.
     Skipped { parts: Vec<String> },
+    /// The scope folders of a search with [`SearchRequest::more_scopes`]
+    /// that it left out, so it answered for the others; the answer follows.
+    /// When every folder is on no indexed volume, the search is refused
+    /// instead, as one such folder is.
+    FoldersLeftOut(FoldersLeftOut),
     /// Reply to [`Request::CountIncluded`].
     IncludedCount {
         /// The entries every indexed volume would keep. A volume that the

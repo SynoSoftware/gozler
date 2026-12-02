@@ -429,7 +429,11 @@ const NOTES: &[(&str, &[(Reader, &str)])] = &[
                 "When a volume in scope is indexing, rescanning, offline or failed, or the \
                  search on a volume stops at its time limit, a search prints the results it \
                  has, warns on stderr and exits 2. With `-path`, scope \
-                 includes volumes reached through folder mounts and links. `--status` exits 2 \
+                 includes volumes reached through folder mounts and links. When `-path`, \
+                 `-parent-path` and `-get-folder-size` name several folders, a folder that \
+                 does not exist, is on no indexed volume or is not in the index is left \
+                 out: the search covers the others, warns on stderr and exits 2. \
+                 `--status` exits 2 \
                  when any volume is not ready or some of its sizes and dates are unknown. \
                  With both `--status` and `--server-version`, the last report wins.",
             ),

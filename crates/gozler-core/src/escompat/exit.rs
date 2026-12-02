@@ -14,7 +14,8 @@ pub enum ExitCode {
     /// A failure no other code describes.
     Internal = 1,
     /// A volume in scope is not ready (indexing, rescanning, offline or
-    /// failed), the search on a volume stopped at its time limit, or the
+    /// failed), the search on a volume stopped at its time limit, one of
+    /// several `-path` folders was left out, or the
     /// query tests or totals sizes or dates on a volume whose
     /// size and date pass failed or stopped, so the answer may be incomplete;
     /// the results that exist are printed. For `--status`, any volume that is
