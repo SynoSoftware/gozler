@@ -417,11 +417,20 @@ mod tests {
     /// signal comes from its own hold.
     static HOLDS: Mutex<()> = Mutex::new(());
 
+    /// Self-relative `O:WDG:WDD:NO_ACCESS_CONTROL`: a null DACL lets the
+    /// pipe client's refreshed token list the fixture's folders, whether
+    /// or not its account is on the installed service's visibility list.
+    const FOLDER_DESCRIPTOR: &[u8] = &[
+        1, 0, 4, 128, 20, 0, 0, 0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0,
+        0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+    ];
+
     /// An empty volume at `C:\`, installed as `Building::finish` installs
     /// one, so its creates take numbers from the service's counter.
     fn volume() -> Arc<VolumeState> {
         let mut index = VolumeIndex::new(NTFS_ROOT_FRN);
         index.repeats_mut().number_from(&NUMBERS);
+        index.set_folder_descriptor(NTFS_ROOT_FRN, FOLDER_DESCRIPTOR);
         let indexed = Indexed {
             index,
             metadata_pending: false,
@@ -447,7 +456,9 @@ mod tests {
             name: b"a".to_vec(),
             time: 0,
         };
-        volume.index_mut().apply_batch(&Batch::of(&[record]));
+        let mut index = volume.index_mut();
+        index.apply_batch(&Batch::of(&[record]));
+        index.set_folder_descriptor(Frn(100 + depth), FOLDER_DESCRIPTOR);
     }
 
     fn request(run: u64, number: u64, copies: u32) -> WearRequest {
@@ -522,15 +533,18 @@ mod tests {
             .expect("a tokio runtime")
     }
 
-    /// Both ends of a new pipe of this test process, connected.
+    /// Both ends of a new pipe of this test process, with a client message
+    /// read so that the server can refresh the client's token after a wake.
     async fn connected(test: &str) -> (NamedPipeServer, NamedPipeClient) {
         let name = format!(r"\\.\pipe\gozlerd-wear-{test}-{}", std::process::id());
-        let server = ServerOptions::new()
+        let mut server = ServerOptions::new()
             .first_pipe_instance(true)
             .create(&name)
             .expect("the test pipe is created");
-        let client = ClientOptions::new().open(&name).expect("the client opens");
+        let mut client = ClientOptions::new().open(&name).expect("the client opens");
         server.connect().await.expect("the client connects");
+        client.write_all(&[0]).await.expect("the client writes");
+        server.read_exact(&mut [0]).await.expect("the server reads");
         (server, client)
     }
 
