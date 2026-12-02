@@ -313,6 +313,21 @@ impl EsFatal {
         }
     }
 
+    /// A path value holds a `"`, which no path can: it was quoted and ended
+    /// in a backslash, as `-path "C:\my dir\"`, and the C runtime read the
+    /// `\"` as a quote and added the rest of the line to the value. The fix
+    /// names the folder up to that quote.
+    fn quote_in_path(token: &str, value: &str) -> Self {
+        let folder = &value[..value.find('"').unwrap_or(value.len())];
+        Self {
+            exit_code: ExitCode::InvalidInput,
+            message: format!(
+                "the {token} value ends in \\\", which Windows reads as a quote\n\
+                 Leave out the last backslash:\n  {token} \"{folder}\""
+            ),
+        }
+    }
+
     /// A switch family refuses the token; `reason` completes the sentence
     /// that starts with it.
     fn refused(token: &str, reason: &str) -> Self {
@@ -1230,30 +1245,26 @@ fn apply_switch(
         }
         SwitchAction::NoResultError => plan.no_result_error = true,
         SwitchAction::Scope => {
-            plan.scope = Some(ScopeFolder::Dir(
-                take_param(rest, token, action)?.to_owned(),
-            ));
+            plan.scope = Some(ScopeFolder::Dir(take_path(rest, token, action)?.to_owned()));
         }
         SwitchAction::ParentPath => {
             plan.scope = Some(ScopeFolder::ParentOf(
-                take_param(rest, token, action)?.to_owned(),
+                take_path(rest, token, action)?.to_owned(),
             ));
         }
-        SwitchAction::Parent => plan.parent = Some(take_param(rest, token, action)?.to_owned()),
+        SwitchAction::Parent => plan.parent = Some(take_path(rest, token, action)?.to_owned()),
         SwitchAction::Folder { left_out } => plan.folders.push(FolderChoice {
-            path: take_param(rest, token, action)?.to_owned(),
+            path: take_path(rest, token, action)?.to_owned(),
             left_out,
         }),
         SwitchAction::Format(format) => plan.format = format,
         SwitchAction::Export(format) => {
-            plan.export = Some(take_param(rest, token, action)?.to_owned());
+            plan.export = Some(take_path(rest, token, action)?.to_owned());
             plan.format = format;
         }
         SwitchAction::Count(count) => plan.count = Some(count),
         SwitchAction::FolderSize => {
-            plan.scope = Some(ScopeFolder::Dir(
-                take_param(rest, token, action)?.to_owned(),
-            ));
+            plan.scope = Some(ScopeFolder::Dir(take_path(rest, token, action)?.to_owned()));
             plan.count = Some(Count::TotalSize);
         }
         SwitchAction::Refused(reason) => return Err(EsFatal::refused(token, reason)),
@@ -1304,6 +1315,19 @@ fn take_param<'a>(
             .expect("a switch that takes a parameter names it");
         EsFatal::missing_param(token, param)
     })
+}
+
+/// [`take_param`] for a value that is a path, which never holds a `"`.
+fn take_path<'a>(
+    rest: &mut core::slice::Iter<'a, String>,
+    token: &str,
+    action: SwitchAction,
+) -> Result<&'a str, EsFatal> {
+    let path = take_param(rest, token, action)?;
+    if path.contains('"') {
+        return Err(EsFatal::quote_in_path(token, path));
+    }
+    Ok(path)
 }
 
 /// Resolves a `-sort` parameter value (`name`, `dm`, `date-modified`, ...
@@ -1374,6 +1398,20 @@ mod tests {
 
     fn fatal(tokens: &[&str]) -> EsFatal {
         parse(tokens).expect_err("expected a fatal parse error")
+    }
+
+    /// `-path "C:\my dir\"` typed in cmd reaches gozler as the folder, a
+    /// quote and the rest of the line. The message names the folder to type
+    /// instead; without it, the search says that folder does not exist.
+    #[test]
+    fn a_path_that_holds_a_quote_names_the_folder_to_type() {
+        let error = fatal(&["-path", r#"C:\my dir" foo -n 5"#]);
+        assert_eq!(error.exit_code, ExitCode::InvalidInput);
+        assert!(
+            error.message.ends_with(r#"-path "C:\my dir""#),
+            "{}",
+            error.message
+        );
     }
 
     use proptest::prelude::*;
