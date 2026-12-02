@@ -191,9 +191,23 @@ impl ResultsPage {
     /// Starts a page whose header carries these fields; [`Self::finish`]
     /// writes the rest. `rows_left`, the rows still to send, sizes the buffer.
     pub fn new(generation: u64, metadata_pending: bool, rows_left: usize) -> Self {
+        Self::in_buffer(Vec::new(), generation, metadata_pending, rows_left)
+    }
+
+    /// [`Self::new`], building the page in `buffer`, whose bytes it drops.
+    /// [`Self::finish`] returns the frame in that buffer, so a sender of many
+    /// pages can build each page in the buffer of one already sent.
+    pub fn in_buffer(
+        mut buffer: Vec<u8>,
+        generation: u64,
+        metadata_pending: bool,
+        rows_left: usize,
+    ) -> Self {
         // ~48 bytes per item covers a typical name and its fields without a
         // regrow mid-page.
         let rows = rows_left.min(PAGE_ROWS as usize);
+        buffer.clear();
+        buffer.reserve(rows * 48);
         let mut frame = Vec::with_capacity(4096);
         // The buffer is empty, so the frame starts at 0, where `finish` ends it.
         begin_frame(&mut frame);
@@ -212,7 +226,7 @@ impl ResultsPage {
         frame.extend_from_slice(&0u32.to_le_bytes());
         Self {
             frame,
-            items: Vec::with_capacity(rows * 48),
+            items: buffer,
             payload_at,
             total_at,
             flags_at,
@@ -402,7 +416,11 @@ impl ResultsPage {
         self.frame[self.folder_count_at..self.folder_count_at + size_of::<u32>()]
             .copy_from_slice(&self.folder_count.to_le_bytes());
         self.frame.extend_from_slice(&self.count.to_le_bytes());
-        self.frame.extend_from_slice(&self.items);
+        // The items are most of the page, so the frame is completed in their
+        // buffer, the one `in_buffer` took: the header and the folders move
+        // in before them.
+        let mut frame = self.items;
+        frame.splice(0..0, self.frame.iter().copied());
         if let Some(sums) = self.sums {
             for value in [
                 sums.files,
@@ -411,29 +429,31 @@ impl ResultsPage {
                 sums.folders,
                 sums.folder_bytes,
             ] {
-                self.frame.extend_from_slice(&value.to_le_bytes());
+                frame.extend_from_slice(&value.to_le_bytes());
             }
-            self.frame.push(if sums.folder_bytes_at_least {
+            frame.push(if sums.folder_bytes_at_least {
                 SUMS_FOLDER_BYTES_AT_LEAST
             } else {
                 0
             });
         }
-        end_frame(&mut self.frame, 0);
-        self.frame
+        end_frame(&mut frame, 0);
+        frame
     }
 }
 
 /// Reads the next page of `rows` and encodes it as one results page frame,
 /// each row with the values that `wants` asks for. `sent` holds the folders
-/// the reply's earlier pages sent. Returns the frame and whether rows are
-/// left.
+/// the reply's earlier pages sent. Returns the frame, built in `buffer`
+/// ([`ResultsPage::in_buffer`]), and whether rows are left.
 pub fn encode_page<V: IndexedVolume>(
     rows: &mut ResultRows<V>,
     wants: &[Want],
     sent: &mut SentFolders,
+    buffer: Vec<u8>,
 ) -> (Vec<u8>, bool) {
-    let mut page = ResultsPage::new(
+    let mut page = ResultsPage::in_buffer(
+        buffer,
         0, // generation: unused by the CLI, matches the prior wire
         rows.metadata_pending(),
         rows.rows_left(),
@@ -455,10 +475,11 @@ pub fn encode_page<V: IndexedVolume>(
 
 /// Reads the next page of a result snapshot's `rows` and encodes it as one
 /// results page frame, each row with the values that `wants` asks for, and
-/// a gone row as such; the page carries the search's sums when `sums`, and
-/// whether [`SnapshotRows::check_matches`] found that the matches changed.
-/// `sent` holds the folders the reply's earlier pages sent. Returns the
-/// frame and whether rows are left.
+/// a gone row as such; the page carries the search's sums when `wants`
+/// holds [`Want::Sums`], and whether [`SnapshotRows::check_matches`] found
+/// that the matches changed. `sent` holds the folders the reply's earlier
+/// pages sent. Returns the frame, built in `buffer`
+/// ([`ResultsPage::in_buffer`]), and whether rows are left.
 ///
 /// # Errors
 ///
@@ -467,10 +488,11 @@ pub fn encode_page<V: IndexedVolume>(
 pub fn encode_snapshot_page<V: IndexedVolume>(
     rows: &mut SnapshotRows<'_, V>,
     wants: &[Want],
-    sums: Option<MatchSums>,
     sent: &mut SentFolders,
+    buffer: Vec<u8>,
 ) -> Result<(Vec<u8>, bool), ResultSnapshotGone> {
-    let mut page = ResultsPage::new(0, rows.metadata_pending(), rows.rows_left())
+    let sums = rows.sums().filter(|_| wants.contains(&Want::Sums));
+    let mut page = ResultsPage::in_buffer(buffer, 0, rows.metadata_pending(), rows.rows_left())
         .with_writes_partial(rows.writes_partial())
         .with_matches_changed(rows.matches_changed())
         .with_sums(sums)

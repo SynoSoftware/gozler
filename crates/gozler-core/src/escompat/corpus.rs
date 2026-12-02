@@ -992,7 +992,7 @@ fn answer(volumes: &[Volume], search: &SearchRequest) -> Result<Vec<Response>, S
             let mut names = ResultNames::default();
             let mut pages = Vec::new();
             loop {
-                let (frame, more) = encode_page(&mut rows, &wanted.wants, &mut sent);
+                let (frame, more) = encode_page(&mut rows, &wanted.wants, &mut sent, Vec::new());
                 pages.push(decode_response_frame(&frame[4..], &mut names).expect("decodes"));
                 if !more {
                     return Ok(pages);

@@ -36,14 +36,12 @@ use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_ALLOCATED_RANGE_BUFFER, FILE_SET_SPARSE_BUFFER,
     FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_SPARSE,
 };
-use windows_sys::Win32::System::Memory::{
-    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-};
 use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE};
 
 use crate::entry::Entry;
 use crate::error::{WinError, last_error};
 use crate::file_id::FileHandle;
+use crate::pages::{map_pages, unmap_pages};
 
 /// How the ring opens a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,22 +148,11 @@ unsafe impl Send for AlignedBuffer {}
 
 impl AlignedBuffer {
     pub fn new(len: usize) -> Result<AlignedBuffer, WinError> {
-        // SAFETY: a fresh committed region; null means failure.
-        let memory = unsafe {
-            VirtualAlloc(
-                ptr::null(),
-                len.max(1),
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
-        };
+        let memory = map_pages(len.max(1));
         if memory.is_null() {
             return Err(last_error("VirtualAlloc"));
         }
-        Ok(AlignedBuffer {
-            memory: memory.cast(),
-            len,
-        })
+        Ok(AlignedBuffer { memory, len })
     }
 }
 
@@ -188,8 +175,8 @@ impl core::ops::DerefMut for AlignedBuffer {
 
 impl Drop for AlignedBuffer {
     fn drop(&mut self) {
-        // SAFETY: the region VirtualAlloc returned, released once.
-        unsafe { VirtualFree(self.memory.cast(), 0, MEM_RELEASE) };
+        // SAFETY: the block `map_pages` returned, released once.
+        unsafe { unmap_pages(self.memory) };
     }
 }
 
@@ -721,15 +708,7 @@ impl IoRing {
             return Err(last_error("CreateIoCompletionPort"));
         }
         let port = Arc::new(Port(FileHandle(port)));
-        // SAFETY: a fresh committed region; null means failure.
-        let memory = unsafe {
-            VirtualAlloc(
-                ptr::null(),
-                capacity,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_READWRITE,
-            )
-        };
+        let memory = map_pages(capacity);
         if memory.is_null() {
             return Err(last_error("VirtualAlloc"));
         }
@@ -744,7 +723,7 @@ impl IoRing {
             .collect();
         Ok(IoRing {
             port,
-            memory: memory.cast(),
+            memory,
             capacity,
             slots,
             busy: 0,
@@ -986,9 +965,9 @@ impl Drop for IoRing {
         // A buffer that Windows may still write into is leaked rather than
         // freed.
         if self.busy == 0 {
-            // SAFETY: the region came from VirtualAlloc, and no operation uses
+            // SAFETY: the block came from `map_pages`, and no operation uses
             // it any more.
-            unsafe { VirtualFree(self.memory.cast(), 0, MEM_RELEASE) };
+            unsafe { unmap_pages(self.memory) };
         }
     }
 }

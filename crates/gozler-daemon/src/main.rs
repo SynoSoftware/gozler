@@ -8,15 +8,16 @@
 //! `see-every-file` shows and changes the list of users and groups who see
 //! every file.
 
-// Thread-caching allocator; the workspace Cargo.toml note says why.
 #[cfg(windows)]
 #[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+static GLOBAL: alloc::BySize = alloc::BySize;
 
 #[cfg(windows)]
 mod access;
 #[cfg(windows)]
 mod alarms;
+#[cfg(windows)]
+mod alloc;
 #[cfg(windows)]
 mod bootstrap;
 #[cfg(windows)]

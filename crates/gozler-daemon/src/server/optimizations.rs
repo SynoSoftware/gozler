@@ -13,7 +13,9 @@ use std::sync::mpsc;
 #[ignore = "optimization check: build.ps1 -Timing optimizations"]
 fn a_search_returns_its_memory_after_the_request() {
     const SEARCH_BYTES: u64 = 256 << 20;
-    const BUFFER_BYTES: usize = 64 << 10;
+    // Small enough for mimalloc, which keeps freed blocks until a collect;
+    // the large blocks' pages go back at once.
+    const BUFFER_BYTES: usize = crate::alloc::LARGE / 4;
     let (freed, searched) = mpsc::channel();
     let (finish, finished) = mpsc::channel::<()>();
     // The search thread stays alive past the collect, as gozlerd's blocking

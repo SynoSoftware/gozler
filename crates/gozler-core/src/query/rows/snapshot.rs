@@ -722,6 +722,11 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
         self.snapshot.writes_partial
     }
 
+    /// Every match's sums, when the search asked for them.
+    pub fn sums(&self) -> Option<MatchSums> {
+        self.snapshot.sums
+    }
+
     /// Whether [`Self::check_matches`] found that the matches changed.
     pub fn matches_changed(&self) -> bool {
         self.matches_changed

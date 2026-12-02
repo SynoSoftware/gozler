@@ -298,7 +298,7 @@ fn main() {
     let mut sent = SentFolders::default();
     let (mut pipe, mut pages) = (0usize, 0usize);
     loop {
-        let (page, more) = encode_page(&mut rows, &wanted.wants, &mut sent);
+        let (page, more) = encode_page(&mut rows, &wanted.wants, &mut sent, Vec::new());
         pipe += page.len();
         pages += 1;
         if !more {

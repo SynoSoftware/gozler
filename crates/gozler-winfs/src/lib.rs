@@ -52,6 +52,8 @@ mod locale;
 #[cfg(windows)]
 mod locked;
 #[cfg(windows)]
+mod pages;
+#[cfg(windows)]
 mod pipe_client;
 #[cfg(windows)]
 mod pipe_sd;
@@ -99,6 +101,8 @@ pub use device_notify::{DeviceEvent, DeviceNotification};
 pub use locale::first_day_of_week;
 #[cfg(windows)]
 pub use locked::{Held, LockedPages, lock_program};
+#[cfg(windows)]
+pub use pages::{PAGE_BYTES, PAGES_ALIGN, decommit_tail, map_pages, unmap_pages};
 #[cfg(windows)]
 pub use time_zone::local_time_zone;
 #[cfg(windows)]

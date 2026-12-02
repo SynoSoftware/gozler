@@ -57,6 +57,15 @@ const MAX_CONNECTIONS: usize = 64;
 /// holds [`gozler_core::proto::PAGE_ROWS`] rows, so the backlog bounds a full
 /// export's buffered bytes instead of buffering the entire response.
 const QUERY_PAGE_BACKLOG: usize = 4;
+/// The page buffers the pipe writer is done with, which later pages are
+/// built in. A page is larger than [`crate::alloc::LARGE`], so a new buffer
+/// for each page would map, zero-fill and unmap its pages each time, and an
+/// export is many pages. Shared by every request and capped at the backlog,
+/// so few stay between requests.
+static PAGE_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+/// A page buffer larger than this is freed, not kept, so a page of very long
+/// paths does not keep its size between requests.
+const PAGE_BUFFER_MAX: usize = 1 << 20;
 /// Idle/half-open connections are dropped after this long with no request, so a
 /// connected-but-silent client cannot block a task forever. The one-shot CLI
 /// client always writes immediately after connecting, well within this window.
@@ -458,6 +467,7 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
                                 write_err = Some(e);
                                 break;
                             }
+                            keep_page_buffer(reply);
                         }
                         None => break,
                     },
@@ -507,6 +517,25 @@ pub(crate) async fn write_reply(server: &mut NamedPipeServer, bytes: &[u8]) -> s
     tokio::time::timeout(WRITE_TIMEOUT, server.write_all(bytes))
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "client stopped reading"))?
+}
+
+/// A buffer for the next results page: one the pipe writer is done with,
+/// or a new one.
+fn page_buffer() -> Vec<u8> {
+    PAGE_BUFFERS.lock().pop().unwrap_or_default()
+}
+
+/// Keeps `reply`, which the pipe writer is done with, for a later page, when
+/// it is on the allocator's pages side and no larger than
+/// [`PAGE_BUFFER_MAX`]. A smaller reply costs little to allocate again.
+fn keep_page_buffer(reply: Vec<u8>) {
+    if !(crate::alloc::LARGE..=PAGE_BUFFER_MAX).contains(&reply.capacity()) {
+        return;
+    }
+    let mut free = PAGE_BUFFERS.lock();
+    if free.len() < QUERY_PAGE_BACKLOG {
+        free.push(reply);
+    }
 }
 
 /// What one request cost gozlerd, for the log line of a slow one, which says
@@ -768,7 +797,7 @@ impl Serving<'_> {
                         let made = self.make_snapshot(found, kept, replaces);
                         if let Some((snapshot, volumes)) = made {
                             let read = snapshot.read(volumes, rows.offset, rows.limit, viewer);
-                            self.stream_snapshot(&snapshot, read, &rows.wants);
+                            self.stream_snapshot(read, &rows.wants);
                         }
                     }
                     Err(not_indexed) => self.reply(refusal(not_indexed.to_string())),
@@ -831,7 +860,7 @@ impl Serving<'_> {
         };
         if let Some((updated, volumes)) = self.keep_snapshot(updated, held, search, Some(id)) {
             let read = updated.read(volumes, rows.offset, rows.limit, viewer);
-            self.stream_snapshot(&updated, read, &rows.wants);
+            self.stream_snapshot(read, &rows.wants);
         }
         true
     }
@@ -894,7 +923,7 @@ impl Serving<'_> {
         if read.wants.contains(&Want::Changed) {
             rows.check_matches(&search.query);
         }
-        self.stream_snapshot(&snapshot, rows, &read.wants);
+        self.stream_snapshot(rows, &read.wants);
     }
 
     /// Sorts the result snapshot that `sort` names again with no search, as
@@ -918,26 +947,18 @@ impl Serving<'_> {
         if let Some((sorted, volumes)) = self.make_snapshot(sorted, search, Some(sort.id)) {
             let rows = &sort.rows;
             let read = sorted.read(volumes, rows.offset, rows.limit, viewer);
-            self.stream_snapshot(&sorted, read, &rows.wants);
+            self.stream_snapshot(read, &rows.wants);
         }
     }
 
-    /// Streams `rows`, a read of `snapshot`, as [`Self::stream_rows`] streams
-    /// a search's, each row with the values `wants` asks for; each page
-    /// carries the search's sums when `wants` asks for them. An index
+    /// Streams `rows`, a read of a result snapshot, as [`Self::stream_rows`]
+    /// streams a search's, each row with the values `wants` asks for; each
+    /// page carries the search's sums when `wants` asks for them. An index
     /// replaced meanwhile ends the reply with the gone error.
-    fn stream_snapshot(
-        &mut self,
-        snapshot: &ResultSnapshot,
-        mut rows: SnapshotRows<'_, Arc<VolumeState>>,
-        wants: &[Want],
-    ) {
-        let sums = (wants.contains(&Want::Sums))
-            .then(|| snapshot.sums())
-            .flatten();
+    fn stream_snapshot(&mut self, mut rows: SnapshotRows<'_, Arc<VolumeState>>, wants: &[Want]) {
         let mut sent = SentFolders::default();
         loop {
-            match encode_snapshot_page(&mut rows, wants, sums, &mut sent) {
+            match encode_snapshot_page(&mut rows, wants, &mut sent, page_buffer()) {
                 Ok((page, more)) => {
                     if !(self.emit)(page) || !more {
                         return;
@@ -965,7 +986,7 @@ impl Serving<'_> {
     fn stream_rows(&mut self, mut rows: ResultRows<Arc<VolumeState>>, wanted: &Rows) {
         let mut sent = SentFolders::default();
         loop {
-            let (page, more) = encode_page(&mut rows, &wanted.wants, &mut sent);
+            let (page, more) = encode_page(&mut rows, &wanted.wants, &mut sent, page_buffer());
             if !(self.emit)(page) || !more {
                 return;
             }

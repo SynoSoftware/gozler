@@ -597,10 +597,10 @@ impl NameStore {
     /// Installs storage built by [`Self::plan_compact`], returning the id
     /// remap (`remap[old_id]` = new id or [`NIL`]). The caller must rewrite
     /// every entry's name id through it. Only buffer swaps: `c` is left
-    /// holding the old storage, for the caller to free after the lock. The
-    /// plan is valid only if the store has not changed since it was built
-    /// (see [`super::volume::VolumeIndex::plan_compaction`]).
-    pub(crate) fn install_compacted(&mut self, c: &mut CompactedNames) -> Vec<NameId> {
+    /// holding the old storage and the remap, for the caller to free after
+    /// the lock. The plan is valid only if the store has not changed since
+    /// it was built (see [`super::volume::VolumeIndex::plan_compaction`]).
+    pub(crate) fn install_compacted<'c>(&mut self, c: &'c mut CompactedNames) -> &'c [NameId] {
         std::mem::swap(&mut self.raw, &mut c.raw);
         std::mem::swap(&mut self.folded, &mut c.folded);
         std::mem::swap(&mut self.pairs, &mut c.pairs);
@@ -609,7 +609,7 @@ impl NameStore {
         std::mem::swap(&mut self.by_bytes, &mut c.by_bytes);
         std::mem::swap(&mut self.ranks, &mut c.ranks);
         self.garbage = 0;
-        std::mem::take(&mut c.remap)
+        &c.remap
     }
 
     /// Whether names added since the ranks were made, or ranked names that
