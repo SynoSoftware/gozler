@@ -425,8 +425,9 @@ const NOTES: &[(&str, &[(Reader, &str)])] = &[
             ),
             (
                 Reader::CommandLine,
-                "When a volume in scope is indexing, rescanning, offline or failed, a search \
-                 prints the results it has, warns on stderr and exits 2. With `-path`, scope \
+                "When a volume in scope is indexing, rescanning, offline or failed, or the \
+                 search on a volume stops at its time limit, a search prints the results it \
+                 has, warns on stderr and exits 2. With `-path`, scope \
                  includes volumes reached through folder mounts and links. `--status` exits 2 \
                  when any volume is not ready or some of its sizes and dates are unknown. \
                  With both `--status` and `--server-version`, the last report wins.",

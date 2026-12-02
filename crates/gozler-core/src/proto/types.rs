@@ -507,8 +507,9 @@ pub struct QueryResults {
     pub items: Vec<ResultItem>,
     /// `true` → another `Results` frame follows for the same query.
     pub more: bool,
-    /// `true` → at least one volume is bootstrapping/rescanning/failed, so
-    /// results may be incomplete. The honesty bit: never presented silently.
+    /// `true` → at least one volume is bootstrapping/rescanning/failed, or
+    /// the search on it stopped at its time limit, so results may be
+    /// incomplete. The honesty bit: never presented silently.
     pub volumes_incomplete: bool,
     /// `true` → the size and date pass failed or stopped on at least one
     /// volume in scope; requested size and date columns may be `None`.

@@ -23,7 +23,8 @@ use super::operations::{OperationSteps, QueueStep, Source};
 use super::panel::{LookIn, PanelColumn, PanelFollow, Panels, Side, TakenRows, View, drive_root};
 use super::query::{self, Filters, LocationItem, Matching};
 use super::results::{
-    CHUNK_ROWS, Fix, Held, ListButton, ListMessage, RefreshKind, Remap, Remapped, RowsChange, Shown,
+    CHUNK_ROWS, Fix, Held, Incomplete, ListButton, ListMessage, RefreshKind, Remap, Remapped,
+    RowsChange, Shown,
 };
 use super::search::SearchArea;
 use super::search_list::Deselect;
@@ -2013,6 +2014,7 @@ impl Model {
         } else {
             self.adopt_selection(List::Search, files, None, sums)
         };
+        self.explain_incomplete(List::Search);
         effects.extend([
             Effect::Rows {
                 list: List::Search,
@@ -3159,6 +3161,21 @@ impl Model {
             })
     }
 
+    /// Settles why `list`'s rows left matches out with the status at hand,
+    /// so a later status that says a volume became ready does not turn
+    /// rows that missed it into rows that stopped at the time limit.
+    fn explain_incomplete(&mut self, list: List) {
+        let unexplained = (self.list(list))
+            .is_some_and(|shown| shown.results.incomplete() == Incomplete::Unexplained);
+        if !unexplained || self.status.is_none() {
+            return;
+        }
+        let stopped = self.coverage(list).incomplete().is_none();
+        if let Some(shown) = self.list_mut(list) {
+            shown.results.explain_incomplete(stopped);
+        }
+    }
+
     /// Whether `list` shows a failure that ends by itself and is not
     /// searching again yet, so it searches again once the service answers.
     fn shows_recovering_failure(&self, list: List) -> bool {
@@ -3348,6 +3365,7 @@ impl Model {
                         && coverage.sizes_or_dates_unknown().is_none();
                 let another_failed = (List::ALL.into_iter())
                     .any(|other| other != list && self.shows_recovering_failure(other));
+                self.explain_incomplete(list);
                 let effect = if unexplained || another_failed {
                     self.status_needed().map(Effect::Fetch)
                 } else {
@@ -5230,13 +5248,9 @@ pub(crate) mod tests {
         let fetch = model
             .rows_needed(List::Search, CHUNK_ROWS..CHUNK_ROWS + 40)
             .expect("the rows are not cached");
-        let mut reply = rows(&fetch, 50_000);
-        if let Outcome::Rows(chunk) = &mut reply.outcome {
-            chunk.volumes_incomplete = true;
-        }
         assert!(matches!(
             model
-                .accept(reply)
+                .accept(incomplete_rows(&fetch, 50_000))
                 .effects
                 .into_iter()
                 .find(|effect| matches!(effect, Effect::Fetch(_))),
@@ -5245,6 +5259,45 @@ pub(crate) mod tests {
                 ..
             }))
         ));
+    }
+
+    /// The reply to `fetch`, with `total` matches, that says it left matches
+    /// out.
+    fn incomplete_rows(fetch: &Fetch, total: u64) -> Fetched {
+        let mut reply = rows(fetch, total);
+        if let Outcome::Rows(chunk) = &mut reply.outcome {
+            chunk.volumes_incomplete = true;
+        }
+        reply
+    }
+
+    /// With every volume ready, nothing but the status bar says that a
+    /// search past its time limit shows only the rows it found.
+    #[test]
+    fn a_search_stopped_at_its_time_limit_says_results_might_be_incomplete() {
+        let mut model = model();
+        let ask = model.status_needed().expect("no status request runs");
+        model.accept(status(&ask, VolumePhase::Live));
+        let fetch = search(&mut model, "report");
+        model.accept(incomplete_rows(&fetch, 10));
+        assert_eq!(
+            captions::index_status(&model),
+            english().text("status.time_limit")
+        );
+    }
+
+    /// The rows stay until the search that runs again answers, and the
+    /// status that starts it says every volume is ready.
+    #[test]
+    fn rows_that_missed_a_volume_being_indexed_never_claim_the_time_limit() {
+        let mut model = model();
+        let ask = model.status_needed().expect("no status request runs");
+        model.accept(status(&ask, VolumePhase::Rescanning));
+        let fetch = search(&mut model, "report");
+        model.accept(incomplete_rows(&fetch, 10));
+        let ask = model.status_needed().expect("no status request runs");
+        model.accept(status(&ask, VolumePhase::Live));
+        assert_eq!(captions::index_status(&model), "");
     }
 
     /// t1 shows the same for the results, t6 for the selection.

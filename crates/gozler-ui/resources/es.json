@@ -210,6 +210,7 @@
     "volume_offline": "{0} está sin conexión. Puede que los resultados estén incompletos.",
     "volume_failed": "No se pudo indexar {0}. Puede que los resultados estén incompletos.",
     "metadata": "Se desconocen algunos tamaños y fechas de {0}.",
+    "time_limit": "La búsqueda se detuvo al llegar a su límite de tiempo. Puede que los resultados estén incompletos.",
     "writes_partial": "Las escrituras cubren solo parte de la última hora. Puede que los resultados estén incompletos.",
     "skipped": "El servicio omitió {0}, que solo lee una versión más reciente. Puede que los resultados estén incompletos.",
     "update_available": "Gozler {0} está disponible. Selecciona para actualizar.",

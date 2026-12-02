@@ -210,6 +210,7 @@
     "volume_offline": "{0} is offline. De resultaten zijn mogelijk onvolledig.",
     "volume_failed": "{0} kon niet worden geïndexeerd. De resultaten zijn mogelijk onvolledig.",
     "metadata": "Sommige grootten en datums op {0} zijn onbekend.",
+    "time_limit": "De zoekopdracht is gestopt bij de tijdslimiet. De resultaten zijn mogelijk onvolledig.",
     "writes_partial": "Schrijfacties beslaan slechts een deel van het afgelopen uur. De resultaten zijn mogelijk onvolledig.",
     "skipped": "De service heeft {0} overgeslagen, want alleen een nieuwere versie leest dit. De resultaten zijn mogelijk onvolledig.",
     "update_available": "Gozler {0} is beschikbaar. Selecteer om bij te werken.",

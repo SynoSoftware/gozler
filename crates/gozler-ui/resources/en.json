@@ -210,6 +210,7 @@
     "volume_offline": "{0} is offline. Results might be incomplete.",
     "volume_failed": "{0} couldn't be indexed. Results might be incomplete.",
     "metadata": "Some sizes and dates on {0} are unknown.",
+    "time_limit": "The search stopped at its time limit. Results might be incomplete.",
     "writes_partial": "Writes cover only part of the last hour. Results might be incomplete.",
     "skipped": "The service skipped {0}, which only a newer version reads. Results might be incomplete.",
     "update_available": "Gozler {0} is available. Select to update.",

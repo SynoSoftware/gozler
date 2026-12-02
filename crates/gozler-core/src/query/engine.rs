@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// How many matches are files and how many are folders, and the space each
 /// kind takes. The files' sum adds the sizes that are known and counts the
@@ -2149,7 +2150,8 @@ impl<'a> Compared<'a> {
 /// its own. With `sums`, the rows also carry every match's [`MatchSums`],
 /// from the same scan. Only the entries `seen_by` sees match, and their keys
 /// hold what it may read. Once `stop` is set, the scan ends and no match is
-/// kept.
+/// kept. A scan that passes [`SCAN_TIME_LIMIT`] ends and keeps the matches
+/// it found ([`Matches::is_partial`]).
 ///
 /// The common case, a case-insensitive query with a name literal, scans the
 /// index's contiguous folded-name arena with a single prebuilt `memmem`
@@ -2180,6 +2182,7 @@ pub(crate) fn find_matches(
         folders,
         folder_names,
         scope,
+        time_limit,
         ..
     } = scan;
     let mut matched = kept.expect("the scan above keeps its matches").matched;
@@ -2208,6 +2211,7 @@ pub(crate) fn find_matches(
         found_at: origin.changes,
         path_folders,
         end,
+        partial: time_limit.reached,
         origin,
     }
 }
@@ -2238,6 +2242,7 @@ pub(super) fn key_found(
         matched: Matched::Records,
         found_at: index.change_mark(),
         path_folders,
+        partial: false,
         origin,
     }
 }
@@ -2308,6 +2313,9 @@ pub(crate) struct Matches {
     path_folders: Option<ResultNames>,
     /// How many records the rows take.
     end: usize,
+    /// The scan passed [`SCAN_TIME_LIMIT`], so the records and the count
+    /// hold only the matches it found by then.
+    partial: bool,
     origin: Origin,
 }
 
@@ -2353,6 +2361,12 @@ pub(super) struct Origin {
 pub(crate) struct IndexChanged;
 
 impl Matches {
+    /// Whether the scan passed [`SCAN_TIME_LIMIT`] and found only some of
+    /// the matches, so the answer must say it is incomplete.
+    pub(crate) fn is_partial(&self) -> bool {
+        self.partial
+    }
+
     /// Puts the records of the rows in the order of their keys, without the
     /// index, after a path sort's folder ranks complete their keys. When the
     /// rows are a part of the matches, quickselect finds them in O(M) and only
@@ -2380,6 +2394,7 @@ impl Matches {
             path_folders,
             end,
             origin,
+            ..
         } = self;
         if let Some(folders) = path_folders {
             let ranks = folder_ranks(&folders);
@@ -2504,7 +2519,8 @@ impl OrderedMatches {
 /// The [`Totals`] of every match of `query` over `index` that `seen_by`
 /// sees, with `scope` as in [`find_matches`]. No path is built and nothing
 /// is ordered: a search for no row keeps no record, only the slot of each
-/// match.
+/// match. A scan that passes [`SCAN_TIME_LIMIT`] ends and counts the
+/// matches it found.
 pub(super) fn run_totals(
     index: &VolumeIndex,
     mount_prefix: &str,
@@ -2512,12 +2528,23 @@ pub(super) fn run_totals(
     scope: Option<EntryIdx>,
     seen_by: &SeenBy,
     stop: &AtomicBool,
-) -> Result<Totals, SizeOverflow> {
+) -> Result<VolumeTotals, SizeOverflow> {
     let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
     scan.kept = Some(Kept::new(SortSpec::default(), Some(0)));
     scan.run(mount_prefix, scope, SUBTREE_WALK_MAX);
     let kept = scan.kept.expect("the scan above keeps its matches");
-    kept.matched.totals(index, &scan.records)
+    Ok(VolumeTotals {
+        totals: kept.matched.totals(index, &scan.records)?,
+        partial: scan.time_limit.reached,
+    })
+}
+
+/// What [`run_totals`] counts on one volume.
+pub(super) struct VolumeTotals {
+    pub(super) totals: Totals,
+    /// The scan passed [`SCAN_TIME_LIMIT`], so `totals` counts only the
+    /// matches it found by then, and the answer must say it is incomplete.
+    pub(super) partial: bool,
 }
 
 /// A folder-scoped query walks the scope's subtree instead of scanning the
@@ -2681,11 +2708,12 @@ fn visit_candidates<const READS_PATH: bool>(
         && query.clauses.is_empty()
         && matches!(scan.seen_by, SeenBy::Everything)
         && !index.has_orphans()
-        && let Some(kept) = &scan.kept
-        && kept.sort.key == SortKey::Name
-        && !kept.keeps_every_match()
+        && let Some(dir) = scan.limited_name_sort()
     {
-        scan.keep_in_name_order();
+        let matched = Matched::Every {
+            slots: index.slot_count(),
+        };
+        scan.keep_in_name_order(index.names_by_key(dir == SortDir::Desc), matched);
         return;
     }
 
@@ -2762,25 +2790,38 @@ fn visit_candidates<const READS_PATH: bool>(
             extension,
             ..
         } = &mut scan.scratch;
-        names.retain(|&id| {
-            let name = if query.match_case {
-                index.name_of(id)
-            } else {
-                index.folded_name_of(id)
-            };
-            by_name
-                .iter()
-                .all(|clause| clause.passes_name(name, code_points))
-                && (by_extension.iter())
-                    .all(|clause| clause.passes_as_file(index.name_of(id), extension))
-        });
-        // With nothing left to test of an entry, each one is kept as found.
+        // Each name tested counts toward the time limit as a candidate does.
+        // Past it, the names not yet tested are dropped, and the entries of
+        // those that passed are kept as [`Scan::visit_named`] says.
+        let time_limit = &mut scan.time_limit;
+        if !by_name.is_empty() || !by_extension.is_empty() {
+            names.retain(|&id| {
+                let name = if query.match_case {
+                    index.name_of(id)
+                } else {
+                    index.folded_name_of(id)
+                };
+                !time_limit.passed()
+                    && by_name
+                        .iter()
+                        .all(|clause| clause.passes_name(name, code_points))
+                    && (by_extension.iter())
+                        .all(|clause| clause.passes_as_file(index.name_of(id), extension))
+            });
+        }
+        // With nothing left to test of an entry, each one is kept as found,
+        // and a limited page sorted by name walks the names in key order.
         if !READS_PATH
             && scan.entry_clauses.is_empty()
             && scope.is_none()
             && matches!(scan.seen_by, SeenBy::Everything)
             && !index.has_orphans()
         {
+            if let Some(dir) = scan.limited_name_sort()
+                && scan.keep_names_in_order(&names, dir)
+            {
+                return;
+            }
             visit_named_entries::<false, false>(scan, &names, scope);
         } else {
             visit_named_entries::<READS_PATH, true>(scan, &names, scope);
@@ -2910,7 +2951,7 @@ fn visit_where<const READS_PATH: bool>(
 }
 
 /// The share of a volume's entries, as one in this many, past which the
-/// entries that bear the names of [`visit_named_entries`] are found by one
+/// entries that bear the names of a search ([`slot_pass`]) are found by one
 /// pass over every slot instead of by their same-name chains. A cache line
 /// holds 16 name ids, so the pass reads one line for every 16 slots, in
 /// order, which the processor fetches ahead; a chain reads at least one
@@ -2919,6 +2960,15 @@ fn visit_where<const READS_PATH: bool>(
 /// the measured break-even: the pass also works on every slot and reads
 /// each match's name rank, so only matched bench runs can move it.
 const SLOT_PASS_SHARE: usize = 16;
+
+/// The share of a volume's names, as one in this many, from which
+/// [`Scan::keep_names_in_order`] finds the first matched names in key order
+/// by a walk of every name in that order ([`VolumeIndex::names_by_key`])
+/// instead of a sort of the matched names' keys. The walk stops at the page,
+/// after about the limit times this many names when the matched names lie
+/// evenly in the order, while the sort keys every matched name. Upstream goz
+/// chose 8 for the same choice; no bench of gozler has moved it.
+const NAME_WALK_SHARE: usize = 8;
 
 /// Visits the entries that bear one of `names`, each once: through each
 /// name's same-name chain, or, when they are more than a
@@ -2931,23 +2981,9 @@ fn visit_named_entries<const READS_PATH: bool, const TESTS: bool>(
     scope: Option<EntryIdx>,
 ) {
     let index = scan.index;
-    let entries: usize = names
-        .iter()
-        .map(|&id| index.name_refcount(id) as usize)
-        .sum();
-    if entries > index.len() / SLOT_PASS_SHARE {
-        // One bit for each name of the index.
-        let mut named = Slots::new(index.name_pairs().len());
-        for &id in names {
-            named.insert(id);
-        }
-        for idx in 0..index.slot_count() as EntryIdx {
-            // A free slot bears no name, which no bit stands for.
-            let id = index.name_id(idx);
-            if named.contains(id)
-                && !index.is_synthetic(idx)
-                && !scan.visit_named::<READS_PATH, TESTS>(idx, id, scope)
-            {
+    if let Some(named) = slot_pass(index, names) {
+        for (idx, id) in named_slots(index, &named) {
+            if !scan.visit_named::<READS_PATH, TESTS>(idx, id, scope) {
                 return;
             }
         }
@@ -2963,6 +2999,39 @@ fn visit_named_entries<const READS_PATH: bool, const TESTS: bool>(
             }
         }
     }
+}
+
+/// One bit for each name of the index, set for each of `names`, when the
+/// entries that bear them are more than a [`SLOT_PASS_SHARE`] of the volume,
+/// so one pass over every slot ([`named_slots`]) finds them for less than
+/// their same-name chains; `None` when the chains cost less.
+fn slot_pass(index: &VolumeIndex, names: &[NameId]) -> Option<Slots> {
+    let entries: usize = names
+        .iter()
+        .map(|&id| index.name_refcount(id) as usize)
+        .sum();
+    if entries <= index.len() / SLOT_PASS_SHARE {
+        return None;
+    }
+    let mut named = Slots::new(index.name_pairs().len());
+    for &id in names {
+        named.insert(id);
+    }
+    Some(named)
+}
+
+/// The live entries, but the synthetic ones, whose name has its bit in
+/// `named` ([`slot_pass`]), with that name, in the order of their slots.
+#[inline]
+fn named_slots<'a>(
+    index: &'a VolumeIndex,
+    named: &'a Slots,
+) -> impl Iterator<Item = (EntryIdx, NameId)> + 'a {
+    (0..index.slot_count() as EntryIdx).filter_map(move |idx| {
+        // A free slot bears no name, which no bit stands for.
+        let id = index.name_id(idx);
+        (named.contains(id) && !index.is_synthetic(idx)).then_some((idx, id))
+    })
 }
 
 /// The name of the root of the volume mounted at `mount_prefix`, in the form
@@ -3143,6 +3212,65 @@ struct Scan<'q, 'i> {
     deepest: Option<u32>,
     /// Set when the request is stopped, because its client left.
     stop: &'i AtomicBool,
+    time_limit: TimeLimit,
+}
+
+/// How long one search may test the entries of one volume. It holds the
+/// volume's index read lock while it tests them, and the journal tail and
+/// every later search wait behind it, so a search that tests every entry
+/// against costly terms, such as many wildcards with no text to scan for,
+/// would hold them for minutes. Past it, the search tests no more entries
+/// and answers with the matches it found, marked incomplete
+/// ([`Matches::is_partial`]). Upstream goz chose 10 s for the same limit.
+const SCAN_TIME_LIMIT: Duration = Duration::from_secs(10);
+
+/// How many candidates a scan tests between two reads of the clock, which
+/// costs more than a candidate that a filter turns away. A scan passes
+/// [`SCAN_TIME_LIMIT`] by at most this many tests of a candidate, which many
+/// costly terms against a long full path can make slow. Upstream goz chose
+/// 256 for the same count.
+const CANDIDATES_PER_CLOCK_READ: u32 = 256;
+
+/// The deadline of one scan of a volume ([`SCAN_TIME_LIMIT`]), read from
+/// the clock once every [`CANDIDATES_PER_CLOCK_READ`] candidates.
+struct TimeLimit {
+    deadline: Instant,
+    until_clock: u32,
+    /// The scan passed `deadline`, so it tests no more entries.
+    reached: bool,
+}
+
+impl TimeLimit {
+    /// The limit of a scan that starts now.
+    fn start() -> Self {
+        Self {
+            deadline: Instant::now() + SCAN_TIME_LIMIT,
+            until_clock: CANDIDATES_PER_CLOCK_READ,
+            reached: false,
+        }
+    }
+
+    /// Counts one candidate, and tells whether the scan passed its deadline.
+    #[inline]
+    fn passed(&mut self) -> bool {
+        self.until_clock -= 1;
+        self.until_clock == 0 && self.read_clock()
+    }
+
+    /// Out of the way of the scan, which comes here once in
+    /// [`CANDIDATES_PER_CLOCK_READ`] candidates until the deadline, and at
+    /// each one after it.
+    #[cold]
+    #[inline(never)]
+    fn read_clock(&mut self) -> bool {
+        self.reached = self.reached || Instant::now() >= self.deadline;
+        self.until_clock = if self.reached {
+            1
+        } else {
+            CANDIDATES_PER_CLOCK_READ
+        };
+        self.reached
+    }
 }
 
 impl<'q, 'i> Scan<'q, 'i> {
@@ -3216,13 +3344,14 @@ impl<'q, 'i> Scan<'q, 'i> {
             scope: None,
             deepest: query.deepest(),
             stop,
+            time_limit: TimeLimit::start(),
         }
     }
 
     /// Visits the candidates of the query below `scope`, or of the whole
     /// volume mounted at `mount_prefix`, with a scope walked unconditionally
     /// up to `walk_floor` entries ([`SUBTREE_WALK_MAX`]). Once the request is
-    /// stopped, it tests no more entries.
+    /// stopped or the scan passes its time limit, it tests no more entries.
     fn run(&mut self, mount_prefix: &str, scope: Option<EntryIdx>, walk_floor: usize) {
         if self.component_bits.is_some() || self.query_paths.is_some() {
             visit_candidates::<true>(self, mount_prefix, scope, walk_floor);
@@ -3237,10 +3366,10 @@ impl<'q, 'i> Scan<'q, 'i> {
         self.kept.as_ref().is_none_or(Kept::keeps_every_match)
     }
 
-    /// Whether the request was stopped: a relaxed load, cheap enough for
-    /// every candidate.
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+    /// Whether the request was stopped or the scan passed its time limit:
+    /// a relaxed load and a count, cheap enough for every candidate.
+    fn stopped(&mut self) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.time_limit.passed()
     }
 
     /// The entries below `root` that can match: every one, or those down to
@@ -3274,7 +3403,7 @@ impl<'q, 'i> Scan<'q, 'i> {
     }
 
     /// Keeps entry `idx` as a candidate if it passes every clause. Returns
-    /// `false`, and tests nothing, once the request was stopped, so a loop
+    /// `false`, and tests nothing, once [`Self::stopped`], so a loop
     /// over entries ends without a stop check of its own. A walk for a query
     /// with component or path clauses sets `READS_PATH`, so the path tests
     /// are inlined into it; with it unset, a candidate calls them when the
@@ -3291,7 +3420,8 @@ impl<'q, 'i> Scan<'q, 'i> {
 
     /// [`Self::visit`] of entry `idx`, which bears name `id`, so a match
     /// does not load its name again. With `TESTS` unset, the caller knows
-    /// that the entry matches, and it is kept untested.
+    /// that the entry matches, and it is kept untested, also past the time
+    /// limit, which stops tests and not the matches they found.
     #[inline]
     fn visit_named<const READS_PATH: bool, const TESTS: bool>(
         &mut self,
@@ -3299,7 +3429,12 @@ impl<'q, 'i> Scan<'q, 'i> {
         id: NameId,
         scope: Option<EntryIdx>,
     ) -> bool {
-        if self.stopped() {
+        let stopped = if TESTS {
+            self.stopped()
+        } else {
+            self.stop.load(Ordering::Relaxed)
+        };
+        if stopped {
             return false;
         }
         if !TESTS || self.evaluate::<READS_PATH>(idx, scope).is_some() {
@@ -3317,23 +3452,38 @@ impl<'q, 'i> Scan<'q, 'i> {
         }
     }
 
-    /// Keeps the matches of a search that matches every entry but the root
-    /// and lost+found, sorted by name for a limited page: the entries of
-    /// each name in the order of the names' keys, until the records fill
-    /// the limit and hold every entry whose keys equal the last one's.
-    fn keep_in_name_order(&mut self) {
+    /// The direction of the sort when [`find_matches`] keeps the matches for
+    /// a limited page sorted by name, which a walk of the names in key order
+    /// fills ([`Self::keep_in_name_order`]).
+    fn limited_name_sort(&self) -> Option<SortDir> {
+        self.kept
+            .as_ref()
+            .filter(|kept| kept.sort.key == SortKey::Name && !kept.keeps_every_match())
+            .map(|kept| kept.sort.dir)
+    }
+
+    /// Keeps the records of a limited page sorted by name whose matches are
+    /// every live entry, but the root and lost+found, that bears one of
+    /// `names`, which come in the order of their keys: the entries of each
+    /// name, until the records fill the limit and hold every entry whose
+    /// keys equal the last one's. `matched` is every match. It tests no
+    /// entry, so only a stopped request ends it, not the time limit.
+    fn keep_in_name_order(&mut self, names: impl Iterator<Item = (u32, NameId)>, matched: Matched) {
         let index = self.index;
-        let kept = self
-            .kept
-            .as_mut()
-            .expect("a sort by name keeps its matches");
+        let limit = (self.kept.as_ref())
+            .expect("a sort by name keeps its matches")
+            .limit;
         let mut last = None;
-        for (key, id) in index.names_by_key(kept.sort.dir == SortDir::Desc) {
-            if (self.records.len() >= kept.limit && last != Some(key))
+        for (key, id) in names {
+            if (self.records.len() >= limit && last != Some(key))
                 || self.stop.load(Ordering::Relaxed)
             {
                 break;
             }
+            let kept = self
+                .kept
+                .as_mut()
+                .expect("a sort by name keeps its matches");
             let synthetic = index.name_may_be_synthetic(id);
             for idx in index.name_chain(id) {
                 if !(synthetic && index.is_synthetic(idx)) {
@@ -3344,15 +3494,63 @@ impl<'q, 'i> Scan<'q, 'i> {
             }
             last = Some(key);
         }
-        kept.matched = Matched::Every {
-            slots: index.slot_count(),
+        self.kept
+            .as_mut()
+            .expect("a sort by name keeps its matches")
+            .matched = matched;
+    }
+
+    /// Keeps the matches of a search, sorted by name for a limited page,
+    /// that the names alone decide: every entry that bears one of `names`.
+    /// One pass over every slot sets the bit of each match, which reads no
+    /// key, and the records come from the first names in the order of their
+    /// keys ([`Self::keep_in_name_order`]), so only the page's entries are
+    /// keyed. Returns `false`, keeping nothing, when the names hold at most
+    /// one entry in [`SLOT_PASS_SHARE`] of the volume: then a visit of each
+    /// entry through its name's chain costs less than the pass.
+    fn keep_names_in_order(&mut self, names: &[NameId], dir: SortDir) -> bool {
+        let index = self.index;
+        let Some(named) = slot_pass(index, names) else {
+            return false;
         };
+        let mut matched = Slots::new(index.slot_count());
+        for (idx, _) in named_slots(index, &named) {
+            matched.insert(idx);
+        }
+        let descending = dir == SortDir::Desc;
+        let kept = self
+            .kept
+            .as_mut()
+            .expect("a sort by name keeps its matches");
+        if kept.limit == 0 {
+            // A search for no row, as for the totals, orders no name.
+            kept.matched = Matched::Slots(matched);
+        } else if names.len() * NAME_WALK_SHARE >= index.name_pairs().len() {
+            let in_order = index.names_by_key(descending);
+            self.keep_in_name_order(
+                in_order.filter(|&(_, id)| named.contains(id)),
+                Matched::Slots(matched),
+            );
+        } else {
+            let mut in_order: Vec<(u32, NameId)> = names
+                .iter()
+                .map(|&id| (index.name_key_of(id), id))
+                .collect();
+            in_order.sort_unstable();
+            if descending {
+                in_order.reverse();
+            }
+            self.keep_in_name_order(in_order.into_iter(), Matched::Slots(matched));
+        }
+        true
     }
 
     /// Visits, each once, the candidates of the [`Check::Component`] at
     /// `bit`: the entries whose name contains its `needle`, and every entry
     /// below one whose name passes it. Returns `false` when they pass a
-    /// [`COMPONENT_WALK_SHARE`] of the volume, with some visited.
+    /// [`COMPONENT_WALK_SHARE`] of the volume, with some visited. A walk
+    /// that stops ([`Self::stopped`]) ends there and returns `true`, so the
+    /// scan keeps what it found.
     fn visit_components(&mut self, bit: u8, needle: &[u8], scope: Option<EntryIdx>) -> bool {
         let index = self.index;
         let query = self.query;
@@ -3381,7 +3579,9 @@ impl<'q, 'i> Scan<'q, 'i> {
             if above.is_none_or(|above| above & (1 << bit) != 0) {
                 continue;
             }
-            self.visit::<true>(idx, scope);
+            if !self.visit::<true>(idx, scope) {
+                return true;
+            }
             // An entry that the parent links make a parent is walked
             // through as a folder is, so this does not ask which it is.
             if term.matches(index.folded_name(idx), &mut self.scratch.code_points) {
@@ -3390,8 +3590,8 @@ impl<'q, 'i> Scan<'q, 'i> {
                     if visited > most {
                         return false;
                     }
-                    if !index.is_synthetic(below) {
-                        self.visit::<true>(below, scope);
+                    if !index.is_synthetic(below) && !self.visit::<true>(below, scope) {
+                        return true;
                     }
                 }
             }
@@ -3403,7 +3603,9 @@ impl<'q, 'i> Scan<'q, 'i> {
     /// whose name contains one of its `needles`, everything below them, and
     /// everything below a link target that a path through the link can pass
     /// it at without a needle in a real name. Returns `false` when they pass
-    /// a [`COMPONENT_WALK_SHARE`] of the volume, with some visited.
+    /// a [`COMPONENT_WALK_SHARE`] of the volume, with some visited. A walk
+    /// that stops ([`Self::stopped`]) ends there and returns `true`, so the
+    /// scan keeps what it found.
     fn visit_path_candidates(
         &mut self,
         term: &CompiledTerm,
@@ -3456,8 +3658,11 @@ impl<'q, 'i> Scan<'q, 'i> {
                 if walked > most {
                     return false;
                 }
-                if visited.insert(idx) && !index.is_synthetic(idx) {
-                    self.visit::<true>(idx, scope);
+                if visited.insert(idx)
+                    && !index.is_synthetic(idx)
+                    && !self.visit::<true>(idx, scope)
+                {
+                    return true;
                 }
             }
         }
@@ -4565,7 +4770,8 @@ mod tests {
                 &SeenBy::Everything,
                 &never,
             )
-            .expect("no size is known");
+            .expect("no size is known")
+            .totals;
             assert_eq!(totals.count(), expected.len() as u64, "{text}");
         }
 
@@ -4638,6 +4844,69 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// A scan past its time limit tests no more entries and keeps the
+    /// matches it found, so the search answers with them, marked partial,
+    /// rather than with nothing: a wildcard with no text to scan for tests
+    /// every entry, and its deadline has passed when it starts. A name-only
+    /// clause beside a prefilter literal tests names instead, and the limit
+    /// passes after some passed: their entries are the matches found, as
+    /// rows and in the total alike, also for a page sorted by name. Testing
+    /// names until the limit and then keeping no entry answers nothing.
+    #[test]
+    fn a_scan_past_its_time_limit_keeps_the_matches_it_found() {
+        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
+        for i in 0..1000 {
+            let name = format!("f{i}");
+            idx.insert_enum(&enum_rec(frn(100 + i), NTFS_ROOT_FRN, &name, false));
+        }
+        let query = compiled("?*");
+        assert!(query.prefilter.is_empty(), "the scan tests every entry");
+        let never = AtomicBool::new(false);
+        let mut scan = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
+        scan.time_limit.deadline = Instant::now();
+        scan.run(r"C:\", None, SUBTREE_WALK_MAX);
+        assert!(scan.time_limit.reached);
+        assert!(
+            (1..1000).contains(&scan.records.len()),
+            "{}",
+            scan.records.len()
+        );
+
+        // Fewer names than candidates between two reads of the clock, so
+        // the limit passes while the names are tested, not while they are
+        // found.
+        let names = u64::from(CANDIDATES_PER_CLOCK_READ / 2);
+        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
+        for i in 0..names {
+            let name = format!("f{i}");
+            idx.insert_enum(&enum_rec(frn(100 + i), NTFS_ROOT_FRN, &name, false));
+        }
+        let query = compiled(r"f regex:f\d");
+        assert!(!query.prefilter.is_empty(), "the scan tests the names");
+        let sort = SortSpec {
+            key: SortKey::Name,
+            dir: SortDir::Asc,
+        };
+        for limit in [None, Some(10)] {
+            let mut scan = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
+            scan.kept = Some(Kept::new(sort, limit));
+            scan.time_limit.deadline = Instant::now();
+            scan.run(r"C:\", None, SUBTREE_WALK_MAX);
+            assert!(scan.time_limit.reached, "{limit:?}");
+            let total = match &scan.kept.as_ref().expect("kept above").matched {
+                Matched::Records => scan.records.len(),
+                Matched::Slots(matched) => matched.len(),
+                Matched::Every { .. } => unreachable!("a search with terms tests them"),
+            };
+            assert!((1..names as usize).contains(&total), "{limit:?}: {total}");
+            // The records can hold more than the rows, which [`find_matches`]
+            // cuts at the limit: here every name is unranked, so all share
+            // one key, and each is kept as a tie of the last row.
+            let rows = |found: usize| limit.map_or(found, |n| (n as usize).min(found));
+            assert_eq!(rows(scan.records.len()), rows(total), "{limit:?}");
+        }
     }
 
     #[test]
@@ -4736,7 +5005,8 @@ mod tests {
             &SeenBy::Everything,
             &AtomicBool::new(false),
         )
-        .unwrap();
+        .unwrap()
+        .totals;
         assert_eq!((totals.count(), totals.size), (3, 4096 + 200));
     }
 
@@ -5879,7 +6149,7 @@ mod tests {
                 };
                 let page = run_query(&idx, r"C:\", &query, scoped.then_some(r"C:\repo"), SortSpec::default(), None);
                 let scope = scoped.then(|| resolve_scope(&idx, b"repo", false).expect("repo exists"));
-                let totals = run_totals(&idx, r"C:\", &query, scope, &SeenBy::Everything, &AtomicBool::new(false)).expect("no size is known");
+                let totals = run_totals(&idx, r"C:\", &query, scope, &SeenBy::Everything, &AtomicBool::new(false)).expect("no size is known").totals;
                 prop_assert_eq!(totals.count(), page.total);
             }
 
@@ -7196,16 +7466,19 @@ mod tests {
     }
 
     proptest! {
-        /// The empty search sorted by name walks the names in the order of
-        /// their keys instead of testing each entry, and gives the rows, the
-        /// total and the sums of a search that tests each entry, in both
-        /// directions and at each limit. Names are ranked, then more are
-        /// added, some of them new spellings of ranked names, whose keys
-        /// equal theirs, and some files are removed, so the walk meets
-        /// unranked and dead names, and a limit that cuts a run of equal
-        /// keys must keep the run whole.
+        /// A search sorted by name that the names alone decide, the empty
+        /// search or a name term, walks the names in the order of their keys
+        /// instead of keying each entry, and gives the rows, the total and
+        /// the sums of a search that tests each entry, in both directions and
+        /// at each limit. Names are ranked, then more are added, some of them
+        /// new spellings of ranked names, whose keys equal theirs, and some
+        /// files are removed, so the walk meets unranked and dead names, and
+        /// a limit that cuts a run of equal keys must keep the run whole.
+        /// The terms match many names or few of many entries, so a walk of
+        /// every name and a sort of the matched names both run.
         #[test]
-        fn the_empty_search_by_name_finds_what_testing_every_entry_finds(
+        fn a_search_by_name_that_names_decide_finds_what_testing_every_entry_finds(
+            term in prop::sample::select(vec!["", "a", "ab", "bb"]),
             ranked in prop::collection::vec(("[aAb]{1,2}", any::<bool>()), 1..12),
             added in prop::collection::vec(("[aAb]{1,2}", any::<bool>()), 0..6),
             removed in prop::collection::vec(any::<prop::sample::Index>(), 0..3),
@@ -7242,8 +7515,9 @@ mod tests {
 
             let dir = if descending { SortDir::Desc } else { SortDir::Asc };
             let sort = SortSpec { key: SortKey::Name, dir };
-            let walked = page_of(&mut idx, "", sort, limit);
-            prop_assert_eq!(walked, page_of(&mut idx, "file:|folder:", sort, limit));
+            let walked = page_of(&mut idx, term, sort, limit);
+            let tested = page_of(&mut idx, &format!("{term} file:|folder:"), sort, limit);
+            prop_assert_eq!(walked, tested);
         }
 
         /// A filter of one column, a size, a date or the kind, reads its

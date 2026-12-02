@@ -12,6 +12,10 @@ pub(crate) type CodePointBuf = SmallVec<[u32; 256]>;
 #[derive(Debug)]
 pub(crate) struct Wildcard {
     tokens: Vec<GlobTok>,
+    /// The code points a whole match has at least: one for each literal
+    /// character and `?`, so every other token is a `*`. Without a `*`, it
+    /// has exactly that many.
+    min_len: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,15 +52,34 @@ impl Wildcard {
                 other => tokens.push(GlobTok::Lit(other)),
             }
         }
-        Wildcard { tokens }
+        let stars = tokens.iter().filter(|t| **t == GlobTok::AnyRun).count();
+        Wildcard {
+            min_len: tokens.len() - stars,
+            tokens,
+        }
     }
 
     /// Matches the whole of `name`, decoding its code points into the caller's
     /// reusable `buf` (cleared first) instead of allocating one per candidate.
     /// NTFS names are <= 255 code points, so a name never spills the inline
     /// capacity; a full path can, and the spilled buffer is then reused.
+    ///
+    /// A text too short or, without a `*`, too long to match is turned away
+    /// by its length: one that has fewer bytes than the pattern's least
+    /// code points is turned away before it is decoded.
     pub(crate) fn matches_into(&self, name: &[u8], buf: &mut CodePointBuf) -> bool {
-        self.matches_remainder(0, name, buf)
+        if name.len() < self.min_len {
+            return false;
+        }
+        buf.clear();
+        buf.extend(crate::wtf8::CodePoints::new(name));
+        let has_star = self.min_len < self.tokens.len();
+        let fits = if has_star {
+            buf.len() >= self.min_len
+        } else {
+            buf.len() == self.min_len
+        };
+        fits && glob_match(&self.tokens, buf.as_slice(), |_, _| {})
     }
 
     pub(super) fn matches_remainder(&self, at: usize, name: &[u8], buf: &mut CodePointBuf) -> bool {
@@ -241,6 +264,8 @@ fn glob_match(pat: &[GlobTok], text: &[u32], mut matched: impl FnMut(usize, usiz
                 pi += 1;
                 ti += 1;
             }
+            // A last `*` takes the rest of the text.
+            Some(GlobTok::AnyRun) if pi + 1 == pat.len() => return true,
             Some(GlobTok::AnyRun) => {
                 star = Some((pi + 1, ti));
                 pi += 1;
@@ -267,6 +292,7 @@ fn glob_match(pat: &[GlobTok], text: &[u32], mut matched: impl FnMut(usize, usiz
 mod tests {
     use super::*;
     use crate::fold::fold;
+    use proptest::prelude::*;
 
     /// Whether the folded `name` matches the folded `pattern`, as a
     /// case-insensitive query compares them.
@@ -291,5 +317,41 @@ mod tests {
         assert!(matches("f?o", "fao"));
         assert!(!matches("f?o", "fo"));
         assert!(!matches("f?o", "fooo"));
+    }
+
+    /// Whether `pattern` matches the whole of `text`, worked out for every
+    /// pair of positions: slow, but plainly right.
+    fn reference_match(pattern: &[char], text: &[char]) -> bool {
+        // `rest[i][j]`: whether `pattern[i..]` matches `text[j..]`.
+        let mut rest = vec![vec![false; text.len() + 1]; pattern.len() + 1];
+        rest[pattern.len()][text.len()] = true;
+        for i in (0..pattern.len()).rev() {
+            for j in (0..=text.len()).rev() {
+                let one = j < text.len() && rest[i + 1][j + 1];
+                rest[i][j] = match pattern[i] {
+                    '*' => rest[i + 1][j] || (j < text.len() && rest[i][j + 1]),
+                    '?' => one,
+                    c => one && text[j] == c,
+                };
+            }
+        }
+        rest[0][0]
+    }
+
+    proptest! {
+        /// The matcher answers as the reference does, so the length tests
+        /// that turn a text away before the match, and the end at a last
+        /// `*`, turn away no text that matches. `é` takes two bytes, so a
+        /// text can have more bytes than code points.
+        #[test]
+        fn wildcards_match_as_the_reference_does(
+            pattern in "[aé*?]{0,8}",
+            text in "[aé]{0,10}",
+        ) {
+            let chars = |s: &str| s.chars().collect::<Vec<_>>();
+            let found = Wildcard::compile(pattern.as_bytes())
+                .matches_into(text.as_bytes(), &mut CodePointBuf::new());
+            prop_assert_eq!(found, reference_match(&chars(&pattern), &chars(&text)));
+        }
     }
 }

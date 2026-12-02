@@ -20,7 +20,8 @@ pub struct Answer {
     pub total: u64,
     /// The rows the pages carried.
     pub shown: u64,
-    /// A volume in scope is not ready: indexing, rescanning, offline or failed.
+    /// A volume in scope is not ready (indexing, rescanning, offline or
+    /// failed), or the search on it stopped at its time limit.
     pub volumes_incomplete: bool,
     /// The query tests the size or the date modified, or totals the size.
     pub reads_size_or_date: bool,
@@ -130,7 +131,8 @@ pub enum Warning {
     /// gozlerd searched without these parts of the query, which only a newer
     /// gozlerd reads; carries them as typed, joined.
     Skipped(String),
-    /// A volume in scope is not ready: indexing, rescanning, offline or failed.
+    /// A volume in scope is not ready (indexing, rescanning, offline or
+    /// failed), or the search on it stopped at its time limit.
     Incomplete,
     /// The query tests or totals sizes or dates, and some of them on a volume
     /// in scope are unknown.
@@ -170,8 +172,9 @@ impl fmt::Display for Warning {
             ),
             Warning::Incomplete => write!(
                 f,
-                "results may be incomplete: a volume in scope is not ready; {CLI_PROGRAM} \
-                 --status shows why"
+                "results may be incomplete: a volume in scope is not ready, or the search \
+                 on it stopped at its time limit; {CLI_PROGRAM} --status shows a volume that \
+                 is not ready"
             ),
             Warning::SizesOrDatesUnknown => f.write_str(
                 "results may be incomplete: some sizes and dates on a volume in scope are \

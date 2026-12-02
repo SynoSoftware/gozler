@@ -7,7 +7,7 @@ use crate::core::fixer::{
 use crate::core::glyph::Glyph;
 use crate::core::layout::WIDEST_TOTAL;
 use crate::core::model::{Export, Job, Model};
-use crate::core::results::{ListMessage, Shown};
+use crate::core::results::{Incomplete, ListMessage, Shown};
 use crate::core::search_list::SearchList;
 use crate::core::selection::{SELECTION_LIMIT, Selection};
 use crate::core::settings::Mode;
@@ -715,7 +715,8 @@ fn indexing_progress(
 /// shows rows or another message, so the window says that the service
 /// stopped also when it keeps its rows (DESIGN.md: T10); else the parts of
 /// the search that the service skipped; else the index state, only when it
-/// affects the answer (DESIGN.md: Status bar); else a
+/// affects the answer, or that the search stopped at its time limit
+/// (DESIGN.md: Status bar); else a
 /// newer release that Check for updates found (DESIGN.md: The General
 /// page).
 pub(crate) fn index_status(model: &Model) -> String {
@@ -765,6 +766,13 @@ pub(crate) fn index_status(model: &Model) -> String {
             VolumePhase::Failed { .. } => "status.volume_failed",
         };
         return strings.format(key, &[volume.mounted().display_prefix()]);
+    }
+    // A volume that is not ready now shows its indexing in the center group
+    // instead.
+    let stopped =
+        (model.list(list)).is_some_and(|shown| shown.results().incomplete() == Incomplete::Stopped);
+    if stopped && coverage.incomplete().is_none() {
+        return strings.text("status.time_limit").to_owned();
     }
     // A write test leaves out files written before the writes' hour began.
     let writes_partial = model.list(list).is_some_and(|shown| {

@@ -267,6 +267,35 @@ impl Fix {
     }
 }
 
+/// Whether the shown search's replies left matches out, and why, as the
+/// status at hand said when the first such reply arrived (DESIGN.md: Status
+/// bar).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Incomplete {
+    /// No reply said that it left matches out.
+    #[default]
+    No,
+    /// A reply said so before any status named the volumes.
+    Unexplained,
+    /// The status named a volume in scope that was not ready, which the
+    /// status bar shows.
+    NotReady,
+    /// The status named every volume in scope ready: the search stopped at
+    /// its time limit, or a volume's index changed during it.
+    Stopped,
+}
+
+impl Incomplete {
+    /// After a reply that says whether it left matches out; a cause already
+    /// found stays.
+    fn after(self, volumes_incomplete: bool) -> Incomplete {
+        match self {
+            Incomplete::No if volumes_incomplete => Incomplete::Unexplained,
+            kept => kept,
+        }
+    }
+}
+
 pub(crate) struct ShownRows {
     generation: Generation,
     /// The ask of the first chunk; a later chunk changes its start.
@@ -282,6 +311,7 @@ pub(crate) struct ShownRows {
     /// The writes of a volume searched cover only part of the last hour, as
     /// a reply of the search said.
     writes_partial: bool,
+    incomplete: Incomplete,
     chunks: Vec<CachedChunk>,
     /// Only Search compiles bold ranges. `None` until its worker answers,
     /// and when terms do not compile, which the daemon refuses before rows.
@@ -617,6 +647,27 @@ impl Results {
         match &self.shown {
             Shown::Rows(rows) => rows.writes_partial,
             Shown::Nothing | Shown::Message(_) => false,
+        }
+    }
+
+    pub(crate) fn incomplete(&self) -> Incomplete {
+        match &self.shown {
+            Shown::Rows(rows) => rows.incomplete,
+            Shown::Nothing | Shown::Message(_) => Incomplete::No,
+        }
+    }
+
+    /// Settles why the shown rows left matches out, once a status names the
+    /// volumes in scope: `stopped` when it names none that is not ready.
+    pub(crate) fn explain_incomplete(&mut self, stopped: bool) {
+        if let Shown::Rows(rows) = &mut self.shown
+            && rows.incomplete == Incomplete::Unexplained
+        {
+            rows.incomplete = if stopped {
+                Incomplete::Stopped
+            } else {
+                Incomplete::NotReady
+            };
         }
     }
 
@@ -957,6 +1008,7 @@ impl Results {
             sums: chunk.sums,
             skipped: Vec::new(),
             writes_partial: chunk.writes_partial,
+            incomplete: Incomplete::No.after(chunk.volumes_incomplete),
             chunks: Vec::new(),
             matched: old.matched.take(),
             coverage_scope: old.coverage_scope.take(),
@@ -1212,12 +1264,15 @@ impl Results {
             Some(InFlight::Search(_, ask, _)) => {
                 // A sorted result snapshot holds the matches the shown sums
                 // count, and holds no sums when scrolling made it. The parts
-                // the search skipped still apply to those matches.
-                let (sums, skipped) = match (&self.shown, ask.snapshot) {
-                    (Shown::Rows(shown), FromSnapshot::Sort(_)) => {
-                        (chunk.sums.or(shown.sums), shown.skipped.clone())
-                    }
-                    _ => (chunk.sums, Vec::new()),
+                // the search skipped, and why it left matches out, still
+                // apply to those matches.
+                let (sums, skipped, incomplete) = match (&self.shown, ask.snapshot) {
+                    (Shown::Rows(shown), FromSnapshot::Sort(_)) => (
+                        chunk.sums.or(shown.sums),
+                        shown.skipped.clone(),
+                        shown.incomplete,
+                    ),
+                    _ => (chunk.sums, Vec::new(), Incomplete::No),
                 };
                 if chunk.made.is_some() {
                     self.last_snapshot = chunk.made;
@@ -1229,6 +1284,7 @@ impl Results {
                     sums,
                     skipped,
                     writes_partial: chunk.writes_partial,
+                    incomplete: incomplete.after(chunk.volumes_incomplete),
                     chunks: Vec::new(),
                     matched: None,
                     coverage_scope: None,
@@ -1257,6 +1313,7 @@ impl Results {
                 shown.total = chunk.total;
                 shown.sums = chunk.sums.or(shown.sums);
                 shown.writes_partial |= chunk.writes_partial;
+                shown.incomplete = shown.incomplete.after(chunk.volumes_incomplete);
                 shown.add_skipped(chunk.skipped);
                 shown.insert(chunk.start, chunk.rows, first_page, &mut self.retired);
                 RowsChange::Rows {

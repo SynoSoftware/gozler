@@ -67,7 +67,7 @@ without adding folders a second time. Check the exit code for completeness.
 | `total` | Matching entries, including those omitted by the result limit |
 | `items` | The returned files and folders |
 | `more` | Matching rows were omitted |
-| `volumes_incomplete` | A volume in scope is not ready; matches may be missing |
+| `volumes_incomplete` | A volume in scope is not ready, or the search on it stopped at its time limit; matches may be missing |
 | `metadata_pending` | A size and date pass failed or stopped; some metadata is unknown |
 | `writes_partial` | The writes of a volume in scope cover only part of the last hour, so a `writes:` or `written:` test may miss matches |
 | `generation` | Always 0; kept so scripts that read it still parse |

@@ -180,6 +180,9 @@ fn bench_query(c: &mut Criterion<measure::Measure>) {
         ("medium(report)", "report"),
         ("common(document)", "document"),
         ("wildcard(*.dll)", "*.dll"),
+        // No text to scan for: every name is tested, and its length alone
+        // turns away the names that are not 12 characters long.
+        ("wildcard(????????????)", "????????????"),
         // No literal starts each match, so only what every match holds
         // drives the name scan.
         (r"regex(\d+_report)", r"regex:\d+_report"),

@@ -1164,6 +1164,7 @@ impl<V: IndexedVolume> ResultRows<V> {
                 coverage.volumes_incomplete = true;
                 break;
             }
+            coverage.volumes_incomplete |= matches.is_partial();
             // Without a hold, so the journal does not wait for the sort.
             let ordered = matches.order();
             let read = ordered.read_rows(&volume.read().index);
@@ -1283,7 +1284,7 @@ pub fn search_totals<V: IndexedVolume>(
     {
         return Ok(stored);
     }
-    let (per_volume, coverage) = run_held(
+    let (per_volume, mut coverage) = run_held(
         targets(volumes, query.search_scope(scope).as_deref())?,
         query.match_case(),
         viewer,
@@ -1293,7 +1294,9 @@ pub fn search_totals<V: IndexedVolume>(
     );
     let mut totals = Totals::default();
     for (_, _, volume) in per_volume {
-        totals.add(volume?)?;
+        let volume = volume?;
+        totals.add(volume.totals)?;
+        coverage.volumes_incomplete |= volume.partial;
     }
     Ok(SearchTotals {
         totals,
@@ -2444,7 +2447,8 @@ mod tests {
             );
             let folder = resolve_scope(&index, &scope.as_bytes()[3..], false);
             let scanned = run_totals(&index, r"C:\", &every, folder, &SeenBy::Everything, &never)
-                .expect("no overflow");
+                .expect("no overflow")
+                .totals;
             assert_eq!(kept, scanned, "{scope}");
         }
     }
