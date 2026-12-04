@@ -5,6 +5,7 @@
 
 use super::Hwnd;
 use super::controls::{Button, IconList, ListView, StatusBar};
+use super::dark::RowColours;
 use super::gdi::{Font, ImageList, draw_text, high_contrast, system_color};
 use crate::core::layout::Px;
 use crate::core::selection::RowsChange;
@@ -14,7 +15,7 @@ use std::ops::Range;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_GRAYTEXT, COLOR_WINDOWTEXT, DC_BRUSH, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DrawFocusRect, FillRect, GetStockObject, HBRUSH, HGDIOBJ,
+    DT_SINGLELINE, DT_VCENTER, DrawFocusRect, FillRect, FrameRect, GetStockObject, HBRUSH, HGDIOBJ,
     SelectObject, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
@@ -575,18 +576,25 @@ impl CustomDraw<'_> {
         }
         // The list is asked, because `uItemState` says that every row is
         // selected. The list of another panel or a window in the background
-        // shows no focus rectangle, and keeps Windows' grey selection, as
-        // File Explorer's does; high contrast keeps the system colours.
+        // shows no focus rectangle, and keeps Windows' grey selection while
+        // light, as File Explorer's does; high contrast keeps the system
+        // colours.
         let (focused, selected) = self.list.row_state(row as u64);
         let in_focus = Hwnd::focused() == Some(self.list.hwnd());
-        let (selected_fill, focused_fill) =
-            super::dark::row_fills().unwrap_or((SELECTED_FILL, FOCUSED_FILL));
+        let colours = super::dark::row_colours().unwrap_or(RowColours {
+            selected: SELECTED_FILL,
+            focused: FOCUSED_FILL,
+            unfocused: None,
+            outline: None,
+        });
         let fill = if high_contrast() {
             None
         } else if selected && (in_focus || keys_here) {
-            Some(selected_fill)
+            Some(colours.selected)
         } else if focused && !selected && (in_focus || keys_here) {
-            Some(focused_fill)
+            Some(colours.focused)
+        } else if selected {
+            colours.unfocused
         } else {
             None
         };
@@ -638,10 +646,24 @@ impl CustomDraw<'_> {
 
     /// After the list drew the focused row without its focus rectangle:
     /// draws it over the whole row, where Windows shows focus rectangles.
+    /// While dark it is a solid outline, shown also after the mouse moved the
+    /// focus, so the row stays easy to find (`dark::RowColours::outline`).
     fn draw_focus(&self) {
-        if self.draw.nmcd.uItemState.0 & CDIS_SHOWKEYBOARDCUES.0 != 0 {
-            // SAFETY: the list's DC for the length of its paint.
-            let _ = unsafe { DrawFocusRect(self.draw.nmcd.hdc, &self.row_part(LVIR_BOUNDS)) };
+        let row = self.row_part(LVIR_BOUNDS);
+        let dc = self.draw.nmcd.hdc;
+        match super::dark::row_colours().and_then(|colours| colours.outline) {
+            // SAFETY: the list's DC for the length of its paint; its brush
+            // colour is restored before the block ends.
+            Some(colour) => unsafe {
+                let previous = SetDCBrushColor(dc, colour);
+                FrameRect(dc, &row, HBRUSH(GetStockObject(DC_BRUSH).0));
+                SetDCBrushColor(dc, previous);
+            },
+            None if self.draw.nmcd.uItemState.0 & CDIS_SHOWKEYBOARDCUES.0 != 0 => {
+                // SAFETY: the list's DC for the length of its paint.
+                let _ = unsafe { DrawFocusRect(dc, &row) };
+            }
+            None => {}
         }
     }
 

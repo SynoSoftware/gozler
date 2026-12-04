@@ -26,11 +26,11 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_MENUTEXT, COLOR_WINDOW,
-    COLOR_WINDOWTEXT, CreateSolidBrush, DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER,
-    FillRect, GetSysColor, GetWindowDC, HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME,
-    RDW_INVALIDATE, RedrawWindow, ReleaseDC, SYS_COLOR_INDEX, SetBkColor, SetBkMode, SetTextColor,
-    TRANSPARENT,
+    COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
+    COLOR_HIGHLIGHTTEXT, COLOR_MENUTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush,
+    DT_CENTER, DT_HIDEPREFIX, DT_SINGLELINE, DT_VCENTER, FillRect, GetSysColor, GetWindowDC,
+    HBRUSH, HDC, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow, ReleaseDC,
+    SYS_COLOR_INDEX, SetBkColor, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -238,14 +238,41 @@ struct Palette {
     list: COLORREF,
     /// `COLOR_3DLIGHT`: the dividers.
     divider: COLORREF,
-    /// `COLOR_WINDOWTEXT`, `COLOR_BTNTEXT` and `COLOR_MENUTEXT`.
+    /// `COLOR_BTNTEXT` and `COLOR_MENUTEXT`: the visual style's white.
+    /// Windows draws check boxes' and buttons' text in it, whatever colour a
+    /// window gives, so a label in it matches the check box beside it.
     text: COLORREF,
+    /// `COLOR_WINDOWTEXT`: the text of lists, trees, edit boxes and the
+    /// Viewer, softer than `text`, because white glares on the dark ground
+    /// over a screen of rows.
+    window_text: COLORREF,
     /// `COLOR_GRAYTEXT`.
     gray: COLORREF,
-    /// A selected row's fill and the focused row's fill in the list that
-    /// has the focus.
-    rows: (COLORREF, COLORREF),
+    /// `COLOR_HIGHLIGHT`, the active path box's, and the selected rows' in
+    /// the list that has the focus. As in light mode, the selection is
+    /// blue and the focused row gray, so the two never look alike.
+    selection: COLORREF,
+    rows: RowColours,
     menu_bar: MenuBar,
+}
+
+/// The colours of a list's rows that the window draws (`notify`'s custom
+/// draw).
+#[derive(Clone, Copy)]
+pub(super) struct RowColours {
+    /// A selected row's fill in the list that has the focus.
+    pub(super) selected: COLORREF,
+    /// The focused row's fill, when it is not selected, in that list.
+    pub(super) focused: COLORREF,
+    /// A selected row's fill in a list without the focus; `None` keeps
+    /// Windows' own, which light mode does. Dark mode's own is darker than
+    /// the ground and does not show.
+    pub(super) unfocused: Option<COLORREF>,
+    /// The focused row's outline in the list that has the focus; `None`
+    /// keeps Windows' dotted focus rectangle, which light mode does. On the
+    /// dark ground the dotted one hardly shows, and the gray fill alone has
+    /// too little contrast to find the row.
+    pub(super) outline: Option<COLORREF>,
 }
 
 /// The menu bar's colours, which Windows has no dark form of.
@@ -293,6 +320,8 @@ impl Palette {
             rgb(255, 255, 255),
         );
         let gray = rgb(150, 150, 150);
+        // VS Code's dark list selection.
+        let selection = rgb(4, 57, 94);
         let face = read(
             w!("DarkMode_DarkTheme::Static"),
             (0, 0),
@@ -317,8 +346,19 @@ impl Palette {
             ),
             divider: divider_on(face),
             text,
+            // Visual Studio's dark text.
+            window_text: rgb(220, 220, 220),
             gray,
-            rows: (rgb(77, 77, 77), rgb(51, 51, 51)),
+            selection,
+            rows: RowColours {
+                selected: selection,
+                focused: rgb(64, 64, 64),
+                // A dim form of the selection, darker than the focused row.
+                unfocused: Some(rgb(45, 55, 66)),
+                // At least 3 : 1 against the focused row's fill and the
+                // ground, as WCAG asks of a control's state.
+                outline: Some(rgb(140, 140, 140)),
+            },
             menu_bar: MenuBar {
                 ground: window,
                 hot: rgb(61, 61, 61),
@@ -358,21 +398,24 @@ fn palette() -> Option<Palette> {
 
 /// Dark mode's colour for the system colour `index`, which
 /// `gdi::system_color` gives in its place; `None` while light, and for an
-/// index that dark mode keeps, such as the highlight's.
+/// index that dark mode keeps. The highlight is the selection's dark blue,
+/// because Windows' accent blue is the brightest colour on the dark ground.
 pub(super) fn color(index: SYS_COLOR_INDEX) -> Option<COLORREF> {
     let palette = palette()?;
     Some(match index {
         COLOR_WINDOW => palette.window,
         COLOR_BTNFACE => palette.face,
         COLOR_3DLIGHT => palette.divider,
-        COLOR_WINDOWTEXT | COLOR_BTNTEXT | COLOR_MENUTEXT => palette.text,
+        COLOR_WINDOWTEXT | COLOR_HIGHLIGHTTEXT => palette.window_text,
+        COLOR_BTNTEXT | COLOR_MENUTEXT => palette.text,
         COLOR_GRAYTEXT => palette.gray,
+        COLOR_HIGHLIGHT => palette.selection,
         _ => return None,
     })
 }
 
-/// The fills of a selected row and of the focused row while dark.
-pub(super) fn row_fills() -> Option<(COLORREF, COLORREF)> {
+/// The colours of the rows that the window draws while dark.
+pub(super) fn row_colours() -> Option<RowColours> {
     palette().map(|palette| palette.rows)
 }
 
@@ -406,27 +449,28 @@ pub(crate) fn ground_of(window: Hwnd) -> Ground {
 
 /// The answer to a `WM_CTLCOLOR*` message that the window's own code left
 /// alone: the palette's text and the ground's colour and brush, a list
-/// box's and an edit box's own ground. It sets colours and paints nothing.
-/// `None` while light, so Windows' default stays.
+/// box's and an edit box's own ground and text. It sets colours and paints
+/// nothing. `None` while light, so Windows' default stays.
 pub(crate) fn answer(message: u32, wparam: WPARAM, ground: Ground) -> Option<LRESULT> {
     let palette = palette()?;
-    let fill = match message {
-        WM_CTLCOLORLISTBOX => palette.list,
-        WM_CTLCOLOREDIT => palette.edit,
-        WM_CTLCOLORDLG => palette.face,
+    let (fill, text) = match message {
+        WM_CTLCOLORLISTBOX => (palette.list, palette.window_text),
+        WM_CTLCOLOREDIT => (palette.edit, palette.window_text),
+        WM_CTLCOLORDLG => (palette.face, palette.text),
         WM_CTLCOLORMSGBOX | WM_CTLCOLORBTN | WM_CTLCOLORSCROLLBAR | WM_CTLCOLORSTATIC => {
-            match ground {
+            let fill = match ground {
                 Ground::Window => palette.window,
                 Ground::Dialog => palette.face,
                 Ground::Status => palette.status,
-            }
+            };
+            (fill, palette.text)
         }
         _ => return None,
     };
     let dc = HDC(wparam.0 as *mut _);
     // SAFETY: the message's DC, which a stale handle only makes fail.
     unsafe {
-        SetTextColor(dc, palette.text);
+        SetTextColor(dc, text);
         SetBkColor(dc, fill);
     }
     Some(LRESULT(brush(fill).0 as isize))
@@ -690,7 +734,11 @@ fn edge(list: Hwnd, record: usize) -> usize {
 /// change sets again ([`show`]). Returns the record with that noted.
 fn list_colours(list: Hwnd, record: usize) -> usize {
     let (ground, text, record) = match palette() {
-        Some(palette) => (palette.window, palette.text, record & !SYSTEM_COLOURS),
+        Some(palette) => (
+            palette.window,
+            palette.window_text,
+            record & !SYSTEM_COLOURS,
+        ),
         None => {
             SET_LIGHT.set(true);
             let system = |index| {
@@ -723,7 +771,7 @@ fn tree_colours(tree: Hwnd) {
     let (ground, text, lines) = palette().map_or((SYSTEM, SYSTEM, CLR_DEFAULT), |palette| {
         (
             palette.list.0 as isize,
-            palette.text.0 as isize,
+            palette.window_text.0 as isize,
             palette.gray.0 as isize,
         )
     });
@@ -800,7 +848,7 @@ unsafe extern "system" fn header_procedure(
             }
             if draw.dwDrawStage == CDDS_ITEMPREPAINT {
                 // SAFETY: the header's DC for this item.
-                unsafe { SetTextColor(draw.hdc, palette.text) };
+                unsafe { SetTextColor(draw.hdc, palette.window_text) };
                 // CDRF_DODEFAULT: the header draws the item itself.
                 return LRESULT(0);
             }

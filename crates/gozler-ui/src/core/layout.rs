@@ -176,8 +176,13 @@ const COPY_GAP: Dip = Dip(8);
 /// A read-only value is this much taller than its font, the room a
 /// borderless edit control gives its text.
 const VALUE_PADDING: Dip = Dip(2);
-/// A status bar part's borders and text inset.
+/// A status bar part's borders and text inset. At the bar's left edge the
+/// bar draws the text 6 px in, so the part also ends 6 px after its text.
 const STATUS_PART_PADDING: Dip = Dip(13);
+/// The same for a part after a divider: the bar draws its icon, or its
+/// text, 4 px after the divider, and the part ends 4 px after its text, so
+/// both sides match. Measured at 96 DPI.
+const STATUS_DIVIDED_PART_PADDING: Dip = Dip(9);
 /// The right group takes the rest, at least this much.
 const STATUS_REST_MIN_WIDTH: Dip = Dip(100);
 /// The status bar's Cancel is this much taller than its font, less than
@@ -1905,15 +1910,21 @@ impl MemoryLayout {
     }
 }
 
-/// The width of a status bar part that shows a `text` wide text whole,
-/// after an icon when `icon` is true.
+/// The width of the status bar's first part, at its left edge, whose label
+/// shows a `text` wide text whole.
+pub(crate) fn status_first_part_width(text: Px, dpi: Dpi) -> Px {
+    text + STATUS_PART_PADDING.to_px(dpi)
+}
+
+/// The width of a status bar part after a divider that shows a `text` wide
+/// text whole, after an icon when `icon` is true.
 pub(crate) fn status_part_width(text: Px, icon: bool, dpi: Dpi) -> Px {
     let icon = if icon {
         icon_glyph_height(dpi) + glyph_gap(dpi)
     } else {
         Px(0)
     };
-    icon + text + STATUS_PART_PADDING.to_px(dpi)
+    icon + text + STATUS_DIVIDED_PART_PADDING.to_px(dpi)
 }
 
 /// The widths that a part of the status bar's right group needs to show

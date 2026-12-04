@@ -491,6 +491,9 @@ impl StatusBar {
         right: &[ValuePart],
         memory: Option<&MemoryCaptions>,
     ) -> StatusLayout {
+        // The totals read as one sentence, "… and 12 folders", only while no
+        // divider stands between them.
+        let joined = self.bar.hides_borders();
         let widths: Vec<RightWidth> = right
             .iter()
             .map(|item| {
@@ -498,6 +501,7 @@ impl StatusBar {
                     let connected = item
                         .connector
                         .as_ref()
+                        .filter(|_| joined)
                         .map(|connector| format!("{text} {connector}"));
                     self.bar
                         .part_width(connected.as_deref().unwrap_or(text), item.glyph)
@@ -512,7 +516,7 @@ impl StatusBar {
         let view = if view.is_empty() {
             Px(0)
         } else {
-            self.bar.part_width(&view, None)
+            self.bar.first_part_width(&view)
         };
         let dpi = self.bar.hwnd().dpi();
         let width = self.bar.hwnd().client_size().width;
@@ -560,38 +564,52 @@ impl StatusBar {
                 (Some(narrow), TextForm::Short) => narrow.text.as_str(),
                 _ => item.text.as_str(),
             };
-            Some((item, text, Severity::Normal))
+            Some((item, text, Severity::Normal, false))
         });
-        // The right group has a part also while it shows nothing.
+        // The right group has a part also while it shows nothing. A memory
+        // figure's part is as wide as its widest figure.
         let items = right_items.chain((shown == 0).then_some(None)).chain(
-            figures
-                .into_iter()
-                .flatten()
-                .map(|figure| Some((&figure.part, figure.part.text.as_str(), figure.severity))),
+            figures.into_iter().flatten().map(|figure| {
+                Some((
+                    &figure.part,
+                    figure.part.text.as_str(),
+                    figure.severity,
+                    true,
+                ))
+            }),
         );
         // The parts after them, Show inspector's or none, show nothing.
         let parts = (right_group..=part_widths.len()).zip(items.chain(std::iter::repeat(None)));
         for (part, item) in parts {
-            let text = item.map_or("", |(_, text, _)| text);
-            let connected = item.and_then(|(item, _, _)| {
+            let text = item.map_or("", |(_, text, _, _)| text);
+            let connected = item.and_then(|(item, _, _, _)| {
                 item.connector
                     .as_ref()
-                    .filter(|_| part + 1 < right_group + shown)
+                    .filter(|_| joined && part + 1 < right_group + shown)
                     .map(|connector| format!("{text} {connector}"))
             });
             let text = connected.as_deref().unwrap_or(text);
-            let total = item.is_some_and(|(item, _, _)| {
+            let total = item.is_some_and(|(item, _, _, _)| {
                 matches!(item.glyph, Some(Glyph::Page | Glyph::Folder))
             });
-            self.bar.set_text_with_border(part, text, !total);
+            // A leading tab centres the text, so a figure narrower than the
+            // widest has its spare room on both sides.
+            let centred = item.is_some_and(|(_, _, _, centred)| centred);
+            let shown_text = if centred {
+                std::borrow::Cow::Owned(format!("\t{text}"))
+            } else {
+                std::borrow::Cow::Borrowed(text)
+            };
+            self.bar.set_text_with_border(part, &shown_text, !total);
             // A part's tip shows only while its text is cut off. The files
             // total has the tooltip of its own, which also shows while its
             // text is whole but shortened.
-            let own_tip = item.is_some_and(|(item, _, _)| item.narrow.is_some());
+            let own_tip = item.is_some_and(|(item, _, _, _)| item.narrow.is_some());
             self.bar.set_tip(part, if own_tip { "" } else { text });
-            let (glyph, severity) = item.map_or((None, Severity::Normal), |(item, _, severity)| {
-                (item.glyph, severity)
-            });
+            let (glyph, severity) = item
+                .map_or((None, Severity::Normal), |(item, _, severity, _)| {
+                    (item.glyph, severity)
+                });
             self.bar.set_icon(part, glyph, severity_color(severity));
         }
         self.show_files_tip(right, &forms);

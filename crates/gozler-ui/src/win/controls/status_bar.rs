@@ -116,10 +116,10 @@ impl StatusBar {
         self.set_text_with_border(part, text, true);
     }
 
-    /// While dark every part has its border, because the visual style draws a
-    /// part without one on the bar's lighter ground.
+    /// Sets the text of `part`, without its border where `border` is false
+    /// and the bar [`Self::hides_borders`].
     pub(crate) fn set_text_with_border(self, part: usize, text: &str, border: bool) {
-        let style = if border || crate::win::dark::is_dark() {
+        let style = if border || !self.hides_borders() {
             0
         } else {
             SBT_NOBORDERS as usize
@@ -134,6 +134,13 @@ impl StatusBar {
             // copies it.
             unsafe { send_pointer(self.0, SB_SETTEXTW, part | style, text.as_ptr()) }
         });
+    }
+
+    /// Whether a part can show without its border. While dark every part
+    /// has its border, because the visual style draws a part without one on
+    /// the bar's lighter ground.
+    pub(crate) fn hides_borders(self) -> bool {
+        !crate::win::dark::is_dark()
     }
 
     pub(crate) fn text(self, part: usize) -> String {
@@ -170,11 +177,24 @@ impl StatusBar {
         crate::win::present::mark_rect_after(self.0, Some(self.native_part_rect(part)), change)
     }
 
-    /// The width of a part that shows `text` whole, after `glyph`'s icon
-    /// while icons show, as [`Self::set_icon`] shows it.
+    /// The width of a part after a divider that shows `text` whole, after
+    /// `glyph`'s icon while icons show, as [`Self::set_icon`] shows it.
     pub(crate) fn part_width(self, text: &str, glyph: Option<Glyph>) -> Px {
-        let text = Font::of(self.0).map_or(Px(0), |font| TextMeter::new(&font).width(text));
-        layout::status_part_width(text, glyph.is_some() && icons_shown(), self.0.dpi())
+        layout::status_part_width(
+            self.text_width(text),
+            glyph.is_some() && icons_shown(),
+            self.0.dpi(),
+        )
+    }
+
+    /// The width of the first part, at the bar's left edge, whose label
+    /// shows `text` whole.
+    pub(crate) fn first_part_width(self, text: &str) -> Px {
+        layout::status_first_part_width(self.text_width(text), self.0.dpi())
+    }
+
+    fn text_width(self, text: &str) -> Px {
+        Font::of(self.0).map_or(Px(0), |font| TextMeter::new(&font).width(text))
     }
 
     /// Where `part` is, in the bar's client coordinates, after
