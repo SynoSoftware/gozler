@@ -79,6 +79,8 @@ const CACHED_PATH_MAX: usize = 1024;
 /// folder paths fit (about 40 MB for every folder of a two-million-entry
 /// system volume), but a local user can create enough folders to add up to
 /// gigabytes, and the cache must not hold that under the index read lock.
+/// The arena's allocation stops doubling here too, so it never holds up to
+/// twice this.
 const CACHE_LIMIT: usize = 64 << 20;
 
 /// Builds the full paths of entries, caching each folder's path the first
@@ -93,6 +95,8 @@ pub(crate) struct DirPaths {
     form: NameForm,
     /// Every cached folder path, back to back, after the root's.
     arena: Vec<u8>,
+    /// The arena size past which the cache starts over: [`CACHE_LIMIT`].
+    limit: usize,
     root: (EntryIdx, Folder),
     /// Cached folders, and `None` for folders known to have no path. A folder
     /// missing here is not built yet, or has a path too long to cache.
@@ -122,6 +126,7 @@ impl DirPaths {
         Self {
             form,
             arena,
+            limit: CACHE_LIMIT,
             root: (index.root(), root),
             memo,
             last: None,
@@ -192,7 +197,7 @@ impl DirPaths {
         out: &mut Vec<u8>,
     ) -> Option<Ancestry> {
         out.clear();
-        if self.arena.len() > CACHE_LIMIT {
+        if self.arena.len() > self.limit {
             let (root_idx, root) = self.root;
             self.arena.truncate(root.end);
             self.memo.clear();
@@ -252,6 +257,13 @@ impl DirPaths {
             }
             if out.len() <= CACHED_PATH_MAX {
                 let start = self.arena.len();
+                let needed = start + out.len();
+                if needed > self.arena.capacity() {
+                    // Double as a Vec would, but never past the limit: left
+                    // alone, doubling ends anywhere up to twice it.
+                    let target = (self.arena.capacity() * 2).min(self.limit).max(needed);
+                    self.arena.reserve_exact(target - start);
+                }
                 self.arena.extend_from_slice(out);
                 let end = self.arena.len();
                 self.memo.insert(
@@ -833,6 +845,25 @@ mod tests {
                 dirs.arena.len() < 1 << 20,
                 "{} bytes cached",
                 dirs.arena.len()
+            );
+        }
+    }
+
+    /// The arena's allocation, not only its length, stays within its limit:
+    /// the paths of 11 nested folders add up to under 1000 bytes, but
+    /// doubling from the root's few bytes passes 1000.
+    #[test]
+    fn the_arena_allocates_no_more_than_its_limit() {
+        let (index, entries) = deep_index();
+        let mut dirs = DirPaths::new(&index, NameForm::Raw, r"C:\");
+        dirs.limit = 1000;
+        let mut out = Vec::new();
+        for &dir in entries.iter().step_by(2).take(11) {
+            assert!(dirs.folder_path_into(&index, dir, &mut out).is_some());
+            assert!(
+                dirs.arena.capacity() <= dirs.limit,
+                "capacity {}",
+                dirs.arena.capacity()
             );
         }
     }
