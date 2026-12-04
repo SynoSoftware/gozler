@@ -879,6 +879,114 @@ fn a_start_the_root_fails_scans_nothing() {
     assert_eq!(answers, (0, 0));
 }
 
+/// [`search`] with at most `helpers` helper threads for its name passes
+/// ([`NamePass`]); 0 tests every name on this thread alone.
+fn search_with_helpers(index: &VolumeIndex, query: &CompiledQuery, helpers: usize) -> usize {
+    let seen = SeenBy::Everything;
+    let never = AtomicBool::new(false);
+    let mut scan = Scan::new(index, MOUNT, query, &seen, &never);
+    scan.helpers = helpers;
+    scan.run(MOUNT, &[], SUBTREE_WALK_MAX);
+    scan.records.len()
+}
+
+/// Searches `query` on `index` [`RUNS`] times with helper threads and, right
+/// after each, without, and prints what the helpers gained in wall time and
+/// cost in the cycles of the whole process. Returns whether every pair was
+/// faster with helpers, the median wall time without helpers divided by the
+/// median with them, and the median cycles with helpers divided by those
+/// without. Both sides find the same matches.
+fn compare_helpers(what: &str, index: &VolumeIndex, query: &CompiledQuery) -> (bool, f64, f64) {
+    let run = |helpers: usize| {
+        let start = Instant::now();
+        let cycles = gozler_winfs::own_process_cycles();
+        let found = black_box(search_with_helpers(index, query, helpers));
+        let cycles = gozler_winfs::own_process_cycles() - cycles;
+        (found, start.elapsed().as_secs_f64(), cycles)
+    };
+    let (mut gains, mut costs, mut every_pair_faster) = (Vec::new(), Vec::new(), true);
+    for _ in 0..RUNS {
+        let (alone, alone_wall, alone_cycles) = run(0);
+        let (helped, helped_wall, helped_cycles) = run(MAX_HELPERS);
+        assert_eq!(alone, helped, "{what}");
+        gains.push(alone_wall / helped_wall);
+        costs.push(helped_cycles as f64 / alone_cycles.max(1) as f64);
+        every_pair_faster &= helped_wall < alone_wall;
+    }
+    gains.sort_by(f64::total_cmp);
+    costs.sort_by(f64::total_cmp);
+    let (gain, cost) = (gains[RUNS / 2], costs[RUNS / 2]);
+    eprintln!(
+        "{what}: {gain:.2} times faster in wall time with helpers (worst pair {:.2}, best {:.2}), \
+         {cost:.2} times the process cycles",
+        gains[0],
+        gains[RUNS - 1]
+    );
+    (every_pair_faster, gain, cost)
+}
+
+/// A name pass that the helper threads share finishes sooner in wall time
+/// than one that this thread runs alone, for a regex that a literal gives
+/// 65,536 candidate names or more ([`PARALLEL_NAMES_MIN`]) and for a
+/// wildcard with no literal, which tests every name of the volume. Helpers
+/// must be faster in every pair, by 1.5 times at the median, for at most 25%
+/// more cycles. It also prints the same on a volume of about 70,000 names,
+/// near [`PARALLEL_NAMES_MIN`], which shows whether a thread's start pays for
+/// itself there, and is not asserted: when it does not, the floor goes up.
+#[test]
+#[ignore = "optimization check: build.ps1 -Timing a_name_pass_beats_one_thread"]
+fn a_name_pass_beats_one_thread() {
+    if FREE_HELPERS.load(Ordering::Relaxed) == 0 {
+        eprintln!("this machine has no helper threads to spare: nothing to compare");
+        return;
+    }
+    let index = &VOLUME.index;
+    let by_regex = compiled(r"regex:report_\d+\.log");
+    let mut candidates = 0;
+    for_each_name_containing_any(index, &by_regex.prefilter, |_| {
+        candidates += 1;
+        true
+    });
+    assert!(
+        candidates >= PARALLEL_NAMES_MIN,
+        "{candidates} candidate names"
+    );
+    let by_wildcard = compiled("????????????");
+    assert!(
+        by_wildcard.prefilter.is_empty(),
+        "no literal drives the scan"
+    );
+    for (what, query) in [
+        (
+            format!("`regex:report_\\d+\\.log`, {candidates} names"),
+            &by_regex,
+        ),
+        (
+            format!("`????????????`, {} names", index.name_pairs().len()),
+            &by_wildcard,
+        ),
+    ] {
+        let (every_pair_faster, gain, cost) = compare_helpers(&what, index, query);
+        assert!(
+            every_pair_faster,
+            "{what}: a pair was not faster with helpers"
+        );
+        assert!(gain >= 1.5, "{what}: only {gain:.2} times faster");
+        assert!(cost <= 1.25, "{what}: {cost:.2} times the cycles");
+    }
+    let near_the_floor = Volume::build(7);
+    let names = near_the_floor.index.name_pairs().len();
+    assert!(
+        names >= PARALLEL_NAMES_MIN,
+        "{names} names: no helper joins"
+    );
+    compare_helpers(
+        &format!("`????????????` near the floor, {names} names"),
+        &near_the_floor.index,
+        &by_wildcard,
+    );
+}
+
 /// A search whose client left tests no more entries ([`Scan::stopped`]), on
 /// the full pass and on the name scan.
 #[test]

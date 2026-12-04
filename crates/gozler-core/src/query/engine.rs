@@ -47,8 +47,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 use std::borrow::Cow;
+use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// How many matches are files and how many are folders, and the space each
@@ -203,8 +205,12 @@ pub(crate) const MAX_QUERY_TERMS: usize = 256;
 /// up to [`REGEX_SIZE_LIMIT`] for each of its forward and reverse automata, up
 /// to [`REGEX_CACHE_LIMIT`] of lazy DFA cache for each, and a one-pass DFA of
 /// up to 1 MiB that the `regex` crate does not let a caller lower, so the cap
-/// keeps a query from any local user to tens of megabytes. One expression can
-/// hold any number of alternatives.
+/// keeps a query from any local user to tens of megabytes. A name pass that
+/// runs on helper threads ([`NamePass`]) gives each helper a lazy DFA cache of
+/// its own, forward and reverse, up to [`REGEX_CACHE_LIMIT`] each, for each
+/// regex, so the bound grows by at most [`MAX_HELPERS`] such caches for each
+/// regex while the pass runs. One expression can hold any number of
+/// alternatives.
 pub(crate) const MAX_QUERY_REGEXES: usize = 8;
 
 /// The largest compiled automaton of one regular expression, a tenth of the
@@ -2222,6 +2228,13 @@ impl<'a> Compared<'a> {
 /// sort compares no names but within the runs of matches whose keys are
 /// equal. A limited search sorted by a key that the entry alone gives keeps
 /// only the matches that can be among its rows ([`Kept`]).
+///
+/// A clause that a name decides is tested once for each distinct name, also
+/// when the query has no literal to scan for, and a pass of 65,536 names or
+/// more with a wildcard, an ordered term, a regex or `ext:` shares the names
+/// between this thread and up to 3 helper threads that it starts for the pass
+/// ([`NamePass`]); the answer is the same for any number of helpers. Only this
+/// thread holds the index's read lock.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn find_matches(
     index: &VolumeIndex,
@@ -2833,25 +2846,7 @@ fn visit_candidates<const READS_PATH: bool>(
     // `ext:` clause is decided per name too, and leaves a test per entry
     // that it is a file.
     if !query.prefilter.is_empty() {
-        let mut by_name = Vec::new();
-        let mut by_extension = Vec::new();
-        let mut by_entry = Vec::new();
-        for clause in scan.entry_clauses.iter().copied() {
-            if !query.match_case && clause.is_proven_by(&query.prefilter) {
-                continue;
-            }
-            if clause.tests_only_name() {
-                by_name.push(clause);
-            } else if clause.tests_only_extension() {
-                by_extension.push(clause);
-            } else {
-                by_entry.push(clause);
-            }
-        }
-        if !by_extension.is_empty() {
-            by_entry.insert(0, &query.files);
-        }
-        scan.entry_clauses = by_entry;
+        let test = NameTest::take(scan);
         // A scope walk that priced this scan already found the names.
         let mut names = prefilter_names.unwrap_or_else(|| {
             let mut ids = Vec::new();
@@ -2861,47 +2856,20 @@ fn visit_candidates<const READS_PATH: bool>(
             });
             ids
         });
-        let Scratch {
-            code_points,
-            extension,
-            ..
-        } = &mut scan.scratch;
         // Each name tested counts toward the time limit as a candidate does.
         // Past it, the names not yet tested are dropped, and the entries of
         // those that passed are kept as [`Scan::visit_named`] says.
-        let time_limit = &mut scan.time_limit;
-        if !by_name.is_empty() || !by_extension.is_empty() {
-            names.retain(|&id| {
-                let name = if query.match_case {
-                    index.name_of(id)
-                } else {
-                    index.folded_name_of(id)
-                };
-                !time_limit.passed()
-                    && by_name
-                        .iter()
-                        .all(|clause| clause.passes_name(name, code_points))
-                    && (by_extension.iter())
-                        .all(|clause| clause.passes_as_file(index.name_of(id), extension))
+        if !test.is_empty() {
+            let passed = scan.test_names(names.len(), test.is_costly(), |position, scratch| {
+                test.passes(names[position], scratch)
+            });
+            let mut position = 0;
+            names.retain(|_| {
+                position += 1;
+                has_bit(&passed, position - 1)
             });
         }
-        // With nothing left to test of an entry, each one is kept as found,
-        // and a limited page sorted by name walks the names in key order.
-        if !READS_PATH
-            && scan.entry_clauses.is_empty()
-            && scope.is_empty()
-            && matches!(scan.seen_by, SeenBy::Everything)
-            && !index.has_orphans()
-        {
-            if let Some(dir) = scan.limited_name_sort()
-                && scan.keep_named(&names, dir)
-            {
-                return;
-            }
-            visit_named_entries::<false, false>(scan, &names, scope);
-        } else {
-            visit_named_entries::<READS_PATH, true>(scan, &names, scope);
-        }
+        visit_found_names::<READS_PATH>(scan, &names, scope);
         return;
     }
 
@@ -2931,8 +2899,28 @@ fn visit_candidates<const READS_PATH: bool>(
         scan.records.clear();
     }
 
-    // Slow path: no name literal (only filters, path terms, all-wildcard
-    // patterns, or text outside ASCII that matches case), or a case-sensitive
+    // No name literal, but the name alone decides the cheapest clause, such
+    // as an all-wildcard pattern or a regex with no text to scan for: every
+    // clause that tests the name alone is tested once for each distinct name
+    // that an entry bears, not once for each entry. A cheaper clause that
+    // reads a column goes first and keeps the pass over every entry below.
+    if scan
+        .entry_clauses
+        .first()
+        .is_some_and(|clause| clause.tests_only_name() || clause.tests_only_extension())
+    {
+        let test = NameTest::take(scan);
+        // A name no entry bears is zero-filled in the arenas.
+        let passed = scan.test_names(index.name_pairs().len(), test.is_costly(), |id, scratch| {
+            let id = id as NameId;
+            index.name_refcount(id) > 0 && test.passes(id, scratch)
+        });
+        visit_found_names::<READS_PATH>(scan, &set_bits(&passed), scope);
+        return;
+    }
+
+    // Slow path: no name literal (only filters, path terms, or text outside
+    // ASCII that matches case), or a case-sensitive
     // path term. Iterate every live entry. The empty search with no scope, as
     // a full export runs, matches every entry, so its records are reserved
     // once: a list that grows holds its old and new buffers together. Other
@@ -2975,6 +2963,102 @@ fn visit_candidates<const READS_PATH: bool>(
         if !index.is_synthetic(idx) && !scan.visit::<READS_PATH>(idx, scope) {
             break;
         }
+    }
+}
+
+/// The clauses of a scan that a name decides, taken out of
+/// [`Scan::entry_clauses`], so each is tested once for each distinct name and
+/// not once for each entry that bears it.
+struct NameTest<'q, 'i> {
+    index: &'i VolumeIndex,
+    match_case: bool,
+    /// Clauses that test only the name.
+    by_name: Vec<&'q CompiledClause>,
+    /// Clauses that test only the extension, which a file passes by its name;
+    /// [`CompiledQuery::files`] then stays to turn a folder away.
+    by_extension: Vec<&'q CompiledClause>,
+}
+
+impl<'q, 'i> NameTest<'q, 'i> {
+    /// Moves the clauses that a name decides out of `scan.entry_clauses`,
+    /// leaving those that read the entry, and, beside an `ext:` clause, the
+    /// test that the entry is a file. A clause that every name holding a
+    /// literal of the prefilter passes is dropped.
+    fn take(scan: &mut Scan<'q, 'i>) -> Self {
+        let query = scan.query;
+        let mut test = Self {
+            index: scan.index,
+            match_case: query.match_case,
+            by_name: Vec::new(),
+            by_extension: Vec::new(),
+        };
+        let mut by_entry = Vec::new();
+        for clause in scan.entry_clauses.iter().copied() {
+            if !query.match_case && clause.is_proven_by(&query.prefilter) {
+                continue;
+            }
+            if clause.tests_only_name() {
+                test.by_name.push(clause);
+            } else if clause.tests_only_extension() {
+                test.by_extension.push(clause);
+            } else {
+                by_entry.push(clause);
+            }
+        }
+        if !test.by_extension.is_empty() {
+            by_entry.insert(0, &query.files);
+        }
+        scan.entry_clauses = by_entry;
+        test
+    }
+
+    fn is_empty(&self) -> bool {
+        self.by_name.is_empty() && self.by_extension.is_empty()
+    }
+
+    /// Whether a clause tests with a matcher dear enough to share between
+    /// threads: a wildcard, an ordered term, a regex or `ext:` (cost 3 or
+    /// more), not a plain word.
+    fn is_costly(&self) -> bool {
+        (self.by_name.iter().chain(&self.by_extension)).any(|clause| clause.cost().1 >= 3)
+    }
+
+    /// Whether name `id` passes every clause.
+    fn passes(&self, id: NameId, scratch: &mut Scratch) -> bool {
+        let index = self.index;
+        let name = if self.match_case {
+            index.name_of(id)
+        } else {
+            index.folded_name_of(id)
+        };
+        (self.by_name.iter()).all(|clause| clause.passes_name(name, &mut scratch.code_points))
+            && (self.by_extension.iter())
+                .all(|clause| clause.passes_as_file(index.name_of(id), &mut scratch.extension))
+    }
+}
+
+/// Visits the entries that bear one of `names`, which pass the clauses that a
+/// name decides. With nothing left to test of an entry, each one is kept as
+/// found, and a limited page sorted by name walks the names in key order.
+fn visit_found_names<const READS_PATH: bool>(
+    scan: &mut Scan<'_, '_>,
+    names: &[NameId],
+    scope: &[EntryIdx],
+) {
+    if !READS_PATH
+        && scan.entry_clauses.is_empty()
+        && scope.is_empty()
+        && matches!(scan.seen_by, SeenBy::Everything)
+        && !scan.index.has_orphans()
+    {
+        if let Some(dir) = scan.limited_name_sort()
+            && scan.keep_named(names, dir)
+        {
+            return;
+        }
+        visit_named_entries::<false, false>(scan, names, scope);
+    } else {
+        visit_named_entries::<READS_PATH, true>(scan, names, scope);
     }
 }
 
@@ -3298,6 +3382,9 @@ struct Scan<'q, 'i> {
     /// Set when the request is stopped, because its client left.
     stop: &'i AtomicBool,
     time_limit: TimeLimit,
+    /// The most helper threads the scan's name passes ([`NamePass`]) ask the
+    /// budget for; a check sets it to 0 to run the same pass on one thread.
+    helpers: usize,
 }
 
 /// How long one search may test the entries of one volume. It holds the
@@ -3335,6 +3422,26 @@ impl TimeLimit {
         }
     }
 
+    /// The limit of a helper thread of the same scan: the same deadline, and
+    /// a clock read at its first candidate, so a helper that starts past the
+    /// deadline tests nothing.
+    fn for_helper(&self) -> Self {
+        Self {
+            deadline: self.deadline,
+            until_clock: 1,
+            reached: false,
+        }
+    }
+
+    /// Takes in that a helper's copy of this limit passed the deadline, so
+    /// the scan tests no more entries and the answer is marked incomplete.
+    fn absorb(&mut self, helper_reached: bool) {
+        if helper_reached {
+            self.reached = true;
+            self.until_clock = 1;
+        }
+    }
+
     /// Counts one candidate, and tells whether the scan passed its deadline.
     #[inline]
     fn passed(&mut self) -> bool {
@@ -3356,6 +3463,161 @@ impl TimeLimit {
         };
         self.reached
     }
+}
+
+/// The most helper threads one name pass uses, and the most all name passes
+/// use together at one time, which [`FREE_HELPERS`] also caps by the cores.
+const MAX_HELPERS: usize = 3;
+
+/// How few candidates a name pass tests on the calling thread alone: below
+/// this, starting a thread costs about what it saves.
+const PARALLEL_NAMES_MIN: usize = 1 << 16;
+
+/// The words of 64 candidates that a helper takes at a time: 4,096
+/// candidates, so one lock of the chunk list serves many name tests.
+const CHUNK_WORDS: usize = 64;
+
+/// The helper threads free for name passes, for all searches together. A
+/// pass takes what is free ([`Lease`]), so a second slow search at the same
+/// time gets none and runs on its own thread as before, and a busy machine
+/// is not loaded with more threads than cores. Half the cores less the
+/// calling thread's own, because the machine also runs other work.
+static FREE_HELPERS: LazyLock<AtomicUsize> = LazyLock::new(|| {
+    let cores = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    AtomicUsize::new((cores / 2).saturating_sub(1).min(MAX_HELPERS))
+});
+
+/// Helper threads taken from [`FREE_HELPERS`], given back when dropped.
+struct Lease(usize);
+
+impl Lease {
+    /// Takes up to `most` of the free helpers.
+    fn take(most: usize) -> Self {
+        let mut free = FREE_HELPERS.load(Ordering::Relaxed);
+        loop {
+            let taken = free.min(most);
+            match FREE_HELPERS.compare_exchange_weak(
+                free,
+                free - taken,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Self(taken),
+                Err(now) => free = now,
+            }
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        FREE_HELPERS.fetch_add(self.0, Ordering::Relaxed);
+    }
+}
+
+/// One pass that tests the names of a scan, a candidate at a time, on the
+/// calling thread and up to `helpers` threads that it starts for the pass.
+///
+/// The candidates split into chunks of whole 64-candidate words; each thread
+/// takes the next chunk from a list under a lock and sets the bits of its own
+/// words, so no thread waits for another's bits and the answer is the same for
+/// any number of helpers. A helper never takes the index's read lock, because
+/// the calling thread holds it and a reader waits behind a waiting writer.
+struct NamePass<'a> {
+    stop: &'a AtomicBool,
+    helpers: usize,
+    chunk_words: usize,
+}
+
+impl NamePass<'_> {
+    /// One bit for each of `count` candidates, set when `passes(candidate,
+    /// scratch)` holds. The calling thread counts the candidates it tests on
+    /// `limit`; each helper has a limit of its own with the same deadline
+    /// ([`TimeLimit::for_helper`]), and `limit` takes in that any passed it.
+    /// A thread that is stopped or past its deadline tests no more
+    /// candidates, so their bits stay clear.
+    fn run<F>(&self, count: usize, limit: &mut TimeLimit, passes: F) -> Vec<u64>
+    where
+        F: Fn(usize, &mut Scratch) -> bool + Sync,
+    {
+        let mut bits = vec![0u64; count.div_ceil(64)];
+        {
+            let chunks = Mutex::new(bits.chunks_mut(self.chunk_words).enumerate());
+            let (chunks, passes) = (&chunks, &passes);
+            std::thread::scope(|scope| {
+                // A thread that does not start leaves its chunks to the rest.
+                let started: Vec<_> = (0..self.helpers)
+                    .filter_map(|_| {
+                        let mut own = limit.for_helper();
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, move || self.test(chunks, count, &mut own, passes))
+                            .ok()
+                    })
+                    .collect();
+                let own = self.test(chunks, count, limit, passes);
+                limit.absorb(own);
+                for helper in started {
+                    let reached = helper.join().expect("a name test does not panic");
+                    limit.absorb(reached);
+                }
+            });
+        }
+        bits
+    }
+
+    /// Tests the chunks that `chunks` still holds, and tells whether `limit`
+    /// passed its deadline.
+    fn test<F>(
+        &self,
+        chunks: &Mutex<std::iter::Enumerate<std::slice::ChunksMut<'_, u64>>>,
+        count: usize,
+        limit: &mut TimeLimit,
+        passes: &F,
+    ) -> bool
+    where
+        F: Fn(usize, &mut Scratch) -> bool + Sync,
+    {
+        let mut scratch = Scratch::default();
+        loop {
+            let next = chunks
+                .lock()
+                .expect("nothing panics while it holds the chunk list")
+                .next();
+            let Some((chunk, words)) = next else {
+                return limit.reached;
+            };
+            let first = chunk * self.chunk_words * 64;
+            for (n, word) in words.iter_mut().enumerate() {
+                let start = first + n * 64;
+                for candidate in start..(start + 64).min(count) {
+                    if self.stop.load(Ordering::Relaxed) || limit.passed() {
+                        return limit.reached;
+                    }
+                    if passes(candidate, &mut scratch) {
+                        *word |= 1 << (candidate - start);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether the bit of `candidate` is set in `bits` ([`NamePass::run`]).
+fn has_bit(bits: &[u64], candidate: usize) -> bool {
+    bits[candidate / 64] & (1 << (candidate % 64)) != 0
+}
+
+/// The candidates whose bit is set in `bits`, ascending.
+fn set_bits(bits: &[u64]) -> Vec<NameId> {
+    let mut ids = Vec::new();
+    for (n, &word) in bits.iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            ids.push((n * 64 + word.trailing_zeros() as usize) as NameId);
+            word &= word - 1;
+        }
+    }
+    ids
 }
 
 impl<'q, 'i> Scan<'q, 'i> {
@@ -3430,6 +3692,7 @@ impl<'q, 'i> Scan<'q, 'i> {
             deepest: query.deepest(),
             stop,
             time_limit: TimeLimit::start(),
+            helpers: MAX_HELPERS,
         }
     }
 
@@ -3456,6 +3719,30 @@ impl<'q, 'i> Scan<'q, 'i> {
     /// a relaxed load and a count, cheap enough for every candidate.
     fn stopped(&mut self) -> bool {
         self.stop.load(Ordering::Relaxed) || self.time_limit.passed()
+    }
+
+    /// Tests `count` candidate names with `passes` ([`NamePass`]) and gives
+    /// one bit each. Helper threads join only a pass of
+    /// [`PARALLEL_NAMES_MIN`] candidates or more, whose test is `costly`
+    /// (some matcher costs 3 or more, [`Check::cost`]): a plain word's test
+    /// costs less than the thread that would run it.
+    fn test_names(
+        &mut self,
+        count: usize,
+        costly: bool,
+        passes: impl Fn(usize, &mut Scratch) -> bool + Sync,
+    ) -> Vec<u64> {
+        let lease = if costly && count >= PARALLEL_NAMES_MIN {
+            Lease::take(self.helpers)
+        } else {
+            Lease(0)
+        };
+        let pass = NamePass {
+            stop: self.stop,
+            helpers: lease.0,
+            chunk_words: CHUNK_WORDS,
+        };
+        pass.run(count, &mut self.time_limit, passes)
     }
 
     /// The entries below `root` that can match: every one, or those down to
@@ -4448,16 +4735,23 @@ mod tests {
     /// A clause of several name terms or `ext:` values scans the names for
     /// one literal of each, and finds what testing every entry finds. A
     /// literal left out wrongly, such as one dropped as holding another it
-    /// does not hold, would hide matches without any error.
+    /// does not hold, would hide matches without any error. A query with no
+    /// literal, whose name clauses are tested once for each distinct name,
+    /// finds the same: over a name that two entries bear and a name that no
+    /// entry bears since its file was removed, an entry added or lost by that
+    /// pass would show here.
     #[test]
     fn a_union_prefilter_finds_what_testing_every_entry_finds() {
         let mut idx = sample_index();
-        for (i, name) in ["report2.txt", "kernel32.dll", "x.jpg", "readme"]
+        for (i, name) in ["report2.txt", "kernel32.dll", "x.jpg", "readme", "a1b2.txt"]
             .iter()
             .enumerate()
         {
             idx.insert_enum(&enum_rec(frn(500 + i as u64), frn(100), name, false));
         }
+        idx.insert_enum(&enum_rec(frn(600), frn(101), "notes.txt", false));
+        idx.insert_enum(&enum_rec(frn(601), frn(100), "gone9.txt", false));
+        idx.apply_batch(&Batch::of(&[delete(frn(601))]));
         for (text, literals) in [
             ("report|notes", 2),
             ("*.pdf|*.jpg", 2),
@@ -4467,6 +4761,9 @@ mod tests {
             ("report|notes size:>1", 2),
             ("!report", 0),
             ("report|file:", 0),
+            ("?????", 0),
+            (r"regex:\d", 0),
+            ("!report !notes", 0),
         ] {
             let query = compiled(text);
             assert_eq!(query.prefilter.len(), literals, "{text}");
@@ -4927,7 +5224,8 @@ mod tests {
     /// A scan past its time limit tests no more entries and keeps the
     /// matches it found, so the search answers with them, marked partial,
     /// rather than with nothing: a wildcard with no text to scan for tests
-    /// every entry, and its deadline has passed when it starts. A name-only
+    /// every name, and its deadline has passed when it starts, so the names
+    /// tested before the limit are the matches found. A name-only
     /// clause beside a prefilter literal tests names instead, and the limit
     /// passes after some passed: their entries are the matches found, as
     /// rows and in the total alike, also for a page sorted by name. Testing
@@ -4940,7 +5238,7 @@ mod tests {
             idx.insert_enum(&enum_rec(frn(100 + i), NTFS_ROOT_FRN, &name, false));
         }
         let query = compiled("?*");
-        assert!(query.prefilter.is_empty(), "the scan tests every entry");
+        assert!(query.prefilter.is_empty(), "no literal drives the scan");
         let never = AtomicBool::new(false);
         let mut scan = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
         scan.time_limit.deadline = Instant::now();
@@ -4985,6 +5283,64 @@ mod tests {
             let rows = |found: usize| limit.map_or(found, |n| (n as usize).min(found));
             assert_eq!(rows(scan.records.len()), rows(total), "{limit:?}");
         }
+    }
+
+    /// A pass with helpers sets the bit of each candidate that passes, at the
+    /// right offset, and keeps the last partial word: a chunk written at the
+    /// wrong offset, or a last word lost, shows as another set of bits.
+    #[test]
+    fn a_name_pass_with_helpers_sets_exactly_the_bits_that_pass() {
+        let never = AtomicBool::new(false);
+        let pass = NamePass {
+            stop: &never,
+            helpers: 3,
+            chunk_words: 1,
+        };
+        let bits = pass.run(1000, &mut TimeLimit::start(), |p, _| p % 3 == 0);
+        let found: Vec<usize> = (0..1000).filter(|&p| has_bit(&bits, p)).collect();
+        assert_eq!(found, (0..1000).step_by(3).collect::<Vec<_>>());
+        assert_eq!(set_bits(&bits).len(), found.len());
+    }
+
+    /// A pass whose deadline has passed reports it, with helpers started past
+    /// the deadline as well as on the calling thread, and tests few names:
+    /// an incomplete answer reported complete would hide the limit.
+    #[test]
+    fn a_name_pass_past_its_deadline_reports_it() {
+        let never = AtomicBool::new(false);
+        let pass = NamePass {
+            stop: &never,
+            helpers: 3,
+            chunk_words: 1,
+        };
+        let mut limit = TimeLimit::start();
+        limit.deadline = Instant::now();
+        let tested = AtomicUsize::new(0);
+        pass.run(100_000, &mut limit, |_, _| {
+            tested.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert!(limit.reached);
+        assert!(tested.load(Ordering::Relaxed) < 4 * CANDIDATES_PER_CLOCK_READ as usize);
+    }
+
+    /// A stopped pass tests no name, on any thread: a cancelled search must
+    /// not keep several cores busy until its time limit.
+    #[test]
+    fn a_stopped_name_pass_tests_no_name() {
+        let stopped = AtomicBool::new(true);
+        let pass = NamePass {
+            stop: &stopped,
+            helpers: 3,
+            chunk_words: 1,
+        };
+        let tested = AtomicUsize::new(0);
+        let bits = pass.run(10_000, &mut TimeLimit::start(), |_, _| {
+            tested.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+        assert_eq!(tested.load(Ordering::Relaxed), 0);
+        assert!(set_bits(&bits).is_empty());
     }
 
     #[test]
