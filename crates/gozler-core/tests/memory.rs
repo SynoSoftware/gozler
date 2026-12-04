@@ -1,8 +1,9 @@
 //! Memory budgets, so a change that makes the index or a search take much
 //! more memory fails the build: the bytes an index allocates for each entry,
 //! and the most heap the window's first-chunk search holds at once. Each
-//! budget is its measured figure plus about a tenth; a change that needs more
-//! raises it, and its commit says why (docs/DESIGN.md, "Memory budget").
+//! budget is its measured figure plus 1%, the most the owner accepts for a
+//! feature; a change that needs more raises it, and its commit says why
+//! (docs/DESIGN.md, "Memory budget").
 
 use gozler_core::index::{NTFS_ROOT_FRN, VolumeIndex};
 use gozler_core::query::{
@@ -16,14 +17,15 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// The bytes the index allocates for each entry: 106 measured.
-const INDEX_BYTES_PER_ENTRY: u64 = 117;
-/// The most heap the empty search's first chunk holds at once: 291,156
+/// The bytes the index allocates for each 100 entries: 10,686 measured.
+/// Counted per 100, because a whole byte per entry is near 1%.
+const INDEX_BYTES_PER_100_ENTRIES: u64 = 10_792;
+/// The most heap the empty search's first chunk holds at once: 291,188
 /// measured, most of it the 16,384 rows.
-const EMPTY_SEARCH_PEAK: usize = 320_000;
+const EMPTY_SEARCH_PEAK: usize = 294_099;
 /// The most heap the first chunk of `report`, a word in most names, holds:
-/// 543,134 measured, most of it the 16,384 rows and a bit for each slot.
-const BROAD_SEARCH_PEAK: usize = 598_000;
+/// 543,046 measured, most of it the 16,384 rows and a bit for each slot.
+const BROAD_SEARCH_PEAK: usize = 548_476;
 
 /// The system heap, counting the bytes it holds now and the most at once.
 struct Counting;
@@ -194,14 +196,14 @@ fn first_chunk_peak(index: &VolumeIndex, text: &str) -> usize {
 #[test]
 fn the_index_and_the_first_chunk_of_a_search_stay_within_their_budgets() {
     let index = volume_index();
-    let per_entry = index.memory().total().allocated / index.len() as u64;
+    let per_100 = index.memory().total().allocated * 100 / index.len() as u64;
     let empty = first_chunk_peak(&index, "");
     let broad = first_chunk_peak(&index, "report");
     let past: Vec<String> = [
         (
-            "the index, in bytes per entry",
-            per_entry as usize,
-            INDEX_BYTES_PER_ENTRY as usize,
+            "the index, in bytes per 100 entries",
+            per_100 as usize,
+            INDEX_BYTES_PER_100_ENTRIES as usize,
         ),
         (
             "the empty search, in bytes at its peak",
