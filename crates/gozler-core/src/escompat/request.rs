@@ -105,33 +105,30 @@ fn scope_folders(plan: &EsPlan, working_dir: &str) -> Vec<String> {
         .collect()
 }
 
-/// With several scope folders, takes out each that `skip` accepts, such as
-/// a folder that does not exist, so one folder that cannot be searched does
-/// not refuse the others, and returns them, absolute, in the order typed.
-/// When `skip` accepts every folder, the last stays, so that the search
-/// refuses it as it refuses a single folder of that kind, after the caller
-/// names the others.
+/// With several scope folders, returns each that `skip` accepts, such as a
+/// folder that does not exist, absolute, in the order typed, for the caller
+/// to name. They stay in `plan`, so one folder that cannot be searched does
+/// not refuse the others, and the request keeps several folders, of which
+/// gozlerd names each other one it leaves out. When `skip` accepts every
+/// folder, all but the last are taken out, so that the search refuses the
+/// last as it refuses a single folder of that kind, after the caller names
+/// the others.
 pub fn drop_scopes(
     plan: &mut EsPlan,
     working_dir: &str,
     skip: impl Fn(&str) -> bool,
 ) -> Vec<String> {
-    if plan.scopes.len() < 2 {
+    let typed = plan.scopes.len();
+    if typed < 2 {
         return Vec::new();
     }
-    let folders = scope_folders(plan, working_dir);
-    let mut skipped: Vec<bool> = folders.iter().map(|folder| skip(folder)).collect();
-    if skipped.iter().all(|&skipped| skipped) {
-        *skipped.last_mut().expect("several scope folders") = false;
+    let mut skipped = scope_folders(plan, working_dir);
+    skipped.retain(|folder| skip(folder));
+    if skipped.len() == typed {
+        plan.scopes.drain(..typed - 1);
+        skipped.pop();
     }
-    let mut flags = skipped.iter();
-    plan.scopes
-        .retain(|_| !flags.next().expect("one flag for each scope folder"));
-    folders
-        .into_iter()
-        .zip(skipped)
-        .filter_map(|(folder, skipped)| skipped.then_some(folder))
-        .collect()
+    skipped
 }
 
 #[cfg(test)]
@@ -217,18 +214,21 @@ mod tests {
         assert_eq!(several["query"], one["query"]);
     }
 
-    /// One folder that does not exist must not refuse the others. When none
-    /// can be searched, the last stays, so that the search refuses it as it
-    /// refuses a single folder, and the others are returned to be named.
+    /// One folder that does not exist must not refuse the others, and stays
+    /// in the request, so it keeps several folders and gozlerd names each
+    /// other one it leaves out. When none can be searched, the last stays
+    /// alone, so that the search refuses it as it refuses a single folder,
+    /// and the others are returned to be named.
     #[test]
-    fn a_scope_folder_that_cannot_be_searched_is_dropped_unless_all_are() {
+    fn a_scope_folder_that_cannot_be_searched_is_named_and_kept_unless_all_are() {
         let gone = |folder: &str| folder.ends_with("gone");
-        let mut several = plan(&["-path", r"C:\gone", "-path", "here", "-path", r"D:\gone"]);
+        let typed = ["-path", r"C:\gone", "-path", "here", "-path", r"D:\gone"];
+        let mut several = plan(&typed);
         assert_eq!(
             drop_scopes(&mut several, r"C:\work", gone),
             [r"C:\gone", r"D:\gone"]
         );
-        assert_eq!(several.scopes, [ScopeFolder::Dir("here".to_string())]);
+        assert_eq!(several.scopes, plan(&typed).scopes);
 
         let mut all = plan(&["-path", r"C:\gone", "-path", r"D:\gone"]);
         assert_eq!(drop_scopes(&mut all, r"C:\work", gone), [r"C:\gone"]);

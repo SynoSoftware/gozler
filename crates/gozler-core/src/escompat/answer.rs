@@ -16,7 +16,7 @@ pub struct Answer {
     /// The parts of the query that gozlerd could not read, so it searched
     /// without them ([`Response::Skipped`](crate::proto::Response::Skipped)).
     pub skipped: Vec<String>,
-    /// The scope folders of several that do not exist, so gozler left them
+    /// The scope folders of several that do not exist, which gozlerd left
     /// out of the search.
     pub folders_missing: Vec<String>,
     /// The scope folders of several that gozlerd left out
@@ -93,14 +93,17 @@ impl Answer {
             warnings.push(Warning::Skipped(self.skipped.join(", ")));
         }
         let left_out = &self.folders_left_out;
+        // gozlerd leaves out a missing folder too, which is named once, as
+        // missing.
+        let unnamed = |folder: &&String| !self.folders_missing.contains(folder);
         let folders: Vec<String> = (self.folders_missing.iter())
             .map(|folder| format!("{folder} does not exist"))
             .chain(
-                (left_out.not_indexed.iter())
+                (left_out.not_indexed.iter().filter(unnamed))
                     .map(|folder| format!("{folder} is not on an indexed volume")),
             )
             .chain(
-                (left_out.not_in_index.iter())
+                (left_out.not_in_index.iter().filter(unnamed))
                     .map(|folder| format!("{folder} is not in the index")),
             )
             .collect();
@@ -298,14 +301,15 @@ mod tests {
     }
 
     /// A `-path` folder that was left out may hold matches, so the answer
-    /// names it and exits 2, also for no matches (9) or a cut list (10).
+    /// names it once and exits 2, also for no matches (9) or a cut list (10).
+    /// gozlerd also leaves out the folder that gozler found missing.
     #[test]
     fn a_folder_left_out_exits_2_and_is_named() {
         let left_out = |total, shown| Answer {
             folders_missing: vec![r"C:\gone".into()],
             folders_left_out: FoldersLeftOut {
                 not_indexed: vec![r"E:\x".into()],
-                not_in_index: vec![r"C:\off".into()],
+                not_in_index: vec![r"C:\gone".into(), r"C:\off".into()],
             },
             ..answer(total, shown, false)
         };

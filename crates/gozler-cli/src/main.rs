@@ -212,8 +212,9 @@ mod win {
             time_zone: gozler_winfs::local_time_zone(),
         };
         let cwd = working_dir()?;
-        // Of several scope folders, one that does not exist is left out and
-        // named in a warning; a single one, or every one, is refused below.
+        // Of several scope folders, one that does not exist is named in a
+        // warning, and gozlerd leaves it out; a single one, or every one, is
+        // refused below.
         // A search refused after that names them before the refusal, which
         // otherwise reads as the only folder that failed.
         let folders_missing = drop_scopes(&mut plan, &cwd, folder_is_missing);
@@ -230,8 +231,8 @@ mod win {
     }
 
     /// Sends the search of `plan`, made absolute against `cwd`, and writes
-    /// its answer. `folders_missing` are the scope folders already left out,
-    /// which the answer names.
+    /// its answer. `folders_missing` are the scope folders of several that
+    /// do not exist, which the answer names.
     fn send_search(
         plan: EsPlan,
         cwd: &str,
@@ -239,7 +240,9 @@ mod win {
         folders_missing: &[String],
     ) -> Result<ExitCode, Failure> {
         let request = build_search(&plan, cwd, start).map_err(Failure::Query)?;
-        if let Some(folder) = request.scope.as_deref().filter(|f| folder_is_missing(f)) {
+        if let Some(folder) = (request.scope.as_deref())
+            .filter(|f| request.more_scopes.is_empty() && folder_is_missing(f))
+        {
             return Err(Failure::MissingFolder(folder.to_string()));
         }
 
