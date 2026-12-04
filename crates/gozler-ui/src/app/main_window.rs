@@ -6173,8 +6173,10 @@ impl WindowProc for MainWindow {
                 self.show_warning(hwnd);
                 Some(LRESULT(0))
             }
+            // A second start without a request shows the window as the
+            // person left it; a request picks its own mode.
             Message::Other(msg) if msg == self.show_message => {
-                self.show_mode(hwnd, Mode::Search);
+                self.show_window(hwnd);
                 Some(LRESULT(0))
             }
             // A start of another program (DESIGN.md: Window lifetime).
