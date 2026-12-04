@@ -40,6 +40,9 @@ pub struct Answer {
     pub tests_writes: bool,
     /// The writes of a volume in scope cover only part of the last hour.
     pub writes_partial: bool,
+    /// The query holds two or more plain words, which must all match: when
+    /// nothing does, a hint says that `|` matches any of them.
+    pub several_words: bool,
 }
 
 impl Answer {
@@ -60,6 +63,7 @@ impl Answer {
             metadata_pending: false,
             tests_writes: query.tests_writes(),
             writes_partial: false,
+            several_words: query.plain_words() >= 2,
         }
     }
 
@@ -122,6 +126,9 @@ impl Answer {
                 total: self.total,
             });
         }
+        if self.total == 0 && self.several_words {
+            warnings.push(Warning::NoMatchForAllWords);
+        }
         warnings
     }
 
@@ -172,6 +179,9 @@ pub enum Warning {
     WritesPartial,
     /// The limit showed `shown` of `total` matches.
     Truncated { shown: u64, total: u64 },
+    /// Nothing matched all of two or more plain words. A hint, so the exit
+    /// code stays as the matches say.
+    NoMatchForAllWords,
 }
 
 impl Warning {
@@ -184,7 +194,7 @@ impl Warning {
             | Warning::SizesOrDatesUnknown
             | Warning::WritesPartial => ExitCode::Incomplete,
             Warning::Truncated { .. } => ExitCode::Truncated,
-            Warning::SizesShort => ExitCode::Complete,
+            Warning::SizesShort | Warning::NoMatchForAllWords => ExitCode::Complete,
         }
     }
 }
@@ -225,6 +235,9 @@ impl fmt::Display for Warning {
                 grouped(*shown),
                 grouped(*total)
             ),
+            Warning::NoMatchForAllWords => {
+                f.write_str("no match for all words together; use | to match any of them")
+            }
         }
     }
 }
@@ -246,7 +259,23 @@ mod tests {
             metadata_pending: false,
             tests_writes: false,
             writes_partial: false,
+            several_words: false,
         }
+    }
+
+    /// No match for two or more plain words hints at `|` and keeps exit 0,
+    /// or 9 with -no-result-error, because the answer is complete.
+    #[test]
+    fn no_match_for_several_words_hints_at_or() {
+        let several = |total| Answer {
+            several_words: true,
+            ..answer(total, total, false)
+        };
+        assert_eq!(several(0).warnings(), [Warning::NoMatchForAllWords]);
+        assert_eq!(several(0).exit_code(false), ExitCode::Complete);
+        assert_eq!(several(0).exit_code(true), ExitCode::NoMatches);
+        assert!(several(3).warnings().is_empty());
+        assert!(answer(0, 0, false).warnings().is_empty());
     }
 
     /// Bug 4 and the default limit: a list the limit cut, `-n 0` included,

@@ -379,6 +379,39 @@ impl ParsedQuery {
             .any(|t| matches!(t.test, Test::Writes { .. } | Test::Written { .. }))
     }
 
+    /// How many plain words the query holds: text terms that stand alone, not
+    /// negated and not one of an `|` alternative, so every one must match.
+    pub fn plain_words(&self) -> usize {
+        self.clauses
+            .iter()
+            .map(|clause| match clause.terms.as_slice() {
+                [
+                    Term {
+                        negated: false,
+                        test: Test::Ordered { terms, .. },
+                    },
+                ] => terms.len(),
+                [
+                    Term {
+                        negated: false,
+                        test:
+                            Test::Name(_)
+                            | Test::Path(_)
+                            | Test::NameWildcard(_)
+                            | Test::PathWildcard(_)
+                            | Test::NameWholeWord(_)
+                            | Test::PathWholeWord(_)
+                            | Test::NameWordStart(_)
+                            | Test::PathWordStart(_)
+                            | Test::NameStart(_)
+                            | Test::PathStart(_),
+                    },
+                ] => 1,
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Whether a term tests the date created, which only an index with
     /// Dates created on holds.
     pub fn tests_date_created(&self) -> bool {

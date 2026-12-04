@@ -285,7 +285,14 @@ fn rows() -> Vec<(&'static [&'static str], Printed)> {
             ]),
         ),
         // -p matches text terms against the full path, and nopath: the name.
-        (&["src", "rs"], prints(&[])),
+        (
+            &["src", "rs"],
+            prints_then(
+                &[],
+                &["no match for all words together; use | to match any of them"],
+                0,
+            ),
+        ),
         (&["-p", "src", "rs"], prints(&[r"C:\repo\src\argv.rs"])),
         (
             &["-p", "src", "nopath:link"],
