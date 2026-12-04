@@ -1060,8 +1060,6 @@ fn scan_loop(fleet: &mut Fleet, stop: &StopFlag) {
         // After the scan, so a volume found now gets its first poll a full
         // scan interval after its start, the grace `poll_revival` assumes.
         fleet.discover();
-        // After the freed memory returns, so the memory kept in RAM is the
-        // memory in use.
         crate::run::return_freed_memory();
         fleet.settle_memory();
         next_scan = Instant::now() + SCAN_INTERVAL;

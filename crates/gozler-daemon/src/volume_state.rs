@@ -200,17 +200,23 @@ impl Building<'_> {
             writes.keep(indexed.index.writes_mut(), since);
             *index.writes_mut() = writes;
         }
-        *indexed = Indexed {
-            index,
-            metadata_pending,
-            journal_max_bytes: match journal {
-                JournalSetup::Active(c) => Some(c.maximum_size),
-                JournalSetup::Refused | JournalSetup::Unavailable => None,
+        let old = std::mem::replace(
+            &mut *indexed,
+            Indexed {
+                index,
+                metadata_pending,
+                journal_max_bytes: match journal {
+                    JournalSetup::Active(c) => Some(c.maximum_size),
+                    JournalSetup::Refused | JournalSetup::Unavailable => None,
+                },
+                built: true,
             },
-            built: true,
-        };
+        );
         drop(indexed);
         self.state.apply(Event::Built(journal));
+        // Freed after the lock, because freeing returns each block of the
+        // index's pages to Windows, and searches would wait for that.
+        drop(old);
     }
 }
 

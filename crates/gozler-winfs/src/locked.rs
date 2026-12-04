@@ -52,6 +52,12 @@ const PROGRAM_ROOM: u64 = 32 << 20;
 /// commit sets it again.
 const STEP: u64 = 16 << 20;
 
+/// The most bytes [`LockedPages::lock_rest`] locks in one hold of the state.
+/// A lock reads back from the pagefile each page Windows trimmed, and every
+/// allocation waits for the state meanwhile, also the growth that a journal
+/// batch makes under an index's write lock.
+const LOCK_SLICE: usize = 1 << 20;
+
 /// gozlerd's index pages: blocks that stay in RAM, as the module doc
 /// describes.
 #[derive(Clone, Copy, Debug, Default)]
@@ -113,16 +119,15 @@ impl LockedPages {
         }
     }
 
-    /// Locks the pages Windows refused to lock so far, as far as it allows
-    /// now.
+    /// Locks the pages Windows refused to lock so far, and those their
+    /// blocks committed since, as far as it allows now.
     pub fn lock_rest() {
-        let mut state = state();
-        let refused: Vec<usize> = (state.blocks.iter())
+        let refused: Vec<usize> = (state().blocks.iter())
             .filter(|(_, block)| block.locked < block.committed)
             .map(|(&base, _)| base)
             .collect();
         for base in refused {
-            state.lock_block(base);
+            while state().lock_block(base, LOCK_SLICE) {}
         }
     }
 }
@@ -212,9 +217,13 @@ impl State {
     }
 
     /// Commits block `base` up to `size` bytes, in whole pages, and locks
-    /// what it holds. False when Windows refuses the commit.
+    /// the new pages. False when Windows refuses the commit. In a block
+    /// whose earlier pages Windows refused to lock, the new pages wait with
+    /// them for [`LockedPages::lock_rest`], so a growth under an index's write
+    /// lock never reads refused pages back from the pagefile.
     fn commit(&mut self, base: usize, size: usize) -> bool {
         let block = (self.blocks.get_mut(&base)).expect("a live block is in the map");
+        let refused = block.locked < block.committed;
         let to = size.next_multiple_of(PAGE);
         if to > block.committed {
             // SAFETY: the pages lie inside the block's reserved range.
@@ -232,29 +241,34 @@ impl State {
             self.committed += (to - block.committed) as u64;
             block.committed = to;
         }
-        self.lock_block(base);
+        if !refused {
+            self.lock_block(base, usize::MAX);
+        }
         true
     }
 
-    /// Locks the committed pages of block `base` past its locked part, when
-    /// Windows allows. A refusal leaves them unlocked, to try again later.
-    fn lock_block(&mut self, base: usize) {
+    /// Locks at most `most` bytes of the committed pages of block `base`
+    /// past its locked part, when Windows allows, and returns whether it
+    /// locked any. A refusal leaves them unlocked, to try again later.
+    fn lock_block(&mut self, base: usize, most: usize) -> bool {
         let Some(block) = self.blocks.get(&base) else {
-            return;
+            return false;
         };
-        let (from, to) = (block.locked, block.committed);
+        let from = block.locked;
+        let to = block.committed.min(from.saturating_add(most));
         if from == to || self.allow((to - from) as u64).is_err() {
-            return;
+            return false;
         }
         // SAFETY: the pages are committed pages of a live block; locking
         // reads and writes no memory.
         if unsafe { VirtualLock((base + from) as *const c_void, to - from) } == 0 {
-            return;
+            return false;
         }
         self.locked += (to - from) as u64;
         (self.blocks.get_mut(&base))
             .expect("looked up above")
             .locked = to;
+        true
     }
 
     /// Unlocks and releases block `base`.
@@ -426,5 +440,41 @@ mod tests {
             "a grown page is not locked"
         );
         assert!(LockedPages::held().locked >= 2 << 20);
+    }
+
+    /// A growth of a block whose pages Windows refused to lock leaves them
+    /// and the new pages to `lock_rest`, which locks them all. Both fail
+    /// silently: a growth that locks them reads trimmed pages back from the
+    /// pagefile under an index's write lock, and a `lock_rest` that stops
+    /// after one slice leaves the rest unlocked.
+    #[test]
+    fn refused_pages_wait_for_lock_rest() {
+        let mut buffer: allocator_api2::vec::Vec<u8, LockedPages> =
+            allocator_api2::vec::Vec::with_capacity_in(1 << 20, LockedPages);
+        buffer.resize(1 << 20, 1);
+        let base = buffer.as_ptr() as usize;
+        {
+            // What a refused lock leaves: the block's pages unlocked.
+            let mut state = state();
+            let block = state.blocks.get_mut(&base).expect("the buffer's block");
+            let locked = core::mem::take(&mut block.locked);
+            // SAFETY: the pages are locked pages of the live block.
+            let unlocked = unsafe { VirtualUnlock(base as *const c_void, locked) };
+            assert_ne!(unlocked, 0, "VirtualUnlock failed");
+            state.locked -= locked as u64;
+        }
+        buffer.resize(3 << 20, 2);
+        assert_eq!(buffer.as_ptr() as usize, base, "the buffer moved");
+        assert!(!is_locked(base), "the growth locked a refused page");
+        assert!(
+            !is_locked(base + (3 << 20) - PAGE),
+            "the growth locked a new page of a refused block"
+        );
+        LockedPages::lock_rest();
+        assert!(is_locked(base), "lock_rest left the first page unlocked");
+        assert!(
+            is_locked(base + (3 << 20) - PAGE),
+            "lock_rest left the last slice unlocked"
+        );
     }
 }

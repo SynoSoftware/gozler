@@ -32,30 +32,30 @@ pub fn write_status(s: &DaemonStatus, tz: &TimeZone, out: &mut impl Write) -> io
         // locked in RAM; the result snapshots live in the allocator, which
         // also holds other data and freed memory it has not returned yet;
         // the rest of the private bytes are outside both. A daemon that
-        // reports no index pages keeps its indexes in the allocator.
-        if s.allocator_committed > 0 {
-            let (indexes, locked, in_allocator) = match s.index_pages {
-                Some(pages) => {
-                    let locked = if pages.locked == pages.held {
-                        ", all locked in RAM".to_owned()
-                    } else {
-                        format!(", {} of them locked in RAM", bytes(pages.locked))
-                    };
-                    (pages.held, locked, 0)
-                }
-                None => {
-                    let indexes: u64 = (s.volumes.iter())
-                        .filter_map(|v| v.memory.as_ref())
-                        .map(|m| m.total().alloc)
-                        .sum();
-                    (indexes, String::new(), indexes)
-                }
-            };
+        // reports no index pages keeps its indexes in the allocator. The
+        // index pages show also without the allocator's figure, which only
+        // the rest of the split needs.
+        let (indexes, locked, in_allocator) = match s.index_pages {
+            Some(pages) => {
+                let locked = if pages.locked == pages.held {
+                    ", all locked in RAM".to_owned()
+                } else {
+                    format!(", {} of them locked in RAM", bytes(pages.locked))
+                };
+                (pages.held, locked, 0)
+            }
+            None => {
+                let indexes: u64 = (s.volumes.iter())
+                    .filter_map(|v| v.memory.as_ref())
+                    .map(|m| m.total().alloc)
+                    .sum();
+                (indexes, String::new(), indexes)
+            }
+        };
+        let split = (s.allocator_committed > 0).then(|| {
             let known = in_allocator.saturating_add(s.result_snapshots_bytes);
-            writeln!(
-                out,
-                "  indexes {}{locked}; result snapshots {}, other allocator memory {}, outside the allocator {}",
-                bytes(indexes),
+            format!(
+                "; result snapshots {}, other allocator memory {}, outside the allocator {}",
                 bytes(s.result_snapshots_bytes),
                 bytes(s.allocator_committed.saturating_sub(known)),
                 bytes(
@@ -63,6 +63,14 @@ pub fn write_status(s: &DaemonStatus, tz: &TimeZone, out: &mut impl Write) -> io
                         .saturating_sub(s.allocator_committed)
                         .saturating_sub(indexes - in_allocator)
                 ),
+            )
+        });
+        if s.index_pages.is_some() || split.is_some() {
+            writeln!(
+                out,
+                "  indexes {}{locked}{}",
+                bytes(indexes),
+                split.unwrap_or_default()
             )?;
         }
     }

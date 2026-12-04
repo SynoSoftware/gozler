@@ -60,8 +60,9 @@ const QUERY_PAGE_BACKLOG: usize = 4;
 /// The page buffers the pipe writer is done with, which later pages are
 /// built in. A page is larger than [`crate::alloc::LARGE`], so a new buffer
 /// for each page would map, zero-fill and unmap its pages each time, and an
-/// export is many pages. Shared by every request and capped at the backlog,
-/// so few stay between requests.
+/// export is many pages. Shared by every request and capped at the backlog;
+/// the collect [`RETURN_MEMORY_AFTER`] after a request frees them, so an
+/// idle gozlerd keeps none.
 static PAGE_BUFFERS: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 /// A page buffer larger than this is freed, not kept, so a page of very long
 /// paths does not keep its size between requests.
@@ -498,6 +499,7 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
             // its purge delay has passed and something collects.
             tokio::spawn(async {
                 tokio::time::sleep(RETURN_MEMORY_AFTER).await;
+                PAGE_BUFFERS.lock().clear();
                 crate::run::return_freed_memory();
             });
             if let Some(error) = unidentified
