@@ -2248,7 +2248,7 @@ pub(crate) fn find_matches(
     stop: &AtomicBool,
 ) -> Matches {
     let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
-    scan.kept = Some(Kept::new(sort, limit));
+    scan.kept = Some(Kept::new(sort, limit, seen_by));
     scan.run(mount_prefix, scope, SUBTREE_WALK_MAX);
     let Scan {
         mut records,
@@ -2301,9 +2301,9 @@ pub(super) fn key_found(
     origin: Origin,
     seen_by: &SeenBy,
 ) -> Matches {
-    let mut kept = Kept::new(origin.sort, None);
+    let mut kept = Kept::new(origin.sort, None, seen_by);
     for record in &mut records {
-        if let Some(keyed) = kept.found(index, seen_by, record.idx(), None) {
+        if let Some(keyed) = kept.found(index, record.idx(), None) {
             *record = keyed;
         }
     }
@@ -2608,7 +2608,7 @@ pub(super) fn run_totals(
     stop: &AtomicBool,
 ) -> Result<VolumeTotals, SizeOverflow> {
     let mut scan = Scan::new(index, mount_prefix, query, seen_by, stop);
-    scan.kept = Some(Kept::new(SortSpec::default(), Some(0)));
+    scan.kept = Some(Kept::new(SortSpec::default(), Some(0), seen_by));
     scan.run(mount_prefix, scope, SUBTREE_WALK_MAX);
     let kept = scan.kept.expect("the scan above keeps its matches");
     Ok(VolumeTotals {
@@ -3373,7 +3373,7 @@ struct Scan<'q, 'i> {
     records: Vec<SortRecord>,
     /// How [`find_matches`] keeps its matches, which it sets before the
     /// walk; `None` keeps every match unkeyed.
-    kept: Option<Kept>,
+    kept: Option<Kept<'i>>,
     /// The folders the matches are below, set by [`visit_candidates`];
     /// empty for the whole volume.
     scope: SmallVec<[EntryIdx; 1]>,
@@ -3820,7 +3820,7 @@ impl<'q, 'i> Scan<'q, 'i> {
     #[inline]
     fn keep(&mut self, idx: EntryIdx, id: Option<NameId>) {
         match &mut self.kept {
-            Some(kept) => kept.add(self.index, self.seen_by, idx, id, &mut self.records),
+            Some(kept) => kept.add(self.index, idx, id, &mut self.records),
             None => self.records.push(SortRecord::new(idx)),
         }
     }
@@ -3860,7 +3860,7 @@ impl<'q, 'i> Scan<'q, 'i> {
             let synthetic = index.name_may_be_synthetic(id);
             for idx in index.name_chain(id) {
                 if !(synthetic && index.is_synthetic(idx)) {
-                    let record = kept.found(index, self.seen_by, idx, Some(id));
+                    let record = kept.found(index, idx, Some(id));
                     self.records
                         .push(record.expect("a sort by name keys each match"));
                 }
@@ -4310,7 +4310,9 @@ pub(super) fn in_scope(
 /// its first dropped record on, the slot of each match. The slots count and
 /// sum every match, so the other matches need no record, no sort and no test
 /// that they still live.
-struct Kept {
+struct Kept<'s> {
+    /// What the request sees, which decides what a match's keys may read.
+    seen_by: &'s SeenBy,
     /// [`Matched::Records`] while the records hold every match, so a search
     /// that keeps them all allocates no bit for each slot of the volume, and
     /// from the first dropped match on, the slot of every match. A walk that
@@ -4332,10 +4334,10 @@ struct Kept {
     name: Option<(NameId, u32)>,
 }
 
-impl Kept {
+impl<'s> Kept<'s> {
     /// Keeps the matches for the first `limit` rows in the order of `sort`,
-    /// or for every row with no limit.
-    fn new(sort: SortSpec, limit: Option<u32>) -> Self {
+    /// or for every row with no limit, as `seen_by` sees them.
+    fn new(sort: SortSpec, limit: Option<u32>, seen_by: &'s SeenBy) -> Self {
         // A path's or an extension's keys rank each match among the others,
         // so [`rank_records`] sets them once every match is found, and every
         // match is kept.
@@ -4344,6 +4346,7 @@ impl Kept {
             _ => limit.map(|n| n as usize),
         };
         Self {
+            seen_by,
             matched: Matched::Records,
             sort,
             limit: limit.unwrap_or(usize::MAX),
@@ -4363,7 +4366,6 @@ impl Kept {
     fn add(
         &mut self,
         index: &VolumeIndex,
-        seen_by: &SeenBy,
         idx: EntryIdx,
         id: Option<NameId>,
         records: &mut Vec<SortRecord>,
@@ -4373,7 +4375,7 @@ impl Kept {
             self.matched(index, records).insert(idx);
             return;
         }
-        let Some(record) = self.found(index, seen_by, idx, id) else {
+        let Some(record) = self.found(index, idx, id) else {
             records.push(SortRecord::new(idx));
             return;
         };
@@ -4407,17 +4409,17 @@ impl Kept {
     }
 
     /// The record of match `idx`, which bears name `id` when the caller
-    /// holds it, keyed under the sort, as `seen_by` may read it, when the
+    /// holds it, keyed under the sort, as the request may read it, when the
     /// entry alone gives its keys; `None` for a path or an extension sort.
     #[inline]
     fn found(
         &mut self,
         index: &VolumeIndex,
-        seen_by: &SeenBy,
         idx: EntryIdx,
         id: Option<NameId>,
     ) -> Option<SortRecord> {
         let entry = index.entry(idx);
+        let seen_by = self.seen_by;
         let writes = || index.writes().of_entry(index, idx, seen_by);
         let value = match self.sort.key {
             SortKey::Path | SortKey::Extension => return None,
@@ -5267,7 +5269,7 @@ mod tests {
         };
         for limit in [None, Some(10)] {
             let mut scan = Scan::new(&idx, r"C:\", &query, &SeenBy::Everything, &never);
-            scan.kept = Some(Kept::new(sort, limit));
+            scan.kept = Some(Kept::new(sort, limit, scan.seen_by));
             scan.time_limit.deadline = Instant::now();
             scan.run(r"C:\", &[], SUBTREE_WALK_MAX);
             assert!(scan.time_limit.reached, "{limit:?}");

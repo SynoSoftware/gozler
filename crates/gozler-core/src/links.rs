@@ -180,7 +180,9 @@ impl Links {
     /// one or below a folder reached so far, without a folder that lies in
     /// another, so each entry lies below exactly one of them.
     pub fn reached_from(&self, folders: &[String]) -> Vec<Reached> {
-        let starts = outermost(folders.iter().map(String::as_str), |folder| folder);
+        let starts = outermost(folders.iter().map(String::as_str), |outer, inner| {
+            below(inner, outer).is_some()
+        });
         let mut reached: Vec<Reached> = (starts.into_iter())
             .map(|folder| Reached {
                 folder: folder.to_owned(),
@@ -225,19 +227,14 @@ impl Links {
     }
 }
 
-/// `folders` without each whose `path` lies in another's or names the same
-/// folder, the first of them kept, so a search below any of the rest finds
-/// each entry once. A path is a full path, or the rest of a path below one
-/// volume's mount, where the empty path, the volume's root, holds every
-/// other. Names compare ignoring case, as the index looks folders up.
-pub fn outermost<'p, T: Copy>(
+/// `folders` without each that lies in another or is the same folder, the
+/// first of them kept, so a search below any of the rest finds each entry
+/// once. `holds(outer, inner)` tells whether `inner` is `outer` or lies
+/// below it.
+pub fn outermost<T: Copy>(
     folders: impl IntoIterator<Item = T>,
-    path: impl Fn(T) -> &'p str,
+    holds: impl Fn(T, T) -> bool,
 ) -> Vec<T> {
-    let holds = |outer: T, inner: T| {
-        let outer = path(outer);
-        outer.is_empty() || below(path(inner), outer).is_some()
-    };
     let mut kept: Vec<T> = Vec::new();
     for folder in folders {
         if kept.iter().any(|&outer| holds(outer, folder)) {

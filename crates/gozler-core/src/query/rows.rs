@@ -172,11 +172,12 @@ impl RowList {
     /// Reads one row on each page of memory the rows take, so that Windows
     /// has the rows in RAM before a reader that reads all of them takes an
     /// index's lock; a page Windows trims again in between costs one read
-    /// from the disk.
+    /// from the disk. It reads the last row too: rows that start inside a
+    /// page can end on a page that the steps from the first row miss.
     fn touch(&self) {
         fn touch_pages<T: Copy>(rows: &[T]) {
             let step = (4096 / size_of::<T>()).max(1);
-            for row in rows.iter().step_by(step) {
+            for row in rows.iter().step_by(step).chain(rows.last()) {
                 std::hint::black_box(*row);
             }
         }
@@ -186,39 +187,25 @@ impl RowList {
         }
     }
 
-    /// The rows less those of the entries in `left_out`, with room for
-    /// `more` rows. `row_slots` are the slots the rows name.
-    fn without(&self, row_slots: &Slots, left_out: &FxHashSet<EntryIdx>, more: usize) -> RowList {
+    /// The rows less those whose slots are in `gone`, every row with none,
+    /// with room for `more` rows.
+    fn without(&self, gone: Option<&Slots>, more: usize) -> RowList {
         fn keep<T: Copy>(
             rows: &[T],
             idx: impl Fn(&T) -> EntryIdx,
-            gone: &Slots,
-            any_gone: bool,
+            gone: Option<&Slots>,
             more: usize,
         ) -> Vec<T> {
             let mut kept = Vec::with_capacity(rows.len() + more);
-            if any_gone {
-                kept.extend(rows.iter().filter(|&row| !gone.contains(idx(row))));
-            } else {
-                kept.extend_from_slice(rows);
+            match gone {
+                Some(gone) => kept.extend(rows.iter().filter(|&row| !gone.contains(idx(row)))),
+                None => kept.extend_from_slice(rows),
             }
             kept
         }
-        // Only a changed entry that is a row leaves one, and a test of a
-        // slot is a bit, not a hash probe.
-        let rows_gone: Vec<EntryIdx> = (left_out.iter().copied())
-            .filter(|&idx| row_slots.contains(idx))
-            .collect();
-        let mut gone = Slots::new(rows_gone.iter().max().map_or(0, |&last| last as usize + 1));
-        for &idx in &rows_gone {
-            gone.insert(idx);
-        }
-        let any_gone = !rows_gone.is_empty();
         match self {
-            RowList::Narrow(rows) => {
-                RowList::Narrow(keep(rows, |row| row.idx, &gone, any_gone, more))
-            }
-            RowList::Wide(rows) => RowList::Wide(keep(rows, |row| row.idx, &gone, any_gone, more)),
+            RowList::Narrow(rows) => RowList::Narrow(keep(rows, |row| row.idx, gone, more)),
+            RowList::Wide(rows) => RowList::Wide(keep(rows, |row| row.idx, gone, more)),
         }
     }
 
@@ -1234,11 +1221,10 @@ pub struct FoldersLeftOut {
 }
 
 impl FoldersLeftOut {
-    /// The folders of `scope` among `not_indexed` and `not_in_index`, real
-    /// folders, as the request named them; none for a search of one folder.
-    /// A folder that only a link reaches is not the request's, so it is not
-    /// named.
-    fn of(scope: Option<&LinkedScope>, not_indexed: &[&str], not_in_index: &[&str]) -> Self {
+    /// The folders of `scope` that `left_out` holds, as the request named
+    /// them; none for a search of one folder. A folder that only a link
+    /// reaches is not the request's, so it is not named.
+    fn of(scope: Option<&LinkedScope>, left_out: &LeftOut<'_>) -> Self {
         let Some(scope) = scope.filter(|scope| scope.is_several()) else {
             return Self::default();
         };
@@ -1252,14 +1238,24 @@ impl FoldersLeftOut {
             named
         };
         Self {
-            not_indexed: named(not_indexed),
-            not_in_index: named(not_in_index),
+            not_indexed: named(&left_out.not_indexed),
+            not_in_index: named(&left_out.not_in_index),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.not_indexed.is_empty() && self.not_in_index.is_empty()
     }
+}
+
+/// The scope folders that a search left out, real folders, which
+/// [`FoldersLeftOut::of`] names as the request gave them.
+struct LeftOut<'s> {
+    /// The folders on no indexed volume ([`route`]).
+    not_indexed: Vec<&'s str>,
+    /// The folders that their volume's index does not hold
+    /// ([`Read::resolve`]).
+    not_in_index: Vec<&'s str>,
 }
 
 /// The rows of a search over several volumes, merged in the result order and
@@ -1273,6 +1269,10 @@ pub struct ResultRows<V> {
     sums: Option<MatchSums>,
     coverage: Coverage,
     folders_left_out: FoldersLeftOut,
+    /// The scope folders that their volume's index did not hold, real
+    /// folders, which a result snapshot keeps
+    /// ([`ResultSnapshot::missing_found`]).
+    missing: Vec<String>,
 }
 
 impl<V: IndexedVolume> ResultRows<V> {
@@ -1344,12 +1344,19 @@ impl<V: IndexedVolume> ResultRows<V> {
                 Err(IndexChanged) => coverage.volumes_incomplete = true,
             }
         }
+        let left_out = LeftOut {
+            not_indexed,
+            not_in_index,
+        };
         Ok(Self {
             volumes,
             reply: Reply::new(answers, spec.offset, spec.limit),
             sums,
             coverage,
-            folders_left_out: FoldersLeftOut::of(linked.as_deref(), &not_indexed, &not_in_index),
+            folders_left_out: FoldersLeftOut::of(linked.as_deref(), &left_out),
+            missing: (left_out.not_in_index.iter())
+                .map(|&real| real.to_owned())
+                .collect(),
         })
     }
 
@@ -1498,12 +1505,16 @@ pub fn search_totals<V: IndexedVolume>(
         totals.add(volume.totals)?;
         coverage.volumes_incomplete |= volume.partial;
     }
+    let left_out = LeftOut {
+        not_indexed,
+        not_in_index,
+    };
     Ok(SearchTotals {
         totals,
         volumes_incomplete: coverage.volumes_incomplete,
         metadata_pending: coverage.metadata_pending,
         writes_partial: coverage.writes_partial,
-        folders_left_out: FoldersLeftOut::of(linked.as_deref(), &not_indexed, &not_in_index),
+        folders_left_out: FoldersLeftOut::of(linked.as_deref(), &left_out),
     })
 }
 
@@ -1512,6 +1523,8 @@ pub fn search_totals<V: IndexedVolume>(
 /// walk: each folder's on the volume whose mount owns it, and the root's of
 /// a volume mounted below one, each entry once. `None` when such an index
 /// keeps no sums yet, as before its first build ends, so the caller scans.
+/// The real folders, not the folders reached, decide which folders the
+/// answer names as left out, as they do for a search's ([`route`]).
 ///
 /// # Errors
 ///
@@ -1522,59 +1535,49 @@ fn stored_totals<V: IndexedVolume>(
     scope: &LinkedScope,
     match_case: bool,
 ) -> Result<Option<SearchTotals>, TotalsError> {
-    let folders = &scope.reached;
     let mounts: Vec<VolumeMounts> = volumes.iter().map(IndexedVolume::mounts).collect();
+    let (real_reads, not_indexed) = route(&mounts, scope)?;
     // For each volume: whether a folder holds all of it, and the folders
     // below its mount, each with the rest of its path below the mount and
     // whether a link leads to it.
     let mut reads: Vec<(bool, Vec<(&Reached, &str)>)> = vec![(false, Vec::new()); volumes.len()];
-    let mut not_indexed = Vec::new();
-    for reached in folders {
-        let mut on_a_volume = false;
+    for reached in &scope.reached {
         for (number, below) in routes(&mounts, &reached.folder) {
-            on_a_volume = true;
             match below {
                 Some(rest) => reads[number].1.push((reached, rest)),
                 None => reads[number].0 = true,
             }
         }
-        if !on_a_volume {
-            not_indexed.push(reached.folder.as_str());
-        }
-    }
-    if let Some(first) = folders.first()
-        && not_indexed.len() == folders.len()
-    {
-        return Err(NotIndexed {
-            scope: first.folder.clone(),
-        }
-        .into());
     }
     let mut totals = Totals::default();
     let mut coverage = Coverage::default();
     let mut not_in_index = Vec::new();
-    for (volume, (whole, below)) in volumes.iter().zip(reads) {
-        if !whole && below.is_empty() {
+    for ((volume, (whole, below)), real) in volumes.iter().zip(reads).zip(real_reads) {
+        if !whole && below.is_empty() && real.is_none() {
             continue;
         }
         let held = volume.read();
         coverage.volumes_incomplete |= !held.complete;
         coverage.metadata_pending |= held.metadata_pending;
         let index: &VolumeIndex = &held.index;
+        if let Some(real) = real {
+            real.resolve(index, match_case, &mut not_in_index);
+        }
         // A volume's root is never a row, so a link to it adds no folder.
-        let mut entries: Vec<(&str, EntryIdx, bool)> = Vec::new();
+        let mut entries: Vec<(EntryIdx, bool)> = Vec::new();
         for (reached, rest) in below {
-            match resolve_scope(index, rest.as_bytes(), match_case) {
-                Some(entry) => entries.push((rest, entry, reached.linked && entry != index.root())),
-                None => not_in_index.push(reached.folder.as_str()),
+            if let Some(entry) = resolve_scope(index, rest.as_bytes(), match_case) {
+                entries.push((entry, reached.linked && entry != index.root()));
             }
         }
         if whole {
-            entries = vec![("", index.root(), false)];
+            entries = vec![(index.root(), false)];
         } else if entries.len() > 1 {
-            entries = outermost(entries, |(rest, _, _)| rest);
+            entries = outermost(entries, |(outer, _), (inner, _)| {
+                lies_in(index, inner, outer)
+            });
         }
-        for (_, entry, linked) in entries {
+        for (entry, linked) in entries {
             let Some(contents) = index.contents(entry) else {
                 return Ok(None);
             };
@@ -1585,12 +1588,16 @@ fn stored_totals<V: IndexedVolume>(
             })?;
         }
     }
+    let left_out = LeftOut {
+        not_indexed,
+        not_in_index,
+    };
     Ok(Some(SearchTotals {
         totals,
         volumes_incomplete: coverage.volumes_incomplete,
         metadata_pending: coverage.metadata_pending,
         writes_partial: coverage.writes_partial,
-        folders_left_out: FoldersLeftOut::of(Some(scope), &not_indexed, &not_in_index),
+        folders_left_out: FoldersLeftOut::of(Some(scope), &left_out),
     }))
 }
 
@@ -1622,6 +1629,27 @@ struct Read<'s> {
     folders: SmallVec<[(&'s str, &'s str); 1]>,
 }
 
+impl<'s> Read<'s> {
+    /// The entries of its folders that `index`, the volume's, holds, found
+    /// as a search with `match_case` finds them; the real path of each other
+    /// folder goes to `not_in_index`.
+    fn resolve(
+        &self,
+        index: &VolumeIndex,
+        match_case: bool,
+        not_in_index: &mut Vec<&'s str>,
+    ) -> SmallVec<[EntryIdx; 1]> {
+        let mut roots = SmallVec::new();
+        for &(real, rest) in &self.folders {
+            match resolve_scope(index, rest.as_bytes(), match_case) {
+                Some(entry) => roots.push(entry),
+                None => not_in_index.push(real),
+            }
+        }
+        roots
+    }
+}
+
 /// The volumes of `mounts` that a search below `folder`, an absolute real
 /// folder, reads, by the rule the clients also wait by ([`Scope::of`]): the
 /// volume whose mount owns the folder, with the rest of the folder below
@@ -1640,7 +1668,43 @@ fn routes<'f>(
         })
 }
 
-/// The volumes that the folders of `scope` reach ([`routes`]), each with
+/// What a search below the real folders of `scope` reads of each volume of
+/// `mounts` ([`routes`]), `None` for a volume that no folder reaches, and
+/// the real folders on no volume.
+///
+/// # Errors
+///
+/// [`NotIndexed`] when every folder is on no volume.
+#[allow(clippy::type_complexity)]
+fn route<'s>(
+    mounts: &[VolumeMounts<'_>],
+    scope: &'s LinkedScope,
+) -> Result<(Vec<Option<Read<'s>>>, Vec<&'s str>), NotIndexed> {
+    let mut reads: Vec<Option<Read<'s>>> = mounts.iter().map(|_| None).collect();
+    let mut not_indexed = Vec::new();
+    for real in &scope.real {
+        let mut on_a_volume = false;
+        for (number, below) in routes(mounts, real) {
+            on_a_volume = true;
+            let read = reads[number].get_or_insert_with(Read::default);
+            match below {
+                Some(rest) => read.folders.push((real.as_str(), rest)),
+                None => read.whole = true,
+            }
+        }
+        if !on_a_volume {
+            not_indexed.push(real.as_str());
+        }
+    }
+    if not_indexed.len() == scope.real.len() {
+        return Err(NotIndexed {
+            scope: scope.real[0].clone(),
+        });
+    }
+    Ok((reads, not_indexed))
+}
+
+/// The volumes that the folders of `scope` reach ([`route`]), each with
 /// what of it the search reads, and the real folders on no volume; every
 /// volume, whole, without a scope. The other volumes are dropped.
 ///
@@ -1663,27 +1727,7 @@ fn targets<'s, V: IndexedVolume>(
         return Ok((volumes.into_iter().map(whole).collect(), Vec::new()));
     };
     let mounts: Vec<VolumeMounts> = volumes.iter().map(IndexedVolume::mounts).collect();
-    let mut reads: Vec<Option<Read<'s>>> = volumes.iter().map(|_| None).collect();
-    let mut not_indexed = Vec::new();
-    for real in &scope.real {
-        let mut on_a_volume = false;
-        for (number, below) in routes(&mounts, real) {
-            on_a_volume = true;
-            let read = reads[number].get_or_insert_with(Read::default);
-            match below {
-                Some(rest) => read.folders.push((real.as_str(), rest)),
-                None => read.whole = true,
-            }
-        }
-        if !on_a_volume {
-            not_indexed.push(real.as_str());
-        }
-    }
-    if not_indexed.len() == scope.real.len() {
-        return Err(NotIndexed {
-            scope: scope.real[0].clone(),
-        });
-    }
+    let (reads, not_indexed) = route(&mounts, scope)?;
     // A link out of a folder makes the search read every volume whole.
     let targets = (volumes.into_iter().zip(reads))
         .filter_map(|(volume, read)| {
@@ -1700,9 +1744,10 @@ fn targets<'s, V: IndexedVolume>(
 /// volume with that view and what `run` returned, and the real scope folders
 /// that their volume's index does not hold. Two folders of one volume where
 /// one lies in the other, or that name one folder in two spellings, such as
-/// a drive letter and a volume GUID path, keep the outer one, so no entry is
-/// read twice. A volume that is not read whole and holds none of its scope
-/// folders holds no match and is dropped; its state still counts.
+/// a drive letter and a volume GUID path, or `Cafe` and `Café`, keep the
+/// outer one ([`lies_in`]), so no entry is read twice. A volume that is not
+/// read whole and holds none of its scope folders holds no match and is
+/// dropped; its state still counts.
 #[allow(clippy::type_complexity)]
 fn run_held<'s, V: IndexedVolume, T>(
     targets: Vec<(V, Read<'s>)>,
@@ -1719,20 +1764,13 @@ fn run_held<'s, V: IndexedVolume, T>(
         coverage.metadata_pending |= held.metadata_pending;
         let index: &VolumeIndex = &held.index;
         coverage.writes_partial |= index.writes().is_part_of_hour();
-        let mut found: SmallVec<[(&str, EntryIdx); 1]> = SmallVec::new();
-        for &(real, rest) in &read.folders {
-            match resolve_scope(index, rest.as_bytes(), match_case) {
-                Some(entry) => found.push((rest, entry)),
-                None => not_in_index.push(real),
-            }
-        }
-        if !read.whole && found.is_empty() {
+        let mut roots = read.resolve(index, match_case, &mut not_in_index);
+        if !read.whole && roots.is_empty() {
             continue;
         }
-        if found.len() > 1 {
-            found = outermost(found, |(rest, _)| rest).into();
+        if roots.len() > 1 {
+            roots = outermost(roots, |outer, inner| lies_in(index, inner, outer)).into();
         }
-        let roots: SmallVec<[EntryIdx; 1]> = found.iter().map(|&(_, entry)| entry).collect();
         let scope: &[EntryIdx] = if read.whole { &[] } else { &roots };
         let seen_by = viewer.seen_by(index);
         let result = run(index, volume.mounts().display_prefix(), scope, &seen_by);
@@ -1740,6 +1778,14 @@ fn run_held<'s, V: IndexedVolume, T>(
         results.push((volume, seen_by, result));
     }
     (results, coverage, not_in_index)
+}
+
+/// Whether folder `inner` of `index` is folder `outer` or lies below it, by
+/// the index's parent links. Scope folders compare by these, not by their
+/// spellings, because the index finds a folder ignoring case and accents:
+/// `C:\Cafe` and `C:\Café` can name one folder.
+fn lies_in(index: &VolumeIndex, inner: EntryIdx, outer: EntryIdx) -> bool {
+    inner == outer || in_scope(index, inner, &[outer], &mut FxHashMap::default())
 }
 
 /// What [`run_query`] returns: the full match count, and the rows with their
@@ -2732,8 +2778,10 @@ mod tests {
     /// another, counts its entries once, in the rows, the kept sums and a
     /// scan's totals alike; and a folder on no indexed volume, or that the
     /// index does not hold, is named. Without it, `-path C:\x -path
-    /// \\?\Volume{…}\x` doubles every count, and a left-out folder reads as
-    /// a folder with no matches.
+    /// \\?\Volume{…}\x` doubles every count, and so does `-path C:\dòcs`
+    /// beside `C:\docs`, which the index finds ignoring accents; and a
+    /// left-out folder reads as a folder with no matches.
+    /// The kept sums name a left-out folder inside another as a scan does.
     #[test]
     fn several_folders_count_each_entry_once_and_name_those_left_out() {
         let mut index = VolumeIndex::new(NTFS_ROOT_FRN);
@@ -2772,13 +2820,15 @@ mod tests {
         let scopes = [
             r"C:\docs",
             r"\\?\Volume{0}\docs",
+            r"C:\dòcs",
             r"C:\docs\sub",
+            r"C:\docs\gone",
             r"C:\gone",
             r"E:\x",
         ];
         let left_out = FoldersLeftOut {
             not_indexed: vec![r"E:\x".to_string()],
-            not_in_index: vec![r"C:\gone".to_string()],
+            not_in_index: vec![r"C:\docs\gone".to_string(), r"C:\gone".to_string()],
         };
         let never = AtomicBool::new(false);
 

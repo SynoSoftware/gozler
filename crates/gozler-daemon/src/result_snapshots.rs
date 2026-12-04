@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use gozler_core::proto::ResultSnapshotId;
-use gozler_core::query::{CompiledQuery, ResultSnapshot};
+use gozler_core::query::{CompiledQuery, IndexedVolume, ResultSnapshot};
 
 /// A result snapshot nobody read for this long is dropped, whenever the
 /// table is used: a person who looks away for a moment keeps scrolling
@@ -64,17 +64,26 @@ pub(crate) struct KeptSearch<W> {
     pub(crate) volume_set: Vec<W>,
 }
 
-impl<T> KeptSearch<Weak<T>> {
-    /// Whether `other`, the same query searched later, reaches the volumes
-    /// this search reached and means what it meant: gozlerd had the same
-    /// volumes and the same folder links. A held `Weak` keeps its volume's
+impl<T: IndexedVolume> KeptSearch<Weak<T>> {
+    /// Whether this search, run again now on `volumes`, gozlerd's volumes,
+    /// with the folder links of fingerprint `links`, reaches the folders it
+    /// reached for `snapshot`, its rows, and means what it meant: gozlerd
+    /// has the same volumes and folder links, and no index holds a scope
+    /// folder now that it did not hold then
+    /// ([`ResultSnapshot::missing_found`]). A held `Weak` keeps its volume's
     /// address, so another volume never compares equal.
-    pub(crate) fn reaches_as(&self, other: &Self) -> bool {
-        self.links == other.links
-            && self.volume_set.len() == other.volume_set.len()
+    pub(crate) fn reaches_as(
+        &self,
+        snapshot: &ResultSnapshot,
+        volumes: &[Arc<T>],
+        links: u64,
+    ) -> bool {
+        self.links == links
+            && self.volume_set.len() == volumes.len()
             && (self.volume_set.iter())
-                .zip(&other.volume_set)
-                .all(|(a, b)| Weak::ptr_eq(a, b))
+                .zip(volumes)
+                .all(|(kept, now)| std::ptr::eq(kept.as_ptr(), Arc::as_ptr(now)))
+            && !snapshot.missing_found(volumes, &self.query)
     }
 }
 

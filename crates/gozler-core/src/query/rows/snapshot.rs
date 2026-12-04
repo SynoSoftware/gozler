@@ -46,10 +46,11 @@ use super::{
 use crate::index::store::ChangeMark;
 use crate::index::{SeenBy, VolumeIndex};
 use crate::query::CompiledQuery;
-use crate::query::engine::{IndexChanged, MatchSums, key_found, sums_of};
+use crate::query::engine::{IndexChanged, MatchSums, key_found, resolve_scope, sums_of};
 use crate::query::order::{OrderFields, SortRecord, compare, compare_paths};
 use crate::query::paths::{FolderCopy, ResultNames};
 use crate::query::slots::Slots;
+use crate::scope::Scope;
 use crate::types::{EntryIdx, Frn, SortKey, SortSpec};
 use core::cmp::Ordering;
 use core::ops::Range;
@@ -82,6 +83,9 @@ pub struct ResultSnapshot {
     metadata_pending: bool,
     writes_partial: bool,
     sums: Option<MatchSums>,
+    /// The search's scope folders that their volume's index did not hold,
+    /// real folders ([`Self::missing_found`]).
+    missing: Vec<String>,
 }
 
 /// The merged order of a search over several volumes.
@@ -119,6 +123,21 @@ fn row_slots(rows: &RowList) -> Slots {
         slots.insert(idx);
     }
     slots
+}
+
+/// The slots of `changed` that are among `rows`, the slots of a volume's
+/// rows, so a pass over the rows tests a bit for each, not a hash; `None`
+/// when no changed entry is a row.
+fn rows_among(rows: &Slots, changed: &FxHashSet<EntryIdx>) -> Option<Slots> {
+    let found: Vec<EntryIdx> = (changed.iter().copied())
+        .filter(|&idx| rows.contains(idx))
+        .collect();
+    let last = *found.iter().max()?;
+    let mut slots = Slots::new(last as usize + 1);
+    for idx in found {
+        slots.insert(idx);
+    }
+    Some(slots)
 }
 
 /// A search over more volumes than the merged order can name.
@@ -203,6 +222,7 @@ impl<V: IndexedVolume> ResultRows<V> {
             metadata_pending,
             writes_partial,
             sums: self.sums,
+            missing: self.missing,
             slots: answers
                 .iter()
                 .map(|answer| row_slots(&answer.rows))
@@ -282,6 +302,23 @@ impl ResultSnapshot {
         self.sums
     }
 
+    /// Whether the index of one of `volumes`, every volume the search was
+    /// given, in its order, now holds a scope folder that it did not hold
+    /// when the search ran, found as `query`, the search's, finds its
+    /// folders: a new search would then find rows below it, which these
+    /// rows and their updates never hold. Each such folder costs one lookup
+    /// under its volume's read lock.
+    pub fn missing_found<V: IndexedVolume>(&self, volumes: &[V], query: &CompiledQuery) -> bool {
+        self.missing.iter().any(|real| {
+            let mounts = volumes.iter().map(IndexedVolume::mounts);
+            let Scope::Folder { volume, folder } = Scope::of(Some(real.as_str()), mounts) else {
+                return false;
+            };
+            let held = volumes[volume].read();
+            resolve_scope(&held.index, folder.as_bytes(), query.match_case()).is_some()
+        })
+    }
+
     /// Sorts its rows again by `sort` with no search, from `volumes`: the
     /// volumes [`ResultRows::into_snapshot`] returned, in that order. Each
     /// volume's rows are keyed under one hold of its read lock, sorted
@@ -353,6 +390,7 @@ impl ResultSnapshot {
                 writes_partial: self.writes_partial,
             },
             folders_left_out: super::FoldersLeftOut::default(),
+            missing: self.missing.clone(),
         })
     }
 
@@ -481,10 +519,13 @@ impl ResultSnapshot {
         // Without a hold: the matches in the result order, and each volume's
         // rows without the changed entries'.
         placed.sort_by(|a, b| a.key.order(sort, &b.key, &b.key.folder));
-        let kept: Vec<RowList> = (self.answers.iter().zip(&firsts).enumerate())
-            .map(|(v, (answer, first))| {
+        let gone: Vec<Option<Slots>> = (self.slots.iter().zip(&firsts))
+            .map(|(rows, first)| rows_among(rows, &first.entries))
+            .collect();
+        let kept: Vec<RowList> = (self.answers.iter().zip(&gone).enumerate())
+            .map(|(v, (answer, gone))| {
                 let more = placed.iter().filter(|entry| entry.volume == v).count();
-                answer.rows.without(&self.slots[v], &first.entries, more)
+                answer.rows.without(gone.as_ref(), more)
             })
             .collect();
 
@@ -547,7 +588,7 @@ impl ResultSnapshot {
                 let v = usize::from(tag);
                 let (idx, _) = self.answers[v].rows.get(next[v]);
                 next[v] += 1;
-                if !firsts[v].entries.contains(&idx) {
+                if gone[v].as_ref().is_none_or(|gone| !gone.contains(idx)) {
                     tags.push(tag);
                 }
             }
@@ -598,6 +639,7 @@ impl ResultSnapshot {
             metadata_pending: false,
             writes_partial,
             sums: Some(sums),
+            missing: self.missing.clone(),
         }))
     }
 
@@ -682,7 +724,8 @@ pub struct SnapshotRows<'s, V> {
     next: u64,
     /// The place after the last row the read sends.
     end: u64,
-    /// [`Self::check_matches`] found that the matches changed.
+    /// [`Self::check_matches`] found that the matches changed, or
+    /// [`Self::mark_matches_changed`] said so.
     matches_changed: bool,
 }
 
@@ -731,9 +774,17 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
         self.snapshot.sums
     }
 
-    /// Whether [`Self::check_matches`] found that the matches changed.
+    /// Whether [`Self::check_matches`] found that the matches changed, or
+    /// [`Self::mark_matches_changed`] said so.
     pub fn matches_changed(&self) -> bool {
         self.matches_changed
+    }
+
+    /// Says that the matches changed with no test of the entries, as the
+    /// caller finds when a new search would reach other folders than the
+    /// result snapshot's search did.
+    pub fn mark_matches_changed(&mut self) {
+        self.matches_changed = true;
     }
 
     /// Checks whether the files that match `query`, the query of the search

@@ -798,7 +798,7 @@ impl Serving<'_> {
                 });
                 if update
                     && let Some(id) = replaces
-                    && self.update_snapshot(id, &rows, &kept, viewer)
+                    && self.update_snapshot(id, &rows, kept.links, viewer)
                 {
                     return;
                 }
@@ -850,22 +850,24 @@ impl Serving<'_> {
     }
 
     /// Answers `rows` with a result snapshot made by updating `id`, the
-    /// client's result snapshot of the search that `now` compiled again,
-    /// with the files that changed since ([`ResultSnapshot::update`]),
-    /// which replaces it. Returns whether it answered; `false` when only a
-    /// new search can, which also replaces `id`: such as when gozlerd's
-    /// volumes or folder links changed since `id` was made.
+    /// client's result snapshot of the search compiled again now with the
+    /// folder links of fingerprint `links`, with the files that changed
+    /// since ([`ResultSnapshot::update`]), which replaces it. Returns
+    /// whether it answered; `false` when only a new search can, which also
+    /// replaces `id`: such as when the search would now reach other folders
+    /// ([`KeptSearch::reaches_as`]).
     fn update_snapshot(
         &mut self,
         id: ResultSnapshotId,
         rows: &Rows,
-        now: &KeptSearch<Weak<VolumeState>>,
+        links: u64,
         viewer: Viewer<'_>,
     ) -> bool {
         let Some((snapshot, search, held)) = self.snapshots.get(id, Instant::now()) else {
             return false;
         };
-        if !search.reaches_as(now) || snapshot.sort() != Some(rows.sort) {
+        if !search.reaches_as(&snapshot, self.volumes, links) || snapshot.sort() != Some(rows.sort)
+        {
             return false;
         }
         let Some(held) = live_volumes(&held, self.volumes) else {
@@ -929,7 +931,9 @@ impl Serving<'_> {
 
     /// Streams the rows of the result snapshot that `read` names, as `viewer`
     /// sees them, or says it is gone. With [`Want::Changed`], the pages also
-    /// say whether the files that match its search changed since it ran.
+    /// say whether a new search would find other rows: the files that match
+    /// its search changed since it ran, or the search would now reach other
+    /// folders ([`KeptSearch::reaches_as`]).
     fn read_snapshot(&mut self, read: &SnapshotRowsRequest, viewer: Viewer<'_>) {
         let found = self.snapshots.get(read.id, Instant::now());
         let Some((snapshot, search, held)) = found else {
@@ -940,7 +944,12 @@ impl Serving<'_> {
         };
         let mut rows = snapshot.read(held, read.offset, read.limit, viewer);
         if read.wants.contains(&Want::Changed) {
-            rows.check_matches(&search.query);
+            let links = self.links.fingerprint(self.volumes, viewer);
+            if search.reaches_as(&snapshot, self.volumes, links) {
+                rows.check_matches(&search.query);
+            } else {
+                rows.mark_matches_changed();
+            }
         }
         self.stream_snapshot(rows, &read.wants);
     }
@@ -1193,16 +1202,29 @@ struct KeptLinks {
     /// Each volume's mark, in `VolumeSet` order.
     marks: Vec<FolderMark>,
     links: StoredLinks,
+    /// The table's [`Links::fingerprint`], which a read of a result snapshot
+    /// compares with no copy of the table ([`LinkTable::fingerprint`]).
+    fingerprint: u64,
     /// The copy that requests hold now, if any.
     shared: Weak<Links>,
 }
 
+impl KeptLinks {
+    /// Whether it was built from `volumes` as they are now: the same set,
+    /// and no volume's mark changed since.
+    fn is_current(&self, volumes: &VolumeSet) -> bool {
+        let marks = (volumes.iter()).map(|volume| volume.read().index().folder_mark());
+        std::ptr::eq(self.volumes.as_ptr(), Arc::as_ptr(volumes))
+            && self.marks.iter().copied().eq(marks)
+    }
+}
+
 impl LinkTable {
     /// The folder links on `volumes` that `viewer` sees ([`folder_links`]).
-    /// A user who sees every file gets the kept table while `volumes` is the
-    /// set it read and no volume's mark changed. A filtered user's table is
-    /// built for each request, because it also depends on the user's token
-    /// and each folder's descriptor, which the marks do not cover.
+    /// A user who sees every file gets the kept table while it is current
+    /// ([`KeptLinks::is_current`]). A filtered user's table is built for
+    /// each request, because it also depends on the user's token and each
+    /// folder's descriptor, which the marks do not cover.
     fn get(&self, volumes: &VolumeSet, viewer: Viewer<'_>) -> Arc<Links> {
         if let Viewer::Filtered(_) = viewer {
             return Arc::new(folder_links(volumes, viewer));
@@ -1210,29 +1232,40 @@ impl LinkTable {
         // Held through the build, so requests that arrive meanwhile take
         // its table instead of building their own.
         let mut kept = self.kept.lock();
-        // Taken before the build, so a change while it reads the volumes
-        // leaves an older mark, and the next request builds again.
-        let marks: Vec<FolderMark> = (volumes.iter())
-            .map(|volume| volume.read().index().folder_mark())
-            .collect();
-        if let Some(held) = kept.as_mut()
-            && std::ptr::eq(held.volumes.as_ptr(), Arc::as_ptr(volumes))
-            && held.marks == marks
-        {
+        if let Some(held) = kept.as_mut().filter(|held| held.is_current(volumes)) {
             return held.shared.upgrade().unwrap_or_else(|| {
                 let links = Arc::new(held.links.links());
                 held.shared = Arc::downgrade(&links);
                 links
             });
         }
+        // Taken before the build, so a change while it reads the volumes
+        // leaves an older mark, and the next request builds again.
+        let marks: Vec<FolderMark> = (volumes.iter())
+            .map(|volume| volume.read().index().folder_mark())
+            .collect();
         let links = Arc::new(folder_links(volumes, viewer));
         *kept = Some(KeptLinks {
             volumes: Arc::downgrade(volumes),
             marks,
             links: StoredLinks::new(&links, crate::run::INDEX_PAGES),
+            fingerprint: links.fingerprint(),
             shared: Arc::downgrade(&links),
         });
         links
+    }
+
+    /// The [`Links::fingerprint`] of the table [`Self::get`] gives, read
+    /// from the kept table while it is current, so a check of a user who
+    /// sees every file copies no link.
+    fn fingerprint(&self, volumes: &VolumeSet, viewer: Viewer<'_>) -> u64 {
+        if let Viewer::Everything = viewer
+            && let Some(held) = self.kept.lock().as_ref()
+            && held.is_current(volumes)
+        {
+            return held.fingerprint;
+        }
+        self.get(volumes, viewer).fingerprint()
     }
 }
 
@@ -2229,6 +2262,57 @@ mod tests {
             ),
             "{frames:?}"
         );
+    }
+
+    /// A read that asks whether the matches changed says so also when no
+    /// file the search tested changed but a new search would reach other
+    /// folders: gozlerd gained a volume, or the scope folder that its
+    /// volume's index did not hold appeared. Without it, the window keeps
+    /// the old rows until the person searches again.
+    #[test]
+    fn a_read_says_changed_when_a_new_search_would_reach_other_folders() {
+        use gozler_core::proto::SnapshotRowsRequest;
+        let c = live_volume(r"C:\");
+        let vols = set(std::slice::from_ref(&c));
+        let snapshots = ResultSnapshots::new();
+        let made = Request::Search(SearchRequest {
+            query: parse_query_with("", ParseOptions::default()).expect("parses"),
+            scope: Some(r"C:\later".to_string()),
+            more_scopes: Vec::new(),
+            returns: Returns::ResultSnapshot {
+                rows: Rows {
+                    sort: SortSpec::default_for(SortKey::Name),
+                    offset: 0,
+                    limit: None,
+                    wants: Vec::new(),
+                },
+                replaces: None,
+                update: false,
+            },
+            my_permissions: false,
+        });
+        let frames = decode_frames(&reply_bytes_in(&vols, &snapshots, &made));
+        let Response::ResultSnapshot { id, total: 0 } = frames[0] else {
+            panic!("the id of no rows first: {:?}", frames[0])
+        };
+        let changed = |vols: &VolumeSet| {
+            let read = Request::ResultSnapshotRows(SnapshotRowsRequest {
+                id,
+                offset: 0,
+                limit: None,
+                wants: vec![Want::Changed],
+            });
+            match &decode_frames(&reply_bytes_in(vols, &snapshots, &read))[0] {
+                Response::Results(page) => page.matches_changed,
+                other => panic!("a results page: {other:?}"),
+            }
+        };
+        assert!(!changed(&vols), "nothing changed");
+        let with_d = set(&[c.clone(), live_volume(r"D:\")]);
+        assert!(changed(&with_d), "a volume came");
+        c.index_mut()
+            .insert_enum(&dir_record(200, NTFS_ROOT_FRN.0, "later"));
+        assert!(changed(&vols), "the scope folder came");
     }
 
     /// A result snapshot search or sort whose client left keeps nothing, so it
