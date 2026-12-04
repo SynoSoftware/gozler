@@ -1,5 +1,14 @@
 # What's new
 
+## Gozler 0.6.3
+
+### Faster search that follows the disk
+
+- **Get results sooner.** Searches that match many files do much less work for each file they find. The empty search box, where Search opens, reads the names in order instead of testing every file. A search for a size, a date or attributes alone, such as `size:>1gb` or `dm:today`, checks that value first.
+- **See files come and go.** While a search is open, a file that is created, renamed or moved so that it matches appears in the list, and one that is deleted or no longer matches leaves it. The selection, the focus and the scroll position stay where they are.
+- **Search several folders at once.** Repeat `-path` to find files below any of the folders, as in `gozler -path C:\Work -path D:\Notes report`. A folder that doesn't exist, or that the index doesn't hold, is left out: Gozler searches the others, names the folder on stderr and exits 2.
+- **Search while the PC is busy.** The service keeps its whole index in memory, so a search during a large build or another memory-heavy task doesn't wait for the disk. The index takes no more memory than before, but Windows no longer moves it to the pagefile, so the service shows more RAM in use in Task Manager. `gozler --status` shows how much it holds.
+
 ## Gozler 0.6.2
 
 ### Built especially for TinyTorrent's Library
