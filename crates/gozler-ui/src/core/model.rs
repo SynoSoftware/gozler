@@ -1806,7 +1806,10 @@ impl Model {
     ///   updating the list's result snapshot when it can, holding the
     ///   list's place in `place`: the native selection's key, its rows and
     ///   the focused row ([`Model::start_refresh`]). While that cannot
-    ///   start, it reads the values.
+    ///   start, it reads the values when `values`: the tick's refresh does,
+    ///   while the one that a values read starts at once when the matches
+    ///   changed ([`Effect::Refresh`]) does not, because those values just
+    ///   arrived.
     /// - A folder panel on an indexed volume asks gozlerd for the entries
     ///   on screen by name ([`Panels::ask_visible`]).
     /// - A search panel reads nothing yet.
@@ -1818,6 +1821,7 @@ impl Model {
         list: List,
         visible: Range<u64>,
         place: Option<(CaptureKey, RowSelection, Option<u64>)>,
+        values: bool,
     ) -> Accepted {
         match list {
             List::Panel(side) if self.panels.search(side).is_none() => {
@@ -1848,7 +1852,7 @@ impl Model {
                     // Rows whose search cannot run again now, as while the
                     // person scrolled past the first chunk, still take their
                     // new values.
-                    if refresh.effects.is_empty() {
+                    if refresh.effects.is_empty() && values {
                         self.start_values(visible)
                     } else {
                         refresh
@@ -2059,7 +2063,7 @@ impl Model {
         } else {
             self.adopt_selection(List::Search, files, None, sums)
         };
-        self.explain_incomplete(List::Search);
+        effects.extend(self.explain_or_ask(List::Search));
         effects.extend([
             Effect::Rows {
                 list: List::Search,
@@ -2333,9 +2337,23 @@ impl Model {
             },
             Purpose::Refresh => {
                 self.search.list.results.end_refresh(Some(generation));
-                Accepted::default()
+                Self::after_refresh()
             }
             _ => Accepted::default(),
+        }
+    }
+
+    /// Asks again for Search's rows on screen and its selected rows, which
+    /// wait while a live refresh makes its next result snapshot
+    /// ([`super::results::Results::next_chunk`]), once the refresh has
+    /// answered or ended.
+    fn after_refresh() -> Accepted {
+        Accepted {
+            touched: Areas::NONE,
+            effects: vec![
+                Effect::FetchVisible(List::Search),
+                Effect::ReadSelectionSoon(List::Search),
+            ],
         }
     }
 
@@ -2718,7 +2736,7 @@ impl Model {
 
     /// The request for `list`'s selected rows, if it waits for one.
     pub(crate) fn read_selection(&mut self, list: List) -> Option<Fetch> {
-        let shown = self.list(list)?;
+        let shown = self.list_mut(list)?;
         let Selection::Reading {
             positions,
             asked: None,
@@ -3206,18 +3224,48 @@ impl Model {
             })
     }
 
-    /// Settles why `list`'s rows left matches out with the status at hand,
-    /// so a later status that says a volume became ready does not turn
-    /// rows that missed it into rows that stopped at the time limit.
-    fn explain_incomplete(&mut self, list: List) {
+    /// Whether [`Model::coverage`] names only the volumes that `list`'s
+    /// shown search reaches; through folder links it names every volume
+    /// until the mark has resolved the search's scope.
+    fn scope_known(&self, list: List) -> bool {
+        let links = self.links.fingerprint();
+        self.links.is_empty()
+            || (self.list(list)).is_some_and(|shown| shown.results.scope_resolved(links))
+    }
+
+    /// Settles why `list`'s rows left matches out, once the volumes their
+    /// search reaches are known: a volume among them that the status names
+    /// not ready explains it, and only a status that arrived after the
+    /// rows, `fresh`, can say that every one was ready, so the search
+    /// stopped at its time limit. An older status can predate a volume that
+    /// began indexing since. Settled once, so a later status that says a
+    /// volume became ready does not turn rows that missed it into rows that
+    /// stopped at the time limit.
+    fn explain_incomplete(&mut self, list: List, fresh: bool) {
         let unexplained = (self.list(list))
             .is_some_and(|shown| shown.results.incomplete() == Incomplete::Unexplained);
-        if !unexplained || self.status.is_none() {
+        if !unexplained || !self.scope_known(list) {
             return;
         }
-        let stopped = self.coverage(list).incomplete().is_none();
-        if let Some(shown) = self.list_mut(list) {
-            shown.results.explain_incomplete(stopped);
+        let not_ready = self.coverage(list).incomplete().is_some();
+        if (not_ready || fresh)
+            && let Some(shown) = self.list_mut(list)
+        {
+            shown.results.explain_incomplete(!not_ready);
+        }
+    }
+
+    /// Settles why `list`'s rows left matches out with the status at hand,
+    /// and asks for a new status when that one cannot tell, because it came
+    /// before the rows or before their scope was known.
+    fn explain_or_ask(&mut self, list: List) -> Option<Effect> {
+        self.explain_incomplete(list, false);
+        let unexplained = (self.list(list))
+            .is_some_and(|shown| shown.results.incomplete() == Incomplete::Unexplained);
+        if unexplained {
+            self.status_needed().map(Effect::Fetch)
+        } else {
+            None
         }
     }
 
@@ -3261,13 +3309,13 @@ impl Model {
                     let results = &mut self.search.list.results;
                     results.end_refresh(Some(generation));
                     results.forget_snapshot();
-                    Accepted::default()
+                    Self::after_refresh()
                 }
                 outcome => {
                     self.search.list.results.end_refresh(Some(generation));
                     let items = outcome.items();
                     self.retired.push(outcome, items);
-                    Accepted::default()
+                    Self::after_refresh()
                 }
             },
             Purpose::Status => self.accept_status(fetched.outcome),
@@ -3394,10 +3442,11 @@ impl Model {
                             Effect::InspectAge,
                         ],
                     },
-                    RowsChange::Refreshed => Accepted {
-                        touched: Areas::NONE,
-                        effects: vec![Effect::ListPasses],
-                    },
+                    RowsChange::Refreshed => {
+                        let mut accepted = Self::after_refresh();
+                        accepted.effects.push(Effect::ListPasses);
+                        accepted
+                    }
                 };
                 // A page's flags cover every volume in scope, and the status
                 // names which. The scope is the shown search's, so it is read
@@ -3410,7 +3459,7 @@ impl Model {
                         && coverage.sizes_or_dates_unknown().is_none();
                 let another_failed = (List::ALL.into_iter())
                     .any(|other| other != list && self.shows_recovering_failure(other));
-                self.explain_incomplete(list);
+                self.explain_incomplete(list, false);
                 let effect = if unexplained || another_failed {
                     self.status_needed().map(Effect::Fetch)
                 } else {
@@ -3521,6 +3570,7 @@ impl Model {
                 list,
                 rows: 0..results.count(),
             });
+            accepted.effects.extend(self.explain_or_ask(list));
         }
         accepted.effects.push(Effect::Polling);
         accepted
@@ -3553,7 +3603,7 @@ impl Model {
                 self.service_version = Some(version);
                 self.programs = *programs;
                 for list in List::ALL {
-                    self.explain_incomplete(list);
+                    self.explain_incomplete(list, true);
                 }
                 // The fix's end shows with this status.
                 self.fix.service_answered();
@@ -5321,14 +5371,26 @@ pub(crate) mod tests {
     }
 
     /// With every volume ready, nothing but the status bar says that a
-    /// search past its time limit shows only the rows it found.
+    /// search past its time limit shows only the rows it found. Only a
+    /// status that arrives after the rows can say every volume is ready:
+    /// the one at hand can predate a volume that began indexing since, and
+    /// rows that missed it would claim the time limit until the volume
+    /// became ready and the search ran again.
     #[test]
     fn a_search_stopped_at_its_time_limit_says_results_might_be_incomplete() {
         let mut model = model();
         let ask = model.status_needed().expect("no status request runs");
         model.accept(status(&ask, VolumePhase::Live));
         let fetch = search(&mut model, "report");
-        model.accept(incomplete_rows(&fetch, 10));
+        let accepted = model.accept(incomplete_rows(&fetch, 10));
+        assert_eq!(captions::index_status(&model), "");
+        let ask = (accepted.effects.into_iter())
+            .find_map(|effect| match effect {
+                Effect::Fetch(fetch) if matches!(fetch.ask, Ask::Status { .. }) => Some(fetch),
+                _ => None,
+            })
+            .expect("rows that the status at hand does not explain ask for one");
+        model.accept(status(&ask, VolumePhase::Live));
         assert_eq!(
             captions::index_status(&model),
             english().text("status.time_limit")

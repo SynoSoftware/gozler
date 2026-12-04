@@ -268,20 +268,21 @@ impl Fix {
 }
 
 /// Whether the shown search's replies left matches out, and why, as the
-/// status at hand said when the first such reply arrived (DESIGN.md: Status
-/// bar).
+/// first status that could tell said (`Model::explain_incomplete`;
+/// DESIGN.md: Status bar).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Incomplete {
     /// No reply said that it left matches out.
     #[default]
     No,
-    /// A reply said so before any status named the volumes.
+    /// A reply said so, and no status has told why yet.
     Unexplained,
     /// The status named a volume in scope that was not ready, which the
     /// status bar shows.
     NotReady,
-    /// The status named every volume in scope ready: the search stopped at
-    /// its time limit, or a volume's index changed during it.
+    /// A status that arrived after the reply named every volume in scope
+    /// ready: the search stopped at its time limit, or a volume's index
+    /// changed during it.
     Stopped,
 }
 
@@ -319,7 +320,8 @@ pub(crate) struct ShownRows {
     coverage_scope: Option<(u64, Option<String>)>,
     /// The order of use, for dropping the chunk used least recently.
     clock: u64,
-    /// The result snapshot the rows are read from, once a request made it.
+    /// The result snapshot the rows are read from, from when a request made
+    /// it until a refresh's request replaces it.
     snapshot: Option<ResultSnapshotId>,
     /// A values read said that the files that match the search changed
     /// since the result snapshot was made, so the next live refresh asks for
@@ -499,18 +501,10 @@ pub(crate) struct Results {
 }
 
 /// Forgets a refresh's rows that wait for their place, retiring them. The
-/// result snapshot the refresh made becomes `last_snapshot`, because the
-/// service dropped the one it replaced; the next snapshot the list makes
-/// then replaces it, so the service does not keep it.
-fn retire_refresh(
-    refreshed: &mut Option<Refreshed>,
-    last_snapshot: &mut Option<ResultSnapshotId>,
-    retired: &mut Retirement,
-) {
+/// result snapshot the refresh made is already the list's last one
+/// ([`Results::accept`]).
+fn retire_refresh(refreshed: &mut Option<Refreshed>, retired: &mut Retirement) {
     if let Some(refreshed) = refreshed.take() {
-        if refreshed.chunk.made.is_some() {
-            *last_snapshot = refreshed.chunk.made;
-        }
         let items = refreshed.chunk.rows.len();
         retired.push(refreshed, items);
     }
@@ -716,8 +710,16 @@ impl Results {
 
     /// The request for the rows at `positions`, from the first to the last,
     /// widened to the cached chunks that it overlaps, so the reply replaces
-    /// them whole (DESIGN.md: The selection). `None` while no rows are shown.
-    pub(crate) fn selection_ask(&self, positions: Arc<Vec<Range<u64>>>) -> Option<SelectionAsk> {
+    /// them whole (DESIGN.md: The selection). `None` while no rows are shown,
+    /// or while the request would make a result snapshot and a live refresh
+    /// still makes one ([`Self::snapshot_pending`]). A request that makes
+    /// one drops a refresh's rows that wait for their place, because they
+    /// would read the result snapshot it replaces.
+    pub(crate) fn selection_ask(
+        &mut self,
+        positions: Arc<Vec<Range<u64>>>,
+    ) -> Option<SelectionAsk> {
+        let pending = self.snapshot_pending();
         let Shown::Rows(shown) = &self.shown else {
             return None;
         };
@@ -738,16 +740,25 @@ impl Results {
         }
         let mut cached = overlapped;
         cached.sort_by_key(|chunk| chunk.start);
-        Some(SelectionAsk {
+        let snapshot = shown.source_of(self.last_snapshot, end);
+        let makes = matches!(snapshot, FromSnapshot::Make { .. });
+        if makes && pending {
+            return None;
+        }
+        let ask = SelectionAsk {
             span: ChunkAsk {
                 start,
                 len: end - start,
-                snapshot: shown.source_of(self.last_snapshot, end),
+                snapshot,
                 ..shown.ask.clone()
             },
             positions,
             cached,
-        })
+        };
+        if makes && let Some(generation) = self.refreshed.as_ref().map(|r| r.generation) {
+            self.end_refresh(Some(generation));
+        }
+        Some(ask)
     }
 
     /// Gives each chunk of `cached` that the cache still holds the rows of
@@ -837,7 +848,7 @@ impl Results {
     /// request is in flight, whose rows or search are the person's, or the
     /// list shows no rows.
     pub(crate) fn start_refresh(&mut self, generation: Generation, held: Held) -> Option<ChunkAsk> {
-        let Shown::Rows(shown) = &self.shown else {
+        let Shown::Rows(shown) = &mut self.shown else {
             return None;
         };
         if self.in_flight.is_some() || self.refreshed.is_some() {
@@ -845,10 +856,16 @@ impl Results {
         }
         let snapshot = match (shown.ask.sort.key, shown.snapshot) {
             (SortKey::Writes | SortKey::Written, _) => FromSnapshot::No,
-            (_, Some(id)) if self.last_snapshot == Some(id) => FromSnapshot::Update(id),
-            // Before the list has one, or after a refresh whose rows did not
-            // show made the last one, which the new one replaces, so the
-            // service does not keep it.
+            // The service drops the list's result snapshot once it keeps the
+            // updated one, which may be before the reply arrives, so no
+            // request reads it from now on.
+            (_, Some(id)) if self.last_snapshot == Some(id) => {
+                shown.snapshot = None;
+                FromSnapshot::Update(id)
+            }
+            // While the list reads none, as before its first one or after a
+            // refresh whose rows did not show; the new one replaces the last
+            // one the list made, so the service does not keep that one.
             _ => FromSnapshot::Make {
                 replaces: self.last_snapshot,
             },
@@ -1016,9 +1033,6 @@ impl Results {
             snapshot: chunk.made,
             outdated: false,
         };
-        if chunk.made.is_some() {
-            self.last_snapshot = chunk.made;
-        }
         shown.add_skipped(chunk.skipped);
         shown.insert(chunk.start, chunk.rows, false, &mut self.retired);
         self.set_shown(Shown::Rows(shown));
@@ -1027,16 +1041,12 @@ impl Results {
 
     /// Forgets a refresh's rows that wait for their place.
     pub(crate) fn drop_refresh(&mut self) {
-        retire_refresh(
-            &mut self.refreshed,
-            &mut self.last_snapshot,
-            &mut self.retired,
-        );
+        retire_refresh(&mut self.refreshed, &mut self.retired);
     }
 
     /// Takes the result snapshot `made` of a refresh whose reply came too
-    /// late to be read as the one the next snapshot replaces, as
-    /// `retire_refresh` does. A list that reads a snapshot of its own
+    /// late to be read as the one the next snapshot replaces, as a reply in
+    /// time is ([`Self::accept`]). A list that reads a snapshot of its own
     /// keeps that one as the one to replace.
     pub(crate) fn keep_made(&mut self, made: Option<ResultSnapshotId>) {
         let reads_own = matches!(&self.shown, Shown::Rows(shown) if shown.snapshot.is_some());
@@ -1046,7 +1056,8 @@ impl Results {
     }
 
     /// Ends the live refresh `generation`, or any for `None`: its request
-    /// failed or ran too long, or the person scrolled past its rows.
+    /// failed or ran too long, or rows the person scrolled to or selected
+    /// win over its rows.
     pub(crate) fn end_refresh(&mut self, generation: Option<Generation>) {
         let ends = |refresh: Generation| generation.is_none_or(|ended| ended == refresh);
         if matches!(
@@ -1080,6 +1091,18 @@ impl Results {
         )
     }
 
+    /// Whether a live refresh that makes the list's next result snapshot
+    /// still waits for its reply. No other request may make one meanwhile:
+    /// the list would lose one of the two, which the service then keeps
+    /// with nobody to read it.
+    fn snapshot_pending(&self) -> bool {
+        let makes = matches!(
+            &self.in_flight,
+            Some(InFlight::Refresh(_, ask, _)) if ask.snapshot != FromSnapshot::No
+        );
+        makes && self.refreshed.is_none()
+    }
+
     pub(crate) fn cancel(&mut self) {
         self.in_flight = None;
     }
@@ -1088,12 +1111,14 @@ impl Results {
     /// cache lacks, which `generation` then asks for, and marks the cached
     /// chunks they show as used. One chunk is in flight at a time, so fast
     /// scrolling never queues a request for every chunk it passes: `None`
-    /// while a search is, or while the chunk in flight is still in view. A
-    /// chunk that left the view is replaced, so a scrollbar jump never waits
-    /// for the rows it jumped away from, unless its request makes the list's
-    /// result snapshot: a replacement would sort every match again, so a
-    /// drag of the thumb would start one sort for each step, and the rows
-    /// where it stopped would wait for all of them.
+    /// while a search is, while a live refresh makes the list's next result
+    /// snapshot ([`Self::snapshot_pending`]), or while the chunk in flight
+    /// is still in view. A chunk that left the view is replaced, so a
+    /// scrollbar jump never waits for the rows it jumped away from, unless
+    /// its request makes the list's result snapshot: a replacement would
+    /// sort every match again, so a drag of the thumb would start one sort
+    /// for each step, and the rows where it stopped would wait for all of
+    /// them.
     pub(crate) fn next_chunk(
         &mut self,
         visible: Range<u64>,
@@ -1101,10 +1126,17 @@ impl Results {
     ) -> Option<ChunkAsk> {
         let count = self.count();
         let visible = visible.start..visible.end.min(count);
+        let pending = self.snapshot_pending();
         // A refresh's rows are only the first chunk, so showing them would
         // empty the rows the person scrolled to past it. A values read keeps
-        // every row's place, so it goes on.
-        if visible.end > CHUNK_ROWS && !matches!(self.in_flight, Some(InFlight::Values(..))) {
+        // every row's place, so it goes on, and so does a refresh that makes
+        // the list's next result snapshot, which every chunk waits for: the
+        // list asks for its rows again when the refresh answers, which ends
+        // its rows here.
+        if visible.end > CHUNK_ROWS
+            && !pending
+            && !matches!(self.in_flight, Some(InFlight::Values(..)))
+        {
             self.end_refresh(None);
         }
         let Shown::Rows(shown) = &mut self.shown else {
@@ -1134,13 +1166,10 @@ impl Results {
         // Rows the person scrolls to win over a live refresh, whose rows
         // would replace the cache and the chunk with it. The fields are
         // named apart, because `shown` still borrows the list's rows.
-        retire_refresh(
-            &mut self.refreshed,
-            &mut self.last_snapshot,
-            &mut self.retired,
-        );
+        retire_refresh(&mut self.refreshed, &mut self.retired);
         match self.in_flight {
             Some(InFlight::Search(..)) => return None,
+            Some(InFlight::Refresh(..)) if pending => return None,
             Some(InFlight::Chunk(_, asked))
                 if asked < visible.end && visible.start < asked + CHUNK_ROWS =>
             {
@@ -1230,6 +1259,17 @@ impl Results {
             .and_then(|(_, scope)| scope.as_deref())
     }
 
+    /// Whether the volumes the shown search reaches through the folder
+    /// links `links` are known: always without a scope, and with one once
+    /// the mark resolved it ([`ShownRows::coverage_scope`]).
+    pub(crate) fn scope_resolved(&self, links: u64) -> bool {
+        let Shown::Rows(shown) = &self.shown else {
+            return false;
+        };
+        shown.ask.search.scope.is_none()
+            || (shown.coverage_scope.as_ref()).is_some_and(|(held, _)| *held == links)
+    }
+
     /// Accepts the rows of the request `generation` asked for. A chunk's
     /// first page leaves the request in flight for the rest.
     pub(crate) fn accept(&mut self, generation: Generation, chunk: Chunk) -> RowsChange {
@@ -1248,6 +1288,11 @@ impl Results {
             }
             let ask = ask.clone();
             self.drop_refresh();
+            // The service dropped the one it replaces, whether these rows
+            // show or not, so the next one the list makes replaces this one.
+            if chunk.made.is_some() {
+                self.last_snapshot = chunk.made;
+            }
             self.refreshed = Some(Refreshed {
                 generation,
                 ask,
@@ -1638,6 +1683,48 @@ pub(crate) mod tests {
             asked.map(|a| (a.start, a.snapshot)),
             Some((total / CHUNK_ROWS * CHUNK_ROWS, FromSnapshot::Read(id)))
         );
+    }
+
+    /// The service drops the list's result snapshot when a refresh updates
+    /// it, so a chunk past the first that read it would find it gone, and
+    /// the list would search again as `F5` does. The chunk waits for the
+    /// refresh, whose rows do not show past the first chunk, and then makes
+    /// a result snapshot in place of the refresh's one.
+    #[test]
+    fn no_chunk_reads_the_result_snapshot_that_a_refresh_replaces() {
+        let total = 3 * CHUNK_ROWS;
+        let mut results = showing(total);
+        let read = ResultSnapshotId(7);
+        results.adopt_snapshot(read);
+        results.start_values(Generation(2), 0..40);
+        results.accept_values(Generation(2), Vec::new(), true);
+        let key = crate::core::selection::Capturing::default().key(total);
+        let held = Held::new(key, Arc::new(Vec::new()), None, Arc::from(Vec::new()));
+        let refresh = results.start_refresh(Generation(3), held);
+        assert_eq!(
+            refresh.expect("nothing else is in flight").snapshot,
+            FromSnapshot::Update(read)
+        );
+
+        let far = 2 * CHUNK_ROWS..2 * CHUNK_ROWS + 40;
+        assert_eq!(results.next_chunk(far.clone(), Generation(4)), None);
+        let updated = ResultSnapshotId(8);
+        let refreshed = Chunk {
+            made: Some(updated),
+            ..chunk(0, CHUNK_ROWS, total)
+        };
+        assert_eq!(
+            results.accept(Generation(3), refreshed),
+            RowsChange::Refreshed
+        );
+        let asked = results.next_chunk(far, Generation(5));
+        assert_eq!(
+            asked.map(|a| a.snapshot),
+            Some(FromSnapshot::Make {
+                replaces: Some(updated)
+            })
+        );
+        assert!(results.take_remap().is_none(), "its rows do not show");
     }
 
     /// A sort change sorts the list's result snapshot again instead of

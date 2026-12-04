@@ -2986,20 +2986,20 @@ impl MainWindow {
             Mode::Commander => Side::BOTH.map(List::Panel).to_vec(),
         };
         for list in lists {
-            self.refresh_list(hwnd, list);
+            self.refresh_list(hwnd, list, true);
         }
     }
 
     /// The live refresh of `list`: gives the model its rows on screen,
-    /// whose values it reads again ([`Model::read_visible`]), and for a
-    /// folder panel reads its free space again. Nothing while the person's
-    /// own work with the lists comes first: an open menu, dialog or drag,
-    /// whose rows must not move under it, or a command that waits for the
-    /// list's selection. A search again, which holds the list's place, also
-    /// waits while rows past the first chunk show, which its rows do not
+    /// whose values it reads again when `values` ([`Model::read_visible`]),
+    /// and for a folder panel reads its free space again. Nothing while the
+    /// person's own work with the lists comes first: an open menu, dialog or
+    /// drag, whose rows must not move under it, or a command that waits for
+    /// the list's selection. A search again, which holds the list's place,
+    /// also waits while rows past the first chunk show, which its rows do not
     /// reach, so they would show empty until read again, or while the
     /// selection is still being written.
-    pub(super) fn refresh_list(&self, hwnd: Hwnd, list: List) {
+    pub(super) fn refresh_list(&self, hwnd: Hwnd, list: List, values: bool) {
         if win::present::in_modal_loop() || self.selection_command_pending(list) {
             return;
         }
@@ -3009,7 +3009,7 @@ impl MainWindow {
             .then(|| self.selected_rows(list))
             .flatten()
             .map(|selected| (self.native_key(list), selected, control.focused()));
-        let accepted = (self.model.borrow_mut()).read_visible(list, visible, place);
+        let accepted = (self.model.borrow_mut()).read_visible(list, visible, place, values);
         self.apply(hwnd, accepted);
         if let List::Panel(side) = list {
             let folder = {

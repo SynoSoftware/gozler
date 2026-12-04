@@ -358,7 +358,7 @@ impl MainWindow {
             }
             Effect::ReleaseOperations => self.release_operations(),
             Effect::FetchVisible(list) => self.fetch_visible(list),
-            Effect::Refresh(list) => self.refresh_list(hwnd, list),
+            Effect::Refresh(list) => self.refresh_list(hwnd, list, false),
             Effect::NewRows(list, rows) => {
                 self.column_sizing(list).borrow_mut().new_rows(rows);
                 self.rows_shown(list);
