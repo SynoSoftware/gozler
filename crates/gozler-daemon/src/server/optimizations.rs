@@ -173,9 +173,10 @@ fn private_bytes() -> u64 {
 /// Two workloads, each one warm-up search and then a repeated one, because
 /// the cost shows where a block of 64 KB or more is allocated and freed
 /// again and again:
-/// - `window`: sorted by size with a limit of 200 and sums, as the window
-///   asks after a click on a column. Each search sorts the 2 million matches
-///   in vectors of megabytes, and the snapshot keeps them.
+/// - `window`: sorted by size, the rows of the window's first chunk with
+///   sums, as the window asks for a search's first rows. Each search keeps
+///   the sort records of the smallest matches in a vector it grows past
+///   64 KB, and replies in several pages.
 /// - `export`: every match by name, as `gozler` prints them: about 500 pages
 ///   of 4096 rows, which come from the page buffers when they are reused.
 ///
@@ -195,6 +196,8 @@ fn private_bytes() -> u64 {
 fn broad_searches_cost_cycles() {
     const WINDOW_SEARCHES: u32 = 30;
     const EXPORT_SEARCHES: u32 = 4;
+    // The rows of the window's first chunk (`CHUNK_ROWS` in gozler-ui).
+    const WINDOW_CHUNK: u32 = 16_384;
     let volumes = broad_volume();
     let include = Include::new(IndexSettings::default(), None, Box::new(|| {}));
     let snapshots = ResultSnapshots::new();
@@ -203,7 +206,7 @@ fn broad_searches_cost_cycles() {
         private_bytes() >> 20,
         allocator_committed() >> 20
     );
-    let window = broad_request(SortKey::Size, Some(200));
+    let window = broad_request(SortKey::Size, Some(WINDOW_CHUNK));
     let export = broad_request(SortKey::Name, None);
     // One thread of its own does the searches, as a blocking thread of the
     // server does, and lives on after each request.
