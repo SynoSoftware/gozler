@@ -510,4 +510,4 @@ each `-Test` and `-Bench` run; each new test with the
 failure it watches; each CI check left to CI that your change can affect.
 
 Commit subjects follow the log: `type(scope): imperative summary`, with the
-crate's short name as the optional scope (`core`, `winfs`, `daemon`, `cli`).
+crate's short name as the optional scope, such as `core`, `ui` or `daemon`.
