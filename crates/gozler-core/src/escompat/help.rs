@@ -5,7 +5,8 @@
 //! [`SEARCH_FUNCTIONS`], the attribute [`LETTERS`] and [`ExitCode::ALL`], and
 //! from this module's examples, search terms and notes, so a row added to a
 //! table is a line of the full reference. [`search_syntax`] renders what of
-//! it holds for the window's search box.
+//! it holds for the window's search box. `--diff` lists [`DEPARTURES`], the
+//! one place where the help compares gozler with es and Everything.
 
 use super::argv::{Group, HelpScreen, SORT_KEYS, SWITCHES, Spelling, match_native, match_switch};
 use super::{CLI_PROGRAM, ExitCode, SERVICE_PROGRAM};
@@ -56,13 +57,13 @@ pub fn version() -> &'static str {
 pub fn help(screen: HelpScreen, color: bool, columns: Option<usize>) -> String {
     let line_width = match screen {
         HelpScreen::Quick => DEFAULT_LINE_WIDTH,
-        HelpScreen::Full => {
+        HelpScreen::Full | HelpScreen::Diff => {
             columns.map_or(DEFAULT_LINE_WIDTH, |width| width.saturating_sub(1).max(1))
         }
     };
     let mut out = String::new();
     let title = format!("{CLI_PROGRAM} {}", version());
-    if screen == HelpScreen::Full {
+    if screen != HelpScreen::Quick {
         wrap_usage(
             &mut out,
             0,
@@ -83,15 +84,17 @@ pub fn help(screen: HelpScreen, color: bool, columns: Option<usize>) -> String {
         paint(&mut out, ColorToken::Strong, &title, color);
         out.push_str(" - Instant file search for Windows NTFS and ReFS\n");
     }
-    out.push_str("Usage: ");
-    wrap_usage(
-        &mut out,
-        7,
-        &format!("{CLI_PROGRAM} [options] [search terms]"),
-        Usage::Command,
-        color,
-        line_width,
-    );
+    if screen != HelpScreen::Diff {
+        out.push_str("Usage: ");
+        wrap_usage(
+            &mut out,
+            7,
+            &format!("{CLI_PROGRAM} [options] [search terms]"),
+            Usage::Command,
+            color,
+            line_width,
+        );
+    }
     match screen {
         HelpScreen::Quick => {
             out.push('\n');
@@ -121,6 +124,13 @@ pub fn help(screen: HelpScreen, color: bool, columns: Option<usize>) -> String {
             render_notes(&mut out, Reader::CommandLine, color, line_width);
             render_section(&mut out, &exit_codes(&ExitCode::ALL), color, line_width);
         }
+        HelpScreen::Diff => {
+            out.push('\n');
+            wrap(&mut out, 0, DIFF_INTRO, 0, color, line_width);
+            for departure in DEPARTURES {
+                render_departure(&mut out, departure, color, line_width);
+            }
+        }
     }
     // A blank line before the shell's next prompt.
     out.push('\n');
@@ -129,6 +139,138 @@ pub fn help(screen: HelpScreen, color: bool, columns: Option<usize>) -> String {
 
 /// When to quote a term for the shell, which the examples show.
 const QUICK_QUOTING: &str = "Put quotes around a term that contains `|`, `<`, `>` or `;`.";
+
+const DIFF_INTRO: &str = "Where gozler breaks compatibility with es and Everything 1.5 on \
+                          purpose: what gozler does, what they do, and why.";
+
+/// A place where gozler breaks compatibility with es or Everything on
+/// purpose, as `--diff` lists it. The rest of the help describes only
+/// gozler, so each comparison with another program is written here once.
+struct Departure {
+    /// The command line without the program's name.
+    typed: &'static str,
+    gozler: &'static str,
+    /// What es or Everything does, named first, and how to get that from
+    /// gozler where it can.
+    others: &'static str,
+    why: &'static str,
+}
+
+const DEPARTURES: &[Departure] = &[
+    Departure {
+        typed: "",
+        gozler: "Shows the version, whether the service is ready, and how to search",
+        others: "es: lists every file",
+        why: "A list of every file answers no question and fills the console",
+    },
+    Departure {
+        typed: "report",
+        gozler: "Shows at most 20 results, and warns and exits 10 when more match; \
+                 `-n all` shows every match",
+        others: "es: shows every match, and refuses `-n all`",
+        why: "A forgotten `-n` on millions of files floods a console or an agent's context",
+    },
+    Departure {
+        typed: "-get-result-count -n 5 report",
+        gozler: "Counts every match",
+        others: "es: counts at most 5",
+        why: "A count that stops at the limit tells nothing",
+    },
+    Departure {
+        typed: "\"ext:cs report\"",
+        gozler: "Two terms: the .cs files whose names contain report",
+        others: "es: one phrase, which no name holds",
+        why: "Scripts and agents build the whole query as one string",
+    },
+    Departure {
+        typed: "docs/DESIGN",
+        gozler: "`/` separates folders, as `\\` does",
+        others: "es: `/` is text, so this finds nothing",
+        why: "Agents and Unix habits write `/`",
+    },
+    Departure {
+        typed: "foo:bar",
+        gozler: "Exits 4: no search function is named foo",
+        others: "es: searches for the text, which no name holds",
+        why: "An empty answer would look valid",
+    },
+    Departure {
+        typed: "-path C:\\missing report",
+        gozler: "Exits 4: the folder does not exist",
+        others: "es: finds nothing and exits 0",
+        why: "An empty answer reads as \"no such file\" when the folder is wrong",
+    },
+    Departure {
+        typed: "-path C:\\a -path C:\\b report",
+        gozler: "Searches below both folders",
+        others: "es: searches below the last one only",
+        why: "A folder that replaced the one before it would hide matches",
+    },
+    Departure {
+        typed: "-version -no-such-option",
+        gozler: "Exits 6: help and version answer only a command line that parses",
+        others: "es: prints its version and never reads the options after it",
+        why: "A script that probes for an option would pass on an older gozler",
+    },
+    Departure {
+        typed: "-export-csv out.csv report",
+        gozler: "Filename is the last column, dates are ISO 8601, and the file starts \
+                 with a UTF-8 byte order mark; `-no-utf8-bom` leaves it out",
+        others: "es: Filename comes first, dates use the system's format, and no mark",
+        why: "Scripts read ISO dates in any locale, and Excel reads accented names \
+              only after the mark",
+    },
+    Departure {
+        typed: "report > list.txt",
+        gozler: "Each result line ends with LF; CSV, TSV and TXT lines end with CR LF",
+        others: "es: every line ends with CR LF",
+        why: "Git Bash and other Unix tools, where agents run gozler, read a CR as the \
+              last character of each path",
+    },
+    Departure {
+        typed: "\"regex:^(?!test)\"",
+        gozler: "Refuses the pattern: regular expressions have no look-around or \
+                 back references",
+        others: "es and Everything: run it, in their own dialect",
+        why: "gozler's patterns run in linear time, so no pattern can hang the service",
+    },
+    Departure {
+        typed: "folder:!docs",
+        gozler: "The folders without docs in their names",
+        others: "Everything 1.5: every file and folder except those folders; \
+                 `!folder:docs` gives that",
+        why: "Every type function reads `!` this way: `file:!docs` and `audio:!live` \n              stay within their type",
+    },
+    Departure {
+        typed: "dm:lastweek",
+        gozler: "The previous calendar week",
+        others: "Everything 1.5: the last 7 days; `dm:<7days` gives that",
+        why: "`lastmonth` and `lastyear` are calendar periods too, so `lastweek` reads \n              the same way",
+    },
+];
+
+/// Writes a departure: its command line, then what gozler does, what the
+/// others do and why, each on lines of its own.
+fn render_departure(out: &mut String, departure: &Departure, color: bool, line_width: usize) {
+    out.push_str("\n  ");
+    let command = format!("{CLI_PROGRAM} {}", departure.typed);
+    wrap_usage(
+        out,
+        2,
+        command.trim_end(),
+        Usage::Command,
+        color,
+        line_width,
+    );
+    for line in [
+        format!("{CLI_PROGRAM}: {}", departure.gozler),
+        departure.others.to_owned(),
+        format!("Why: {}", departure.why),
+    ] {
+        out.push_str("      ");
+        wrap(out, 6, &line, 6, color, line_width);
+    }
+}
 
 /// Writes the exit codes a script checks after a search that ran, in short;
 /// the full reference gives each one's whole meaning.
@@ -376,9 +518,11 @@ const NOTES: &[(&str, &[(Reader, &str)])] = &[
                  `this`, `last` and `next` before `week`, `month` or `year` select a calendar \
                  period; weeks start on the first day set in Windows. `current` means `this`, \
                  `past` and `prev` mean `last`, and `coming` means `next`. \
-                 `7days`, `last7days` and `1weeks` count back 7 times 24 hours from the start \
-                 of the search, and `10minutes` and `2hours` count back the same way. \
-                 `dm:<30days` finds files older than 30 days.",
+                 `7days`, `1week`, `last7days` and `1w` count back 7 times 24 hours from the \
+                 start of the search, `10minutes`, `2h` and `30s` count back the same way, and \
+                 `1mo` and `2years` count back on the calendar. A comparison of such a value \
+                 compares ages: `dm:<30days` finds files changed in the last 30 days, and \
+                 `dm:>30days` older ones.",
             ),
         ],
     ),
@@ -1089,6 +1233,8 @@ mod tests {
             (HelpScreen::Full, Some(60)),
             (HelpScreen::Full, None),
             (HelpScreen::Full, Some(120)),
+            (HelpScreen::Diff, Some(30)),
+            (HelpScreen::Diff, None),
         ] {
             let plain = help(screen, false, columns);
             let colored = help(screen, true, columns);
@@ -1101,10 +1247,11 @@ mod tests {
                 );
             }
             for line in plain.lines() {
-                let intact_url =
-                    line.trim() == "https://github.com/SynoSoftware/gozler/blob/main/docs/JSON.md";
+                // A word longer than the line, such as the JSON guide's URL
+                // or `child-folder-date-modified:`, stays whole on its own.
+                let one_word = !line.trim().contains(' ');
                 assert!(
-                    line.chars().count() <= line_width || intact_url,
+                    line.chars().count() <= line_width || one_word,
                     "{screen:?} at {line_width} columns: {line}"
                 );
             }
@@ -1114,11 +1261,13 @@ mod tests {
             assert!(colored.starts_with("\x1b[1mgozler "));
             assert!(colored.contains("\x1b[1;94mgozler\x1b[0m report"));
             assert!(colored.contains("\x1b[36m-n\x1b[0m"));
-            assert!(colored.contains("\x1b[33m10\x1b[0m"));
             assert!(colored.contains("\x1b[33mout.csv\x1b[0m"));
-            assert!(colored.contains("\x1b[32mC:\\repo\\\x1b[0m *.cs"));
-            assert!(colored.contains("\x1b[32m0\x1b[0m"));
-            assert!(colored.contains("\x1b[33m2\x1b[0m"));
+            if screen != HelpScreen::Diff {
+                assert!(colored.contains("\x1b[33m10\x1b[0m"));
+                assert!(colored.contains("\x1b[32mC:\\repo\\\x1b[0m *.cs"));
+                assert!(colored.contains("\x1b[32m0\x1b[0m"));
+                assert!(colored.contains("\x1b[33m2\x1b[0m"));
+            }
             if screen == HelpScreen::Full {
                 assert!(colored.contains("\x1b[1mExamples:\x1b[0m\n"));
                 assert!(colored.contains("\x1b[31m4\x1b[0m"));

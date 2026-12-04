@@ -455,6 +455,7 @@
     "no_query_start": "Kan de huidige datum en tijd niet lezen. Zoek opnieuw.",
     "too_many_terms": "Deze zoekopdracht heeft {0} termen, meer dan er tegelijk kunnen worden gezocht. Verwijder er enkele.",
     "too_many_regexes": "Deze zoekopdracht heeft {0} reguliere expressies, meer dan er tegelijk kunnen worden gezocht. Verwijder er enkele.",
+    "too_many_related": "Deze zoekopdracht heeft {0} tests van verwante bestanden en mappen, zoals descendant: of sibling:, meer dan er tegelijk kunnen worden gezocht. Verwijder er enkele.",
     "misplaced_not": "! moet aan het begin van een term staan. Zet er een spatie voor, of zet het tussen aanhalingstekens om ernaar te zoeken.",
     "not_without_term": "! heeft een term erna nodig, zoals !draft.",
     "or_without_terms": "| heeft aan elke kant een term nodig, zoals pdf|docx.",

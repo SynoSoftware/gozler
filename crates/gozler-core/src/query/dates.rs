@@ -4,10 +4,12 @@
 //! Calendar periods run between local midnights, with weeks starting on the
 //! user's first day of the week, so a daylight-saving change can make a day
 //! last 23 or 25 hours. Day and week durations end at the query start and
-//! count whole multiples of 24 hours. A comparison compares times, as es
-//! does at the value's granularity: `>today` is after today, `<=today` up to
-//! the end of today, and `<7days` older than the last 7 days. A range
-//! `lower..upper` runs from the start of `lower` to the end of `upper`.
+//! count whole multiples of 24 hours. A comparison of a calendar period
+//! compares times at the value's granularity, as es does: `>today` is after
+//! today and `<=today` up to the end of today. A comparison of a duration
+//! compares ages, as Everything 1.5 does: `<7days` is newer than 7 days and
+//! `>7days` older. A range `lower..upper` runs from the start of `lower` to
+//! the end of `upper`.
 //!
 //! The client resolves with its own clock and time zone, and the daemon's
 //! text path with its own, so the bounds travel as UTC and the daemon never
@@ -76,6 +78,9 @@ impl DateRange {
 struct Period {
     start: Timestamp,
     end: Timestamp,
+    /// The period is a duration that ends at the query start, so a
+    /// comparison reads it as an age.
+    age: bool,
 }
 
 /// The [`DateRange`] of a value of `field`'s function, read against `start`.
@@ -114,6 +119,32 @@ pub(crate) fn date_range(
     for op in [">=", "<=", ">", "<", "="] {
         if let Some(rest) = value.strip_prefix(op) {
             let p = period(rest, start, field)?;
+            if p.age {
+                let at = from(p.start);
+                return Ok(match op {
+                    "<" => DateRange {
+                        min: at.saturating_add(1),
+                        max: i64::MAX,
+                    },
+                    "<=" => DateRange {
+                        min: at,
+                        max: i64::MAX,
+                    },
+                    ">" => DateRange {
+                        min: i64::MIN,
+                        max: at.saturating_sub(1),
+                    },
+                    ">=" => DateRange {
+                        min: i64::MIN,
+                        max: at,
+                    },
+                    // The only remaining op, `=`, reads the duration alone.
+                    _ => DateRange {
+                        min: at,
+                        max: before(p.end),
+                    },
+                });
+            }
             return Ok(match op {
                 ">=" => DateRange {
                     min: from(p.start),
@@ -155,31 +186,65 @@ fn period(value: &str, start: &QueryStart, field: DateField) -> Result<Period, Q
     let out_of_range = |_| malformed(Malformed::DateOutOfRange);
     let today = || start.now.to_zoned(start.time_zone.clone()).date();
     let lower = value.to_ascii_lowercase();
-    let (first, end) = match lower.as_str() {
-        "today" => (today(), today().tomorrow().map_err(out_of_range)?),
-        "yesterday" => (today().yesterday().map_err(out_of_range)?, today()),
-        "tomorrow" => {
+    // A calendar word comes before the durations, which would read
+    // `prev2weeks` as a count of `prev2`.
+    let calendar = calendar_period(&lower, today(), start.week_start).map_err(out_of_range)?;
+    let (first, end) = match (calendar, lower.as_str()) {
+        (Some(period), _) => period,
+        (None, "today") => (today(), today().tomorrow().map_err(out_of_range)?),
+        (None, "yesterday") => (today().yesterday().map_err(out_of_range)?, today()),
+        (None, "tomorrow") => {
             let first = today().tomorrow().map_err(out_of_range)?;
             (first, first.tomorrow().map_err(out_of_range)?)
         }
-        _ => {
+        // From the start of the month, quarter or year to the start of
+        // today, as Everything 1.5 answers.
+        (None, "mtd") => (today().first_of_month(), today()),
+        (None, "qtd") => {
+            let quarter = (today().month() - 1) / 3 * 3 + 1;
+            let first = Date::new(today().year(), quarter, 1).map_err(out_of_range)?;
+            (first, today())
+        }
+        (None, "ytd") => (today().first_of_year(), today()),
+        (None, _) => {
             let duration = lower.strip_prefix("last").unwrap_or(&lower);
-            for (unit, seconds) in [
-                ("minutes", 60),
-                ("hours", 3_600),
-                ("days", 86_400),
-                ("weeks", 604_800),
-                ("h", 3_600),
-                ("d", 86_400),
-                ("w", 604_800),
+            // The units Everything 1.5 reads after a count, singular,
+            // plural or abbreviated. Seconds to weeks have a fixed length;
+            // months and years step back on the local calendar.
+            for (unit, seconds, months) in [
+                ("s", 1, 0),
+                ("sec", 1, 0),
+                ("secs", 1, 0),
+                ("second", 1, 0),
+                ("seconds", 1, 0),
+                ("m", 60, 0),
+                ("min", 60, 0),
+                ("mins", 60, 0),
+                ("minute", 60, 0),
+                ("minutes", 60, 0),
+                ("h", 3_600, 0),
+                ("hrs", 3_600, 0),
+                ("hour", 3_600, 0),
+                ("hours", 3_600, 0),
+                ("d", 86_400, 0),
+                ("day", 86_400, 0),
+                ("days", 86_400, 0),
+                ("w", 604_800, 0),
+                ("week", 604_800, 0),
+                ("weeks", 604_800, 0),
+                ("mo", 0, 1),
+                ("month", 0, 1),
+                ("months", 0, 1),
+                ("y", 0, 12),
+                ("year", 0, 12),
+                ("years", 0, 12),
             ] {
+                // A unit ends many words, such as `monday` or `lastmonth`,
+                // so it is one only after a number.
                 let Some(count) = duration.strip_suffix(unit) else {
                     continue;
                 };
-                // A letter alone also ends words such as `lastmonth`, so it
-                // is a unit only after a number.
-                let number = !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit());
-                if unit.len() == 1 && !number {
+                if count.is_empty() || !count.bytes().all(|b| b.is_ascii_digit()) {
                     continue;
                 }
                 let count = count
@@ -187,20 +252,29 @@ fn period(value: &str, start: &QueryStart, field: DateField) -> Result<Period, Q
                     .ok()
                     .filter(|&count| count > 0)
                     .ok_or_else(|| {
-                        malformed(if unit == "days" {
+                        malformed(if seconds == 86_400 {
                             Malformed::Days
                         } else {
                             Malformed::Date
                         })
                     })?;
-                let length = SignedDuration::from_secs(i64::from(count) * seconds);
-                let first = start.now.checked_sub(length).map_err(out_of_range)?;
+                let first = if months > 0 {
+                    let back = Span::new()
+                        .try_months(i64::from(count) * months)
+                        .map_err(out_of_range)?;
+                    let now = start.now.to_zoned(start.time_zone.clone());
+                    now.checked_sub(back).map_err(out_of_range)?.timestamp()
+                } else {
+                    let length = SignedDuration::from_secs(i64::from(count) * seconds);
+                    start.now.checked_sub(length).map_err(out_of_range)?
+                };
                 return Ok(Period {
                     start: first,
                     end: start.now,
+                    age: true,
                 });
             }
-            match calendar_period(&lower, today(), start.week_start).map_err(out_of_range)? {
+            match named(&lower, today()).map_err(out_of_range)? {
                 Some(period) => period,
                 None => match iso_date(value) {
                     Some(date) => (date, date.tomorrow().map_err(out_of_range)?),
@@ -218,28 +292,51 @@ fn period(value: &str, start: &QueryStart, field: DateField) -> Result<Period, Q
     Ok(Period {
         start: midnight(first)?,
         end: midnight(end)?,
+        age: false,
     })
 }
 
+/// The calendar period a word names: `this`, `current`, `last`, `past`,
+/// `prev`, `previous`, `next` or `coming` before `day`, `week`, `month` or
+/// `year`. `prev`, `previous` and `next` also take a count, as Everything 1.5
+/// reads them: `prev2weeks` is the two weeks before this one, and
+/// `next3days` the three days after today. `last` with a count is a
+/// duration, which the caller reads.
 fn calendar_period(
     value: &str,
     today: Date,
     week_start: Weekday,
 ) -> Result<Option<(Date, Date)>, jiff::Error> {
-    let Some((unit, offset)) = [
-        ("this", 0),
-        ("current", 0),
-        ("last", -1),
-        ("past", -1),
-        ("prev", -1),
-        ("next", 1),
-        ("coming", 1),
+    let Some((rest, offset, takes_count)) = [
+        ("this", 0, false),
+        ("current", 0, false),
+        ("last", -1, false),
+        ("past", -1, false),
+        ("previous", -1, true),
+        ("prev", -1, true),
+        ("next", 1, true),
+        ("coming", 1, false),
     ]
     .into_iter()
-    .find_map(|(prefix, offset)| value.strip_prefix(prefix).map(|unit| (unit, offset))) else {
+    .find_map(|(prefix, offset, takes_count)| {
+        value
+            .strip_prefix(prefix)
+            .map(|rest| (rest, offset, takes_count))
+    }) else {
         return Ok(None);
     };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let (count, unit) = rest.split_at(digits);
+    let (count, unit) = match count {
+        "" => (1, unit),
+        _ if !takes_count => return Ok(None),
+        count => match count.parse::<i64>() {
+            Ok(count) if count > 0 => (count, unit.strip_suffix('s').unwrap_or(unit)),
+            _ => return Ok(None),
+        },
+    };
     let (first, length) = match unit {
+        "day" => (today, Span::new().days(1)),
         "week" => (
             today.checked_sub(Span::new().days(today.weekday().since(week_start)))?,
             Span::new().weeks(1),
@@ -248,8 +345,83 @@ fn calendar_period(
         "year" => (today.first_of_year(), Span::new().years(1)),
         _ => return Ok(None),
     };
-    let first = first.checked_add(length.checked_mul(offset)?)?;
-    Ok(Some((first, first.checked_add(length)?)))
+    // A count before this period reaches back by the count, and one after
+    // it starts right after it.
+    let first =
+        first.checked_add(length.checked_mul(if offset < 0 { -count } else { offset })?)?;
+    Ok(Some((
+        first,
+        first.checked_add(length.checked_mul(count)?)?,
+    )))
+}
+
+const MONTHS: [&str; 12] = [
+    "january",
+    "february",
+    "march",
+    "april",
+    "may",
+    "june",
+    "july",
+    "august",
+    "september",
+    "october",
+    "november",
+    "december",
+];
+
+/// The month a name or its first three letters name, 1 to 12.
+fn month_named(name: &str) -> Option<i8> {
+    let at = MONTHS
+        .iter()
+        .position(|month| name == *month || name.len() == 3 && month.starts_with(name))?;
+    Some(i8::try_from(at + 1).expect("a year has 12 months"))
+}
+
+fn weekday_named(name: &str) -> Option<Weekday> {
+    Some(match name {
+        "mon" | "monday" => Weekday::Monday,
+        "tue" | "tues" | "tuesday" => Weekday::Tuesday,
+        "wed" | "wednesday" => Weekday::Wednesday,
+        "thu" | "thur" | "thurs" | "thursday" => Weekday::Thursday,
+        "fri" | "friday" => Weekday::Friday,
+        "sat" | "saturday" => Weekday::Saturday,
+        "sun" | "sunday" => Weekday::Sunday,
+        _ => return None,
+    })
+}
+
+/// The day a weekday name names, or the month a month name names: the most
+/// recent one that has begun, today included, as Everything 1.5 answers, so
+/// `nov` in November is this month and `tue` on a Tuesday is today. A month
+/// name may carry a year, as `may2025`, `dec-2025` and `2026nov` do.
+fn named(value: &str, today: Date) -> Result<Option<(Date, Date)>, jiff::Error> {
+    if let Some(weekday) = weekday_named(value) {
+        let day = today.checked_sub(Span::new().days(today.weekday().since(weekday)))?;
+        return Ok(Some((day, day.tomorrow()?)));
+    }
+    let letters = value.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let (name, year) = if letters > 0 {
+        let (name, rest) = value.split_at(letters);
+        (name, rest.strip_prefix('-').unwrap_or(rest))
+    } else {
+        let digits = value.bytes().take_while(u8::is_ascii_digit).count();
+        let (year, name) = value.split_at(digits);
+        (name, year)
+    };
+    let Some(month) = month_named(name) else {
+        return Ok(None);
+    };
+    let year = match year {
+        "" if month <= today.month() => today.year(),
+        "" => today.year() - 1,
+        year if year.len() == 4 && year.bytes().all(|b| b.is_ascii_digit()) => {
+            year.parse().expect("four digits are a year")
+        }
+        _ => return Ok(None),
+    };
+    let first = Date::new(year, month, 1)?;
+    Ok(Some((first, first.checked_add(Span::new().months(1))?)))
 }
 
 /// The date `YYYY-MM-DD` writes, when it is a real one.
@@ -401,7 +573,7 @@ mod tests {
 
     /// `Ndays` ends at the query start, so a timestamp in the future, which a
     /// skewed clock or an archive can give a file, is not in the last days,
-    /// though it is in today and after the last days.
+    /// though it is in today and newer than 7 days.
     #[test]
     fn a_future_timestamp_is_today_but_not_in_the_last_days() {
         let start = start("2026-10-18T12:00:00Z", TimeZone::UTC);
@@ -413,7 +585,8 @@ mod tests {
         );
         assert!(!week.contains(future));
         assert!(range("today", &start).contains(future));
-        assert!(range(">7days", &start).contains(future));
+        assert!(range("<7days", &start).contains(future));
+        assert!(!range(">7days", &start).contains(future));
         assert!(!range(">today", &start).contains(future));
         assert_eq!(range("last7days", &start), week);
         assert_eq!(range("1weeks", &start), week);
@@ -498,6 +671,87 @@ mod tests {
                 max: i64::MAX,
             }
         );
+    }
+
+    /// A comparison of a duration compares ages, as Everything 1.5 answers
+    /// (owner ruling): `<7days` is newer than 7 days, `>7days` older. A
+    /// calendar date and `lastweek` still compare as times. Reading a
+    /// duration as a time again would swap what every script asks for.
+    #[test]
+    fn a_compared_duration_is_an_age() {
+        let start = start("2026-10-18T12:00:00Z", TimeZone::UTC);
+        let (day_old, nine_days_old) = (ft("2026-10-17T12:00:00Z"), ft("2026-10-09T12:00:00Z"));
+        let newer = range("<7days", &start);
+        assert!(newer.contains(day_old) && !newer.contains(nine_days_old));
+        let older = range(">7days", &start);
+        assert!(older.contains(nine_days_old) && !older.contains(day_old));
+        assert_eq!(range("<=7days", &start).min, ft("2026-10-11T12:00:00Z"));
+        assert_eq!(range(">=1w", &start).max, ft("2026-10-11T12:00:00Z"));
+        assert_eq!(
+            range("<2026-10-17", &start).max,
+            ft("2026-10-17T00:00:00Z") - 1
+        );
+        assert_eq!(
+            range("<lastweek", &start).max,
+            ft("2026-10-05T00:00:00Z") - 1
+        );
+    }
+
+    /// A duration's unit may be singular or short, as Everything 1.5 reads
+    /// it, and months and years step back on the calendar, not by a fixed
+    /// length.
+    #[test]
+    fn a_duration_unit_is_singular_plural_or_short() {
+        let start = start("2026-10-18T12:00:00Z", TimeZone::UTC);
+        for (value, from) in [
+            ("1week", "2026-10-11T12:00:00Z"),
+            ("30s", "2026-10-18T11:59:30Z"),
+            ("1mo", "2026-09-18T12:00:00Z"),
+            ("2years", "2024-10-18T12:00:00Z"),
+        ] {
+            assert_eq!(range(value, &start).min, ft(from), "{value}");
+        }
+    }
+
+    /// The calendar words of Everything 1.5: `thisday`, `mtd`, `qtd` and
+    /// `ytd` up to the start of today, `prev` and `next` with a count, and a
+    /// month or weekday name as the most recent one begun, today included.
+    /// 2026-10-18 is a Sunday in October, so `oct` is this month and `nov`
+    /// last year's.
+    #[test]
+    fn calendar_words_month_and_weekday_names() {
+        let start = start("2026-10-18T12:00:00Z", TimeZone::UTC);
+        let day = |date: &str| format!("{date}T00:00:00Z");
+        for (value, from, until) in [
+            ("thisday", "2026-10-18", "2026-10-19"),
+            ("prevday", "2026-10-17", "2026-10-18"),
+            ("mtd", "2026-10-01", "2026-10-18"),
+            ("qtd", "2026-10-01", "2026-10-18"),
+            ("ytd", "2026-01-01", "2026-10-18"),
+            ("prev2weeks", "2026-09-28", "2026-10-12"),
+            ("previousweek", "2026-10-05", "2026-10-12"),
+            ("next3days", "2026-10-19", "2026-10-22"),
+            ("nextmonth", "2026-11-01", "2026-12-01"),
+            ("oct", "2026-10-01", "2026-11-01"),
+            ("november", "2025-11-01", "2025-12-01"),
+            ("may2025", "2025-05-01", "2025-06-01"),
+            ("2026nov", "2026-11-01", "2026-12-01"),
+            ("sun", "2026-10-18", "2026-10-19"),
+            ("wednesday", "2026-10-14", "2026-10-15"),
+            ("thurs", "2026-10-15", "2026-10-16"),
+        ] {
+            assert_eq!(
+                range(value, &start),
+                between(&day(from), &day(until)),
+                "{value}"
+            );
+        }
+        for value in ["prev0weeks", "thisweeks", "lastdays", "oct20", "fooday"] {
+            assert!(
+                date_range(value, &start, DateField::Modified).is_err(),
+                "{value}"
+            );
+        }
     }
 
     /// A value that names no period is invalid input, not a test that

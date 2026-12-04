@@ -455,6 +455,7 @@
     "no_query_start": "No se pudieron leer la fecha y la hora actuales. Vuelve a buscar.",
     "too_many_terms": "Esta búsqueda tiene {0} términos, más de los que se pueden buscar a la vez. Quita algunos.",
     "too_many_regexes": "Esta búsqueda tiene {0} expresiones regulares, más de las que se pueden buscar a la vez. Quita algunas.",
+    "too_many_related": "Esta búsqueda tiene {0} pruebas de archivos y carpetas relacionados, como descendant: o sibling:, más de las que se pueden buscar a la vez. Quita algunas.",
     "misplaced_not": "! debe iniciar un término. Pon un espacio delante, o ponlo entre comillas para buscarlo.",
     "not_without_term": "! necesita un término después, como !draft.",
     "or_without_terms": "| necesita un término a cada lado, como pdf|docx.",

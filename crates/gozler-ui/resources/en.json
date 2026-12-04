@@ -455,6 +455,7 @@
     "no_query_start": "Couldn't read the current date and time. Search again.",
     "too_many_terms": "This search has {0} terms, more than can be searched at once. Remove some.",
     "too_many_regexes": "This search has {0} regular expressions, more than can be searched at once. Remove some.",
+    "too_many_related": "This search has {0} tests of related files and folders, such as descendant: or sibling:, more than can be searched at once. Remove some.",
     "misplaced_not": "! must start a term. Put a space before it, or put it in quotation marks to search for it.",
     "not_without_term": "! needs a term after it, such as !draft.",
     "or_without_terms": "| needs a term on each side, such as pdf|docx.",

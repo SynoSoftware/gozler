@@ -16,6 +16,7 @@ mod need;
 pub mod order;
 pub mod parse;
 mod paths;
+mod related;
 mod rows;
 mod slots;
 mod through;
@@ -26,7 +27,7 @@ pub use engine::{CompiledQuery, MatchSums, MatchedParts, SizeOverflow, Totals, e
 pub use mask::{MaskError, MaskScratch, NameMask};
 pub use parse::{
     Clause, FolderChoice, Kind, LengthTarget, Malformed, Metadata, ParseOptions, ParsedQuery,
-    QueryError, SIZE_WORDS, SizeRange, SizeWord, Term, TermMatch, Test, parse_query,
+    QueryError, Relation, SIZE_WORDS, SizeRange, SizeWord, Term, TermMatch, Test, parse_query,
     parse_query_with, regex_test,
 };
 pub use paths::{FolderId, ResultNames};

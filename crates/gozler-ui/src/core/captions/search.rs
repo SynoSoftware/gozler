@@ -67,6 +67,9 @@ pub(super) fn query_error(strings: &Strings, error: &QueryError) -> String {
         QueryError::TooManyRegexes(n) => {
             strings.format("query.too_many_regexes", &[&n.to_string()])
         }
+        QueryError::TooManyRelated(n) => {
+            strings.format("query.too_many_related", &[&n.to_string()])
+        }
         QueryError::Malformed(reason) => match reason {
             Malformed::Grouping { .. } => strings.text("query.grouping").to_owned(),
             Malformed::Length(value) => strings.format("query.length", &[value]),

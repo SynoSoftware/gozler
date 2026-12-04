@@ -27,6 +27,7 @@ use super::parse::{
 use super::paths::{
     ComponentBits, DirPaths, FolderCopy, FolderFacts, NameForm, ResultNames, root_name,
 };
+use super::related::{Memo, NameTest as RelatedName, Related, Relation as RelatedTest};
 use super::rows::VolumeRows;
 use super::slots::Slots;
 use super::through::{LinkPaths, Target as LinkTarget, Through};
@@ -213,6 +214,13 @@ pub(crate) const MAX_QUERY_TERMS: usize = 256;
 /// alternatives.
 pub(crate) const MAX_QUERY_REGEXES: usize = 8;
 
+/// The most tests of related entries, such as `descendant:` or
+/// `sibling-count:`, one query may hold. Each keeps a few numbers for each
+/// folder it reads until its scan ends ([`super::related::Memo`]), so the
+/// cap keeps a query from any local user to a bounded multiple of the
+/// volume's folder count.
+pub(crate) const MAX_QUERY_RELATED: usize = 8;
+
 /// The largest compiled automaton of one regular expression, a tenth of the
 /// `regex` crate's default: it still fits `\w{20}`, and a pattern past it is
 /// refused as malformed.
@@ -233,7 +241,11 @@ const REGEX_CACHE_LIMIT: usize = 1 << 20;
 /// expressions ([`QueryError::TooManyRegexes`]), or a regular expression that
 /// is malformed or compiles past its size limit.
 pub struct CompiledQuery {
+    /// Whether the scan reads names and full paths as stored: the query's
+    /// `case:`, or a term's own `case:` on a test that reads them.
     match_case: bool,
+    /// The query's `case:`, which the scope folders follow.
+    scope_case: bool,
     /// Every clause, cheapest first. The clauses from `component_clauses` on
     /// read the entry's [`ComponentBits`] and those from `path_clauses` on
     /// the full path, so both run after the scope check, and the path
@@ -431,6 +443,49 @@ pub(super) enum Check {
     /// [`CompiledQuery::components`]. See [`Matcher::component_needle`] and
     /// [`Matcher::is_first_component_start`].
     Component(u8),
+    /// A test of the entries related to the entry, which the scan's
+    /// [`Scratch::related`] answers once for each folder. Boxed, because few
+    /// queries hold one and it would widen every check.
+    Related(Box<Related>),
+    /// How many entries of `kind`, or of every kind, are below a folder, as
+    /// [`VolumeIndex::contents`] counts them; unknown before the size and
+    /// date pass ends.
+    DescendantCount {
+        kind: Option<Kind>,
+        range: SizeRange,
+    },
+    /// The name without its extension, in the form the test compares.
+    Stem {
+        matcher: Matcher,
+        form: NameForm,
+    },
+    /// The name folded for case only, keeping its accents, unless the query
+    /// matches case (`fold` is then unset, and the name is read as stored).
+    Diacritics {
+        matcher: Matcher,
+        fold: bool,
+    },
+    /// Whether a folder holds a visible entry of `kind`, or of every kind,
+    /// whose size is in `range`.
+    ChildSize {
+        kind: Option<Kind>,
+        range: SizeRange,
+    },
+    /// Whether a folder holds a visible entry of `kind`, or of every kind,
+    /// whose date modified is in `range`.
+    ChildDate {
+        kind: Option<Kind>,
+        range: DateRange,
+    },
+    /// The sum of the sizes of the visible files directly in a folder.
+    TotalChildSize(SizeRange),
+    /// A term's own `nocase:` in a scan that reads names as stored: the
+    /// check reads the index's folded name, and the full path folded here
+    /// when `path` says it reads it.
+    Folded {
+        check: Box<Check>,
+        path: bool,
+    },
 }
 
 /// The text a [`Check::Text`] reads, in the form the query compares: folded
@@ -492,13 +547,31 @@ impl CompiledQuery {
             .clauses
             .iter()
             .flat_map(|clause| &clause.terms)
-            .filter(|term| matches!(term.test, Test::NameRegex(_) | Test::PathRegex(_)))
+            .filter(|term| matches!(term.test.uncased(), Test::NameRegex(_) | Test::PathRegex(_)))
             .count();
         if regexes > MAX_QUERY_REGEXES {
             return Err(QueryError::TooManyRegexes(regexes));
         }
+        let related = parsed
+            .clauses
+            .iter()
+            .flat_map(|clause| &clause.terms)
+            .filter(|term| {
+                matches!(
+                    term.test.uncased(),
+                    Test::Related { .. } | Test::AncestorName(_) | Test::SiblingCount { .. }
+                )
+            })
+            .count();
+        if related > MAX_QUERY_RELATED {
+            return Err(QueryError::TooManyRelated(related));
+        }
 
-        let match_case = parsed.match_case;
+        let scope_case = parsed.match_case;
+        let match_case = scope_case
+            || (parsed.clauses.iter().flat_map(|clause| &clause.terms)).any(|term| {
+                matches!(&term.test, Test::Cased { match_case: true, test } if reads_scan_form(test))
+            });
         let mut clauses = parsed
             .clauses
             .iter()
@@ -509,7 +582,7 @@ impl CompiledQuery {
                     .map(|term| {
                         Ok(CompiledTerm {
                             negated: term.negated,
-                            check: Check::new(&term.test, match_case)?,
+                            check: compile(&term.test, scope_case, match_case)?,
                             through: None,
                         })
                     })
@@ -517,6 +590,15 @@ impl CompiledQuery {
                 Ok(CompiledClause { terms })
             })
             .collect::<Result<Vec<_>, QueryError>>()?;
+        let checks = clauses.iter_mut().flat_map(|clause| &mut clause.terms);
+        for (slot, related) in (checks.filter_map(|term| match &mut term.check {
+            Check::Related(related) => Some(related),
+            _ => None,
+        }))
+        .enumerate()
+        {
+            related.slot = slot;
+        }
 
         // A path wildcard that one name decides needs no full path: `*.dll`
         // tests the name, which the prefilter below then scans for, and
@@ -641,6 +723,7 @@ impl CompiledQuery {
             };
         Ok(Self {
             match_case,
+            scope_case,
             clauses,
             component_clauses,
             path_clauses,
@@ -679,7 +762,11 @@ impl CompiledQuery {
     ) -> Result<Self, QueryError> {
         let mut parsed = parsed.clone();
         for term in parsed.clauses.iter_mut().flat_map(|c| &mut c.terms) {
-            if let Test::Parent(folder) = &mut term.test {
+            let test = match &mut term.test {
+                Test::Cased { test, .. } => test.as_mut(),
+                test => test,
+            };
+            if let Test::Parent(folder) = test {
                 *folder = links.real_path(folder);
             }
         }
@@ -702,7 +789,11 @@ impl CompiledQuery {
                     .map(|below| {
                         Ok(CompiledTerm {
                             negated: false,
-                            check: Check::new(&Test::PathStart(below), query.match_case)?,
+                            check: compile(
+                                &Test::PathStart(below),
+                                query.scope_case,
+                                query.match_case,
+                            )?,
                             through: None,
                         })
                     })
@@ -753,9 +844,10 @@ impl CompiledQuery {
         self.every_entry
     }
 
-    /// Whether the query matches case, which its scope folder follows too.
-    pub(super) fn match_case(&self) -> bool {
-        self.match_case
+    /// Whether the query's `case:` matches case, which its scope folder
+    /// follows too.
+    pub(super) fn scope_case(&self) -> bool {
+        self.scope_case
     }
 
     /// The bits of the [`Check::Component`] terms that `text`, one path
@@ -826,7 +918,12 @@ impl CompiledQuery {
                 Check::Child { .. }
                 | Check::ChildCount { .. }
                 | Check::Writes(_)
-                | Check::Written(_) => Reach::Elsewhere,
+                | Check::Written(_)
+                | Check::Related(_)
+                | Check::DescendantCount { .. }
+                | Check::ChildSize { .. }
+                | Check::ChildDate { .. }
+                | Check::TotalChildSize(_) => Reach::Elsewhere,
                 // A folder's size changes with the files below it, and the
                 // change note holds only those files.
                 Check::Size(_) | Check::Unknown(Metadata::Size) => Reach::Elsewhere,
@@ -839,7 +936,8 @@ impl CompiledQuery {
                 | Check::Length {
                     target: LengthTarget::FullPath,
                     ..
-                } => Reach::Folders,
+                }
+                | Check::Folded { path: true, .. } => Reach::Folders,
                 _ if term.through.is_some() => Reach::Folders,
                 _ => Reach::Entry,
             })
@@ -1058,16 +1156,14 @@ impl CompiledClause {
     /// What the clause reads, then the cost of its dearest term: the order
     /// the scan tests clauses in.
     fn cost(&self) -> (Reads, u8) {
-        let reads = self.terms.iter().map(|term| match term.check {
-            Check::Text(Target::Path, _)
-            | Check::Parent(_)
-            | Check::Folders { .. }
-            | Check::Length {
-                target: LengthTarget::FullPath,
-                ..
-            } => Reads::Path,
-            Check::Component(_) => Reads::Components,
-            _ => Reads::Entry,
+        let reads = self.terms.iter().map(|term| {
+            if term.check.reads_path() {
+                Reads::Path
+            } else if matches!(term.check, Check::Component(_)) {
+                Reads::Components
+            } else {
+                Reads::Entry
+            }
         });
         let cost = self.terms.iter().map(|term| term.check.cost()).max();
         (reads.max().unwrap_or(Reads::Entry), cost.unwrap_or(0))
@@ -1282,8 +1378,68 @@ struct Scratch {
     folded_path: Vec<u8>,
     /// Allocated at the first [`Check::Repeats`], so other scans pay nothing.
     repeats: Option<RepeatTest>,
+    /// The answers of the scan's [`Check::Related`] tests; empty, with no
+    /// allocation, for a scan without one.
+    related: Memo,
+    /// The name folded for case only, for [`Check::Diacritics`].
+    accented: Vec<u8>,
+    /// The full path folded, for [`Check::Folded`].
+    cased_path: Vec<u8>,
     /// How far the volume's writes may be low, which [`Scan::new`] reads.
     writes_low: Low,
+}
+
+/// Whether `test` reads the name or the full path that the scan hands it,
+/// in the form the scan reads them, rather than names it loads itself.
+fn reads_scan_form(test: &Test) -> bool {
+    matches!(
+        test,
+        Test::Name(_)
+            | Test::Path(_)
+            | Test::NameWildcard(_)
+            | Test::PathWildcard(_)
+            | Test::NameWholeWord(_)
+            | Test::PathWholeWord(_)
+            | Test::NameWordStart(_)
+            | Test::PathWordStart(_)
+            | Test::NameStart(_)
+            | Test::PathStart(_)
+            | Test::NameRegex(_)
+            | Test::PathRegex(_)
+            | Test::Ordered { .. }
+            | Test::Parent(_)
+    )
+}
+
+/// Compiles a term's `test` for a scan that reads names and full paths as
+/// stored when `form_case` is set, and folded otherwise. The test's own
+/// `case:` or `nocase:` ([`Test::Cased`]) decides whether it matches case,
+/// or else `match_case`, the query's. [`CompiledQuery::new`] reads them as
+/// stored whenever a test that reads them matches case, so a test that
+/// ignores case where the scan reads them as stored reads them folded
+/// ([`Check::Folded`]).
+fn compile(test: &Test, match_case: bool, form_case: bool) -> Result<Check, QueryError> {
+    let (case, test) = match test {
+        Test::Cased { match_case, test } => (*match_case, test.as_ref()),
+        test => (match_case, test),
+    };
+    // `--leave-out` folds the full path itself when it arrives as stored.
+    if matches!(test, Test::Folders(_)) {
+        return Check::new(test, form_case);
+    }
+    if case == form_case || !reads_scan_form(test) {
+        return Check::new(test, case);
+    }
+    debug_assert!(
+        form_case,
+        "a test that matches case makes the scan read names as stored"
+    );
+    let check = Check::new(test, false)?;
+    let path = check.reads_path();
+    Ok(Check::Folded {
+        check: Box::new(check),
+        path,
+    })
 }
 
 impl Check {
@@ -1308,6 +1464,20 @@ impl Check {
             }
         };
         let wildcard = |s: &str| Wildcard::compile(&text(s));
+        // The test of another entry's name or a part of one, as `child:`
+        // reads it: the whole of it as a pattern, or a text it contains.
+        let name_matcher = |s: &str| {
+            if s.contains(['*', '?']) {
+                Matcher::Wildcard(wildcard(s))
+            } else {
+                Matcher::Contains(finder(s))
+            }
+        };
+        let form = if match_case {
+            NameForm::Raw
+        } else {
+            NameForm::Folded
+        };
         let regex = |pattern: &str| {
             let pattern = if match_case {
                 std::borrow::Cow::Borrowed(pattern)
@@ -1394,17 +1564,64 @@ impl Check {
                 range: *range,
             },
             Test::Child(s) => Check::Child {
-                matcher: if s.contains(['*', '?']) {
-                    Matcher::Wildcard(wildcard(s))
-                } else {
-                    Matcher::Contains(finder(s))
-                },
-                form: if match_case {
-                    NameForm::Raw
-                } else {
-                    NameForm::Folded
-                },
+                matcher: name_matcher(s),
+                form,
             },
+            Test::Related {
+                relation,
+                kind,
+                text,
+            } => Check::related(RelatedTest::Named {
+                relation: *relation,
+                kind: *kind,
+                name: RelatedName {
+                    matcher: name_matcher(text),
+                    form,
+                },
+            }),
+            Test::AncestorName(text) => Check::related(RelatedTest::AncestorName(RelatedName {
+                matcher: name_matcher(text),
+                form,
+            })),
+            Test::SiblingCount { kind, range } => Check::related(RelatedTest::SiblingCount {
+                kind: *kind,
+                range: *range,
+            }),
+            Test::DescendantCount { kind, range } => Check::DescendantCount {
+                kind: *kind,
+                range: *range,
+            },
+            Test::Stem(s) => Check::Stem {
+                matcher: name_matcher(s),
+                form,
+            },
+            Test::Diacritics(s) => {
+                let text = if match_case {
+                    s.as_bytes().to_vec()
+                } else {
+                    crate::fold::fold(s.as_bytes())
+                };
+                Check::Diacritics {
+                    matcher: if s.contains(['*', '?']) {
+                        Matcher::Wildcard(Wildcard::compile(&text))
+                    } else {
+                        Matcher::Contains(memmem::Finder::new(&text).into_owned())
+                    },
+                    fold: !match_case,
+                }
+            }
+            Test::ChildSize { kind, range } => Check::ChildSize {
+                kind: *kind,
+                range: *range,
+            },
+            Test::ChildDateModified { kind, range } => Check::ChildDate {
+                kind: *kind,
+                range: *range,
+            },
+            Test::TotalChildSize(range) => Check::TotalChildSize(*range),
+            // `match_case` is the form of the scan, as `CompiledQuery::new`
+            // chose it.
+            Test::Cased { .. } => compile(test, match_case, match_case)?,
             Test::Depth(range) => Check::Depth(*range),
             Test::ChildCount { kind, range } => Check::ChildCount {
                 kind: *kind,
@@ -1430,6 +1647,12 @@ impl Check {
         })
     }
 
+    /// A [`Check::Related`] of `relation`, in slot 0 until
+    /// [`CompiledQuery::new`] numbers the query's related checks.
+    fn related(relation: RelatedTest) -> Self {
+        Check::Related(Box::new(Related { relation, slot: 0 }))
+    }
+
     /// Relative cost of testing one entry, cheapest first: the allocation-free
     /// checks reject most entries before the extension check folds anything.
     fn cost(&self) -> u8 {
@@ -1439,12 +1662,22 @@ impl Check {
             | Check::DateModified(_)
             | Check::DateCreated(_)
             | Check::DateChanged(_)
-            | Check::Unknown(_) => 1,
-            Check::Length { .. } | Check::Depth(_) | Check::Repeats { .. } => 3,
+            | Check::Unknown(_)
+            | Check::DescendantCount { .. } => 1,
+            Check::Length { .. } | Check::Depth(_) | Check::Repeats { .. } | Check::Stem { .. } => {
+                3
+            }
+            Check::Diacritics { .. } => 4,
             Check::Child { .. }
             | Check::ChildCount { .. }
             | Check::Writes(_)
-            | Check::Written(_) => 6,
+            | Check::Written(_)
+            | Check::ChildSize { .. }
+            | Check::ChildDate { .. }
+            | Check::TotalChildSize(_) => 6,
+            // A folder's first answer walks what it holds or what is above
+            // it.
+            Check::Related(_) => 7,
             Check::Parent(_) | Check::Folders { .. } => 2,
             Check::Text(_, matcher) => match matcher {
                 Matcher::Contains(_)
@@ -1457,7 +1690,25 @@ impl Check {
             },
             Check::Extension(_) => 4,
             Check::Component(_) => 0,
+            // Folding the full path costs about what the check does.
+            Check::Folded { check, path } => check.cost() + u8::from(*path) * 2,
         }
+    }
+
+    /// Whether the check reads the full path, so it runs once the scan has
+    /// built it.
+    fn reads_path(&self) -> bool {
+        matches!(
+            self,
+            Check::Text(Target::Path, _)
+                | Check::Parent(_)
+                | Check::Folders { .. }
+                | Check::Length {
+                    target: LengthTarget::FullPath,
+                    ..
+                }
+                | Check::Folded { path: true, .. }
+        )
     }
 
     /// Whether `subject` passes, or `None` when the value the check reads is
@@ -1522,7 +1773,15 @@ impl Check {
             | Check::Writes(_)
             | Check::Written(_)
             | Check::ChildCount { .. }
-            | Check::Folders { .. } => return self.test_rare(subject, scratch),
+            | Check::Folders { .. }
+            | Check::Related(_)
+            | Check::DescendantCount { .. }
+            | Check::Stem { .. }
+            | Check::Diacritics { .. }
+            | Check::ChildSize { .. }
+            | Check::ChildDate { .. }
+            | Check::TotalChildSize(_)
+            | Check::Folded { .. } => return self.test_rare(subject, scratch),
         })
     }
 
@@ -1575,13 +1834,106 @@ impl Check {
                     .index
                     .children(subject.idx)
                     .filter(|&child| !subject.index.is_synthetic(child))
-                    .filter(|&child| match kind {
-                        None => true,
-                        Some(Kind::File) => !subject.index.entry(child).is_dir(),
-                        Some(Kind::Folder) => subject.index.entry(child).is_dir(),
-                    })
+                    .filter(|&child| is_kind(subject.index, child, *kind))
                     .count();
                 range.contains(children as u64)
+            }
+            Check::Related(related) => {
+                return scratch
+                    .related
+                    .test(related, subject.index, subject.idx, subject.seen_by);
+            }
+            Check::DescendantCount { kind, range } => {
+                if !entry.is_dir() {
+                    return Some(false);
+                }
+                let counts = subject.index.contents(subject.idx)?.counts;
+                range.contains(match kind {
+                    None => u64::from(counts.files) + u64::from(counts.folders),
+                    Some(Kind::File) => counts.files.into(),
+                    Some(Kind::Folder) => counts.folders.into(),
+                })
+            }
+            Check::Stem { matcher, form } => {
+                let name = form.name_of(subject.index, subject.idx);
+                let stem = match extension(name, entry.is_dir()) {
+                    Some(extension) => &name[..name.len() - extension.len() - 1],
+                    None => name,
+                };
+                matcher.matches(stem, &mut scratch.code_points)
+            }
+            Check::Diacritics { matcher, fold } => {
+                let name = if *fold {
+                    scratch.accented.clear();
+                    crate::fold::fold_into(entry.name(), &mut scratch.accented);
+                    scratch.accented.as_slice()
+                } else {
+                    entry.name()
+                };
+                matcher.matches(name, &mut scratch.code_points)
+            }
+            Check::ChildSize { kind, range } => {
+                return any_child(subject, *kind, |child| {
+                    let size = child.size()?;
+                    if child.is_dir() && subject.folder_sizes_at_least {
+                        holds_between(*range, size, u64::MAX)
+                    } else {
+                        Some(range.contains(size))
+                    }
+                });
+            }
+            Check::ChildDate { kind, range } => {
+                return any_child(subject, *kind, |child| Some(range.contains(child.mtime()?)));
+            }
+            Check::TotalChildSize(range) => {
+                if !entry.is_dir() {
+                    return Some(false);
+                }
+                let index = subject.index;
+                if !index.sees_into(subject.idx, subject.seen_by) {
+                    return None;
+                }
+                // A file of unknown size makes the sum a lower bound.
+                let (mut sum, mut known) = (0u64, true);
+                for child in index.children(subject.idx) {
+                    if index.is_synthetic(child) || index.entry(child).is_dir() {
+                        continue;
+                    }
+                    match index.entry(child).size() {
+                        Some(size) => sum = sum.saturating_add(size),
+                        None => known = false,
+                    }
+                }
+                return if known {
+                    Some(range.contains(sum))
+                } else {
+                    holds_between(*range, sum, u64::MAX)
+                };
+            }
+            Check::Folded { check, path } => {
+                let mut folded = std::mem::take(&mut scratch.cased_path);
+                folded.clear();
+                if *path {
+                    let raw = subject
+                        .path
+                        .expect("path clauses run after the path is set");
+                    crate::fold::fold_accents_into(raw, &mut folded);
+                }
+                let passes = check.test(
+                    &Subject {
+                        index: subject.index,
+                        idx: subject.idx,
+                        form: NameForm::Folded,
+                        components: subject.components,
+                        path: path.then_some(folded.as_slice()),
+                        path_length: subject.path_length,
+                        folder_sizes_at_least: subject.folder_sizes_at_least,
+                        seen_by: subject.seen_by,
+                    },
+                    scratch,
+                );
+                scratch.cased_path = folded;
+                return passes;
             }
             Check::Folders { folders, fold_path } => {
                 let mut path = subject
@@ -1604,6 +1956,44 @@ impl Check {
             _ => unreachable!("Self::test tests every other check"),
         })
     }
+}
+
+/// Whether `entry` is of `kind`; every entry is of no kind.
+pub(super) fn is_kind(index: &VolumeIndex, entry: EntryIdx, kind: Option<Kind>) -> bool {
+    match kind {
+        None => true,
+        Some(Kind::File) => !index.entry(entry).is_dir(),
+        Some(Kind::Folder) => index.entry(entry).is_dir(),
+    }
+}
+
+/// Whether the folder `subject` holds a visible entry of `kind`, or of
+/// every kind, that `passes`; unknown when none passes and the value of
+/// one is unknown, so an unread value never decides the answer.
+fn any_child(
+    subject: &Subject,
+    kind: Option<Kind>,
+    passes: impl Fn(EntryView) -> Option<bool>,
+) -> Option<bool> {
+    if !subject.entry().is_dir() {
+        return Some(false);
+    }
+    let index = subject.index;
+    let mut unknown = false;
+    for child in index.children(subject.idx) {
+        if !index.is_seen(child, subject.seen_by)
+            || index.is_synthetic(child)
+            || !is_kind(index, child, kind)
+        {
+            continue;
+        }
+        match passes(index.entry(child)) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => unknown = true,
+        }
+    }
+    (!unknown).then_some(false)
 }
 
 /// Whether `ext`, an extension as stored, is one of the extensions `exts`,
@@ -5220,6 +5610,131 @@ mod tests {
                 .records
                 .len(),
             1
+        );
+    }
+
+    /// Each relation of Everything 1.5 reads the entries it names, as upstream
+    /// goz's live answers do: a sibling is another entry, a parent's child may
+    /// be the entry itself, and the root holds what `ancestor-child:` finds
+    /// at the top. A relation that reads the wrong folder, or counts the
+    /// entry as its own sibling, changes one of these rows.
+    #[test]
+    fn related_functions_read_the_entries_they_name() {
+        let idx = sample_index();
+        let sorted = |query: &str| {
+            let mut found = run(&idx, query);
+            found.sort();
+            found
+        };
+        let (docs, notes, sub, report, photo) = (
+            "docs",
+            r"docs\notes.txt",
+            r"docs\sub",
+            r"docs\sub\Report.PDF",
+            "photo.JPG",
+        );
+        for (query, expected) in [
+            ("descendant:report", &[docs, sub][..]),
+            ("descendant-folder:sub", &[docs]),
+            ("descendant-file:sub", &[]),
+            ("sibling:notes", &[sub]),
+            ("parent-child:notes", &[notes, sub]),
+            ("parent-sibling:photo", &[notes, sub]),
+            ("ancestor-name:sub", &[report]),
+            ("ancestor-child:photo", &[docs, notes, sub, report, photo]),
+            ("ancestor-sibling:photo", &[notes, sub, report]),
+            ("sibling-count:1", &[docs, notes, sub, photo]),
+            ("sibling-file-count:0", &[notes, report, photo]),
+            ("stem:report", &[report]),
+            ("stem:pdf", &[]),
+            ("endwith:.txt", &[notes]),
+            ("child-file-size:4kb", &[sub]),
+            ("total-child-size:200", &[docs]),
+        ] {
+            assert_eq!(sorted(query), expected, "{query}");
+        }
+    }
+
+    /// A related check whose answer depends on a folder the user may not
+    /// list is unknown, so neither it nor its negation lists the folder:
+    /// counting the hidden entries as none would tell the user what is in
+    /// the folder.
+    #[test]
+    fn a_related_check_through_a_hidden_folder_is_unknown() {
+        let mut idx = sample_index();
+        idx.set_folder_descriptor(NTFS_ROOT_FRN, b"open");
+        idx.set_folder_descriptor(frn(100), b"open");
+        idx.set_folder_descriptor(frn(101), b"hidden");
+        let seen_by = SeenBy::Filtered(idx.listable(&|descriptor| descriptor == b"open"));
+        let found = |query: &str| {
+            let never = AtomicBool::new(false);
+            scan(&idx, "", &compiled(query), None, &seen_by, &never)
+                .records
+                .len()
+        };
+        assert_eq!(found("descendant:report"), 0);
+        assert_eq!(
+            found("folder: !descendant:report"),
+            0,
+            "neither docs nor sub"
+        );
+        assert_eq!(
+            found("folder: descendant-folder:sub"),
+            1,
+            "docs, which shows sub"
+        );
+    }
+
+    /// `descendant-count:` reads the counts the index keeps beside each
+    /// folder's size, so it has no answer before they are summed, and alone
+    /// means any count but 0.
+    #[test]
+    fn descendant_counts_read_the_folder_sums() {
+        let mut idx = sample_index();
+        assert!(run(&idx, "descendant-count:").is_empty());
+        idx.compute_folder_sizes();
+        let mut found = run(&idx, "descendant-count:3");
+        found.sort();
+        assert_eq!(found, ["docs"]);
+        assert_eq!(run(&idx, "descendant-folder-count:1"), ["docs"]);
+        let mut found = run(&idx, "descendant-file-count:1");
+        found.sort();
+        assert_eq!(found, [r"docs\sub"]);
+    }
+
+    /// `diacritics:` tells accents apart and still ignores case; a plain
+    /// term finds both names.
+    #[test]
+    fn diacritics_tells_accents_apart() {
+        let mut idx = sample_index();
+        idx.insert_enum(&enum_rec(frn(105), NTFS_ROOT_FRN, "CAFÉ.txt", false));
+        idx.insert_enum(&enum_rec(frn(106), NTFS_ROOT_FRN, "cafe.txt", false));
+        assert_eq!(run(&idx, "diacritics:café"), ["CAFÉ.txt"]);
+        assert_eq!(run(&idx, "diacritics:cafe"), ["cafe.txt"]);
+        assert_eq!(run(&idx, "cafe").len(), 2);
+    }
+
+    /// A term's own `nocase:` ignores case in a query that matches it, for
+    /// a full path too, which the scan then reads as stored, and a term's
+    /// own `case:` matches case in a query that ignores it.
+    #[test]
+    fn a_term_s_own_case_decides_how_it_matches() {
+        let idx = sample_index();
+        let report = [r"docs\sub\Report.PDF"];
+        assert_eq!(run(&idx, "case: nocase:report"), report);
+        assert_eq!(run(&idx, r"case: nocase:sub\report"), report);
+        assert_eq!(run(&idx, "case:Report"), report);
+        assert!(run(&idx, "case:report").is_empty());
+    }
+
+    /// More related checks than [`MAX_QUERY_RELATED`] refuse the query,
+    /// because each keeps numbers for every folder it reads.
+    #[test]
+    fn too_many_related_checks_are_refused() {
+        let query = ["sibling:x"; MAX_QUERY_RELATED + 1].join(" ");
+        assert_eq!(
+            CompiledQuery::new(&parse_query(&query).unwrap()).err(),
+            Some(QueryError::TooManyRelated(MAX_QUERY_RELATED + 1))
         );
     }
 

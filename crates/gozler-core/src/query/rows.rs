@@ -1304,7 +1304,7 @@ impl<V: IndexedVolume> ResultRows<V> {
         let (targets, not_indexed) = targets(volumes, linked.as_deref())?;
         let (found, mut coverage, not_in_index) = run_held(
             targets,
-            query.match_case(),
+            query.scope_case(),
             viewer,
             |index, mount_prefix, scope, seen_by| {
                 find_matches(
@@ -1486,14 +1486,14 @@ pub fn search_totals<V: IndexedVolume>(
     let linked = query.linked(scopes);
     if let Some(scope) = linked.as_deref()
         && query.matches_every_entry()
-        && let Some(stored) = stored_totals(&volumes, scope, query.match_case())?
+        && let Some(stored) = stored_totals(&volumes, scope, query.scope_case())?
     {
         return Ok(stored);
     }
     let (targets, not_indexed) = targets(volumes, linked.as_deref())?;
     let (per_volume, mut coverage, not_in_index) = run_held(
         targets,
-        query.match_case(),
+        query.scope_case(),
         viewer,
         |index, mount_prefix, scope, seen_by| {
             run_totals(index, mount_prefix, query, scope, seen_by, stop)

@@ -455,6 +455,7 @@
     "no_query_start": "Geçerli tarih ve saat okunamadı. Yeniden arayın.",
     "too_many_terms": "Bu aramada {0} terim var; bu, bir kerede aranabilecekten fazla. Bazılarını kaldırın.",
     "too_many_regexes": "Bu aramada {0} normal ifade var; bu, bir kerede aranabilecekten fazla. Bazılarını kaldırın.",
+    "too_many_related": "Bu aramada descendant: veya sibling: gibi ilgili dosya ve klasörlere ait {0} sınama var; bu, bir kerede aranabilecekten fazla. Bazılarını kaldırın.",
     "misplaced_not": "! bir terimin başında olmalıdır. Önüne boşluk koyun veya aramak için tırnak içine alın.",
     "not_without_term": "! işaretinden sonra !draft gibi bir terim gelmelidir.",
     "or_without_terms": "| işaretinin her iki yanında pdf|docx gibi birer terim olmalıdır.",

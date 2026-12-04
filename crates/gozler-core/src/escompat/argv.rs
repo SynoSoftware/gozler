@@ -71,6 +71,9 @@ pub enum HelpScreen {
     /// `--help` or `-help`: every option and alias, search function,
     /// attribute letter, note and exit code.
     Full,
+    /// `--diff`: where gozler breaks compatibility with es and
+    /// Everything on purpose, and why.
+    Diff,
 }
 
 /// The fully-resolved plan for one es-compatible invocation.
@@ -915,6 +918,14 @@ pub(super) const SWITCHES: &[Switch] = &[
         },
         group: Group::Other,
         help: "Same as `--help`",
+    },
+    Switch {
+        spelling: Spelling::Native {
+            name: "diff",
+            action: SwitchAction::Help(HelpScreen::Diff),
+        },
+        group: Group::Other,
+        help: "Show where gozler differs from es and Everything on purpose, and why",
     },
     Switch {
         spelling: Spelling::Es {
@@ -1949,6 +1960,7 @@ mod tests {
         let quick = Ok(Command::Help(HelpScreen::Quick));
         let full = Ok(Command::Help(HelpScreen::Full));
         assert_eq!(parse(&["report", "-help", "-n", "5"]), full);
+        assert_eq!(parse(&["--diff"]), Ok(Command::Help(HelpScreen::Diff)));
         assert_eq!(parse(&["/?"]), quick);
         assert_eq!(parse(&["-version", "-h"]), Ok(Command::Version));
         assert_eq!(

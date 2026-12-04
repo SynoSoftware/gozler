@@ -315,7 +315,7 @@ impl ResultSnapshot {
                 return false;
             };
             let held = volumes[volume].read();
-            resolve_scope(&held.index, folder.as_bytes(), query.match_case()).is_some()
+            resolve_scope(&held.index, folder.as_bytes(), query.scope_case()).is_some()
         })
     }
 

@@ -59,8 +59,6 @@ pub struct SizeWord {
 
 const KB: u64 = 1024;
 const MB: u64 = 1024 * KB;
-const GB: u64 = 1024 * MB;
-const TB: u64 = 1024 * GB;
 
 /// The size words, smallest first, as Everything defines them: each starts
 /// above the previous one's maximum, so a size on a boundary has one word.
@@ -271,6 +269,75 @@ pub enum Test {
     /// From gozler 0.6.2, an addition within protocol 22, so the gozlerd of
     /// gozler 0.6.1 skips it.
     Folders(Vec<FolderChoice>),
+    /// An entry with a visible relative of `kind`, or of every kind, whose
+    /// name contains `text`, or matches it whole as a pattern of `*` and
+    /// `?`. The variants from here on are additions within protocol 22,
+    /// from gozler 0.6.3, so the gozlerd of gozler 0.6.2 skips them.
+    Related {
+        relation: Relation,
+        kind: Option<Kind>,
+        text: String,
+    },
+    /// An entry with a folder above it, the root left out, whose name
+    /// contains this text or matches it whole as a pattern.
+    AncestorName(String),
+    /// A folder with this many files and folders of `kind`, or of every
+    /// kind, at any depth below it, as the index counts them for `size:`.
+    DescendantCount {
+        kind: Option<Kind>,
+        range: SizeRange,
+    },
+    /// An entry whose folder holds this many other visible entries of
+    /// `kind`, or of every kind.
+    SiblingCount {
+        kind: Option<Kind>,
+        range: SizeRange,
+    },
+    /// The name without its extension contains this text, or matches it
+    /// whole as a pattern.
+    Stem(String),
+    /// The name contains this text with accents told apart, ignoring case
+    /// unless the query matches case.
+    Diacritics(String),
+    /// A folder with a visible entry of `kind`, or of every kind, directly
+    /// in it whose size is in this range.
+    ChildSize {
+        kind: Option<Kind>,
+        range: SizeRange,
+    },
+    /// A folder with a visible entry of `kind`, or of every kind, directly
+    /// in it whose date modified is in this range.
+    ChildDateModified {
+        kind: Option<Kind>,
+        range: DateRange,
+    },
+    /// A folder whose visible files directly in it sum to a size in this
+    /// range.
+    TotalChildSize(SizeRange),
+    /// The test, matching case or ignoring it as `match_case` says, whatever
+    /// the query's `case:` says: a term's own `case:` or `nocase:`.
+    Cased {
+        match_case: bool,
+        test: Box<Test>,
+    },
+}
+
+/// Which relatives of an entry a [`Test::Related`] reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Relation {
+    /// The entries at any depth below a folder.
+    Descendant,
+    /// The other entries of the entry's folder.
+    Sibling,
+    /// The entries of the entry's folder, the entry included.
+    ParentChild,
+    /// The entries of the folder above the entry's folder, that folder
+    /// included.
+    ParentSibling,
+    /// The entries of any folder above the entry, the root included.
+    AncestorChild,
+    /// The entries of any folder above the entry's folder.
+    AncestorSibling,
 }
 
 /// A folder of [`Test::Folders`]: an absolute path, and whether the search
@@ -350,7 +417,59 @@ impl Test {
             // Only options make this test, and a list of folders is too long
             // for the message that names a skipped term.
             Test::Folders(_) => "--leave-out".to_owned(),
+            Test::Related {
+                relation,
+                kind,
+                text,
+            } => function(Function::Related(*relation, *kind)) + text,
+            Test::AncestorName(text) => function(Function::AncestorName) + text,
+            Test::DescendantCount { kind, .. } => function(Function::DescendantCount(*kind)),
+            Test::SiblingCount { kind, .. } => function(Function::SiblingCount(*kind)),
+            Test::Stem(text) => function(Function::Stem) + text,
+            Test::Diacritics(text) => function(Function::Diacritics) + text,
+            Test::ChildSize { kind, .. } => function(Function::ChildSize(*kind)),
+            Test::ChildDateModified { kind, .. } => function(Function::ChildDate(*kind)),
+            Test::TotalChildSize(_) => function(Function::TotalChildSize),
+            Test::Cased { match_case, test } => {
+                let modifier = if *match_case { "case:" } else { "nocase:" };
+                modifier.to_owned() + &test.typed()
+            }
         }
+    }
+
+    /// The test without a term's own `case:` or `nocase:` around it.
+    pub(crate) fn uncased(&self) -> &Test {
+        match self {
+            Test::Cased { test, .. } => test,
+            test => test,
+        }
+    }
+
+    /// Whether the test compares text, so a term's own `case:` or `nocase:`
+    /// changes what it matches.
+    fn reads_case(&self) -> bool {
+        matches!(
+            self,
+            Test::Name(_)
+                | Test::Path(_)
+                | Test::NameWildcard(_)
+                | Test::PathWildcard(_)
+                | Test::NameWholeWord(_)
+                | Test::PathWholeWord(_)
+                | Test::NameWordStart(_)
+                | Test::PathWordStart(_)
+                | Test::NameStart(_)
+                | Test::PathStart(_)
+                | Test::NameRegex(_)
+                | Test::PathRegex(_)
+                | Test::Ordered { .. }
+                | Test::Parent(_)
+                | Test::Child(_)
+                | Test::Related { .. }
+                | Test::AncestorName(_)
+                | Test::Stem(_)
+                | Test::Diacritics(_)
+        )
     }
 }
 
@@ -366,6 +485,10 @@ impl ParsedQuery {
                     | Test::DateCreated(_)
                     | Test::DateChanged(_)
                     | Test::Unknown(_)
+                    | Test::DescendantCount { .. }
+                    | Test::ChildSize { .. }
+                    | Test::ChildDateModified { .. }
+                    | Test::TotalChildSize(_)
             )
         })
     }
@@ -479,6 +602,13 @@ pub enum QueryError {
         max = super::engine::MAX_QUERY_REGEXES
     )]
     TooManyRegexes(usize),
+    /// More tests of related entries, such as `descendant:` or
+    /// `sibling-count:`, than a query may hold; carries the query's count.
+    #[error(
+        "the query has {0} tests of related files and folders, such as descendant: or sibling:; a query may have at most {max}",
+        max = super::engine::MAX_QUERY_RELATED
+    )]
+    TooManyRelated(usize),
 }
 
 /// What is wrong with a value or a part of the query that does not parse.
@@ -573,6 +703,45 @@ enum Function {
     /// Handled by [`case_directive`] before the other functions; a `case:`
     /// value it does not accept is searched as text.
     Case,
+    /// A type macro: the files with one of these extensions, separated by
+    /// `;`.
+    Type(&'static str),
+    Stem,
+    EndWith,
+    Diacritics,
+    Ancestor,
+    AncestorName,
+    Related(Relation, Option<Kind>),
+    DescendantCount(Option<Kind>),
+    SiblingCount(Option<Kind>),
+    ChildSize(Option<Kind>),
+    ChildDate(Option<Kind>),
+    TotalChildSize,
+}
+
+impl Function {
+    /// Whether the function compares its value with a number or a date, as
+    /// `size:<1mb` does: a `<` or `>` after its colon is part of the value,
+    /// and the value may list several, as `size:1kb;2kb` and
+    /// `size:<1kb|2kb>` do.
+    fn compares(self) -> bool {
+        matches!(
+            self,
+            Function::Size
+                | Function::Date(_)
+                | Function::Length(_)
+                | Function::Depth
+                | Function::ChildCount(_)
+                | Function::Repeats
+                | Function::Writes
+                | Function::Written
+                | Function::DescendantCount(_)
+                | Function::SiblingCount(_)
+                | Function::ChildSize(_)
+                | Function::ChildDate(_)
+                | Function::TotalChildSize
+        )
+    }
 }
 
 /// Every search function, in the order the help lists them. A `name:` token
@@ -583,6 +752,72 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         function: Function::Ext,
         example: "cs;txt",
         help: "Extension is one in the list; `ext:*.cs` also works; `ext:` alone finds files without one",
+    },
+    SearchFunction {
+        names: &["audio"],
+        function: Function::Type(
+            "aac;ac3;adt;adts;aif;aifc;aiff;amr;ape;au;cda;dts;ec3;fla;flac;lpcm;m1a;m2a;\
+             m3u;m3u8;m4a;m4b;m4p;mid;midi;mka;mp2;mp3;mpa;mpc;oga;ogg;opus;ra;rmi;snd;\
+             wav;wax;weba;wma",
+        ),
+        example: "",
+        help: "Audio files, by Everything 1.5's list of 40 extensions such as mp3, flac and \
+               wav; `audio:beatles` finds the ones that also match beatles, and \
+               `audio:!live` the ones that do not match live",
+    },
+    SearchFunction {
+        names: &["zip"],
+        function: Function::Type(
+            "7z;ace;arj;bz2;cab;gz;gzip;jar;r00;r01;r02;r03;r04;r05;r06;r07;r08;\
+             r09;r10;r11;r12;r13;r14;r15;r16;r17;r18;r19;r20;r21;r22;r23;r24;r25;\
+             r26;r27;r28;r29;rar;tar;tgz;z;zip",
+        ),
+        example: "",
+        help: "Archives, by Everything 1.5's list of extensions such as zip, 7z and rar; \
+               takes a value as `audio:` does",
+    },
+    SearchFunction {
+        names: &["doc"],
+        function: Function::Type(
+            "asm;c;cc;chm;cpp;cs;css;csv;cxx;doc;docm;docx;dot;dotm;dotx;efu;epub;h;\
+             hpp;htm;html;hxx;ini;java;js;json;lua;md;mht;mhtml;mobi;odp;ods;odt;ofd;\
+             pdf;php;pl;potm;potx;ppam;pps;ppsm;ppsx;ppt;pptm;pptx;ps1xml;pssc;pub;py;\
+             rtf;sldm;sldx;sql;tsv;txt;vb;vsd;wpd;wps;wri;xlam;xls;xlsb;xlsm;xlsx;\
+             xltm;xltx;xml;xsl",
+        ),
+        example: "",
+        help: "Documents, PDFs and text files, by Everything 1.5's list of extensions such \
+               as docx, pdf and txt; takes a value as `audio:` does",
+    },
+    SearchFunction {
+        names: &["exe"],
+        function: Function::Type("bat;cmd;exe;msi;msp;msu;ps1;scr;vbs"),
+        example: "",
+        help: "Programs and installers: bat, cmd, exe, msi, msp, msu, ps1, scr and vbs; \
+               takes a value as `audio:` does",
+    },
+    SearchFunction {
+        names: &["image", "pic"],
+        function: Function::Type(
+            "ani;apng;avif;avifs;bmp;bpg;cur;dds;gif;heic;heics;heif;heifs;hif;ico;jfi;\
+             jfif;jif;jpe;jpeg;jpg;jxl;jxr;pcx;png;psb;psd;svg;tga;tif;tiff;wdp;webp;wmf",
+        ),
+        example: "",
+        help: "Photos and graphics, by Everything 1.5's list of extensions such as jpg, png \
+               and svg; takes a value as `audio:` does",
+    },
+    SearchFunction {
+        names: &["video"],
+        function: Function::Type(
+            "3g2;3gp;3gp2;3gpp;amv;asf;asx;avi;bdmv;bik;d2v;divx;drc;dsa;dsm;dss;dsv;evo;\
+             f4v;flc;fli;flic;flv;hdmov;ifo;ivf;m1v;m2p;m2t;m2ts;m2v;m4v;mkv;mod;mov;mp2v;\
+             mp4;mp4v;mpe;mpeg;mpg;mpls;mpv2;mpv4;mts;ogm;ogv;ogx;pss;pva;qt;ram;ratdvd;\
+             rm;rmm;rmvb;roq;rpm;smil;smk;swf;tod;tp;tpr;ts;tts;uvu;vob;vp6;webm;wm;wmp;\
+             wmv;wmx;wvx",
+        ),
+        example: "",
+        help: "Movies and video clips, by Everything 1.5's list of extensions such as mp4, \
+               mkv and avi; takes a value as `audio:` does",
     },
     SearchFunction {
         names: &["size"],
@@ -597,11 +832,15 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         names: &["dm", "datemodified", "date-modified"],
         function: Function::Date(DateField::Modified),
         example: "today",
-        help: "Date modified: `today`, `yesterday`, `YYYY-MM-DD`, `YYYY-MM`, `YYYY`, `Nminutes`, \
-               `Nhours` or `Nh`, `Ndays` or `Nd`, `lastNdays`, `Nweeks` or `Nw`, \
-               or a calendar period such as `thisweek`, `lastmonth` or `thisyear`. Also accepts \
-               `<`, `<=`, `>`, `>=` and ranges such as `2026-01-01..2026-03-31`. `unknown` \
-               finds files and folders whose date is unknown",
+        help: "Date modified: `today`, `yesterday`, `YYYY-MM-DD`, `YYYY-MM`, `YYYY`, a month \
+               or weekday name such as `may` or `wed`, the latest one, `mtd`, `qtd` or `ytd`, \
+               `Nminutes`, `Nhours` or `Nh`, `Ndays` or `Nd`, `lastNdays`, `Nweeks` or `Nw`, \
+               `Nmonths` or `Nyears`, or a calendar period such as `thisday`, `thisweek`, \
+               `lastmonth`, `prev2weeks` or `next3days`. Also accepts `<`, `<=`, `>`, `>=`, \
+               ranges such as `2026-01-01..2026-03-31` and lists such as `2020;2024`; \
+               `<7days` is newer than 7 days, `<2026` before 2026. `dm:!today` finds the known \
+               dates that are not today, and `unknown` files and folders whose date is \
+               unknown. `lastweek` is the previous calendar week; see `gozler --diff`",
     },
     SearchFunction {
         names: &["dc", "datecreated", "date-created"],
@@ -629,7 +868,23 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         function: Function::Parent,
         example: r"C:\repo",
         help: "Only the files and folders directly in this folder; a relative folder \
-               starts from the current folder",
+               starts from the current folder; with `*` or `?`, directly in every folder \
+               whose whole full path matches, so `parent:*node_modules` finds what each \
+               node_modules folder holds",
+    },
+    SearchFunction {
+        names: &["ancestor"],
+        function: Function::Ancestor,
+        example: r"C:\repo",
+        help: "The files and folders at any depth below this folder, which `;` separates \
+               from more folders; a relative folder starts from the current folder",
+    },
+    SearchFunction {
+        names: &["ancestor-name", "ancestorname"],
+        function: Function::AncestorName,
+        example: "src",
+        help: "Files and folders with a folder above them whose name contains the text; \
+               `*` and `?` match the whole name",
     },
     SearchFunction {
         names: &["nopath", "name"],
@@ -674,6 +929,213 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         function: Function::ChildCount(Some(Kind::Folder)),
         example: "0",
         help: "Folders with this many folders directly in them",
+    },
+    SearchFunction {
+        names: &["descendant"],
+        function: Function::Related(Relation::Descendant, None),
+        example: "thumbs.db",
+        help: "Folders with a file or folder at any depth below them whose name contains the \
+               text; `*` and `?` match the whole name",
+    },
+    SearchFunction {
+        names: &["descendant-file", "descendantfile"],
+        function: Function::Related(Relation::Descendant, Some(Kind::File)),
+        example: "*.sln",
+        help: "Folders with a file at any depth below them whose name matches",
+    },
+    SearchFunction {
+        names: &["descendant-folder", "descendantfolder"],
+        function: Function::Related(Relation::Descendant, Some(Kind::Folder)),
+        example: ".git",
+        help: "Folders with a folder at any depth below them whose name matches",
+    },
+    SearchFunction {
+        names: &["sibling"],
+        function: Function::Related(Relation::Sibling, None),
+        example: "Cargo.toml",
+        help: "Files and folders that share their folder with another file or folder whose \
+               name contains the text; `*` and `?` match the whole name",
+    },
+    SearchFunction {
+        names: &["sibling-file", "siblingfile"],
+        function: Function::Related(Relation::Sibling, Some(Kind::File)),
+        example: "*.sln",
+        help: "Files and folders that share their folder with another file whose name matches",
+    },
+    SearchFunction {
+        names: &["sibling-folder", "siblingfolder"],
+        function: Function::Related(Relation::Sibling, Some(Kind::Folder)),
+        example: "src",
+        help: "Files and folders that share their folder with another folder whose name \
+               matches",
+    },
+    SearchFunction {
+        names: &["parent-child", "parentchild", "child-name", "sibling-name"],
+        function: Function::Related(Relation::ParentChild, None),
+        example: "README.md",
+        help: "Files and folders whose folder holds a file or folder whose name matches, \
+               the file or folder itself included",
+    },
+    SearchFunction {
+        names: &["parent-child-file", "parentchildfile"],
+        function: Function::Related(Relation::ParentChild, Some(Kind::File)),
+        example: "README.md",
+        help: "Files and folders whose folder holds a file whose name matches",
+    },
+    SearchFunction {
+        names: &["parent-child-folder", "parentchildfolder"],
+        function: Function::Related(Relation::ParentChild, Some(Kind::Folder)),
+        example: "src",
+        help: "Files and folders whose folder holds a folder whose name matches",
+    },
+    SearchFunction {
+        names: &["parent-sibling", "parentsibling"],
+        function: Function::Related(Relation::ParentSibling, None),
+        example: "docs",
+        help: "Files and folders whose folder shares its own folder with a file or folder \
+               whose name matches, their folder itself included",
+    },
+    SearchFunction {
+        names: &["parent-sibling-file", "parentsiblingfile"],
+        function: Function::Related(Relation::ParentSibling, Some(Kind::File)),
+        example: "go.mod",
+        help: "As `parent-sibling:`, for a file whose name matches",
+    },
+    SearchFunction {
+        names: &["parent-sibling-folder", "parentsiblingfolder"],
+        function: Function::Related(Relation::ParentSibling, Some(Kind::Folder)),
+        example: "docs",
+        help: "As `parent-sibling:`, for a folder whose name matches",
+    },
+    SearchFunction {
+        names: &["ancestor-child", "ancestorchild"],
+        function: Function::Related(Relation::AncestorChild, None),
+        example: ".git",
+        help: "Files and folders with a folder above them, the root included, that holds a \
+               file or folder whose name matches",
+    },
+    SearchFunction {
+        names: &["ancestor-child-file", "ancestorchildfile"],
+        function: Function::Related(Relation::AncestorChild, Some(Kind::File)),
+        example: "go.mod",
+        help: "As `ancestor-child:`, for a file whose name matches",
+    },
+    SearchFunction {
+        names: &["ancestor-child-folder", "ancestorchildfolder"],
+        function: Function::Related(Relation::AncestorChild, Some(Kind::Folder)),
+        example: ".git",
+        help: "As `ancestor-child:`, for a folder whose name matches",
+    },
+    SearchFunction {
+        names: &["ancestor-sibling", "ancestorsibling"],
+        function: Function::Related(Relation::AncestorSibling, None),
+        example: "Cargo.toml",
+        help: "Files and folders with a folder above their folder that holds a file or \
+               folder whose name matches",
+    },
+    SearchFunction {
+        names: &["ancestor-sibling-file", "ancestorsiblingfile"],
+        function: Function::Related(Relation::AncestorSibling, Some(Kind::File)),
+        example: ".env",
+        help: "As `ancestor-sibling:`, for a file whose name matches",
+    },
+    SearchFunction {
+        names: &["ancestor-sibling-folder", "ancestorsiblingfolder"],
+        function: Function::Related(Relation::AncestorSibling, Some(Kind::Folder)),
+        example: "src",
+        help: "As `ancestor-sibling:`, for a folder whose name matches",
+    },
+    SearchFunction {
+        names: &["descendant-count", "descendantcount"],
+        function: Function::DescendantCount(None),
+        example: ">1000",
+        help: "Folders with this many files and folders at any depth below them, as the \
+               index counts them for `size:`; accepts comparisons and ranges, and alone \
+               means any count but 0",
+    },
+    SearchFunction {
+        names: &["descendant-file-count", "descendantfilecount"],
+        function: Function::DescendantCount(Some(Kind::File)),
+        example: "0",
+        help: "Folders with this many files at any depth below them",
+    },
+    SearchFunction {
+        names: &["descendant-folder-count", "descendantfoldercount"],
+        function: Function::DescendantCount(Some(Kind::Folder)),
+        example: "0",
+        help: "Folders with this many folders at any depth below them",
+    },
+    SearchFunction {
+        names: &["sibling-count", "siblingcount"],
+        function: Function::SiblingCount(None),
+        example: ">100",
+        help: "Files and folders whose folder holds this many other files and folders; \
+               accepts comparisons and ranges, and alone means any count but 0",
+    },
+    SearchFunction {
+        names: &["sibling-file-count", "siblingfilecount"],
+        function: Function::SiblingCount(Some(Kind::File)),
+        example: "0",
+        help: "Files and folders whose folder holds this many other files",
+    },
+    SearchFunction {
+        names: &["sibling-folder-count", "siblingfoldercount"],
+        function: Function::SiblingCount(Some(Kind::Folder)),
+        example: "0",
+        help: "Files and folders whose folder holds this many other folders",
+    },
+    SearchFunction {
+        names: &["child-size", "childsize"],
+        function: Function::ChildSize(None),
+        example: ">1gb",
+        help: "Folders with a file or folder directly in them whose size is in range; \
+               takes the values of `size:`",
+    },
+    SearchFunction {
+        names: &["child-file-size", "childfilesize"],
+        function: Function::ChildSize(Some(Kind::File)),
+        example: ">1gb",
+        help: "Folders with a file directly in them whose size is in range",
+    },
+    SearchFunction {
+        names: &["child-folder-size", "childfoldersize"],
+        function: Function::ChildSize(Some(Kind::Folder)),
+        example: ">1gb",
+        help: "Folders with a folder directly in them whose size is in range",
+    },
+    SearchFunction {
+        names: &["childdm", "child-date-modified", "childdatemodified"],
+        function: Function::ChildDate(None),
+        example: "today",
+        help: "Folders with a file or folder directly in them modified in range; takes \
+               the values of `dm:`",
+    },
+    SearchFunction {
+        names: &[
+            "childfiledm",
+            "child-file-date-modified",
+            "childfiledatemodified",
+        ],
+        function: Function::ChildDate(Some(Kind::File)),
+        example: "today",
+        help: "Folders with a file directly in them modified in range",
+    },
+    SearchFunction {
+        names: &[
+            "childfolderdm",
+            "child-folder-date-modified",
+            "childfolderdatemodified",
+        ],
+        function: Function::ChildDate(Some(Kind::Folder)),
+        example: "today",
+        help: "Folders with a folder directly in them modified in range",
+    },
+    SearchFunction {
+        names: &["total-child-size", "totalchildsize"],
+        function: Function::TotalChildSize,
+        example: ">1gb",
+        help: "Folders whose files directly in them add up to a size in range; takes the \
+               values of `size:`",
     },
     SearchFunction {
         names: &["empty"],
@@ -738,6 +1200,27 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         help: "Name starts with read; with `\\` or `/` in the value, it tests the full path",
     },
     SearchFunction {
+        names: &["endwith", "end-with"],
+        function: Function::EndWith,
+        example: ".txt",
+        help: "Name ends with .txt; with `\\` or `/` in the value, it tests the full path",
+    },
+    SearchFunction {
+        names: &["stem"],
+        function: Function::Stem,
+        example: "report",
+        help: "Name without its extension contains text; with `*` or `?`, the whole of it \
+               must match; `stem:` alone finds the names that have one, which .gitignore \
+               has not",
+    },
+    SearchFunction {
+        names: &["diacritics"],
+        function: Function::Diacritics,
+        example: "café",
+        help: "Name contains text with its accents, so `diacritics:café` does not find cafe; \
+               every other term ignores accents",
+    },
+    SearchFunction {
         names: &["wfn", "wholefilename", "whole-filename", "whole", "entire"],
         function: Function::WholeName,
         example: "readme.txt",
@@ -768,14 +1251,20 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         names: &["folder", "dir"],
         function: Function::Folder,
         example: "",
-        help: "Folders only; `folder:docs` finds the folders that also match docs",
+        help: "Folders only; `folder:docs` finds the folders that also match docs, and \
+               `folder:!docs` the folders that do not; see `gozler --diff`",
     },
     SearchFunction {
         names: &["case"],
         function: Function::Case,
         example: "",
         help: "Match case for the whole query; `case:1` also turns it on, and \
-               `case:0` turns it off",
+               `case:0` turns it off. Before a term, a modifier says how that term \
+               matches: `case:Foo` and `nocase:Foo`, `prefix:` (starts a word), \
+               `suffix:` (ends a word), `nopunc:` and `nows:` (skip punctuation or \
+               spaces), `nowildcards:` (`*` and `?` are text) and `metric:` (a KB is \
+               1000 bytes); the outermost of two wins, and `?nocase:` sets one for \
+               every term after it",
     },
 ];
 
@@ -868,7 +1357,7 @@ pub fn parse_query(input: &str) -> Result<ParsedQuery, QueryError> {
 /// A later `ext:`, `size:`, `file:` or `folder:` that stands alone, without
 /// `!` or `|`, replaces an earlier one.
 pub fn parse_query_with(input: &str, options: ParseOptions) -> Result<ParsedQuery, QueryError> {
-    let lexemes = lex(input)?;
+    let lexemes = with_global_modifiers(lex(input)?);
 
     // The last `case:` directive wins.
     let match_case = lexemes
@@ -906,6 +1395,8 @@ fn compile_groups(groups: &[Vec<Item>], options: &ParseOptions) -> Result<Vec<Cl
                 Operand::Text(test) => {
                     if options.ordered_terms
                         && function_parts(word).is_none()
+                        && modifiers(word).1 == 0
+                        && word.global.is_empty()
                         && !word.text.contains(['\\', '/'])
                         && matches!(
                             test,
@@ -926,10 +1417,13 @@ fn compile_groups(groups: &[Vec<Item>], options: &ParseOptions) -> Result<Vec<Cl
                 }
                 Operand::Kind(new_kind, text) => {
                     kind = Some(new_kind);
-                    clauses.extend(text.map(Clause::single));
+                    clauses.extend(text.map(|term| Clause { terms: vec![term] }));
                 }
                 Operand::Size(test) => size = Some(test),
                 Operand::Extensions(extensions) => ext = Some(extensions),
+                operand @ (Operand::Terms(_) | Operand::AnyOf(_)) => {
+                    clauses.extend(operand.clauses());
+                }
                 Operand::Nothing => {}
             }
             continue;
@@ -938,11 +1432,7 @@ fn compile_groups(groups: &[Vec<Item>], options: &ParseOptions) -> Result<Vec<Cl
             .iter()
             .map(|item| {
                 let clauses = match &item.value {
-                    Atom::Word(word) => operand(word, options)?
-                        .terms()
-                        .into_iter()
-                        .map(|term| Clause { terms: vec![term] })
-                        .collect(),
+                    Atom::Word(word) => operand(word, options)?.clauses(),
                     Atom::Group(groups) => compile_groups(groups, options)?,
                 };
                 if clauses.is_empty() {
@@ -1058,31 +1548,81 @@ enum Operand {
     /// test.
     Text(Test),
     /// `file:` or `folder:`, and the text after it.
-    Kind(Kind, Option<Test>),
+    Kind(Kind, Option<Term>),
     Size(Test),
     Extensions(Extensions),
+    /// Terms that must all pass, such as a type macro's extensions and the
+    /// text after it.
+    Terms(Vec<Term>),
+    /// Tests of which one must pass, such as the folders of an `ancestor:`
+    /// list.
+    AnyOf(Vec<Test>),
     /// A `case:` directive or an empty `path:`, `nopath:` or `attrib:`, which
     /// test nothing.
     Nothing,
 }
 
 impl Operand {
-    /// The terms that must all pass for the operand to match.
-    fn terms(self) -> Vec<Term> {
-        let positive = |test| Term {
-            negated: false,
-            test,
-        };
+    /// The clauses that must all pass for the operand to match.
+    fn clauses(self) -> Vec<Clause> {
+        let single = |term| Clause { terms: vec![term] };
         match self {
-            Operand::Text(test) => vec![positive(test)],
-            Operand::Kind(kind, text) => std::iter::once(Test::Kind(kind))
-                .chain(text)
-                .map(positive)
+            Operand::Text(test) | Operand::Size(test) => vec![Clause::single(test)],
+            Operand::Kind(kind, text) => std::iter::once(Clause::single(Test::Kind(kind)))
+                .chain(text.map(single))
                 .collect(),
-            Operand::Size(test) => vec![positive(test)],
-            Operand::Extensions(extensions) => extensions.terms(),
+            Operand::Extensions(extensions) => extensions.terms().into_iter().map(single).collect(),
+            Operand::Terms(terms) => terms.into_iter().map(single).collect(),
+            Operand::AnyOf(tests) => vec![Clause {
+                terms: tests
+                    .into_iter()
+                    .map(|test| Term {
+                        negated: false,
+                        test,
+                    })
+                    .collect(),
+            }],
             Operand::Nothing => Vec::new(),
         }
+    }
+
+    /// The operand with each test that compares text matching case, or
+    /// ignoring it, as a term's own `case:` or `nocase:` says.
+    fn cased(self, match_case: bool) -> Operand {
+        let cased = |test: Test| {
+            if test.reads_case() {
+                Test::Cased {
+                    match_case,
+                    test: Box::new(test),
+                }
+            } else {
+                test
+            }
+        };
+        let term = |term: Term| Term {
+            negated: term.negated,
+            test: cased(term.test),
+        };
+        match self {
+            Operand::Text(test) => Operand::Text(cased(test)),
+            Operand::Kind(kind, text) => Operand::Kind(kind, text.map(term)),
+            Operand::Terms(terms) => Operand::Terms(terms.into_iter().map(&term).collect()),
+            Operand::AnyOf(tests) => Operand::AnyOf(tests.into_iter().map(&cased).collect()),
+            operand @ (Operand::Size(_) | Operand::Extensions(_) | Operand::Nothing) => operand,
+        }
+    }
+}
+
+/// A value's own `!`, which negates what the value tests, and the value
+/// after it. `file:`, `folder:`, the type macros, `size:` and the date
+/// functions read it: `file:!temp` is the files without temp in their names,
+/// and `size:!1kb` the files whose known size is not 1 KB, as in Everything
+/// 1.5. In the value of `stem:` and of the functions of related entries,
+/// `!` is text, and the lexer refuses it after any other function.
+fn own_not(value: &str) -> (bool, &str) {
+    match value.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, value),
     }
 }
 
@@ -1119,13 +1659,46 @@ impl Extensions {
     }
 }
 
-/// What `word` stands for, or why it cannot be searched.
+/// What `word` stands for, under its modifiers and the `?mod:` words before
+/// it, or why it cannot be searched.
 fn operand(word: &Word, options: &ParseOptions) -> Result<Operand, QueryError> {
-    let text = word.text.as_str();
-    if word.quote_at.is_none() && case_directive(text).is_some() {
+    if word.quote_at.is_none() && case_directive(&word.text).is_some() {
         return Ok(Operand::Nothing);
     }
+    let (own, start) = modifiers(word);
+    let mods = own.over(word.global);
+    let rest = Word {
+        text: word.text[start..].to_owned(),
+        quote_at: word.quote_at.map(|at| at - start),
+        global: Mods::default(),
+    };
+    // Modifiers with no text, as `nocase:` alone, test nothing.
+    if start > 0 && rest.text.is_empty() && rest.quote_at.is_none() {
+        return Ok(Operand::Nothing);
+    }
+    let operand = bare_operand(&rest, options, mods)?;
+    Ok(match mods.case {
+        Some(match_case) => operand.cased(match_case),
+        None => operand,
+    })
+}
+
+/// What `word`, which starts with no modifier, stands for under `mods`.
+fn bare_operand(word: &Word, options: &ParseOptions, mods: Mods) -> Result<Operand, QueryError> {
+    let text = word.text.as_str();
+    let metric = mods.metric == Some(true);
     if let Some((name, value)) = function_parts(word) {
+        if function_named(name).is_some_and(Function::compares)
+            && let Some((negated, values)) = value_list(value)
+        {
+            return listed(negated, values, |value| {
+                let word = Word {
+                    text: format!("{name}:{value}"),
+                    ..Word::default()
+                };
+                bare_operand(&word, options, mods)
+            });
+        }
         // A function value may hold `<` and `>`, as `size:<1mb` does, and its
         // quotes only delimit it, so `*` and `?` in it stay wildcards.
         let text_operand = |test: Option<Test>| test.map_or(Operand::Nothing, Operand::Text);
@@ -1147,11 +1720,19 @@ fn operand(word: &Word, options: &ParseOptions) -> Result<Operand, QueryError> {
         match function_named(name) {
             Some(Function::Ext) => return Ok(Operand::Extensions(extensions(value))),
             Some(Function::Size) => {
-                return Ok(Operand::Size(if value.eq_ignore_ascii_case("unknown") {
+                let (negated, value) = own_not(value);
+                let test = if value.eq_ignore_ascii_case("unknown") {
                     Test::Unknown(Metadata::Size)
                 } else {
-                    Test::Size(parse_size(value)?)
-                }));
+                    Test::Size(parse_size(value, metric)?)
+                };
+                // A negated size is a term of its own, which a later `size:`
+                // does not replace.
+                return Ok(if negated {
+                    Operand::Terms(vec![Term { negated, test }])
+                } else {
+                    Operand::Size(test)
+                });
             }
             Some(Function::Length(target)) => {
                 let range = parse_range(value, |s| s.trim().parse().ok())
@@ -1174,7 +1755,7 @@ fn operand(word: &Word, options: &ParseOptions) -> Result<Operand, QueryError> {
                 return Ok(Operand::Text(Test::Writes { range }));
             }
             Some(Function::Written) => {
-                let range = parse_size(value)?;
+                let range = parse_size(value, metric)?;
                 return Ok(Operand::Text(Test::Written { range }));
             }
             Some(Function::Empty) => {
@@ -1185,20 +1766,23 @@ fn operand(word: &Word, options: &ParseOptions) -> Result<Operand, QueryError> {
                 return Ok(Operand::Text(Test::ChildCount { kind: None, range }));
             }
             Some(Function::Date(field)) => {
-                if value.eq_ignore_ascii_case("unknown") {
-                    return Ok(Operand::Text(Test::Unknown(match field {
+                let (negated, value) = own_not(value);
+                let test = if value.eq_ignore_ascii_case("unknown") {
+                    Test::Unknown(match field {
                         DateField::Modified => Metadata::DateModified,
                         DateField::Created => Metadata::DateCreated,
                         DateField::Changed => Metadata::DateChanged,
-                    })));
-                }
-                let start = options.query_start.ok_or(QueryError::NoQueryStart(field))?;
-                let range = date_range(value, start, field)?;
-                return Ok(Operand::Text(match field {
-                    DateField::Modified => Test::DateModified(range),
-                    DateField::Created => Test::DateCreated(range),
-                    DateField::Changed => Test::DateChanged(range),
-                }));
+                    })
+                } else {
+                    let start = options.query_start.ok_or(QueryError::NoQueryStart(field))?;
+                    let range = date_range(value, start, field)?;
+                    match field {
+                        DateField::Modified => Test::DateModified(range),
+                        DateField::Created => Test::DateCreated(range),
+                        DateField::Changed => Test::DateChanged(range),
+                    }
+                };
+                return Ok(Operand::Terms(vec![Term { negated, test }]));
             }
             Some(Function::Path) => {
                 let path = path_text(value, options.working_dir)?;
@@ -1217,6 +1801,9 @@ fn operand(word: &Word, options: &ParseOptions) -> Result<Operand, QueryError> {
             Some(Function::Regex) => {
                 return Ok(text_operand(regex_test(value, options.match_path)));
             }
+            Some(Function::Parent) if has_wildcard(value) => {
+                return Ok(Operand::Text(parent_pattern(value, options.working_dir)?));
+            }
             Some(Function::Parent) => {
                 return Ok(Operand::Text(Test::Parent(parent_folder(
                     value,
@@ -1233,29 +1820,293 @@ fn operand(word: &Word, options: &ParseOptions) -> Result<Operand, QueryError> {
                 });
             }
             Some(Function::File) => {
+                let (negated, value) = own_not(value);
                 let test = text_test(value, false, &value_options, value_match)?;
-                return Ok(Operand::Kind(Kind::File, test));
+                return Ok(Operand::Kind(
+                    Kind::File,
+                    test.map(|test| Term { negated, test }),
+                ));
             }
             Some(Function::Folder) => {
+                let (negated, value) = own_not(value);
                 let test = text_test(value, false, &value_options, value_match)?;
-                return Ok(Operand::Kind(Kind::Folder, test));
+                return Ok(Operand::Kind(
+                    Kind::Folder,
+                    test.map(|test| Term { negated, test }),
+                ));
             }
-            // A `case:` value that is not a directive is searched as text.
+            Some(Function::Type(extensions)) => {
+                let (negated, value) = own_not(value);
+                let extensions =
+                    Test::Extension(extensions.split(';').map(str::to_owned).collect());
+                let text = text_test(value, false, &value_options, value_match)?;
+                return Ok(Operand::Terms(
+                    std::iter::once(Term {
+                        negated: false,
+                        test: extensions,
+                    })
+                    .chain(text.map(|test| Term { negated, test }))
+                    .collect(),
+                ));
+            }
+            Some(Function::EndWith) => {
+                if value.is_empty() {
+                    return Ok(Operand::Nothing);
+                }
+                let full_path = value.contains(['\\', '/']);
+                let text = if full_path {
+                    path_text(value, options.working_dir)?
+                } else {
+                    value.to_owned()
+                };
+                return Ok(text_operand(text_of(
+                    format!("*{text}"),
+                    full_path,
+                    Form::Wildcard,
+                )));
+            }
+            Some(Function::Stem) => {
+                // A stem of at least one character, when no text is given.
+                let text = if value.is_empty() { "?*" } else { value };
+                return Ok(Operand::Text(Test::Stem(text.to_owned())));
+            }
+            Some(Function::Diacritics) => {
+                if value.is_empty() {
+                    return Ok(Operand::Nothing);
+                }
+                let test = Test::Diacritics(value.to_owned());
+                // Every name that holds the text with its accents holds it
+                // without them, so a plain name term beside it lets the name
+                // scan find the candidates. A pattern, or a text that starts
+                // with an accent, which folding keeps only at a name's start,
+                // gives none.
+                let starts_with_mark = value.chars().next().is_some_and(crate::fold::is_diacritic);
+                if has_wildcard(value) || starts_with_mark {
+                    return Ok(Operand::Text(test));
+                }
+                return Ok(Operand::Terms(
+                    [Test::Name(value.to_owned()), test]
+                        .into_iter()
+                        .map(|test| Term {
+                            negated: false,
+                            test,
+                        })
+                        .collect(),
+                ));
+            }
+            Some(Function::Ancestor) => {
+                // Below each folder: its path and a separator start the
+                // full path of everything it holds, at any depth.
+                let folders = value
+                    .split(';')
+                    .filter(|folder| !folder.is_empty())
+                    .map(|folder| {
+                        let folder = parent_folder(folder, options.working_dir)?;
+                        Ok(Test::PathStart(format!(
+                            "{}\\",
+                            folder.trim_end_matches('\\')
+                        )))
+                    })
+                    .collect::<Result<Vec<_>, QueryError>>()?;
+                if folders.is_empty() {
+                    return Err(QueryError::Malformed(Malformed::NoParentFolder));
+                }
+                return Ok(Operand::AnyOf(folders));
+            }
+            Some(Function::AncestorName) => {
+                return Ok(Operand::Text(Test::AncestorName(value.to_owned())));
+            }
+            Some(Function::Related(relation, kind)) => {
+                return Ok(Operand::Text(Test::Related {
+                    relation,
+                    kind,
+                    text: value.to_owned(),
+                }));
+            }
+            Some(Function::DescendantCount(kind)) => {
+                let range = some_count_range(value)?;
+                return Ok(Operand::Text(Test::DescendantCount { kind, range }));
+            }
+            Some(Function::SiblingCount(kind)) => {
+                let range = some_count_range(value)?;
+                return Ok(Operand::Text(Test::SiblingCount { kind, range }));
+            }
+            Some(Function::ChildSize(kind)) => {
+                let range = parse_size(value, metric)?;
+                return Ok(Operand::Text(Test::ChildSize { kind, range }));
+            }
+            Some(Function::ChildDate(kind)) => {
+                let field = DateField::Modified;
+                let start = options.query_start.ok_or(QueryError::NoQueryStart(field))?;
+                let range = date_range(value, start, field)?;
+                return Ok(Operand::Text(Test::ChildDateModified { kind, range }));
+            }
+            Some(Function::TotalChildSize) => {
+                let range = parse_size(value, metric)?;
+                return Ok(Operand::Text(Test::TotalChildSize(range)));
+            }
+            // `case:` is a modifier ([`modifiers`]), so its name and colon
+            // never reach here.
             Some(Function::Case) => {}
             None => return Err(QueryError::UnknownFunction(name.to_string())),
         }
     }
     // Only `""` is an empty word; it searches for the empty phrase, which
     // every name contains.
+    if mods.changes_text() {
+        let test = modified_text(text, word.quote_at.is_some(), options, mods)?;
+        return Ok(test.map_or(Operand::Nothing, Operand::Text));
+    }
     let path_match = options.term_match.beyond_name_terms();
     let test = text_test(text, word.quote_at.is_some(), options, path_match)?;
     Ok(Operand::Text(test.unwrap_or(Test::Name(String::new()))))
+}
+
+/// The test of plain text under modifiers that change how it matches.
+/// `nowildcards:` makes `*` and `?` text; a wildcard matches the whole name
+/// or path, so the other modifiers leave it alone, as in Everything.
+/// `prefix:` and `suffix:` together are whole words, and `prefix:` alone a
+/// word start. `suffix:` alone, `nopunc:` and `nows:`, which no plain test
+/// says, are a regular expression, which counts toward
+/// [`QueryError::TooManyRegexes`]. A word there starts and ends where a
+/// letter or digit meets another character.
+fn modified_text(
+    text: &str,
+    quoted: bool,
+    options: &ParseOptions,
+    mods: Mods,
+) -> Result<Option<Test>, QueryError> {
+    let is_path = text.contains(['\\', '/']);
+    if mods.wildcards != Some(false) && has_wildcard(text) && (is_path || !quoted) {
+        let path_match = options.term_match.beyond_name_terms();
+        return text_test(text, quoted, options, path_match);
+    }
+    let full_path = is_path || options.match_path;
+    let text = if is_path {
+        path_text(text, options.working_dir)?
+    } else {
+        text.to_owned()
+    };
+    let on = |modifier: Option<bool>| modifier == Some(true);
+    let (start, end) = (on(mods.word_start), on(mods.word_end));
+    let (punct, space) = (on(mods.skip_punct), on(mods.skip_space));
+    if !(punct || space || (end && !start)) {
+        let term_match = if mods.word_start.is_none() && mods.word_end.is_none() {
+            if is_path {
+                options.term_match.beyond_name_terms()
+            } else {
+                options.term_match
+            }
+        } else if start && end {
+            TermMatch::WholeWords
+        } else if start {
+            TermMatch::WordStart
+        } else {
+            TermMatch::Anywhere
+        };
+        return Ok(text_of(text, full_path, Form::Text(term_match)));
+    }
+    let gap = match (punct, space) {
+        (true, true) => r"[^\p{L}\p{N}]*",
+        (true, false) => r"[^\p{L}\p{N}\s]*",
+        (false, true) => r"\s*",
+        (false, false) => "",
+    };
+    // A separator is never skipped, so a path keeps its folders.
+    let skipped = |c: char| {
+        (punct && !c.is_alphanumeric() && !c.is_whitespace() && c != '\\')
+            || (space && c.is_whitespace())
+    };
+    let mut kept = text.chars().filter(|&c| !skipped(c)).peekable();
+    if kept.peek().is_none() {
+        return Ok(None);
+    }
+    let mut pattern = String::new();
+    if start {
+        pattern.push_str(r"(?:\A|[^\p{L}\p{N}])");
+    }
+    for (at, c) in kept.enumerate() {
+        if at > 0 {
+            pattern.push_str(gap);
+        }
+        pattern.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
+    }
+    if end {
+        pattern.push_str(r"(?:\z|[^\p{L}\p{N}])");
+    }
+    Ok(regex_test(&pattern, full_path))
+}
+
+/// The values of a comparing function's list, `1kb;2kb` or `<1kb|2kb>`,
+/// after the list's own `!`, or `None` for a single value.
+fn value_list(value: &str) -> Option<(bool, Vec<&str>)> {
+    let (negated, list) = own_not(value);
+    let values: Vec<&str> = match list.strip_prefix('<').and_then(|l| l.strip_suffix('>')) {
+        Some(group) if group.contains('|') => group.split('|').collect(),
+        _ if list.contains(';') => list.split(';').collect(),
+        _ => return None,
+    };
+    let values: Vec<&str> = values.into_iter().filter(|v| !v.is_empty()).collect();
+    (!values.is_empty()).then_some((negated, values))
+}
+
+/// A comparing function's list of values, each read as the function reads a
+/// single one: one of them passes, or with the list's own `!`, none does. A
+/// value of its own with a `!` is refused, because the list's `!` says it.
+fn listed(
+    negated: bool,
+    values: Vec<&str>,
+    read: impl Fn(&str) -> Result<Operand, QueryError>,
+) -> Result<Operand, QueryError> {
+    let tests = values
+        .into_iter()
+        .map(|value| {
+            let [Clause { terms }] = <[Clause; 1]>::try_from(read(value)?.clauses())
+                .map_err(|_| QueryError::Malformed(Malformed::MisplacedNot))?;
+            match <[Term; 1]>::try_from(terms) {
+                Ok(
+                    [
+                        Term {
+                            negated: false,
+                            test,
+                        },
+                    ],
+                ) => Ok(test),
+                _ => Err(QueryError::Malformed(Malformed::MisplacedNot)),
+            }
+        })
+        .collect::<Result<Vec<_>, QueryError>>()?;
+    Ok(if negated {
+        Operand::Terms(
+            tests
+                .into_iter()
+                .map(|test| Term {
+                    negated: true,
+                    test,
+                })
+                .collect(),
+        )
+    } else {
+        Operand::AnyOf(tests)
+    })
 }
 
 /// The count range a `depth:` or child count value writes.
 fn count_range(value: &str) -> Result<SizeRange, QueryError> {
     parse_range(value, |s| s.trim().parse().ok())
         .ok_or_else(|| QueryError::Malformed(Malformed::Count(value.to_owned())))
+}
+
+/// The count range of a `descendant-count:` or `sibling-count:` value, which
+/// alone means any count but 0, as in Everything 1.5.
+fn some_count_range(value: &str) -> Result<SizeRange, QueryError> {
+    if value.trim().is_empty() {
+        return Ok(SizeRange {
+            min: 1,
+            max: u64::MAX,
+        });
+    }
+    count_range(value)
 }
 
 /// The copies a `repeats:` value accepts. A copy into itself is found by its
@@ -1305,20 +2156,23 @@ fn whole_name(value: &str, options: &ParseOptions) -> Result<Operand, QueryError
     Ok(test.map_or(Operand::Nothing, Operand::Text))
 }
 
-/// The name and the value of a function term. The text before the word's
-/// first colon names a function when it is unquoted and could be the name of
-/// one; a single letter is a drive, as in `C:\repo`.
+/// The name and the value of a function term, after the word's modifiers
+/// ([`modifiers`]). The text before the next colon names a function when it
+/// is unquoted and could be the name of one; a single letter is a drive, as
+/// in `C:\repo`.
 fn function_parts(word: &Word) -> Option<(&str, &str)> {
-    let colon = word.text.find(':')?;
-    if word.quote_at.is_some_and(|at| at <= colon) {
+    let (_, start) = modifiers(word);
+    let text = &word.text[start..];
+    let colon = text.find(':')?;
+    if word.quote_at.is_some_and(|at| at <= start + colon) {
         return None;
     }
-    let name = &word.text[..colon];
+    let name = &text[..colon];
     let could_be_function = name.len() > 1
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    could_be_function.then(|| (name, &word.text[colon + 1..]))
+    could_be_function.then(|| (name, &text[colon + 1..]))
 }
 
 /// The search function `name` names, compared case-insensitively.
@@ -1480,6 +2334,33 @@ fn parent_folder(value: &str, working_dir: Option<&str>) -> Result<String, Query
     }
 }
 
+/// A `parent:` value with `*` or `?`: the files and folders directly in
+/// each folder whose whole full path the pattern matches, by gozler's
+/// wildcard rules, where `*` matches any run of characters, separators
+/// included. A pattern that does not start with a wildcard is a folder, so a
+/// relative one starts from the working directory. As in the jyzgo fork of
+/// goz, a regular expression tests the full path: no wildcard can say that
+/// the name after the folder holds no separator.
+fn parent_pattern(value: &str, working_dir: Option<&str>) -> Result<Test, QueryError> {
+    let pattern = value.replace('/', r"\");
+    let pattern = pattern.trim_end_matches('\\');
+    let pattern = if pattern.starts_with(['*', '?']) {
+        pattern.to_owned()
+    } else {
+        parent_folder(pattern, working_dir)?
+    };
+    let mut expression = String::from(r"\A");
+    for c in pattern.chars() {
+        match c {
+            '*' => expression.push_str(".*"),
+            '?' => expression.push('.'),
+            c => expression.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+        }
+    }
+    expression.push_str(r"\\[^\\]+\z");
+    Ok(Test::PathRegex(expression))
+}
+
 fn has_wildcard(text: &str) -> bool {
     text.contains('*') || text.contains('?')
 }
@@ -1491,6 +2372,195 @@ struct Word {
     /// Where in `text` the first quoted part starts; `None` when nothing is
     /// quoted. A function's name and colon lie before it.
     quote_at: Option<usize>,
+    /// The modifiers that the `?mod:` words before it set.
+    global: Mods,
+}
+
+/// The search modifiers of Everything 1.5 that say how a term matches, each
+/// switched on, off, or left to the query: what the modifiers before a term
+/// say, as `nocase:prefix:rep` does, or a `?mod:` before it in the query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Mods {
+    /// `case:` and `nocase:`: the term matches case, or ignores it.
+    case: Option<bool>,
+    /// `prefix:`: the text starts a word.
+    word_start: Option<bool>,
+    /// `suffix:`: the text ends a word.
+    word_end: Option<bool>,
+    /// `nopunc:`: the name may hold punctuation between the characters of
+    /// the text, and the text's own punctuation is left out.
+    skip_punct: Option<bool>,
+    /// `nows:`: the same for white space.
+    skip_space: Option<bool>,
+    /// `nowildcards:` switches it off, so `*` and `?` are text.
+    wildcards: Option<bool>,
+    /// `metric:`: a size's units are 1000 bytes, not 1024.
+    metric: Option<bool>,
+    /// `starall:`, which changes nothing, because gozler's `*` already
+    /// matches across separators.
+    star_all: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum Mod {
+    Case,
+    WordStart,
+    WordEnd,
+    SkipPunct,
+    SkipSpace,
+    Wildcards,
+    Metric,
+    StarAll,
+}
+
+impl Mods {
+    /// Switches `modifier` on or off, unless a modifier further out did:
+    /// as in Everything, the outermost wins, so `case:nocase:Foo` matches
+    /// case.
+    fn set_outer(&mut self, modifier: Mod, on: bool) {
+        let slot = match modifier {
+            Mod::Case => &mut self.case,
+            Mod::WordStart => &mut self.word_start,
+            Mod::WordEnd => &mut self.word_end,
+            Mod::SkipPunct => &mut self.skip_punct,
+            Mod::SkipSpace => &mut self.skip_space,
+            Mod::Wildcards => &mut self.wildcards,
+            Mod::Metric => &mut self.metric,
+            Mod::StarAll => &mut self.star_all,
+        };
+        if slot.is_none() {
+            *slot = Some(on);
+        }
+    }
+
+    /// These modifiers over `inner`: each one that these set wins.
+    fn over(self, inner: Mods) -> Mods {
+        Mods {
+            case: self.case.or(inner.case),
+            word_start: self.word_start.or(inner.word_start),
+            word_end: self.word_end.or(inner.word_end),
+            skip_punct: self.skip_punct.or(inner.skip_punct),
+            skip_space: self.skip_space.or(inner.skip_space),
+            wildcards: self.wildcards.or(inner.wildcards),
+            metric: self.metric.or(inner.metric),
+            star_all: self.star_all.or(inner.star_all),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Mods::default()
+    }
+
+    /// Whether a modifier changes how plain text matches.
+    fn changes_text(&self) -> bool {
+        self.word_start.is_some()
+            || self.word_end.is_some()
+            || self.skip_punct == Some(true)
+            || self.skip_space == Some(true)
+            || self.wildcards == Some(false)
+    }
+}
+
+/// The modifier `name` names, and whether it switches it on. As in
+/// Everything 1.5, the name is compared without case or hyphens, so
+/// `no-case:` is `nocase:`, and `no` in front switches the modifier off.
+fn modifier_named(name: &str) -> Option<(Mod, bool)> {
+    let name = name.replace('-', "").to_ascii_lowercase();
+    let named = |name: &str| {
+        Some(match name {
+            "case" => (Mod::Case, true),
+            "prefix" => (Mod::WordStart, true),
+            "suffix" => (Mod::WordEnd, true),
+            "ignorepunctuation" | "ignorepunc" => (Mod::SkipPunct, true),
+            "punctuation" | "punc" => (Mod::SkipPunct, false),
+            "ignorewhitespace" | "ignorews" => (Mod::SkipSpace, true),
+            "whitespace" | "ws" => (Mod::SkipSpace, false),
+            "filenamewildcards" | "filenamewildcard" => (Mod::Wildcards, true),
+            "metric" => (Mod::Metric, true),
+            "starall" => (Mod::StarAll, true),
+            _ => return None,
+        })
+    };
+    named(&name).or_else(|| match name.strip_prefix("no")? {
+        // Everything's `wildcards:` turns on wildcards gozler does not have,
+        // but `nowildcards:` turns off the ones it has.
+        "wildcards" | "wildcard" => Some((Mod::Wildcards, false)),
+        rest => named(rest).map(|(modifier, on)| (modifier, !on)),
+    })
+}
+
+/// The modifiers at the start of `word`, and where the rest of it starts.
+/// A `::` before a name names the same modifier or function, as it does in
+/// Everything, where it passes over a macro of that name.
+fn modifiers(word: &Word) -> (Mods, usize) {
+    let mut mods = Mods::default();
+    let mut start = 0;
+    loop {
+        let rest = &word.text[start..];
+        let skipped = if rest.starts_with("::") { 2 } else { 0 };
+        let Some(colon) = rest[skipped..].find(':') else {
+            break;
+        };
+        if word
+            .quote_at
+            .is_some_and(|at| at <= start + skipped + colon)
+        {
+            break;
+        }
+        let name = &rest[skipped..skipped + colon];
+        match modifier_named(name) {
+            Some((modifier, on)) => {
+                mods.set_outer(modifier, on);
+                start += skipped + colon + 1;
+            }
+            None => {
+                if skipped > 0 && function_named(name).is_some() {
+                    start += skipped;
+                }
+                break;
+            }
+        }
+    }
+    (mods, start)
+}
+
+/// The words with each `?mod:` read: its modifiers hold for every term after
+/// it that does not set them itself, and a later `?mod:` replaces one it
+/// sets. Text after the modifiers, as in `?case:Foo`, is a term under them.
+fn with_global_modifiers(lexemes: Vec<Lexeme>) -> Vec<Lexeme> {
+    let mut global = Mods::default();
+    lexemes
+        .into_iter()
+        .filter_map(|lexeme| {
+            let mut word = match lexeme {
+                Lexeme::Word(word) => word,
+                other => return Some(other),
+            };
+            if word.quote_at != Some(0)
+                && let Some(text) = word.text.strip_prefix('?')
+            {
+                let after = Word {
+                    text: text.to_owned(),
+                    quote_at: word.quote_at.map(|at| at - 1),
+                    global: Mods::default(),
+                };
+                let (mods, start) = modifiers(&after);
+                if !mods.is_empty() {
+                    global = mods.over(global);
+                    if start == after.text.len() && after.quote_at.is_none() {
+                        return None;
+                    }
+                    word = Word {
+                        text: after.text[start..].to_owned(),
+                        quote_at: after.quote_at.map(|at| at - start),
+                        global: Mods::default(),
+                    };
+                }
+            }
+            word.global = global;
+            Some(Lexeme::Word(word))
+        })
+        .collect()
 }
 
 enum Lexeme {
@@ -1517,22 +2587,64 @@ impl Word {
             _ => false,
         })
     }
+
+    /// Whether the word so far is a comparing function's name and colon, with
+    /// at most the value's own `!`, so a `<` or `>` here starts its value.
+    fn starts_comparison(&self) -> bool {
+        function_parts(self).is_some_and(|(name, value)| {
+            matches!(value, "" | "!") && function_named(name).is_some_and(Function::compares)
+        })
+    }
+}
+
+/// The length of a value group after its `<`, through its closing `>`, such
+/// as `1kb|2kb>` in `size:<1kb|2kb>`. The group lies in the unbroken text
+/// that follows, `|` separates its values, and it ends at the first `>` that
+/// does not start a value's comparison. `None` when that text holds no group
+/// of two values or more, or the group holds a `:`, so that
+/// `<size:<1kb|ext:pdf>` stays a group of terms.
+fn value_group(rest: &str) -> Option<usize> {
+    let run = &rest[..rest
+        .find(|c: char| c.is_whitespace() || c == '"')
+        .unwrap_or(rest.len())];
+    let mut previous = '<';
+    for (at, c) in run.char_indices() {
+        if c == '>' && !matches!(previous, '<' | '|') {
+            let values = &run[..at];
+            return (values.contains('|') && !values.contains(':')).then_some(at + 1);
+        }
+        previous = c;
+    }
+    None
 }
 
 /// Splits the query into words and operators. Unquoted whitespace and `|`
 /// end a word, and an unquoted `!` must start one, except in a `regex:`
-/// value; inside double quotes every character is text.
+/// value or a comparing function's value group; inside double quotes every
+/// character is text.
 fn lex(input: &str) -> Result<Vec<Lexeme>, QueryError> {
     let mut lexemes = Vec::new();
     let mut word: Option<Word> = None;
     let mut in_quotes = false;
-    for (column, ch) in (1..).zip(input.chars()) {
+    // The byte at which a value group's closing `>` lies.
+    let mut group_end = None;
+    for (column, (at, ch)) in (1..).zip(input.char_indices()) {
         if in_quotes {
             if ch == '"' {
                 in_quotes = false;
             } else {
                 word.get_or_insert_default().text.push(ch);
             }
+            continue;
+        }
+        if ch == '<'
+            && word.as_ref().is_some_and(Word::starts_comparison)
+            && let Some(length) = value_group(&input[at + 1..])
+        {
+            group_end = Some(at + length);
+        }
+        if group_end.is_some_and(|end| at <= end) {
+            word.get_or_insert_default().text.push(ch);
             continue;
         }
         if matches!(ch, '|' | '!' | '<' | '>')
@@ -1556,29 +2668,36 @@ fn lex(input: &str) -> Result<Vec<Lexeme>, QueryError> {
                 lexemes.push(Lexeme::Or);
             }
             '!' if word.is_none() => lexemes.push(Lexeme::Not),
+            // A value's own `!`, right after the colon of a function that
+            // reads it ([`own_not`]), or of one whose value is a name that
+            // may start with `!`, as in Everything 1.5. After any other
+            // function, a `!` that searched as text would find almost
+            // nothing, so it is still refused.
+            '!' if word.as_ref().is_some_and(|word| {
+                function_parts(word).is_some_and(|(name, value)| {
+                    value.is_empty()
+                        && matches!(
+                            function_named(name),
+                            Some(
+                                Function::File
+                                    | Function::Folder
+                                    | Function::Type(_)
+                                    | Function::Size
+                                    | Function::Date(_)
+                                    | Function::Stem
+                                    | Function::AncestorName
+                                    | Function::Related(..)
+                            )
+                        )
+                })
+            }) =>
+            {
+                word.get_or_insert_default().text.push(ch);
+            }
             '!' => {
                 return Err(QueryError::Malformed(Malformed::MisplacedNot));
             }
-            '<' | '>'
-                if !word.as_ref().is_some_and(|word| {
-                    function_parts(word).is_some_and(|(name, value)| {
-                        value.is_empty()
-                            && matches!(
-                                function_named(name),
-                                Some(
-                                    Function::Size
-                                        | Function::Date(_)
-                                        | Function::Length(_)
-                                        | Function::Depth
-                                        | Function::ChildCount(_)
-                                        | Function::Repeats
-                                        | Function::Writes
-                                        | Function::Written
-                                )
-                            )
-                    })
-                }) =>
-            {
+            '<' | '>' if !word.as_ref().is_some_and(Word::starts_comparison) => {
                 lexemes.extend(word.take().map(Lexeme::Word));
                 lexemes.push(if ch == '<' {
                     Lexeme::Open(column)
@@ -1692,9 +2811,9 @@ fn parse_groups(
 
 /// Parses an es-style `size:` expression: a bare number, a comparison
 /// (`>`, `>=`, `<`, `<=`, `=`), a range `a..b`, or a word of
-/// [`SIZE_WORDS`]. Numbers accept `kb`/`mb`/`gb`/`tb` (1024-based)
-/// suffixes.
-fn parse_size(value: &str) -> Result<SizeRange, QueryError> {
+/// [`SIZE_WORDS`]. Numbers accept `kb`/`mb`/`gb`/`tb` suffixes, of 1024
+/// bytes each, or of 1000 under `metric:`.
+fn parse_size(value: &str, metric: bool) -> Result<SizeRange, QueryError> {
     let v = value.trim();
     let malformed = |bad: &str| QueryError::Malformed(Malformed::Size(bad.to_string()));
 
@@ -1702,7 +2821,8 @@ fn parse_size(value: &str) -> Result<SizeRange, QueryError> {
         return Ok(word.range);
     }
 
-    parse_range(v, parse_bytes).ok_or_else(|| malformed(v))
+    let kilo = if metric { 1000 } else { KB };
+    parse_range(v, |s| parse_bytes(s, kilo)).ok_or_else(|| malformed(v))
 }
 
 fn parse_range(value: &str, number: impl Fn(&str) -> Option<u64>) -> Option<SizeRange> {
@@ -1747,18 +2867,19 @@ fn parse_range(value: &str, number: impl Fn(&str) -> Option<u64>) -> Option<Size
     Some(SizeRange { min: n, max: n })
 }
 
-/// Parses `"10mb"` / `"1024"` / `"2gb"` into a byte count (1024-based units).
-fn parse_bytes(s: &str) -> Option<u64> {
+/// Parses `"10mb"` / `"1024"` / `"2gb"` into a byte count, where a `kb` is
+/// `kilo` bytes.
+fn parse_bytes(s: &str, kilo: u64) -> Option<u64> {
     let s = s.trim();
     let lower = s.to_ascii_lowercase();
     let (num, mult) = if let Some(n) = lower.strip_suffix("tb") {
-        (n, TB)
+        (n, kilo.pow(4))
     } else if let Some(n) = lower.strip_suffix("gb") {
-        (n, GB)
+        (n, kilo.pow(3))
     } else if let Some(n) = lower.strip_suffix("mb") {
-        (n, MB)
+        (n, kilo.pow(2))
     } else if let Some(n) = lower.strip_suffix("kb") {
-        (n, KB)
+        (n, kilo)
     } else if let Some(n) = lower.strip_suffix('b') {
         (n, 1)
     } else {
@@ -1996,7 +3117,7 @@ mod tests {
     #[test]
     fn an_operator_without_its_term_is_refused() {
         for query in [
-            "a|", "|a", "a||b", "!", "a !", "!|a", "a!b", "!case:", "a|path:",
+            "a|", "|a", "a||b", "!", "a !", "!|a", "a!b", "!case:", "a|path:", "ext:!pdf",
         ] {
             assert!(
                 matches!(
@@ -2363,6 +3484,192 @@ mod tests {
             ..ParseOptions::default()
         };
         assert_eq!(tests_with(r"regex:^C:", match_path), [path_regex("^C:")]);
+    }
+
+    /// A type macro is an `ext:` list that does not replace a typed `ext:`,
+    /// its value a text the files must also match, or with its own `!` must
+    /// not match. Six macros pass the term limit, as a long `ext:` does.
+    #[test]
+    fn type_macros_are_extension_lists_with_a_text() {
+        let audio = clauses("audio:x");
+        assert!(
+            matches!(&audio[0][..], [Term { negated: false, test: Test::Extension(exts) }] if exts.len() == 40)
+        );
+        assert_eq!(audio[1], [term(false, name("x"))]);
+        let doc = clauses("doc:!a");
+        assert_eq!(doc[1], [term(true, name("a"))]);
+        assert_eq!(clauses("exe: ext:txt").len(), 2, "both lists must pass");
+        let all = parse_query("audio: zip: doc: exe: image: video:").unwrap();
+        assert!(matches!(
+            crate::query::CompiledQuery::new(&all),
+            Err(QueryError::TooManyTerms(_))
+        ));
+    }
+
+    /// A value's own `!` negates what `file:`, `folder:`, `size:` and `dm:`
+    /// test, as in Everything 1.5; in any other value it is text, and a `!`
+    /// inside a term is still refused.
+    #[test]
+    fn a_value_s_own_not_negates_its_test() {
+        assert_eq!(
+            clauses("file:!dot"),
+            [
+                vec![term(true, name("dot"))],
+                vec![term(false, Test::Kind(Kind::File))]
+            ]
+        );
+        assert_eq!(
+            clauses("size:!1kb"),
+            [vec![term(
+                true,
+                Test::Size(SizeRange {
+                    min: 1024,
+                    max: 1024
+                })
+            )]]
+        );
+        assert_eq!(
+            tests("descendant:!x"),
+            [Test::Related {
+                relation: Relation::Descendant,
+                kind: None,
+                text: "!x".to_owned()
+            }]
+        );
+        assert!(matches!(
+            parse_query("a!b"),
+            Err(QueryError::Malformed(Malformed::MisplacedNot))
+        ));
+    }
+
+    /// The functions that map onto tests gozler already has: `endwith:` is a
+    /// wildcard, `ancestor:` a start of the full path for each folder, one
+    /// of which must pass, and `diacritics:` adds a plain name term that the
+    /// name scan can find. A count function alone means any count but 0,
+    /// and its `<` is a comparison, not a group.
+    #[test]
+    fn new_functions_map_onto_their_tests() {
+        assert_eq!(tests("endwith:.txt"), [Test::NameWildcard("*.txt".into())]);
+        assert_eq!(
+            clauses(r"ancestor:C:\w;C:\x\"),
+            [vec![
+                term(false, Test::PathStart(r"C:\w\".into())),
+                term(false, Test::PathStart(r"C:\x\".into()))
+            ]]
+        );
+        assert_eq!(tests("stem:"), [Test::Stem("?*".into())]);
+        assert_eq!(
+            tests("diacritics:café"),
+            [name("café"), Test::Diacritics("café".into())]
+        );
+        assert_eq!(
+            tests("descendant-count: sibling-folder-count:<3"),
+            [
+                Test::DescendantCount {
+                    kind: None,
+                    range: SizeRange {
+                        min: 1,
+                        max: u64::MAX
+                    }
+                },
+                Test::SiblingCount {
+                    kind: Some(Kind::Folder),
+                    range: SizeRange { min: 0, max: 2 }
+                }
+            ]
+        );
+        assert_eq!(
+            tests("ancestor-sibling-file:x"),
+            [Test::Related {
+                relation: Relation::AncestorSibling,
+                kind: Some(Kind::File),
+                text: "x".to_owned()
+            }]
+        );
+    }
+
+    /// A `parent:` pattern matches the whole full path of the folder, `*`
+    /// across separators, and only what is directly in it; a relative one
+    /// starts from the working directory, as a relative `parent:` folder
+    /// does. A literal `.` must stay a dot, or `a.b` would find `axb`.
+    #[test]
+    fn a_parent_pattern_matches_the_folder_s_full_path() {
+        assert_eq!(
+            tests("parent:*@babel*"),
+            [Test::PathRegex(r"\A.*@babel.*\\[^\\]+\z".to_owned())]
+        );
+        let options = ParseOptions {
+            working_dir: Some(r"C:\w"),
+            ..ParseOptions::default()
+        };
+        assert_eq!(
+            tests_with("parent:a.b/?x/", options),
+            [Test::PathRegex(r"\AC:\\w\\a\.b\\.x\\[^\\]+\z".to_owned())]
+        );
+        assert!(matches!(
+            parse_query("parent:node*"),
+            Err(QueryError::RelativePath(_))
+        ));
+    }
+
+    /// A comparing function's `;` list or `<a|b>` group passes when one of
+    /// its values does, or with the list's own `!`, when none does. A group
+    /// that holds a function stays a group of terms, as it was before
+    /// value groups.
+    #[test]
+    fn a_list_of_values_passes_when_one_does() {
+        let kb = |n| Test::Size(SizeRange { min: n, max: n });
+        let both = vec![term(false, kb(1024)), term(false, kb(2048))];
+        assert_eq!(clauses("size:1kb;2kb"), std::slice::from_ref(&both));
+        assert_eq!(clauses("size:<1kb|2kb>"), [both]);
+        assert_eq!(
+            clauses("size:!1kb;2kb"),
+            [vec![term(true, kb(1024))], vec![term(true, kb(2048))]]
+        );
+        assert_eq!(
+            clauses("<size:<1kb|ext:pdf>"),
+            [vec![
+                term(false, Test::Size(SizeRange { min: 0, max: 1023 })),
+                term(false, Test::Extension(vec!["pdf".into()]))
+            ]]
+        );
+    }
+
+    /// Modifiers stack before a term, the outermost winning, and `?mod:`
+    /// holds for the terms after it that do not set the modifier
+    /// themselves. A modifier before a function reaches its value, so
+    /// `metric:size:<2kb` is still a comparison.
+    #[test]
+    fn modifiers_change_how_a_term_matches() {
+        let cased = |match_case, test| Test::Cased {
+            match_case,
+            test: Box::new(test),
+        };
+        assert_eq!(tests("nocase:Foo"), [cased(false, name("Foo"))]);
+        assert_eq!(tests("case:nocase:Foo"), [cased(true, name("Foo"))]);
+        assert_eq!(
+            tests("?case: a no-case:B"),
+            [cased(true, name("a")), cased(false, name("B"))]
+        );
+        assert_eq!(tests("prefix:ann"), [Test::NameWordStart("ann".into())]);
+        assert_eq!(
+            tests("prefix:suffix:log"),
+            [Test::NameWholeWord("log".into())]
+        );
+        assert_eq!(
+            tests("suffix:log"),
+            [Test::NameRegex(r"log(?:\z|[^\p{L}\p{N}])".into())]
+        );
+        assert_eq!(
+            tests("nopunc:a.b"),
+            [Test::NameRegex(r"a[^\p{L}\p{N}\s]*b".into())]
+        );
+        assert_eq!(tests("nowildcards:a*b"), [name("a*b")]);
+        assert_eq!(
+            tests("metric:size:<2kb"),
+            [Test::Size(SizeRange { min: 0, max: 1999 })]
+        );
+        assert_eq!(tests("::size:1kb"), tests("size:1kb"));
     }
 
     #[test]
