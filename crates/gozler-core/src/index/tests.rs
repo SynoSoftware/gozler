@@ -199,6 +199,24 @@ fn directory_rename_touches_exactly_one_entry() {
 }
 
 #[test]
+fn a_loop_of_folders_is_orphaned_until_a_record_breaks_it() {
+    let mut idx = new_index();
+    idx.insert_enum(&create(frn(100), root_frn(), "a", true));
+    idx.insert_enum(&create(frn(101), frn(100), "b", true));
+    idx.insert_enum(&create(frn(102), frn(101), "f.txt", false));
+    // A record of `a` read late puts it under its own subfolder.
+    idx.insert_enum(&create(frn(100), frn(101), "a", true));
+    assert!(idx.has_orphans());
+    assert_eq!(idx.orphan_count(), 3, "a, b and f.txt have no full path");
+
+    // The next record of `a` puts it back under the root.
+    idx.insert_enum(&create(frn(100), root_frn(), "a", true));
+    assert_eq!(idx.orphan_count(), 0);
+    idx.optimize_storage();
+    assert!(!idx.has_orphans(), "a healed loop leaves nothing noted");
+}
+
+#[test]
 fn orphan_gets_placeholder_then_reparents_when_parent_arrives() {
     let mut idx = new_index();
     // Child before its parent: parent frn 100 is unknown.

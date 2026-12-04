@@ -170,7 +170,7 @@ pub fn write_status(s: &DaemonStatus, tz: &TimeZone, out: &mut impl Write) -> io
                 out,
                 "Paths",
                 &format!(
-                    "{} with no full path, below a folder the index does not hold; searches leave such entries out",
+                    "{} with no full path, below a folder the index does not hold or in a loop of folders; searches leave such entries out",
                     plural(orphans, "entry", "entries")
                 ),
             )?;

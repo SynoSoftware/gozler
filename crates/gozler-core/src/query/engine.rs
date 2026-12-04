@@ -2722,7 +2722,7 @@ enum Matched {
     /// slots: an empty search over an index with no orphan
     /// ([`VolumeIndex::has_orphans`]), which holds no placeholder, because a
     /// placeholder is made below lost+found and leaves it only when its own
-    /// record makes it a real entry.
+    /// record makes it a real entry, and no loop of folders.
     Every { slots: usize },
 }
 
@@ -4497,10 +4497,10 @@ impl<'q, 'i> Scan<'q, 'i> {
         Some(())
     }
 
-    /// Whether entry `idx` lies below lost+found. The first entry asked
-    /// about walks lost+found's subtree once into a bit for each slot, so
-    /// each later one costs a bit, and an index with no orphan costs one
-    /// load.
+    /// Whether entry `idx` is an orphan: below lost+found, or in or below a
+    /// loop of folders. The first entry asked about walks those entries once
+    /// into a bit for each slot, so each later one costs a bit, and an
+    /// index with no orphan costs one load.
     #[inline]
     fn is_orphan(&mut self, idx: EntryIdx) -> bool {
         let index = self.index;
@@ -5380,6 +5380,30 @@ mod tests {
                 page.total, 2,
                 "{key:?}: total must not count dropped orphans"
             );
+        }
+    }
+
+    /// A folder that a record put under its own subfolder is cut off from
+    /// the root, and nothing goes under lost+found. Its files used to count,
+    /// and to take the rows of a limited page that could not list them:
+    /// `-n 1 x` printed nothing while `xother.txt` matched.
+    #[test]
+    fn a_loop_of_folders_is_neither_counted_nor_listed() {
+        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
+        for record in [
+            enum_rec(frn(100), NTFS_ROOT_FRN, "a", true),
+            enum_rec(frn(101), frn(100), "b", true),
+            enum_rec(frn(102), frn(101), "xfile.txt", false),
+            enum_rec(frn(103), NTFS_ROOT_FRN, "xother.txt", false),
+            enum_rec(frn(100), frn(101), "a", true),
+        ] {
+            idx.insert_enum(&record);
+        }
+        let parsed = compiled("x");
+        for key in [SortKey::Name, SortKey::Path] {
+            let page = run_query(&idx, "", &parsed, None, SortSpec::default_for(key), Some(1));
+            assert_eq!(page.rows.len(), 1, "{key:?}: the one file with a path");
+            assert_eq!(page.total, 1, "{key:?}: the loop's file is not counted");
         }
     }
 

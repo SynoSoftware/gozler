@@ -857,7 +857,8 @@ pub struct VolumeStatus {
     #[serde(default)]
     pub placeholders_created: u64,
     /// Entries with no full path because a folder above them is not in the
-    /// index ([`VolumeIndex::orphan_count`]); a search leaves them out.
+    /// index or is in a loop ([`VolumeIndex::orphan_count`]); a search leaves
+    /// them out.
     /// `None` from a service that does not report them.
     ///
     /// [`VolumeIndex::orphan_count`]: crate::index::VolumeIndex::orphan_count

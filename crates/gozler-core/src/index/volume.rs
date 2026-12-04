@@ -533,6 +533,10 @@ pub struct VolumeIndex {
     /// wrong directory. Placeholders and root/lost+found are excluded (they
     /// are never a scope component).
     dir_children: hashbrown::HashTable<EntryIdx, Alloc>,
+    /// The entries whose move closed a loop of parent links, until
+    /// [`Self::prune_cycle_closers`] finds the loop gone. Empty on a healthy
+    /// index.
+    cycle_closers: Vec<EntryIdx>,
     /// The Include rules the index was cut down to, which every journal
     /// batch is checked against; `None` while they keep every entry.
     include: Option<Arc<VolumeRules>>,
@@ -627,6 +631,7 @@ impl VolumeIndex {
             #[cfg(test)]
             dirty: 0,
             dir_children: pages.table(),
+            cycle_closers: Vec::new(),
             include: None,
             left_out: FxHashSet::default(),
             descriptors: DescriptorTable::new(pages),
@@ -642,22 +647,26 @@ impl VolumeIndex {
         this
     }
 
-    /// Whether anything sits under lost+found: a placeholder for a parent
-    /// whose record has not arrived, or a child of a removed folder.
+    /// Whether an entry could have no full path because no walk up from it
+    /// reaches the root: something sits under lost+found (a placeholder for
+    /// a parent whose record has not arrived, or a child of a removed
+    /// folder), or a move closed a loop of folders that no record has broken
+    /// yet.
     ///
     /// False means every entry's walk ends at the root, but an entry whose
     /// walk is longer than `MAX_PATH_HOPS` still has no full path. On such
-    /// an index the query engine skips its test of whether an entry lies
-    /// below lost+found, and a search with nothing to test of each entry
-    /// keeps the entries without visiting them; so such an entry counts in
-    /// a search's total and is left out only when its page is read.
+    /// an index the query engine skips its test of whether an entry is an
+    /// orphan, and a search with nothing to test of each entry keeps the
+    /// entries without visiting them; so such an entry counts in a search's
+    /// total and is left out only when its page is read.
     pub fn has_orphans(&self) -> bool {
-        self.entries.first_child(self.lost_found) != NIL
+        self.entries.first_child(self.lost_found) != NIL || !self.cycle_closers.is_empty()
     }
 
     /// How many entries have no full path because a folder above them is
-    /// not in the index: the entries below lost+found, less the placeholders
-    /// that stand in for those folders. A search leaves them out.
+    /// not in the index or is in a loop: the entries below lost+found, less
+    /// the placeholders that stand in for those folders, and the entries in
+    /// or below a loop of folders. A search leaves them out.
     pub fn orphan_count(&self) -> usize {
         if !self.has_orphans() {
             return 0;
@@ -980,6 +989,7 @@ impl VolumeIndex {
         outcome
             .needs_stat
             .retain(|&frn| self.head_of(frn).is_some());
+        self.prune_cycle_closers();
         self.generation += 1;
         // Compaction is NOT performed here: it is reported so the caller can do
         // the expensive part off the write lock, where it would block queries.
@@ -1962,11 +1972,52 @@ impl VolumeIndex {
         }
     }
 
+    /// Drops the closers that no loop runs through any more: their parents
+    /// lead out again, to the root or to lost+found (which
+    /// [`Self::has_orphans`] covers on its own), or the entry was removed
+    /// and has no parent. Every loop holds a closer, because only
+    /// [`Self::move_entry`] closes one and notes the entry that did.
+    fn prune_cycle_closers(&mut self) {
+        if self.cycle_closers.is_empty() {
+            return;
+        }
+        let mut closers = core::mem::take(&mut self.cycle_closers);
+        closers.retain(|&idx| self.is_at_or_below(self.entries.parent(idx), idx));
+        self.cycle_closers = closers;
+    }
+
+    /// Whether `node` is `ancestor` or below it by parent links, giving up
+    /// after [`MAX_PATH_HOPS`] as [`Self::path_of`] does.
+    fn is_at_or_below(&self, mut node: EntryIdx, ancestor: EntryIdx) -> bool {
+        for _ in 0..MAX_PATH_HOPS {
+            if node == ancestor {
+                return true;
+            }
+            if node == NIL || node == self.root || node == self.lost_found {
+                return false;
+            }
+            node = self.entries.parent(node);
+        }
+        false
+    }
+
     /// Makes `new_parent` the parent of `idx`, and moves what `idx` and
     /// everything below it add to the folders above the old parent to the
     /// folders above `new_parent`.
     fn move_entry(&mut self, idx: EntryIdx, new_parent: EntryIdx) {
         let old_parent = self.entries.parent(idx);
+        // A parent at or below the entry closes a loop cut off from the root,
+        // which only a stale link gives: a build read while folders moved, a
+        // missed record, corrupt data. The link stays as the record says,
+        // because the moves still to come may belong to other entries and
+        // heal the loop only that way; the entry is noted, so searches treat
+        // what is in the loop as orphans until then.
+        if old_parent != new_parent
+            && self.is_at_or_below(new_parent, idx)
+            && !self.cycle_closers.contains(&idx)
+        {
+            self.cycle_closers.push(idx);
+        }
         let folders = (self.folder_sizes != FolderSizes::Unknown && old_parent != new_parent)
             .then(|| (self.chain_up(old_parent), self.chain_up(new_parent)));
         self.unlink_child(idx);
@@ -2598,6 +2649,7 @@ impl VolumeIndex {
     /// it once per volume, not per batch. It can give the entries new indexes,
     /// and then the index takes a new instance (`compact_entries`).
     pub fn optimize_storage(&mut self) {
+        self.prune_cycle_closers();
         self.compact_entries();
         self.by_frn.densify_if_smaller(self.pages);
         self.shrink_to_fit();
@@ -2650,6 +2702,9 @@ impl VolumeIndex {
         self.instance = next_instance();
         self.root = moved(&remap, self.root);
         self.lost_found = moved(&remap, self.lost_found);
+        for closer in &mut self.cycle_closers {
+            *closer = moved(&remap, *closer);
+        }
         self.names.remap_heads(&remap);
         self.by_frn.remap(&remap);
         // A folder's hash holds its parent's index, which moved, so each
@@ -2749,10 +2804,34 @@ impl VolumeIndex {
         self.names.by_key(descending)
     }
 
-    /// Every entry below lost+found: the entries with no full path that
-    /// [`Self::has_orphans`] tells of.
-    pub(crate) fn orphans(&self) -> SubtreeWalk<'_> {
+    /// Every entry with no full path that [`Self::has_orphans`] tells of:
+    /// those below lost+found, then those in or below a loop of folders,
+    /// each at most once.
+    pub(crate) fn orphans(&self) -> impl Iterator<Item = EntryIdx> + '_ {
         self.subtree_entries(self.lost_found)
+            .chain(self.below_cycles())
+    }
+
+    /// The entries in or below a loop of folders that a move closed: a walk
+    /// down from each closer, which visits an entry once because the loop
+    /// would otherwise take it round forever.
+    fn below_cycles(&self) -> impl Iterator<Item = EntryIdx> + '_ {
+        let mut stack: Vec<EntryIdx> = self
+            .cycle_closers
+            .iter()
+            .copied()
+            .filter(|&idx| self.is_at_or_below(self.entries.parent(idx), idx))
+            .collect();
+        let mut seen = FxHashSet::default();
+        std::iter::from_fn(move || {
+            while let Some(idx) = stack.pop() {
+                if seen.insert(idx) {
+                    stack.extend(self.children(idx));
+                    return Some(idx);
+                }
+            }
+            None
+        })
     }
 
     /// Depth-first walk of every live entry strictly under `root` (the scope
