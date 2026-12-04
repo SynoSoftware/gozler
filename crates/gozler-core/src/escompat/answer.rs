@@ -55,7 +55,7 @@ impl Answer {
             reads_size_or_date: query.tests_size_or_date() || plan.count == Some(Count::TotalSize),
             shows_sizes: plan.count.is_none()
                 && (plan.columns.contains(&EsColumn::Size)
-                    || matches!(plan.result_format(), ResultFormat::Json)
+                    || matches!(plan.result_format(), ResultFormat::Json { .. })
                     || plan.sort.key == SortKey::Size),
             metadata_pending: false,
             tests_writes: query.tests_writes(),

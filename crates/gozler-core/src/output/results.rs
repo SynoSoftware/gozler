@@ -19,8 +19,9 @@ pub enum ResultFormat {
     /// Plain text, CSV, TSV or TXT, through [`TableWriter`].
     Table(TableOptions),
     /// One JSON object at the end: every page, folded with
-    /// [`QueryResults::add_page`].
-    Json,
+    /// [`QueryResults::add_page`]. Its `more` says whether `limit`, the
+    /// query's `-n`, left matches out.
+    Json { limit: Option<u32> },
 }
 
 /// Writes one result set as its pages arrive, so a large export never waits
@@ -35,6 +36,7 @@ enum Rows {
     Table(TableWriter),
     Json {
         pages: Option<QueryResults>,
+        limit: Option<u32>,
         time_zone: TimeZone,
     },
 }
@@ -44,8 +46,9 @@ impl<W: Write> ResultWriter<W> {
     pub fn new(format: ResultFormat, time_zone: TimeZone, out: W) -> Self {
         let rows = match format {
             ResultFormat::Table(options) => Rows::Table(TableWriter::new(options, time_zone)),
-            ResultFormat::Json => Rows::Json {
+            ResultFormat::Json { limit } => Rows::Json {
                 pages: None,
+                limit,
                 time_zone,
             },
         };
@@ -83,10 +86,11 @@ impl<W: Write> ResultWriter<W> {
     pub fn finish(mut self) -> io::Result<()> {
         if let Rows::Json {
             pages: Some(all),
+            limit,
             time_zone,
         } = &self.rows
         {
-            let json = serde_json::to_string_pretty(&JsonResults::new(all, time_zone))
+            let json = serde_json::to_string_pretty(&JsonResults::new(all, *limit, time_zone))
                 .expect("QueryResults holds only numbers, strings and flags, which serialize");
             writeln!(self.out, "{json}")?;
         }
@@ -141,7 +145,7 @@ impl JsonWritten {
 }
 
 impl<'a> JsonResults<'a> {
-    fn new(all: &'a QueryResults, time_zone: &TimeZone) -> Self {
+    fn new(all: &'a QueryResults, limit: Option<u32>, time_zone: &TimeZone) -> Self {
         let date = |filetime: Option<i64>| {
             filetime
                 .map(|value| format_date_local(value, time_zone))
@@ -159,7 +163,10 @@ impl<'a> JsonResults<'a> {
                     written: JsonWritten::of(item),
                 })
                 .collect(),
-            more: all.more || all.total > all.items.len() as u64,
+            // From the totals, not the items: the daemon drops rows while
+            // paging (a file deleted since the scan, one without a full
+            // path), and a dropped row is not a match the limit left out.
+            more: limit.is_some_and(|n| all.total > u64::from(n)),
             volumes_incomplete: all.volumes_incomplete,
             metadata_pending: all.metadata_pending,
             writes_partial: all.writes_partial,

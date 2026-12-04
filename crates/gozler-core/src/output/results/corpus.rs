@@ -381,20 +381,25 @@ fn every_row_prints_what_it_recorded() {
     );
 }
 
+/// `more` says whether `-n` left matches out, from the total and the limit
+/// alone: a row the daemon dropped from the pages does not make it true.
 #[test]
-fn json_more_reports_matches_left_out_after_the_last_page() {
-    for mut pages in [vec![results()], two_pages()] {
-        pages.last_mut().expect("a final page").total = 9;
-        let json: serde_json::Value =
-            serde_json::from_str(&print(&["--json"], pages)).expect("the writer emits JSON");
-        assert_eq!(json["total"], 9);
-        assert_eq!(json["more"], true);
+fn json_more_says_whether_the_limit_left_matches_out() {
+    for (args, total, more) in [
+        (&["--json", "-n", "5"][..], 9, true),
+        (&["--json", "-n", "9"], 9, false),
+        (&["--json", "-n", "0"], 1, true),
+        (&["--json", "-n", "all"], 9, false),
+        // The default limit is 20, and the daemon dropped rows.
+        (&["--json"], 9, false),
+    ] {
+        for mut pages in [vec![results()], two_pages()] {
+            pages.last_mut().expect("a final page").total = total;
+            let json: serde_json::Value =
+                serde_json::from_str(&print(args, pages)).expect("the writer emits JSON");
+            assert_eq!(json["more"], more, "{args:?}, total {total}");
+        }
     }
-    let mut empty = results();
-    empty.items.clear();
-    let json: serde_json::Value =
-        serde_json::from_str(&print(&["--json"], vec![empty])).expect("the writer emits JSON");
-    assert_eq!(json["more"], true);
 }
 
 /// A script, such as TinyTorrent's Library, knows a file again by these two
@@ -427,7 +432,7 @@ fn json_dates_preserve_filetimes_and_use_the_requested_time_zone() {
     page.items[0].created_ft = Some(134367140960000000);
     let mut bytes = Vec::new();
     let mut writer = ResultWriter::new(
-        super::ResultFormat::Json,
+        super::ResultFormat::Json { limit: None },
         jiff::tz::TimeZone::posix("EST5").expect("a fixed time zone"),
         &mut bytes,
     );

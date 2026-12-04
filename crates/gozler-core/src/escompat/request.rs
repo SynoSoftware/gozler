@@ -24,7 +24,7 @@ pub fn build_search(
     working_dir: &str,
     query_start: &QueryStart,
 ) -> Result<SearchRequest, QueryError> {
-    let json = matches!(plan.result_format(), ResultFormat::Json);
+    let json = matches!(plan.result_format(), ResultFormat::Json { .. });
     // Always fetch the size and date; output decides what to show. JSON
     // includes creation dates; table metadata follows its columns.
     let mut wants = vec![Want::Size, Want::DateModified];

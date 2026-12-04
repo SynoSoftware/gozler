@@ -216,7 +216,9 @@ impl EsPlan {
     /// export file, which always holds the export's format.
     pub fn result_format(&self) -> ResultFormat {
         if self.json && self.export.is_none() {
-            ResultFormat::Json
+            ResultFormat::Json {
+                limit: self.row_limit(),
+            }
         } else {
             ResultFormat::Table(self.table_options())
         }
