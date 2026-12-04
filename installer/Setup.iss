@@ -66,10 +66,15 @@ ChangesEnvironment=yes
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Messages]
-DiskSpaceMBLabel=[mb] MB required.
+WizardSelectDir=Install location
+SelectDirLabel3=Install [name] in this folder.
+SelectDirBrowseLabel=To use another folder, select Browse.
+DiskSpaceMBLabel=Needs [mb] MB of free disk space.
 WizardSelectComponents=Choose settings
 SelectComponentsDesc=Which settings do you want on?
-SelectComponentsLabel2=Standard warns about heavy SSD writes, starts when you sign in, keeps running after you close the window and makes {#DefaultShortcut} show Search instead of Windows Search. Select Advanced to change these.
+; Empty, so the type choice comes right under the title. StandardSummary
+; takes the place of the checkboxes under Standard.
+SelectComponentsLabel2=
 UninstallAppRunningError={#AppName} is running. To close it, choose File > Exit in its window, or Exit on the menu of its icon in the notification area.%n%nThen click OK to continue, or Cancel to stop uninstalling.
 
 [CustomMessages]
@@ -77,11 +82,14 @@ WhatsNew=What's new
 CloseNotes=Close
 StandardInstall=Standard install (recommended)
 AdvancedInstall=Advanced install
-StartAtSignIn=Start when I sign in to Windows
-SearchShortcut=Show Search with %1%n%1 no longer opens Windows Search, and Win+Shift+S stops working.%nChoose other shortcuts in File > Settings > Keyboard.
-KeepShortcut=Another shortcut is set. It stays unless you select %1.
-KeepRunning=Keep running in the notification area after I close the window
-DiskWarning=Warn me about heavy weekly SSD writes%nWarnings come only while the app runs.
+StandardSummary=Standard turns on:%n-  SSD wear and file system warnings%n-  Start at sign-in, and keep running%n-  {#DefaultShortcut} for Search, not Windows Search%nSelect Advanced to change these.
+StartAtSignIn=Start when I sign in
+SearchShortcut=Show Search with %1%nReplaces Windows Search. Win+Shift+S stops working.
+KeepShortcut=Your other shortcut stays unless you select this.
+KeepRunning=Keep running after I close the window
+DiskWarning=Warn me about SSD wear and file system problems%nOnly while the app is running.
+; The folder page on an update, whose folder can't change.
+UpdateFolder=An update stays in the same folder.
 SetupSettingsFailed=Your selected settings couldn't be saved.
 CommandLineFailed=Command-line setup couldn't be completed.
 ResetSettingsFailed=Your saved settings couldn't be removed.
@@ -95,7 +103,7 @@ CleanGoz=Remove goz from %1
 CleanOldGozler=Remove the other copy of {#AppName} from %1
 CleaningUp=Finishing installation...
 GozFailed=Setup couldn't remove goz (error code %1).%n%nTo remove goz's service, open a terminal as administrator and run:%n  pushd "%2"%n  .\gozd.exe uninstall%n%nIf the command succeeds, delete goz.exe and gozd.exe from that folder.
-SeeEveryFileItem=Let %1 see every file name%nShows names in folders you can't open, without access to their files.
+SeeEveryFileItem=Let %1 see every file name%nNames only, even in folders you can't open.
 WindowStays={#AppName} is still running, so Setup can't replace it.%n%nExit {#AppName}, then try again.
 
 [Types]
@@ -107,6 +115,7 @@ Name: "alerts"; Description: "{cm:DiskWarning}"; Types: standard; Flags: disable
 Name: "signin"; Description: "{cm:StartAtSignIn}"; Types: standard; Flags: disablenouninstallwarning
 Name: "running"; Description: "{cm:KeepRunning}"; Types: standard; Flags: disablenouninstallwarning
 Name: "shortcut"; Description: "{cm:SearchShortcut,{#DefaultShortcut}}"; Types: standard; Flags: disablenouninstallwarning
+; Stays last: SpaceSettingsRows draws a line above the last row.
 Name: "visibility"; Description: "{code:VisibilityCaption}"; Flags: disablenouninstallwarning; Check: OfferVisibility
 
 [Files]
@@ -149,6 +158,11 @@ const
   WTS_CURRENT_SESSION = $FFFFFFFF;
   WTSUserName = 5;
   WTSDomainName = 7;
+  LB_SETITEMHEIGHT = $01A0;
+  LB_GETITEMHEIGHT = $01A1;
+  // Pixels at 100% between the text of two settings, in the checkbox list
+  // and in the Standard summary.
+  SettingsGap = 8;
 
 type
   // A goz or an earlier gozler that people run: one that a service runs or
@@ -172,6 +186,13 @@ var
   SavedSignIn, SavedRunning, SavedAlerts, SavedShortcut: Boolean;
   Upgrade: Boolean;
   SettingsLoaded: Boolean;
+  // One label for each line, so the lines have the checkbox list's gaps.
+  StandardSummary: array of TNewStaticText;
+  // The line above the visibility checkbox, which is not one of the settings
+  // Standard turns on; nil when it is not offered.
+  VisibilityLine: TBevel;
+  // Inno's own handler, which shows the checkboxes only for Advanced.
+  TypesComboChangeInno: TNotifyEvent;
 #ifdef WhatsNewFile
   WhatsNewButton: TNewButton;
 #endif
@@ -265,7 +286,6 @@ begin
   // Setting ItemIndex skips Inno's TypesComboChange, which shows the list for
   // Advanced, and an update always shows the saved choices.
   WizardForm.ComponentsList.Visible := True;
-  WizardForm.ComponentsDiskSpaceLabel.Visible := True;
   // Another shortcut is saved.
   if (Code and 16) <> 0 then
   begin
@@ -570,12 +590,129 @@ begin
   SetForegroundWindow(WizardForm.Handle);
 end;
 
+// Inno makes each row its text's height plus 4 pixels, which leaves the text
+// of two rows almost touching. Each row gets its text's height plus
+// SettingsGap instead. Inno draws the text in the middle of its row, so the
+// gap between any two rows' text is SettingsGap, for one-line and two-line
+// rows. The visibility checkbox, the last component when it is offered, has
+// a line on the edge between its row and the row above, where a selected
+// row's highlight ends. The rows start at the top of the list and the list
+// never scrolls, so a row's top is the sum of the heights above it.
+// Inno rounds a row up to an even height, so a gap can be 1 pixel larger.
+// Changing Offset first makes Inno measure the rows again, so the rows never
+// grow twice.
+procedure SpaceSettingsRows;
+var
+  List: TNewCheckListBox;
+  I, Height, Top: Integer;
+begin
+  List := WizardForm.ComponentsList;
+  List.Offset := List.Offset + 1;
+  List.Offset := List.Offset - 1;
+  Top := 0;
+  for I := 0 to List.Items.Count - 1 do
+  begin
+    if (VisibilityLine <> nil) and (I = List.Items.Count - 1) then
+      VisibilityLine.SetBounds(0, Top - 1, List.ClientWidth, 2);
+    Height := SendMessage(List.Handle, LB_GETITEMHEIGHT, I, 0) - 4 + ScaleY(SettingsGap);
+    SendMessage(List.Handle, LB_SETITEMHEIGHT, I, Height);
+    Top := Top + Height;
+  end;
+  List.Invalidate;
+end;
+
+// Lays out the summary's lines from Top down, SettingsGap apart.
+procedure CreateStandardSummary(Top: Integer);
+var
+  Lines: TStringList;
+  I: Integer;
+begin
+  Lines := TStringList.Create;
+  try
+    Lines.Text := CustomMessage('StandardSummary');
+    SetArrayLength(StandardSummary, Lines.Count);
+    for I := 0 to Lines.Count - 1 do
+    begin
+      StandardSummary[I] := TNewStaticText.Create(WizardForm);
+      StandardSummary[I].Parent := WizardForm.ComponentsList.Parent;
+      StandardSummary[I].SetBounds(WizardForm.ComponentsList.Left, Top,
+        WizardForm.ComponentsList.Width, 0);
+      StandardSummary[I].Anchors := [akLeft, akTop, akRight];
+      StandardSummary[I].WordWrap := True;
+      StandardSummary[I].Caption := Lines[I];
+      Top := Top + StandardSummary[I].Height + ScaleY(SettingsGap);
+    end;
+  finally
+    Lines.Free;
+  end;
+end;
+
+// The summary takes the place of the checkboxes whenever Inno hides them.
+// Inno shows its disk space line with the checkboxes; the folder page
+// already shows it.
+procedure UpdateSettingsPage;
+var
+  I: Integer;
+begin
+  for I := 0 to GetArrayLength(StandardSummary) - 1 do
+    StandardSummary[I].Visible := not WizardForm.ComponentsList.Visible;
+  WizardForm.ComponentsDiskSpaceLabel.Visible := False;
+  SpaceSettingsRows;
+end;
+
+// A list that changes size makes Inno measure its rows again, which undoes
+// SpaceSettingsRows. The window's Resize comes after its controls resized.
+procedure WizardResized(Sender: TObject);
+begin
+  SpaceSettingsRows;
+end;
+
+procedure TypesChanged(Sender: TObject);
+begin
+  TypesComboChangeInno(Sender);
+  UpdateSettingsPage;
+end;
+
 procedure InitializeWizard;
 var
   Daemon: String;
+  ListTop: Integer;
 begin
+  // The settings page has no text above the type choice, so the type choice
+  // starts at the top of the page, as the folder page's first line does.
+  // Below it, the checkbox list or the Standard summary starts as far down as
+  // the folder box does below its line on the folder page. The settings
+  // don't change the disk space, which the folder page already shows, so the
+  // list also takes that line's place.
+  WizardForm.SelectComponentsLabel.Visible := False;
+  WizardForm.TypesCombo.Top := WizardForm.SelectComponentsLabel.Top;
+  ListTop := WizardForm.TypesCombo.Top + WizardForm.TypesCombo.Height + WizardForm.DirEdit.Top -
+    WizardForm.SelectDirBrowseLabel.Top - WizardForm.SelectDirBrowseLabel.Height;
+  WizardForm.ComponentsList.SetBounds(WizardForm.ComponentsList.Left, ListTop,
+    WizardForm.ComponentsList.Width,
+    WizardForm.ComponentsDiskSpaceLabel.Top + WizardForm.ComponentsDiskSpaceLabel.Height - ListTop);
+  // Inno gives a row whose text is shorter than this a fixed height, which
+  // would make one-line rows' gaps differ from two-line rows' gaps.
+  WizardForm.ComponentsList.MinItemHeight := 0;
+  CreateStandardSummary(ListTop);
+  if OfferVisibility then
+  begin
+    VisibilityLine := TBevel.Create(WizardForm);
+    VisibilityLine.Parent := WizardForm.ComponentsList;
+    VisibilityLine.Shape := bsTopLine;
+  end;
+  TypesComboChangeInno := WizardForm.TypesCombo.OnChange;
+  WizardForm.TypesCombo.OnChange := @TypesChanged;
+  WizardForm.OnResize := @WizardResized;
+  // Inno sets Back against Next, as old Windows wizards did. Back gets the
+  // gap that Next and Cancel have, so the buttons are spaced alike.
+  WizardForm.BackButton.Left := WizardForm.NextButton.Left - WizardForm.BackButton.Width -
+    (WizardForm.CancelButton.Left - WizardForm.NextButton.Left - WizardForm.NextButton.Width);
   WizardForm.DirBrowseButton.Enabled := not Upgrade;
   WizardForm.DirEdit.ReadOnly := Upgrade;
+  // One line, as the text it replaces, because Inno sizes the label only once.
+  if Upgrade then
+    WizardForm.SelectDirBrowseLabel.Caption := CustomMessage('UpdateFolder');
 #ifdef WhatsNewFile
   if not WizardSilent and Upgrade then
   begin
@@ -616,6 +753,8 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if CurPageID = wpSelectComponents then
+    UpdateSettingsPage;
 #ifdef WhatsNewFile
   if WhatsNewButton <> nil then
     WhatsNewButton.Visible := (CurPageID = wpSelectDir) or
