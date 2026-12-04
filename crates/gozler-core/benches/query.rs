@@ -131,7 +131,25 @@ fn compiled(query: &str) -> CompiledQuery {
     CompiledQuery::new(&parse_query(query).unwrap()).unwrap()
 }
 
+/// The groups of this file, so a bench can tell that the filter selects
+/// another group's cases and build nothing ([`measure::selected`]).
+const GROUPS: [&str; 9] = [
+    "query_2M",
+    "query_2M_broad_none",
+    "linked_release_2M",
+    "query_window_1M",
+    "sort_change_2M",
+    "folder_sizes_2M",
+    "folder_tree_2.6M",
+    "repeats_2.6M",
+    "journal_batch_2.1M",
+];
+
 fn bench_query(c: &mut Criterion<measure::Measure>) {
+    if !measure::selected("query_2M", &GROUPS) && !measure::selected("query_2M_broad_none", &GROUPS)
+    {
+        return;
+    }
     let (idx, count) = build_index();
     let total = idx.len();
     eprintln!("built index: {count} files, {total} live entries");
@@ -346,6 +364,9 @@ fn bench_query(c: &mut Criterion<measure::Measure>) {
 }
 
 fn bench_linked_release(c: &mut Criterion<measure::Measure>) {
+    if !measure::selected("linked_release_2M", &GROUPS) {
+        return;
+    }
     let (mut index, _) = build_index();
     for (id, parent, name, folder) in [
         (3_000_000, NTFS_ROOT_FRN, "artifacts", true),
@@ -630,6 +651,9 @@ fn build_window_index() -> (VolumeIndex, usize) {
 /// mode, with a limit of 100, over names that are all different and lie in
 /// name order.
 fn bench_window_search(c: &mut Criterion<measure::Measure>) {
+    if !measure::selected("query_window_1M", &GROUPS) {
+        return;
+    }
     let (idx, unique) = build_window_index();
     eprintln!(
         "built window index: {} live entries, {unique} unique names",
@@ -685,6 +709,9 @@ fn bench_window_search(c: &mut Criterion<measure::Measure>) {
 /// The two requests of a sort change in the window, over the empty search,
 /// which matches every entry.
 fn bench_sort_change(c: &mut Criterion<measure::Measure>) {
+    if !measure::selected("sort_change_2M", &GROUPS) {
+        return;
+    }
     let (idx, _) = build_index();
     let volume = Arc::new(BenchVolume {
         index: &idx,
@@ -728,6 +755,9 @@ fn bench_sort_change(c: &mut Criterion<measure::Measure>) {
 /// unknown and once they are kept, which is the extra each journal change
 /// pays.
 fn bench_folder_sizes(c: &mut Criterion<measure::Measure>) {
+    if !measure::selected("folder_sizes_2M", &GROUPS) {
+        return;
+    }
     let (mut idx, _) = build_index();
     // The first file `build_index` makes, with five folders above it, the
     // root included, as every file of the index has.
@@ -826,6 +856,9 @@ fn build_system_volume() -> (VolumeIndex, u64) {
 /// the search reads the whole volume and also finds what is below that
 /// link. Each case prints its wall time as well, at best of a few runs.
 fn bench_folder_tree(c: &mut Criterion<measure::Measure>) {
+    if !measure::selected("folder_tree_2.6M", &GROUPS) {
+        return;
+    }
     let (idx, folders_in_users) = build_system_volume();
     eprintln!("built system volume: {} live entries", idx.len());
     let scope = r"C:\Users";
@@ -872,6 +905,9 @@ fn bench_folder_tree(c: &mut Criterion<measure::Measure>) {
 /// second pass runs on many folders, and the profiles hold folders whose
 /// name repeats 4 times.
 fn bench_repeats(c: &mut Criterion<measure::Measure>) {
+    if !measure::selected("repeats_2.6M", &GROUPS) {
+        return;
+    }
     let (idx, _) = build_system_volume();
     let mut group = c.benchmark_group("repeats_2.6M");
     group.sample_size(10);
@@ -897,6 +933,9 @@ fn bench_repeats(c: &mut Criterion<measure::Measure>) {
 /// the table a build installs; the difference, divided by 5,000, is what
 /// counting costs a record.
 fn bench_journal_batch(c: &mut Criterion<measure::Measure>) {
+    if !measure::selected("journal_batch_2.1M", &GROUPS) {
+        return;
+    }
     let (mut idx, _) = build_index();
     let folder = frn(1000);
     let record = |file: u64, name: String, reason: u32| ParsedUsnRecord {
@@ -955,7 +994,9 @@ fn bench_journal_batch(c: &mut Criterion<measure::Measure>) {
 /// three threads searching the volume, which reports how long a search
 /// waits for the lock.
 fn bench_growth_hold(_: &mut Criterion<measure::Measure>) {
-    if !std::env::args().any(|arg| arg.contains("growth")) {
+    // A list of the cases names `growth` too, and measures nothing.
+    let args: Vec<String> = std::env::args().collect();
+    if !args.iter().any(|arg| arg.contains("growth")) || args.iter().any(|arg| arg == "--list") {
         return;
     }
     let commit = CommitPeak::start();

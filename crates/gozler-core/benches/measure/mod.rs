@@ -17,6 +17,32 @@ pub(crate) fn criterion() -> Criterion<Measure> {
     Criterion::default().with_measurement(measure)
 }
 
+/// Whether criterion's filter can select a case of `group`, one of
+/// `groups`, so a bench builds its index only for a run that measures it.
+/// Criterion matches the filter, a regular expression and the first
+/// argument that is no option, anywhere in each case's `group/function`
+/// name. A filter whose plain text starts with another group's name and a
+/// slash, such as `query_2M/rare` against `query_window_1M`, selects none
+/// of this group's cases, because no function name holds a group's name and
+/// a slash; any other filter may, as may one with `|`, whose other branches
+/// can name other groups.
+#[allow(dead_code)]
+pub(crate) fn selected(group: &str, groups: &[&str]) -> bool {
+    let Some(filter) = std::env::args().skip(1).find(|arg| !arg.starts_with('-')) else {
+        return true;
+    };
+    if filter.contains('|') {
+        return true;
+    }
+    let plain: String = (filter.chars())
+        .take_while(|c| !r"\.+*?()[]{}^$".contains(*c))
+        .collect();
+    match plain.split_once('/') {
+        Some((named, _)) => named == group || !groups.contains(&named),
+        None => true,
+    }
+}
+
 /// What [`Measure`] counts so far: the CPU cycles of this thread. The
 /// difference of two calls is a timing in the bench's unit.
 #[cfg(windows)]

@@ -57,7 +57,8 @@ function Invoke-CargoStep {
 }
 
 # Builds the bench executables of the workspace at $root into $target, and
-# gives the path of each and the folder of its package, where cargo runs it.
+# gives the name and path of each and the folder of its package, where cargo
+# runs it.
 function Get-BenchExecutables([string] $root, [string] $target) {
     Push-Location $root
     $env:CARGO_TARGET_DIR = $target
@@ -68,7 +69,11 @@ function Get-BenchExecutables([string] $root, [string] $target) {
         $messages | ForEach-Object { $_ | ConvertFrom-Json } |
             Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } |
             ForEach-Object {
-                [pscustomobject]@{ path = $_.executable; folder = Split-Path $_.manifest_path }
+                [pscustomobject]@{
+                    name = $_.target.name
+                    path = $_.executable
+                    folder = Split-Path $_.manifest_path
+                }
             }
     }
     finally {
@@ -150,9 +155,13 @@ try {
         # The copy builds in a target folder of its own: built in the main
         # one, its crates take the working tree's file names, and cargo then
         # links the copy's crates into the working tree's next build.
+        # ssd_copy never runs here: it is no criterion bench, and a filter
+        # that names it would repeat its gigabytes of copies in every run.
         $sides = @{
-            new = @(Get-BenchExecutables $PSScriptRoot $targetDir)
-            base = @(Get-BenchExecutables $tree (Join-Path $compare 'target'))
+            new = @(Get-BenchExecutables $PSScriptRoot $targetDir |
+                    Where-Object name -ne 'ssd_copy')
+            base = @(Get-BenchExecutables $tree (Join-Path $compare 'target') |
+                    Where-Object name -ne 'ssd_copy')
         }
         # Copies, so a build that another session starts meanwhile can still
         # replace the executables it owns.
@@ -228,7 +237,13 @@ try {
             }
             [pscustomobject]$row
         } | Format-Table -AutoSize | Out-Host
-        Write-Host "Compared $runs runs a side, in cycles of the bench thread, in $([int]((Get-Date) - $started).TotalSeconds) s."
+        $seconds = [int]((Get-Date) - $started).TotalSeconds
+        if ($medians.Count) {
+            Write-Host "Compared $runs runs a side, in cycles of the bench thread, in $seconds s."
+        }
+        else {
+            Write-Host "No criterion case matches $Bench, so nothing was compared, after $seconds s."
+        }
     }
     elseif ($Bench) {
         # Each source's medians are kept in benches/results.csv, which shows
@@ -257,7 +272,11 @@ try {
                 & $executable.path --bench --list $Bench | ForEach-Object {
                     if ($_ -match '^(.+): benchmark$') { ConvertTo-BenchFolder $Matches[1] }
                 }
+                $code = $LASTEXITCODE
                 Pop-Location
+                # A list that fails part way names too few cases, and the
+                # recorded ones would then pass for all of them.
+                if ($code -ne 0) { exit $code }
             })
         $recorded = @(Import-Csv $results | Where-Object { $_.source -eq $source -and $_.bench -in $selected })
         if ($selected -and -not ($selected | Where-Object { $_ -notin $recorded.bench })) {
