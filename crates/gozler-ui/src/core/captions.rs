@@ -521,6 +521,10 @@ impl CaptionTable {
                         Control(C::GeneralShowMemory),
                         "settings_general.show_memory",
                     ),
+                    (
+                        Control(C::GeneralShowKeyBar),
+                        "settings_general.show_key_bar",
+                    ),
                     (Control(C::GeneralRestore), "settings.reset"),
                     (
                         Control(C::GeneralSelectFiles),

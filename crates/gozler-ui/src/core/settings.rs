@@ -77,6 +77,9 @@ pub(crate) struct Choices {
     /// The status bar's memory group (DESIGN.md: Status bar).
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) show_memory: bool,
+    /// Commander mode's key bar (DESIGN.md: The key bar).
+    #[serde(default, deserialize_with = "or_default")]
+    pub(crate) show_key_bar: bool,
     #[serde(default = "on", deserialize_with = "on_or_default")]
     pub(crate) select_folders: bool,
     #[serde(default, deserialize_with = "or_default")]
@@ -311,6 +314,7 @@ impl Default for Choices {
             show_icons: on(),
             theme: Theme::Windows,
             show_memory: false,
+            show_key_bar: false,
             select_folders: on(),
             size_format: SizeFormat::Kb,
             date_format: DateFormat::Full,
@@ -547,6 +551,7 @@ impl SettingsValues {
                 choices.show_icons = defaults.show_icons;
                 choices.theme = defaults.theme;
                 choices.show_memory = defaults.show_memory;
+                choices.show_key_bar = defaults.show_key_bar;
                 choices.select_folders = defaults.select_folders;
                 choices.size_format = defaults.size_format;
                 choices.date_format = defaults.date_format;

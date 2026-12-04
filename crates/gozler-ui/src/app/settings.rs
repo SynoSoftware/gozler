@@ -116,7 +116,7 @@ fn heading(page: SettingsPage) -> ControlId {
 type Field<T> = fn(&mut SettingsValues) -> &mut T;
 
 /// Each check box, its page, and the value it shows.
-const CHECK_BOXES: [(SettingsPage, ControlId, Field<bool>); 11] = [
+const CHECK_BOXES: [(SettingsPage, ControlId, Field<bool>); 12] = [
     (SettingsPage::General, ControlId::GeneralSignIn, |v| {
         &mut v.start_at_sign_in
     }),
@@ -137,6 +137,9 @@ const CHECK_BOXES: [(SettingsPage, ControlId, Field<bool>); 11] = [
     }),
     (SettingsPage::General, ControlId::GeneralShowMemory, |v| {
         &mut v.choices.show_memory
+    }),
+    (SettingsPage::General, ControlId::GeneralShowKeyBar, |v| {
+        &mut v.choices.show_key_bar
     }),
     (SettingsPage::Search, ControlId::SearchAsYouType, |v| {
         &mut v.choices.search_as_you_type

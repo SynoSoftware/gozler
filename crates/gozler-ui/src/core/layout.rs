@@ -210,6 +210,8 @@ pub(crate) struct Panes {
     pub(crate) content: InspectorContent,
     pub(crate) maximized: bool,
     pub(crate) flipped: bool,
+    /// Commander mode's key bar (Settings > General).
+    pub(crate) key_bar: bool,
 }
 
 impl Default for Panes {
@@ -223,6 +225,7 @@ impl Default for Panes {
             content: InspectorContent::Selection,
             maximized: false,
             flipped: true,
+            key_bar: true,
         }
     }
 }
@@ -1282,7 +1285,8 @@ pub(crate) enum Body {
     /// Search is, so the two variants take about the same room.
     Commander {
         panels: Box<[PanelLayout; 2]>,
-        key_bar: [Rect; 6],
+        /// `None` while Settings > General hides the key bar.
+        key_bar: Option<[Rect; 6]>,
     },
 }
 
@@ -1444,10 +1448,18 @@ impl Layout {
         );
         status.drop_view_group();
         let key_button = button_room(button_content(captions.key_bar, captions.icons, dpi), dpi);
-        let key_min = Px(key_button.0 * 6 + related.0 * 5 + margin.0 * 2);
+        let key_min = if panes.key_bar {
+            Px(key_button.0 * 6 + related.0 * 5 + margin.0 * 2)
+        } else {
+            Px(0)
+        };
         let path_row = related + control_height + related;
         let status_line = Px(1) + line_height;
-        let key_row = Px(1) + related + control_height + related;
+        let key_row = if panes.key_bar {
+            Px(1) + related + control_height + related
+        } else {
+            Px(0)
+        };
         let drive_width = captions.drive + px(DROP_DOWN_CHROME);
         let look_in_width = captions.look_in + px(DROP_DOWN_CHROME);
         // Either panel may search at any moment, so each is as wide as the
@@ -1526,20 +1538,20 @@ impl Layout {
         });
         let panel_bottom = inspector.as_ref().map_or(key_top, |i| i.splitter.y);
         let half = Px((width.0 - 1) / 2);
-        let mut dividers = vec![
-            Rect {
-                x: half,
-                y: Px(0),
-                width: Px(1),
-                height: panel_bottom,
-            },
-            Rect {
+        let mut dividers = vec![Rect {
+            x: half,
+            y: Px(0),
+            width: Px(1),
+            height: panel_bottom,
+        }];
+        if panes.key_bar {
+            dividers.push(Rect {
                 x: Px(0),
                 y: key_top,
                 width,
                 height: Px(1),
-            },
-        ];
+            });
+        }
         let panel = |x: Px, panel_width: Px, inner: Px, dividers: &mut Vec<Rect>| {
             let drive = Rect {
                 x: x + margin,
@@ -1627,17 +1639,19 @@ impl Layout {
         let right = panel(half + Px(1), width - half - Px(1), margin, &mut dividers);
         let buttons_width = Px(width.0 - margin.0 * 2 - related.0 * 5);
         let key_y = key_top + Px(1) + related;
-        let key_bar = std::array::from_fn(|i| {
-            let i = i as i32;
-            // Each button's edges at even shares, so the widths differ by
-            // at most a pixel and the row ends at the margin.
-            let edge = |n: i32| Px(margin.0 + related.0 * n + buttons_width.0 * n / 6);
-            Rect {
-                x: edge(i),
-                y: key_y,
-                width: edge(i + 1) - related - edge(i),
-                height: control_height,
-            }
+        let key_bar = panes.key_bar.then(|| {
+            std::array::from_fn(|i| {
+                let i = i as i32;
+                // Each button's edges at even shares, so the widths differ
+                // by at most a pixel and the row ends at the margin.
+                let edge = |n: i32| Px(margin.0 + related.0 * n + buttons_width.0 * n / 6);
+                Rect {
+                    x: edge(i),
+                    y: key_y,
+                    width: edge(i + 1) - related - edge(i),
+                    height: control_height,
+                }
+            })
         });
         Layout {
             inspector,
@@ -2710,6 +2724,7 @@ mod tests {
                     panic!("Two panels shows");
                 };
                 let panels = *panels;
+                let key_bar = key_bar.expect("the key bar shows by default");
                 let [left, right] = panels.map(|panel| panel.list);
                 // Each key bar button shows its caption whole after its
                 // icon, also at the minimum width.

@@ -599,6 +599,7 @@
     "one_window": "Permitir solo una &ventana a la vez",
     "show_icons": "Mostrar i&conos en menús, botones y listas",
     "show_memory": "Mostrar el uso de memoria en la &barra de estado",
+    "show_key_bar": "Mostrar la barra de teclas de fu&nción en el modo Commander",
     "selection": "Selección (Num + / Num −)",
     "select_files": "Seleccionar solo archiv&os",
     "select_folders": "Seleccionar también car&petas",

@@ -599,6 +599,7 @@
     "one_window": "Allow only one &window at a time",
     "show_icons": "Show &icons in menus, buttons and lists",
     "show_memory": "Show &memory use in the status bar",
+    "show_key_bar": "Show the function key &bar in Commander mode",
     "selection": "Selection (Num + / Num −)",
     "select_files": "Select &files only",
     "select_folders": "Also select f&olders",

@@ -765,6 +765,7 @@ impl Model {
     pub(crate) fn set_choices(&mut self, choices: Choices) -> Accepted {
         let search_again = choices.show_all_when_empty != self.choices().show_all_when_empty;
         let theme_changed = choices.theme != self.choices().theme;
+        let key_bar_changed = choices.show_key_bar != self.choices().show_key_bar;
         self.settings.choices = choices;
         {
             let mut accepted = Accepted {
@@ -784,6 +785,9 @@ impl Model {
             accepted
                 .effects
                 .extend(theme_changed.then_some(Effect::Theme));
+            accepted
+                .effects
+                .extend(key_bar_changed.then_some(Effect::Layout));
             accepted
                 .effects
                 .extend([Effect::Polling, Effect::NoteSavedState]);
@@ -1022,6 +1026,7 @@ impl Model {
             content: self.inspector_content,
             maximized: window.inspector_maximized,
             flipped: window.transfers_flipped,
+            key_bar: self.settings.choices.show_key_bar,
         }
     }
 

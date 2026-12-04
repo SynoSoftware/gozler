@@ -1205,6 +1205,7 @@ File > Settings… opens a dialog with a page list on the left and the page on t
 | General | Language and display | Language | Windows default |
 | | | Show icons in menus, buttons and lists | on |
 | | | Show memory use in the status bar | off, as in TinyTorrent2 |
+| | | Show the function key bar in Commander mode | off |
 | | Formats | Show sizes in: Bytes, KB or MB | KB, as File Explorer |
 | | | Short date format: Date/Time, Date only or Relative date | Date/Time |
 | | Starting and closing | Start when I sign in to Windows | off |
@@ -1257,7 +1258,7 @@ Setup stops the service with `net stop` after preparation succeeds. Service-star
 
 Setup's resizable What's new window uses Inno's native RichEdit viewer. An update offers it on the destination page, the components page and the final page. Packaging formats the current release's Markdown headings, bold text, code and bullets as embedded RTF. The Markdown remains the source for GitHub release notes; no notes file needs to be shipped beside Setup.
 
-The page reads in four groups: Language and display holds Language, Show icons and Show memory use; Formats holds Show sizes in and Short date format; Starting and closing holds the four check boxes that decide when Gozler starts and stops; Selection chooses whether Num + and Num − also match folders, on by default.
+The page reads in four groups: Language and display holds Language, Show icons, Show memory use and Show the function key bar; Formats holds Show sizes in and Short date format; Starting and closing holds the four check boxes that decide when Gozler starts and stops; Selection chooses whether Num + and Num − also match folders, on by default.
 
 Compact sizes throughout the window use whole bytes and KB, then up to three
 significant digits from MB upward. Extra digits are dropped rather than rounded;
@@ -1697,6 +1698,7 @@ A row of push buttons under the panels: `F3 View`, `F4 Edit`, `F5 Copy`, `F6 Mov
 - **Each caption has the key and the word,** as Total Commander's bar does, because the bar is there to teach the keys. The word follows the owner ruling on button captions (`AGENTS.md`). Windows draws the buttons, in every theme and in high contrast.
 - **Holding Alt shows the Alt keys:** `Alt+F7 Search` returns to Search and selects its search text. Buttons with no Alt command are blank and disabled. Releasing Alt or leaving the window restores the plain function keys. The layout measures both sets of captions, so holding Alt does not resize the window.
 - **The buttons share the window's width equally.**
+- **Settings > General can hide the bar** (Show the function key bar in Commander mode, off by default). The panels then take its row.
 - **Each button shows its command's icon** before its caption while Show icons is on, the same icon as that command has in the menus (see "Look"): View, Edit, Copy to folder, Move to folder, New folder and Delete. The caption still starts with its key. The icon and its gap widen each button, so the key bar's minimum width counts them while icons show.
 - **A click runs the command** on the active panel. The buttons take no focus, so the focus stays in the panel, and `Tab` does not reach them, because `Tab` switches panels.
 - **A button is disabled when its command is,** never hidden. `F4 Edit` is always disabled, so the bar has Norton Commander's order and the person sees that Edit is planned; its tooltip says "Editing isn't available yet." `F6 Move`'s tooltip says "Move to the other panel, or rename.", because no other place tells a person who wants to rename that `F6` does it.

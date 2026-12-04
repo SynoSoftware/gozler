@@ -1718,16 +1718,21 @@ impl MainWindow {
                 placed.list,
             ])),
             Body::Commander { key_bar, .. } => {
-                moves.extend(
-                    controls
-                        .key_bar
-                        .buttons
-                        .map(Button::hwnd)
-                        .into_iter()
-                        .zip(*key_bar),
-                );
+                if let Some(key_bar) = key_bar {
+                    moves.extend(
+                        controls
+                            .key_bar
+                            .buttons
+                            .map(Button::hwnd)
+                            .into_iter()
+                            .zip(*key_bar),
+                    );
+                }
+                // A hidden key bar's tips get an empty area, so no tip
+                // shows over the panels' status lines in its place.
                 for (area, index) in KEY_TIPS.into_iter().enumerate() {
-                    controls.key_bar.tips.place_area(area, key_bar[index]);
+                    let rect = key_bar.map_or(Rect::default(), |bar| bar[index]);
+                    controls.key_bar.tips.place_area(area, rect);
                 }
             }
         }
@@ -1791,8 +1796,15 @@ impl MainWindow {
                 .panels
                 .prepare_panel(self, side, placed, &mut moves, &mut shown);
         }
+        let key_bar_shown = matches!(
+            layout.body,
+            Body::Commander {
+                key_bar: Some(_),
+                ..
+            }
+        );
         for button in controls.key_bar.buttons {
-            shown.push((button.hwnd(), search.is_none() && !maximized));
+            shown.push((button.hwnd(), key_bar_shown && !maximized));
         }
         let visible = filters.is_some() && !maximized;
         for control in [pane.title.hwnd(), pane.tools.hwnd(), pane.pane] {
