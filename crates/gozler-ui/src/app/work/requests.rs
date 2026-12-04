@@ -273,7 +273,7 @@ fn rows(
 ) -> Result<Chunk, ClientError> {
     let mut all: Option<QueryResults> = None;
     let made = Cell::new(None);
-    let skipped = client.rows(
+    let left_out = client.rows(
         ask.request(),
         |id| made.set(Some(id)),
         |mut page, skipped| {
@@ -316,7 +316,7 @@ fn rows(
         metadata_pending: all.metadata_pending,
         writes_partial: all.writes_partial,
         sums: all.sums,
-        skipped,
+        skipped: left_out.skipped,
         rest_follows: false,
         made: made.get(),
     })
