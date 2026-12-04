@@ -4,15 +4,15 @@
 
 ### Dark mode
 
-- **Work in the dark.** **Settings > General > Theme** makes the window follow Windows, or stay light or dark. **View > Dark mode** and the button at the right end of the status bar switch it at once, in every window and dialog. Light mode and high contrast keep Windows' own look.
+- **Work in the dark.** **Settings > General > Theme** makes the window follow Windows, or stay light or dark. **View > Dark mode** and the moon at the right end of the menu bar switch it at once, in every window and dialog. Light mode and high contrast keep Windows' own look.
 - **Messages and dates follow the theme.** Messages now open in Gozler's own dialog, because a Windows message box can't be dark. **Custom date** takes typed dates, because the date picker has no dark form.
 
 ### Faster search that follows the disk
 
 - **Get results sooner.** Searches that match many files do much less work for each file they find. The empty search box, where Search opens, reads the names in order instead of testing every file. A search for a size, a date or attributes alone, such as `size:>1gb` or `dm:today`, checks that value first.
+- **Search while the PC is busy.** The service keeps its whole index in memory, so a search during a large build or another memory-heavy task doesn't wait for the disk. The index takes no more memory than before, but Windows no longer moves it to the pagefile, so the service shows more RAM in use in Task Manager. `gozler --status` shows how much it holds.
 - **See files come and go.** While a search is open, a file that is created, renamed or moved so that it matches appears in the list, and one that is deleted or no longer matches leaves it. The selection, the focus and the scroll position stay where they are.
 - **Search several folders at once.** Repeat `-path` to find files below any of the folders, as in `gozler -path C:\Work -path D:\Notes report`. A folder that doesn't exist, or that the index doesn't hold, is left out: Gozler searches the others, names the folder on stderr and exits 2.
-- **Search while the PC is busy.** The service keeps its whole index in memory, so a search during a large build or another memory-heavy task doesn't wait for the disk. The index takes no more memory than before, but Windows no longer moves it to the pagefile, so the service shows more RAM in use in Task Manager. `gozler --status` shows how much it holds.
 - **Keep every name of a file current.** When Windows can't list a file's hard links at the moment it changes, the service tries again every few seconds, so the file's other names don't stay out of date until the next rescan.
 
 ### Everything 1.5's search functions
@@ -23,6 +23,12 @@
 - **`dm:<7days` now means the last 7 days.** A duration compares ages, as in Everything 1.5: `<7days` finds files newer than 7 days, and `>7days` older ones. Gozler 0.6.2 read `<7days` as older.
 - **Find what changed recently.** `rc:` finds entries by when Windows last changed them in any way: their data, name, folder, attributes, permissions or links. `rc:unknown` finds entries whose time is unknown.
 - **See where Gozler differs on purpose.** `gozler --diff` lists where Gozler answers differently from es and Everything 1.5, how to get their answer, and why.
+
+### A warning when the file system holds on to memory
+
+- **Learn why the PC slows down.** A bug in Microsoft's `ntfs.sys` and `bindflt.sys` can make the file system keep memory that it never frees, until you restart Windows. Gozler warns when `ntfs.sys` holds 256 MB, and again each time that doubles. Warnings come only while Gozler runs.
+- **Choose whether to be warned.** **Warn me when ntfs.sys holds too much memory** in **File > Settings > SSD wear** starts on. If you turned off the weekly SSD write warning, it starts off. In Setup, **Warn me about SSD wear and file system problems** turns both warnings on or off.
+- **Watch the figure.** **Show memory use in the status bar** now also shows what `ntfs.sys` holds, beside the service's and the app's memory, as in **NTFS 134 MB**. Its icon turns yellow at 256 MB and red at 2 GB.
 
 ### Clearer answers on the command line
 
