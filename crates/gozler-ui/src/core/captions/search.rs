@@ -68,7 +68,7 @@ pub(super) fn query_error(strings: &Strings, error: &QueryError) -> String {
             strings.format("query.too_many_regexes", &[&n.to_string()])
         }
         QueryError::Malformed(reason) => match reason {
-            Malformed::Grouping => strings.text("query.grouping").to_owned(),
+            Malformed::Grouping { .. } => strings.text("query.grouping").to_owned(),
             Malformed::Length(value) => strings.format("query.length", &[value]),
             Malformed::Count(value) => strings.format("query.count", &[value]),
             Malformed::MisplacedNot => strings.text("query.misplaced_not").to_owned(),

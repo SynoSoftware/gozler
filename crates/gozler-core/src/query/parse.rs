@@ -454,8 +454,10 @@ pub enum QueryError {
 /// fix it. A `String` carries the text that is wrong, as typed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Malformed {
-    #[error("query: use balanced < and > around a nonempty expression")]
-    Grouping,
+    /// A `<` or `>` without its pair, or a group with nothing in it; carries
+    /// the column of the one at fault, counting characters from 1.
+    #[error("query: use balanced < and > around a nonempty expression (column {column})")]
+    Grouping { column: usize },
     #[error("length: {0} is not a character count; use a number, comparison or range")]
     Length(String),
     #[error("count: {0} is not a count; use a number, comparison or range")]
@@ -845,7 +847,7 @@ pub fn parse_query_with(input: &str, options: ParseOptions) -> Result<ParsedQuer
         .next_back()
         .unwrap_or(options.match_case);
     let mut lexemes = lexemes.into_iter().peekable();
-    let groups = parse_groups(&mut lexemes, 0)?;
+    let groups = parse_groups(&mut lexemes, 0, 0)?;
     let clauses = compile_groups(&groups, &options)?;
     Ok(ParsedQuery {
         clauses,
@@ -1464,8 +1466,10 @@ enum Lexeme {
     Not,
     /// `|`
     Or,
-    Open,
-    Close,
+    /// `<`, with its column in the query.
+    Open(usize),
+    /// `>`, with its column in the query.
+    Close(usize),
 }
 
 impl Word {
@@ -1489,7 +1493,7 @@ fn lex(input: &str) -> Result<Vec<Lexeme>, QueryError> {
     let mut lexemes = Vec::new();
     let mut word: Option<Word> = None;
     let mut in_quotes = false;
-    for ch in input.chars() {
+    for (column, ch) in (1..).zip(input.chars()) {
         if in_quotes {
             if ch == '"' {
                 in_quotes = false;
@@ -1544,9 +1548,9 @@ fn lex(input: &str) -> Result<Vec<Lexeme>, QueryError> {
             {
                 lexemes.extend(word.take().map(Lexeme::Word));
                 lexemes.push(if ch == '<' {
-                    Lexeme::Open
+                    Lexeme::Open(column)
                 } else {
-                    Lexeme::Close
+                    Lexeme::Close(column)
                 });
             }
             c if c.is_whitespace() => lexemes.extend(word.take().map(Lexeme::Word)),
@@ -1574,9 +1578,12 @@ enum Atom {
 const MAX_GROUP_DEPTH: usize = 32;
 
 /// The lexemes as groups of items joined by `|`; the query AND-s the groups.
+/// `opened_at` is the column of the `<` that opened this group, 0 for the
+/// whole query.
 fn parse_groups(
     lexemes: &mut std::iter::Peekable<std::vec::IntoIter<Lexeme>>,
     depth: usize,
+    opened_at: usize,
 ) -> Result<Vec<Vec<Item>>, QueryError> {
     if depth > MAX_GROUP_DEPTH {
         return Err(QueryError::GroupDepth(MAX_GROUP_DEPTH));
@@ -1589,9 +1596,9 @@ fn parse_groups(
     let mut closed = false;
     while let Some(lexeme) = lexemes.next() {
         match lexeme {
-            Lexeme::Close => {
+            Lexeme::Close(column) => {
                 if depth == 0 {
-                    return Err(QueryError::Malformed(Malformed::Grouping));
+                    return Err(QueryError::Malformed(Malformed::Grouping { column }));
                 }
                 closed = true;
                 break;
@@ -1603,10 +1610,10 @@ fn parse_groups(
                 }
                 joined = true;
             }
-            lexeme @ (Lexeme::Word(_) | Lexeme::Open) => {
+            lexeme @ (Lexeme::Word(_) | Lexeme::Open(_)) => {
                 let value = match lexeme {
                     Lexeme::Word(word) => Atom::Word(word),
-                    Lexeme::Open => Atom::Group(parse_groups(lexemes, depth + 1)?),
+                    Lexeme::Open(column) => Atom::Group(parse_groups(lexemes, depth + 1, column)?),
                     _ => unreachable!("only words and opening groups reach this arm"),
                 };
                 let value = match value {
@@ -1637,7 +1644,9 @@ fn parse_groups(
         }
     }
     if depth > 0 && (!closed || groups.is_empty()) {
-        return Err(QueryError::Malformed(Malformed::Grouping));
+        return Err(QueryError::Malformed(Malformed::Grouping {
+            column: opened_at,
+        }));
     }
     if joined {
         return Err(or_needs_terms());
@@ -1975,6 +1984,14 @@ mod tests {
     fn groups_preserve_comparisons_and_reject_unbalanced_or_empty_expressions() {
         for query in ["a<b", "a>", "<>", "<a|>", "<a !>"] {
             assert!(parse_query(query).is_err(), "{query}");
+        }
+        // The error names the column of the `<` or `>` at fault.
+        for (query, column) in [("a<b", 2), ("a>", 2), ("<>", 1), ("a <b <c>", 3)] {
+            assert_eq!(
+                parse_query(query),
+                Err(QueryError::Malformed(Malformed::Grouping { column })),
+                "{query}"
+            );
         }
         assert_eq!(parse_query("<<a b>|c>"), parse_query("a|c b|c"));
         assert_eq!(parse_query("!<a b>"), parse_query("!a|!b"));

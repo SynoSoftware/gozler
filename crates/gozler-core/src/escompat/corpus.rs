@@ -497,7 +497,7 @@ fn rows() -> Vec<(&'static [&'static str], Printed)> {
         ),
         (
             &["a<b"],
-            query_error("query: use balanced < and > around a nonempty expression"),
+            query_error("query: use balanced < and > around a nonempty expression (column 2)"),
         ),
         (
             &["<name:argv ext:*.rs>|<name:DESIGN ext:md>"],
