@@ -225,7 +225,7 @@ fn bench_query(c: &mut Criterion<measure::Measure>) {
         target: r"C:\amd64_microsoft-windows-component-000_31bf3856ad364e35_10.0.26100.1_none_deadbeef\subcomponent_000_none_cafef00dbaadf00d\module_group_000\bin_x64_00".into(),
     }]);
     let parsed = parse_query(r"module_group_007\bin_x64_03").unwrap();
-    let parsed = CompiledQuery::with_links(&parsed, &links, &[]).unwrap();
+    let parsed = CompiledQuery::with_links(&parsed, &links, &[], &[]).unwrap();
     group.bench_function("path-term(group_007\\bin_x64_03) one link", |b| {
         b.iter(|| {
             let out = run_query(
@@ -388,7 +388,7 @@ fn bench_linked_release(c: &mut Criterion<measure::Measure>) {
         group.bench_function(name, |b| {
             b.iter(|| {
                 let table = Links::new(links.clone());
-                let query = CompiledQuery::with_links(&parsed, &table, &[]).unwrap();
+                let query = CompiledQuery::with_links(&parsed, &table, &[], &[]).unwrap();
                 let answer = run_query(
                     black_box(&index),
                     r"V:\",
@@ -849,7 +849,7 @@ fn bench_folder_tree(c: &mut Criterion<measure::Measure>) {
         ("every depth", "folder:", Links::default(), folders_in_users),
     ] {
         let parsed = parse_query(text).unwrap();
-        let query = CompiledQuery::with_links(&parsed, &links, &[scope]).unwrap();
+        let query = CompiledQuery::with_links(&parsed, &links, &[scope], &[]).unwrap();
         let search = || search_rows(&idx, &query, Some(scope), Viewer::Everything);
         let mut best = Duration::MAX;
         for _ in 0..5 {

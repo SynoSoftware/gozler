@@ -2864,7 +2864,7 @@ mod tests {
         ]);
         let scope = r"C:\docs";
         let parsed = crate::query::parse_query("").expect("parses");
-        let every = CompiledQuery::with_links(&parsed, &links, &[scope]).expect("compiles");
+        let every = CompiledQuery::with_links(&parsed, &links, &[scope], &[]).expect("compiles");
         let mounts = [r"C:\".to_string()];
 
         let (rows, total, sums) = rows_as(

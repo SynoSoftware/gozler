@@ -39,6 +39,7 @@ use crate::index::volume::SubtreeWalk;
 use crate::index::writes::{Low, Values, Written};
 use crate::index::{EntryView, SeenBy, VolumeIndex};
 use crate::links::{Links, Reached};
+use crate::scope::{Scope, VolumeMounts};
 use crate::types::{EntryIdx, Frn, SortDir, SortKey, SortSpec};
 use memchr::memmem;
 use regex::bytes::{Regex, RegexBuilder};
@@ -317,6 +318,27 @@ impl LinkedScope {
         let at = self.real.iter().position(|folder| folder == real)?;
         Some(&self.given[at])
     }
+}
+
+/// The starts of the full paths of rows below the real folder `real`: the
+/// folder as its volume prints it ([`Scope::of`] routes it, and
+/// [`VolumeMounts::display_prefix`] is how its rows start), and as typed,
+/// which rows of a volume mounted below the folder start with. Each ends in a
+/// separator, so a sibling whose name starts the same does not match.
+fn printed_below(real: &str, mounts: &[VolumeMounts<'_>]) -> SmallVec<[String; 2]> {
+    let below = |folder: &str| format!("{}\\", folder.trim_end_matches(['\\', '/']));
+    let mut starts: SmallVec<[String; 2]> = SmallVec::new();
+    if let Scope::Folder { volume, folder } = Scope::of(Some(real), mounts.iter().copied()) {
+        let prefix = mounts[volume]
+            .display_prefix()
+            .trim_end_matches(['\\', '/']);
+        starts.push(below(&format!("{prefix}\\{folder}")));
+    }
+    let typed = below(real);
+    if !starts.contains(&typed) {
+        starts.push(typed);
+    }
+    starts
 }
 
 /// Terms of which at least one must pass.
@@ -639,11 +661,15 @@ impl CompiledQuery {
     /// separator also test the paths that reach an entry through the links.
     /// When a scope holds a link to a folder outside it, the search reads
     /// every volume, and the scopes become one clause of path tests of that
-    /// kind, one for each scope (`LinkedScope::new`).
+    /// kind, one for each scope (`LinkedScope::new`). Each tests the scope as
+    /// its volume's rows print it, so a scope typed by the volume's GUID path
+    /// or by another mount still finds them: `mounts` are the volumes, and
+    /// without them a scope is tested as it was typed.
     pub fn with_links(
         parsed: &ParsedQuery,
         links: &Links,
         scopes: &[&str],
+        mounts: &[VolumeMounts<'_>],
     ) -> Result<Self, QueryError> {
         let mut parsed = parsed.clone();
         for term in parsed.clauses.iter_mut().flat_map(|c| &mut c.terms) {
@@ -666,8 +692,8 @@ impl CompiledQuery {
             if !scope.walks {
                 // Internal scope enforcement does not use a user term's slot.
                 let terms = (scope.real.iter())
-                    .map(|real| {
-                        let below = format!("{}\\", real.trim_end_matches('\\'));
+                    .flat_map(|real| printed_below(real, mounts))
+                    .map(|below| {
                         Ok(CompiledTerm {
                             negated: false,
                             check: Check::new(&Test::PathStart(below), query.match_case)?,
@@ -4836,7 +4862,7 @@ mod tests {
             target: r"C:\docs".into(),
         }]);
         let parsed = parse_query("depth:<=2").unwrap();
-        let query = CompiledQuery::with_links(&parsed, &links, &[r"C:\repo"]).unwrap();
+        let query = CompiledQuery::with_links(&parsed, &links, &[r"C:\repo"], &[]).unwrap();
         assert_eq!(
             found(&query, Some(r"C:\repo")),
             [
@@ -5357,7 +5383,7 @@ mod tests {
         }]);
         let scope = Some(r"C:\docs");
         let compiled = |query: &str| {
-            CompiledQuery::with_links(&parse_query(query).unwrap(), &links, scope.as_slice())
+            CompiledQuery::with_links(&parse_query(query).unwrap(), &links, scope.as_slice(), &[])
         };
         let walks = |query: &CompiledQuery| {
             (query.linked(scope.as_slice())).is_some_and(|linked| linked.walks)
@@ -5369,6 +5395,42 @@ mod tests {
         assert_eq!(
             texts(&run_query(&idx, r"C:\", &parent, scope, sort, None)),
             [r"C:\docs\readme.md"]
+        );
+    }
+
+    /// A scope typed by its volume's GUID path still finds its rows when
+    /// another scope holds a link out of it, which makes the search read
+    /// every volume and test each scope against the rows' paths, which
+    /// print with the volume's mount. Compiled with the spelling as typed,
+    /// the scope typed by GUID matched no row. The link leads to a folder
+    /// beside `repo\src`, so only that scope finds `C:\repo\src\readme.md`.
+    #[test]
+    fn a_scope_typed_by_guid_finds_its_rows_beside_a_link_out() {
+        let idx = docs_index();
+        let links = Links::new(vec![crate::links::FolderLink {
+            link: r"C:\docs\out".into(),
+            target: r"C:\repo\docs".into(),
+        }]);
+        let mounts = [r"C:\".to_string()];
+        let volume = VolumeMounts {
+            mounts: &mounts,
+            guid: r"\\?\Volume{0}\",
+        };
+        let query = CompiledQuery::with_links(
+            &parse_query("readme").unwrap(),
+            &links,
+            &[r"\\?\Volume{0}\repo\src", r"C:\docs"],
+            &[volume],
+        )
+        .unwrap();
+        let sort = SortSpec::default_for(SortKey::Path);
+        assert_eq!(
+            texts(&run_query(&idx, r"C:\", &query, None, sort, None)),
+            [
+                r"C:\docs\readme.md",
+                r"C:\repo\docs\readme.md",
+                r"C:\repo\src\readme.md"
+            ]
         );
     }
 
@@ -5392,7 +5454,7 @@ mod tests {
                 })
                 .collect();
             parsed.clauses.push(Clause::single(Test::Folders(folders)));
-            let query = CompiledQuery::with_links(&parsed, &links, &[]).unwrap();
+            let query = CompiledQuery::with_links(&parsed, &links, &[], &[]).unwrap();
             let sort = SortSpec::default_for(SortKey::Path);
             let mut found = texts(&run_query(&idx, r"C:\", &query, None, sort, None));
             found.sort();
@@ -5913,7 +5975,8 @@ mod tests {
             link: r"C:\docs\jump".into(),
             target: r"D:\target".into(),
         }]);
-        let query = CompiledQuery::with_links(&ordered("para 50"), &links, &[r"C:\docs"]).unwrap();
+        let query =
+            CompiledQuery::with_links(&ordered("para 50"), &links, &[r"C:\docs"], &[]).unwrap();
         let out = run_query(&idx, r"C:\", &query, None, SortSpec::default(), None);
         assert_eq!(texts(&out), [r"C:\docs\Paracetamol 500mg"]);
     }
@@ -5938,7 +6001,7 @@ mod tests {
         ]);
         let found = |query: &str, scope: Option<&str>| {
             let parsed = parse_query(query).unwrap();
-            let query = CompiledQuery::with_links(&parsed, &links, scope.as_slice()).unwrap();
+            let query = CompiledQuery::with_links(&parsed, &links, scope.as_slice(), &[]).unwrap();
             let sort = SortSpec::default_for(SortKey::Path);
             texts(&run_query(&idx, r"C:\", &query, scope, sort, None))
         };
@@ -5953,7 +6016,7 @@ mod tests {
             },
         )
         .unwrap();
-        let query = CompiledQuery::with_links(&parsed, &links, &[]).unwrap();
+        let query = CompiledQuery::with_links(&parsed, &links, &[], &[]).unwrap();
         assert_eq!(
             texts(&run_query(
                 &idx,
@@ -6026,7 +6089,7 @@ mod tests {
                 },
             )
             .unwrap();
-            let query = CompiledQuery::with_links(&parsed, &links, &[]).unwrap();
+            let query = CompiledQuery::with_links(&parsed, &links, &[], &[]).unwrap();
             let seen = SeenBy::Everything;
             let never = AtomicBool::new(false);
             let actual = scan(&index, r"C:\", &query, None, &seen, &never);
@@ -6129,7 +6192,8 @@ mod tests {
             CompiledQuery::with_links(
                 &parse_query(&text(200, 56)).unwrap(),
                 &links,
-                &[r"C:\scope"]
+                &[r"C:\scope"],
+                &[]
             )
             .is_ok()
         );
@@ -6137,7 +6201,8 @@ mod tests {
             CompiledQuery::with_links(
                 &parse_query(&text(200, 57)).unwrap(),
                 &links,
-                &[r"C:\scope"]
+                &[r"C:\scope"],
+                &[]
             )
             .err(),
             Some(QueryError::TooManyTerms(257))

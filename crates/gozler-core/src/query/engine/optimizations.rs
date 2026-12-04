@@ -779,8 +779,8 @@ fn a_depth_bound_walks_only_its_levels() {
         link: format!(r"{scope}\out"),
         target: format!(r"C:\{}", top_folder(1)),
     }]);
-    let query =
-        CompiledQuery::with_links(&parsed, &links, &[scope.as_str()]).expect("the query compiles");
+    let query = CompiledQuery::with_links(&parsed, &links, &[scope.as_str()], &[])
+        .expect("the query compiles");
     let (found, expected) = assert_saves(
         "`folder: depth:<=3` in half the volume, with a link out of it",
         || timed(|| search(index, &query, None)),
@@ -831,7 +831,7 @@ fn a_path_term_walks_only_matching_folders() {
         ("a path term", CompiledQuery::new(&parsed)),
         (
             "a path term through a link",
-            CompiledQuery::with_links(&parsed, &links, &[]),
+            CompiledQuery::with_links(&parsed, &links, &[], &[]),
         ),
     ] {
         let query = query.expect("the query compiles");

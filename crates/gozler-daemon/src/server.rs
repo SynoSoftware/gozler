@@ -765,7 +765,8 @@ impl Serving<'_> {
             )));
         }
         let links = self.links.get(volumes, viewer);
-        let query = match CompiledQuery::with_links(&search.query, &links, &scopes) {
+        let mounts: Vec<VolumeMounts> = volumes.iter().map(|volume| volume.mounted()).collect();
+        let query = match CompiledQuery::with_links(&search.query, &links, &scopes, &mounts) {
             Ok(query) => query,
             Err(e) => return self.reply(refusal(e.to_string())),
         };
