@@ -2,12 +2,34 @@
 
 ## Gozler 0.6.3
 
+### Dark mode
+
+- **Work in the dark.** **Settings > General > Theme** makes the window follow Windows, or stay light or dark. **View > Dark mode** and the button at the right end of the status bar switch it at once, in every window and dialog. Light mode and high contrast keep Windows' own look.
+- **Messages and dates follow the theme.** Messages now open in Gozler's own dialog, because a Windows message box can't be dark. **Custom date** takes typed dates, because the date picker has no dark form.
+
 ### Faster search that follows the disk
 
 - **Get results sooner.** Searches that match many files do much less work for each file they find. The empty search box, where Search opens, reads the names in order instead of testing every file. A search for a size, a date or attributes alone, such as `size:>1gb` or `dm:today`, checks that value first.
 - **See files come and go.** While a search is open, a file that is created, renamed or moved so that it matches appears in the list, and one that is deleted or no longer matches leaves it. The selection, the focus and the scroll position stay where they are.
 - **Search several folders at once.** Repeat `-path` to find files below any of the folders, as in `gozler -path C:\Work -path D:\Notes report`. A folder that doesn't exist, or that the index doesn't hold, is left out: Gozler searches the others, names the folder on stderr and exits 2.
 - **Search while the PC is busy.** The service keeps its whole index in memory, so a search during a large build or another memory-heavy task doesn't wait for the disk. The index takes no more memory than before, but Windows no longer moves it to the pagefile, so the service shows more RAM in use in Task Manager. `gozler --status` shows how much it holds.
+- **Keep every name of a file current.** When Windows can't list a file's hard links at the moment it changes, the service tries again every few seconds, so the file's other names don't stay out of date until the next rescan.
+
+### Everything 1.5's search functions
+
+- **Search by what's around a file.** `descendant:`, `sibling:`, `parent-child:`, `parent-sibling:`, `ancestor-child:` and `ancestor-sibling:` find entries by the names of related files and folders, as in `folder: descendant-file:Cargo.toml`. `ancestor-name:`, `sibling-count:`, `descendant-count:`, `child-size:`, `child-date-modified:` and `total-child-size:` test the folders above an entry and what a folder holds. The answers come from the index, so no file is opened.
+- **Say how one term matches.** Before a term, `case:` and `nocase:`, `prefix:`, `suffix:`, `nopunc:`, `nows:`, `nowildcards:` and `metric:` change how that term matches, and `?nocase:` sets one for every term after it.
+- **More ways to name files and dates.** `stem:`, `endwith:`, `ancestor:` and `diacritics:` are new, and so are the type macros `audio:`, `zip:`, `doc:`, `exe:`, `image:` and `video:`. `parent:*node_modules` finds what every `node_modules` folder holds. Sizes and dates take lists, such as `dm:2020;2024`, and dates take `1week`, `30s`, `2years`, `mtd`, `ytd`, month names and weekday names.
+- **`dm:<7days` now means the last 7 days.** A duration compares ages, as in Everything 1.5: `<7days` finds files newer than 7 days, and `>7days` older ones. Gozler 0.6.2 read `<7days` as older.
+- **Find what changed recently.** `rc:` finds entries by when Windows last changed them in any way: their data, name, folder, attributes, permissions or links. `rc:unknown` finds entries whose time is unknown.
+- **See where Gozler differs on purpose.** `gozler --diff` lists where Gozler answers differently from es and Everything 1.5, how to get their answer, and why.
+
+### Clearer answers on the command line
+
+- **Learn why several words find nothing.** A space means all the words, so `src rs` finds only names that hold both. When two or more words find nothing, Gozler suggests `|` to find any of them.
+- **See where a query goes wrong.** An unbalanced `<` or `>` now names its column, as in `a<b`. A `-path` folder that ends in `\"` in cmd, which Windows passes on with a quote in it, gets a message that shows the folder to type.
+- **Page through long results.** `gozler ... | more` no longer loses its last page when you pause for more than 30 seconds.
+- **See the files without a full path.** `gozler --status` shows a **Paths** line for a volume with entries that have no full path, and no longer lists the placeholders a build makes, which read as missing folders.
 
 ## Gozler 0.6.2
 
