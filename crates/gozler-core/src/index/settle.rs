@@ -454,8 +454,16 @@ pub fn settle_batch<R: VolumeReads>(
                 i.check_written(&writes, &batch.limits, batch.time());
             }
             for (frn, stat) in &stats {
+                let mark = i.change_mark();
                 i.set_stat(*frn, stat.size, stat.mtime);
                 i.set_created(*frn, stat.created);
+                // The record that asked for the stat left the note to it
+                // (`VolumeIndex::apply_batch`): the record changed the file,
+                // if only its date recently changed, also when the stat
+                // finds every value as it was.
+                if i.change_mark() == mark {
+                    i.note_file(*frn);
+                }
             }
         });
     }
@@ -951,6 +959,30 @@ mod tests {
 
         assert_eq!(paths(&index), set(&["m", r"m\s", r"m\s\f.txt"]));
         assert_eq!(index.borrow().unread_link_count(), 0);
+    }
+
+    /// A write whose stat finds the size and dates the index holds still
+    /// moved the file's date recently changed, and its record left the note
+    /// to the stat, so the stat notes the file. Without it, an open `rc:`
+    /// search never hears of the change.
+    #[test]
+    fn a_stat_that_moves_no_value_still_notes_the_file() {
+        let file = id(200);
+        let index = index_of(&[(file, ROOT, "a.txt", false)]);
+        index.borrow_mut().set_stat(file, 5, 0);
+        let mut reads = Fake::default();
+        reads.sizes.insert(file, 5);
+        let mark = index.borrow().change_mark();
+        let mut write = record(file, ROOT, "a.txt", false, USN_REASON_DATA_EXTEND);
+        // 2022, as a FILETIME.
+        write.time = 133_000_000_000_000_000;
+
+        settle(&index, &mut reads, &[write], false).expect("settles");
+
+        let index = index.borrow();
+        let (changed, _) = index.changed_since(mark).expect("one change is kept");
+        let head = index.head_of(file).expect("the file stays");
+        assert_eq!(changed.collect::<Vec<_>>(), [head]);
     }
 
     /// A folder that moves out of a folder the Include rules left out is

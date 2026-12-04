@@ -938,9 +938,10 @@ impl VolumeIndex {
             if let Some(head) = head {
                 self.set_chain_attributes(head, rec.attributes);
                 // A kept search learns of the change from the note the record
-                // already made, or from the one the stat it asks for makes
-                // when the size or date modified moved. Only a change with
-                // neither, such as new permissions, needs a note of its own.
+                // already made, or from the one the stat it asks for makes,
+                // also when no value moved (`settle::settle_batch`). Only a
+                // change with neither, such as new permissions, needs a note
+                // of its own.
                 let note = !stats && self.entries.change_mark() == mark;
                 self.set_chain_change_time(head, rec.time, note);
             }
@@ -1452,6 +1453,17 @@ impl VolumeIndex {
         self.set_chain_stat(head, None, None, Some(created));
     }
 
+    /// Notes every name of the file `frn` as changed, for a kept search
+    /// ([`Self::changed_since`]); nothing for a file the index does not
+    /// hold.
+    pub(crate) fn note_file(&mut self, frn: Frn) {
+        let mut cur = self.head_of(frn).unwrap_or(NIL);
+        while cur != NIL {
+            self.entries.note_change(cur, false);
+            cur = self.entries.next_link(cur);
+        }
+    }
+
     /// Whether the index holds each entry's date created, which Dates
     /// created turns on ([`VolumeRules::dates_created`]).
     pub fn keeps_created(&self) -> bool {
@@ -1599,7 +1611,7 @@ impl VolumeIndex {
 
     /// Gives `time` to `folder` when it is later than the folder's own. No
     /// note: the record or link change that names the folder also asks for
-    /// its stat, whose new date modified notes it.
+    /// its stat, which notes it.
     fn touch_folder(&mut self, folder: EntryIdx, time: ChangeTime) {
         if folder != NIL
             && !self.entries.is_tombstone(folder)
