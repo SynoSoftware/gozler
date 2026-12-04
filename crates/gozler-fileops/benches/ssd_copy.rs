@@ -12,6 +12,11 @@ fn main() {}
 
 #[cfg(windows)]
 fn main() {
+    // build.ps1 -Bench asks every bench which criterion cases its filter
+    // selects; this measurement is none, so a list measures nothing.
+    if std::env::args().any(|arg| arg == "--list") {
+        return;
+    }
     if let Some(filter) = std::env::args().find(|arg| {
         matches!(
             arg.as_str(),

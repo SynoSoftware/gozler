@@ -205,20 +205,24 @@ sentences.
   whole query), decides a per-query test once by choosing the loop, passes
   structs by reference, and gives a helper extracted from it `#[inline]` or
   a look at the disassembly. Measure with the criterion benches in
-  `crates/gozler-core/benches` before you claim a speed-up.
-  `pwsh ./build.ps1 -Bench <name filter>` keeps the medians of each source
-  it measures in `crates/gozler-core/benches/results.csv`, keyed by a hash
-  of the measured files, committed or not, and does not run a source that
-  file holds again, so a comparison reads its baseline from the file. Accept a difference only when every run of one side lies beyond
-  every run of the other, because the load on this machine moves a run by
-  tens of percent; report any other result as mixed.
+  `crates/gozler-core/benches` before you claim a speed-up, and compare
+  with `pwsh ./build.ps1 -Bench <name filter> -Against <commit>`: it builds
+  the benches of that commit in a copy and those of the working tree, runs
+  them in turn 6 times each, and calls each case faster, slower or mixed.
+  A difference counts only when every run of one side lies beyond every run
+  of the other; report any other result as mixed. One source's medians
+  differ by up to 2 times between runs on this machine, so a run against an
+  older row of the results file cannot show a regression.
+  `pwsh ./build.ps1 -Bench <name filter>` alone keeps the medians of each
+  source it measures in `crates/gozler-core/benches/results.csv`, keyed by a
+  hash of the measured files, committed or not. When the file lacks any case
+  that the filter selects, it runs and records every selected case again;
+  the file shows where the time goes.
   `build.ps1 -Timing optimizations` checks that each shortcut still beats
-  the work it replaces, and only runs against an older build show a
-  slowdown of a few percent. Reuse a valid
-  baseline; a bench run is a build, so it takes the steps in "Building and
-  finishing". On Windows the benches count the bench thread's CPU cycles, not
-  wall time, because other work on this machine moves wall-clock timings by
-  tens of percent.
+  the work it replaces. A bench run is a build, so it takes the steps in
+  "Building and finishing". On Windows the benches count the bench thread's
+  CPU cycles, not wall time, so time the thread waits for a CPU does not
+  count.
 - **Choose algorithms for the expected scale.** Consider time, memory and
   established library implementations. Among comparably effective solutions,
   choose the easiest to read; fewer lines do not justify an inferior algorithm.

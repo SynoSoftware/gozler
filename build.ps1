@@ -15,6 +15,11 @@ param(
     # query_2M. --bench '*' selects the bench targets alone; plain cargo bench
     # would also build every library as a bench target.
     [string] $Bench,
+    # With -Bench, compares the benches of this commit with the working
+    # tree's, such as -Against HEAD for the uncommitted changes. Compares
+    # criterion benches only, not ssd_copy, and records nothing in
+    # benches/results.csv.
+    [string] $Against,
     # Runs an ignored synthetic timing test in an optimized build.
     [string] $Timing,
     # Builds the release executables, which the probe measures, because the
@@ -26,6 +31,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Against -and -not $Bench) {
+    throw '-Against needs -Bench, the filter of the benches to compare'
+}
 
 function Invoke-Cargo {
     Write-Host "cargo $args"
@@ -48,10 +56,41 @@ function Invoke-CargoStep {
     }
 }
 
+# Builds the bench executables of the workspace at $root into $target, and
+# gives the path of each and the folder of its package, where cargo runs it.
+function Get-BenchExecutables([string] $root, [string] $target) {
+    Push-Location $root
+    $env:CARGO_TARGET_DIR = $target
+    try {
+        Write-Host "cargo bench --workspace --bench * --no-run, in $root"
+        $messages = & cargo bench --workspace --bench '*' --no-run --message-format=json-render-diagnostics
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $messages | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.executable } |
+            ForEach-Object {
+                [pscustomobject]@{ path = $_.executable; folder = Split-Path $_.manifest_path }
+            }
+    }
+    finally {
+        $env:CARGO_TARGET_DIR = $cargoTargetDir
+        Pop-Location
+    }
+}
+
+# The folder that criterion 0.5 keeps a case's results in, which results.csv
+# names the case by: the group and the function, each made safe for a file
+# name as `make_filename_safe` does, in lowercase on Windows. A name this
+# misses only measures its case again.
+function ConvertTo-BenchFolder([string] $id) {
+    ($id -split '/', 2 | ForEach-Object { ($_ -replace '[?"/\\*<>:|^]', '_').TrimEnd().ToLowerInvariant() }) -join '/'
+}
+
 $process = Get-Process -Id $PID
 $priority = $process.PriorityClass
 $rustdocFlags = $env:RUSTDOCFLAGS
 $rustFlags = $env:RUSTFLAGS
+$cargoTargetDir = $env:CARGO_TARGET_DIR
+$criterionHome = $env:CRITERION_HOME
 Push-Location $PSScriptRoot
 try {
     $process.PriorityClass = 'BelowNormal'
@@ -81,12 +120,123 @@ try {
         $env:RUSTFLAGS = $null
         Invoke-Cargo build --release --workspace @features
     }
+    elseif ($Against) {
+        # One source measures up to twice as slow in one run as in another,
+        # because the clock speed and the other work on this machine change,
+        # so a new run against an older row of results.csv cannot show a
+        # regression. Both sides here run in turn in one session instead, and
+        # a difference counts only when every run of one side lies beyond
+        # every run of the other.
+        $commit = & git rev-parse --verify --quiet "$Against^{commit}"
+        if (-not $commit) { throw "-Against $Against names no commit" }
+        $compare = Join-Path $targetDir 'compare'
+        # The copy of the commit stays, so the next comparison against the
+        # same commit builds nothing on its side.
+        $tree = Join-Path $compare 'tree'
+        $treeCommit = Join-Path $tree '.commit'
+        if (-not (Test-Path $treeCommit) -or (Get-Content $treeCommit -Raw) -ne $commit) {
+            Remove-Item $tree -Recurse -Force -ErrorAction Ignore
+            New-Item -ItemType Directory -Force $tree | Out-Null
+            $archive = Join-Path $compare 'tree.tar'
+            & git archive -o $archive $commit
+            # -m dates the files now: with the commit's time, which git
+            # archive stamps, an older commit looks unchanged to cargo after
+            # a newer one was built, and its bench would not build.
+            & "$env:SystemRoot\System32\tar.exe" -m -xf $archive -C $tree
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Remove-Item $archive
+            Set-Content $treeCommit $commit -NoNewline
+        }
+        # The copy builds in a target folder of its own: built in the main
+        # one, its crates take the working tree's file names, and cargo then
+        # links the copy's crates into the working tree's next build.
+        $sides = @{
+            new = @(Get-BenchExecutables $PSScriptRoot $targetDir)
+            base = @(Get-BenchExecutables $tree (Join-Path $compare 'target'))
+        }
+        # Copies, so a build that another session starts meanwhile can still
+        # replace the executables it owns.
+        foreach ($side in 'new', 'base') {
+            $bin = Join-Path $compare "bin/$side"
+            Remove-Item $bin -Recurse -Force -ErrorAction Ignore
+            New-Item -ItemType Directory -Force $bin | Out-Null
+            $sides[$side] = $sides[$side] | ForEach-Object {
+                Copy-Item $_.path $bin
+                [pscustomobject]@{ path = Join-Path $bin (Split-Path $_.path -Leaf); folder = $_.folder }
+            }
+        }
+        $process.PriorityClass = $priority
+        $started = Get-Date
+        # 6 runs a side: two sides of the same speed lie fully apart by chance
+        # in 2 of the 924 orders of 12 runs, 0.2%. An even count lets each
+        # side go first equally often, because the first side of a run
+        # measured up to 1.5 times slower than the second.
+        $runs = 6
+        $medians = @{}
+        $criterion = Join-Path $compare 'criterion'
+        Remove-Item $criterion -Recurse -Force -ErrorAction Ignore
+        foreach ($run in 1..$runs) {
+            # Each side goes first in every other run, so a machine that slows
+            # down or speeds up during the comparison favours neither.
+            $order = if ($run % 2) { 'new', 'base' } else { 'base', 'new' }
+            foreach ($side in $order) {
+                # A folder for each run, so criterion compares no run with
+                # another and each run's estimates stand alone.
+                $env:CRITERION_HOME = Join-Path $criterion "$side/$run"
+                foreach ($executable in $sides[$side]) {
+                    Push-Location $executable.folder
+                    & $executable.path --bench $Bench
+                    $code = $LASTEXITCODE
+                    Pop-Location
+                    if ($code -ne 0) { exit $code }
+                }
+                Get-ChildItem $env:CRITERION_HOME -Recurse -Filter estimates.json -ErrorAction Ignore |
+                    Where-Object { $_.Directory.Name -eq 'new' } |
+                    ForEach-Object {
+                        # Not $bench: PowerShell names ignore case, and
+                        # that would replace the filter $Bench.
+                        $case = [IO.Path]::GetRelativePath($env:CRITERION_HOME, $_.Directory.Parent.FullName) -replace '\\', '/'
+                        $key = "$side|$case"
+                        if (-not $medians.ContainsKey($key)) {
+                            $medians[$key] = [System.Collections.Generic.List[double]]::new()
+                        }
+                        $medians[$key].Add((Get-Content $_.FullName -Raw | ConvertFrom-Json).median.point_estimate)
+                    }
+            }
+        }
+        $middle = { param($values) ($values | Sort-Object)[[math]::Floor($values.Count / 2)] }
+        $cycles = { param($values) '{0:N1}M..{1:N1}M' -f (($values | Measure-Object -Minimum).Minimum / 1e6), (($values | Measure-Object -Maximum).Maximum / 1e6) }
+        $medians.Keys | ForEach-Object { ($_ -split '\|', 2)[1] } | Sort-Object -Unique | ForEach-Object {
+            $base = $medians["base|$_"]
+            $new = $medians["new|$_"]
+            # Every row has every column, because the table takes its columns
+            # from the first row.
+            $row = [ordered]@{
+                bench = $_
+                $Against = if ($base) { & $cycles $base } else { 'none' }
+                'working tree' = if ($new) { & $cycles $new } else { 'none' }
+                'new / old' = ''
+                verdict = 'on one side only'
+            }
+            if ($base -and $new) {
+                $newMax = ($new | Measure-Object -Maximum).Maximum
+                $newMin = ($new | Measure-Object -Minimum).Minimum
+                $baseMax = ($base | Measure-Object -Maximum).Maximum
+                $baseMin = ($base | Measure-Object -Minimum).Minimum
+                $row['new / old'] = '{0:N2}' -f ((& $middle $new) / (& $middle $base))
+                $row.verdict = if ($newMax -lt $baseMin) { 'faster' } elseif ($newMin -gt $baseMax) { 'slower' } else { 'mixed' }
+            }
+            [pscustomobject]$row
+        } | Format-Table -AutoSize | Out-Host
+        Write-Host "Compared $runs runs a side, in cycles of the bench thread, in $([int]((Get-Date) - $started).TotalSeconds) s."
+    }
     elseif ($Bench) {
-        # The same source measures the same every time, so its medians are
-        # kept in benches/results.csv and a source the file holds for this
-        # filter is not run again. The source is a hash of the measured files
-        # as committed and of their uncommitted changes, so neither a commit
-        # of other files nor an iteration left uncommitted runs it again.
+        # Each source's medians are kept in benches/results.csv, which shows
+        # where the time goes, and a source the file holds for this
+        # filter is not run again. The source is a hash of the compiler's
+        # version, the measured files as committed and their uncommitted
+        # changes, so neither a commit of other files nor an iteration left
+        # uncommitted runs it again, and a new compiler measures it anew.
         $results = Join-Path $PSScriptRoot 'crates/gozler-core/benches/results.csv'
         # A crate's tests folder and this file build into no bench.
         $measured = 'crates/gozler-core', 'crates/gozler-fileops', 'crates/gozler-client',
@@ -97,15 +247,24 @@ try {
                 ForEach-Object { "$_ $(& git hash-object $_)" })
         $committed = & git ls-tree -r HEAD -- @($measured | Where-Object { $_ -notlike ':*' }) |
             Where-Object { $_ -notmatch 'benches/results\.csv$|^\S+ \S+ \S+\tcrates/[^/]+/tests/' }
-        $source = ((@($committed) + $changes) -join "`n" | & git hash-object --stdin).Substring(0, 12)
+        $source = ((@($toolchain) + @($committed) + $changes) -join "`n" | & git hash-object --stdin).Substring(0, 12)
         $commit = (& git rev-parse --short=12 HEAD) + $(if ($changes) { '+' })
-        $recorded = @(Import-Csv $results | Where-Object { $_.source -eq $source -and $_.bench -match $Bench })
-        if ($recorded) {
+        # The source is not run again only when every case that the filter
+        # selects is recorded, so a case that an earlier, narrower filter left
+        # out is still measured.
+        $selected = @(foreach ($executable in Get-BenchExecutables $PSScriptRoot $targetDir) {
+                Push-Location $executable.folder
+                & $executable.path --bench --list $Bench | ForEach-Object {
+                    if ($_ -match '^(.+): benchmark$') { ConvertTo-BenchFolder $Matches[1] }
+                }
+                Pop-Location
+            })
+        $recorded = @(Import-Csv $results | Where-Object { $_.source -eq $source -and $_.bench -in $selected })
+        if ($selected -and -not ($selected | Where-Object { $_ -notin $recorded.bench })) {
             Write-Host "Recorded for $source, not run again:"
             $recorded | Format-Table commit, date, bench, median_cycles -AutoSize | Out-Host
             return
         }
-        Invoke-Cargo bench --workspace --bench '*' --no-run
         # Measured at the caller's priority: below normal, any other load on
         # the machine would take the CPU first and decide the timings.
         $process.PriorityClass = $priority
@@ -147,5 +306,7 @@ finally {
     $process.PriorityClass = $priority
     $env:RUSTDOCFLAGS = $rustdocFlags
     $env:RUSTFLAGS = $rustFlags
+    $env:CARGO_TARGET_DIR = $cargoTargetDir
+    $env:CRITERION_HOME = $criterionHome
     Pop-Location
 }
