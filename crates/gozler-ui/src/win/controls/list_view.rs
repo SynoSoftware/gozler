@@ -205,7 +205,14 @@ impl ListView {
         let text = wide(text);
         // SAFETY: the NUL-terminated text outlives the synchronous measurement.
         let width = unsafe { send_pointer(self.0, LVM_GETSTRINGWIDTHW, 0, text.as_ptr()) };
-        cell_width(Px(width as i32), Px(0), index == 0, self.0.dpi()) <= self.column_width(index)
+        let needed = cell_width(Px(width as i32), Px(0), index == 0, self.0.dpi());
+        needed + self.column_line() <= self.column_width(index)
+    }
+
+    /// The line that the list's visual style draws inside each column's
+    /// right edge, which the cell's text then ends before.
+    pub(crate) fn column_line(self) -> Px {
+        crate::win::dark::column_line_of(self.0)
     }
 
     pub(crate) fn set_column_width(self, index: usize, width: Px) {
@@ -1016,7 +1023,8 @@ mod tests {
         let full = wide(&probe.header.full);
         // SAFETY: the NUL-terminated text outlives the synchronous measurement.
         let width = unsafe { send_pointer(list.hwnd(), LVM_GETSTRINGWIDTHW, 0, full.as_ptr()) };
-        let needed = cell_width(Px(width as i32), Px(0), false, list.hwnd().dpi());
+        let needed =
+            cell_width(Px(width as i32), Px(0), false, list.hwnd().dpi()) + list.column_line();
         let shown = [false, true].map(|from_header| {
             [needed, needed - Px(1), needed].map(|width| {
                 if from_header {

@@ -131,6 +131,8 @@ pub(crate) enum Effect {
         error: ExportError,
     },
     Menu,
+    /// The window's light or dark may differ from what it shows.
+    Theme,
     Tray,
     SwitchPanels,
     HomeFocus,

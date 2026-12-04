@@ -13,7 +13,7 @@ use crate::core::query::{DateRange, DateRangeError, Day, SizeRange, SizeRangeErr
 use crate::core::text::{Numbers, Strings};
 use crate::core::typed::{self, Refusal};
 use crate::core::viewer::find::Query;
-use crate::win::controls::{Balloon, CheckBox, ComboBox, DatePicker, DropDownList, Edit, Tooltip};
+use crate::win::controls::{Balloon, CheckBox, ComboBox, DropDownList, Edit, Tooltip};
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
 use crate::win::gdi::{Font, TextMeter};
 use crate::win::{self, Hwnd, window};
@@ -245,6 +245,8 @@ pub(super) struct CustomDate {
     /// Where a new range starts: a week before today, because a range from
     /// today alone is what the Today choice already gives.
     week_ago: jiff::civil::Date,
+    cue: String,
+    not_a_date: String,
     order: String,
     balloon: OnceCell<Balloon>,
     chosen: Cell<Option<DateRange>>,
@@ -252,12 +254,15 @@ pub(super) struct CustomDate {
 
 impl CustomDate {
     pub(super) fn new(strings: &Strings, shown: Option<DateRange>) -> CustomDate {
+        let week_ago = jiff::Timestamp::now()
+            .to_zoned(gozler_winfs::local_time_zone())
+            .date()
+            .saturating_sub(jiff::Span::new().days(7));
         CustomDate {
             shown,
-            week_ago: jiff::Timestamp::now()
-                .to_zoned(gozler_winfs::local_time_zone())
-                .date()
-                .saturating_sub(jiff::Span::new().days(7)),
+            week_ago,
+            cue: strings.text("custom_date.cue").to_owned(),
+            not_a_date: strings.format("custom_date.not_a_date", &[&week_ago.to_string()]),
             order: strings.text("custom_date.order").to_owned(),
             balloon: OnceCell::new(),
             chosen: Cell::new(None),
@@ -269,36 +274,49 @@ impl CustomDate {
         self.chosen.get()
     }
 
-    fn pickers(dialog: Hwnd) -> Option<(DatePicker, DatePicker)> {
-        Some((
-            DatePicker::of_dialog(dialog, ControlId::CustomDateFrom.id())?,
-            DatePicker::of_dialog(dialog, ControlId::CustomDateTo.id())?,
-        ))
-    }
-
     fn read(dialog: Hwnd) -> Result<DateRange, DateRangeError> {
-        let (from, to) = Self::pickers(dialog).ok_or(DateRangeError::Neither)?;
-        DateRange::new(from.day().map(Day), to.day().map(Day))
+        let text = |id: ControlId| {
+            dialog::item(dialog, id.id())
+                .map(Hwnd::text)
+                .unwrap_or_default()
+        };
+        DateRange::parse(
+            &text(ControlId::CustomDateFrom),
+            &text(ControlId::CustomDateTo),
+        )
     }
 
-    /// OK stays disabled while neither check box is on (DESIGN.md: Dialogs).
+    /// OK stays disabled while both boxes are empty (DESIGN.md: Dialogs).
     fn update_ok(dialog: Hwnd) {
         dialog::set_ok_enabled(
             dialog,
             !matches!(Self::read(dialog), Err(DateRangeError::Neither)),
         );
     }
+
+    /// Points the balloon `text` at the box `field` and focuses it.
+    fn refuse(&self, dialog: Hwnd, field: ControlId, text: &str) {
+        if let Some(field) = dialog::item(dialog, field.id()) {
+            field.focus();
+            if let Some(balloon) = self.balloon.get() {
+                balloon.show(field, text);
+            }
+        }
+    }
 }
 
 impl DialogProc for CustomDate {
     fn init(&self, dialog: Hwnd) -> Opened {
-        let (from, to) = match self.shown {
-            Some(range) => range.days(),
-            None => (Some(Day(self.week_ago)), None),
-        };
-        if let Some((from_picker, to_picker)) = Self::pickers(dialog) {
-            from_picker.set_day(from.map(|d| d.0));
-            to_picker.set_day(to.map(|d| d.0));
+        let range = self.shown.unwrap_or(DateRange::From(Day(self.week_ago)));
+        let (from, to) = range.fields();
+        for (id, text) in [
+            (ControlId::CustomDateFrom, from),
+            (ControlId::CustomDateTo, to),
+        ] {
+            if let Some(field) = Edit::of_dialog(dialog, id.id()) {
+                field.set_cue(&self.cue);
+                field.hwnd().set_text(&text);
+            }
         }
         if let Ok(balloon) = Balloon::create(dialog) {
             let _ = self.balloon.set(balloon);
@@ -325,13 +343,14 @@ impl DialogProc for CustomDate {
                         self.chosen.set(Some(range));
                         dialog::end(dialog, DialogEnd::Ok);
                     }
+                    Err(DateRangeError::FromNotADate) => {
+                        self.refuse(dialog, ControlId::CustomDateFrom, &self.not_a_date);
+                    }
+                    Err(DateRangeError::ToNotADate) => {
+                        self.refuse(dialog, ControlId::CustomDateTo, &self.not_a_date);
+                    }
                     Err(DateRangeError::FromAfterTo) => {
-                        if let Some(to) = dialog::item(dialog, ControlId::CustomDateTo.id()) {
-                            to.focus();
-                            if let Some(balloon) = self.balloon.get() {
-                                balloon.show(to, &self.order);
-                            }
-                        }
+                        self.refuse(dialog, ControlId::CustomDateTo, &self.order);
                     }
                     // OK is disabled then.
                     Err(DateRangeError::Neither) => {}

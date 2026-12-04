@@ -378,6 +378,7 @@ impl MainWindow {
                 self.defer(hwnd, ModalStep::ExportFailed { path, error })
             }
             Effect::Menu => self.replace_menu_bar(hwnd),
+            Effect::Theme => self.follow_theme(),
             Effect::Tray => self.tray.update_tray(self, hwnd),
             Effect::SwitchPanels => {
                 self.controls().key_bar.sync_alt(self);

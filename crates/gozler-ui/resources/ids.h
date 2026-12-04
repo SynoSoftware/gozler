@@ -28,6 +28,8 @@
 // Show inspector, at the right end of the status bar while the inspector is
 // hidden.
 #define IDC_STATUS_SHOW_DETAILS 63
+// Dark mode, at the right end of the main window's status bar.
+#define IDC_STATUS_DARK_MODE 3049
 // The toolbars of the search row (Clear, Match case and Match path) and of
 // the filter pane's header (Clear and Hide filters); a toolbar of one
 // button takes that button's ID.
@@ -132,6 +134,10 @@
 // The hint under the heading while nothing is selected.
 #define IDC_INSPECTOR_NOTE 68
 
+// Every dialog's one-pixel line between groups, an empty static in the
+// dividers' colour; the dialogs share the ID.
+#define IDC_DIVIDER 3999
+
 #define IDD_ABOUT 100
 #define IDC_ABOUT_ICON 1001
 #define IDC_ABOUT_VERSION 1002
@@ -199,6 +205,8 @@
 #define IDC_GENERAL_SELECTION 1521
 #define IDC_GENERAL_SELECT_FILES 1522
 #define IDC_GENERAL_SELECT_FOLDERS 1523
+#define IDC_GENERAL_THEME_LABEL 1524
+#define IDC_GENERAL_THEME 1525
 
 #define IDD_SETTINGS_SEARCH 106
 #define IDC_SEARCH_HEADING 1601
@@ -651,3 +659,14 @@
 #define IDC_COMPARE_ABOVE 3827
 #define IDC_COMPARE_SAVE 3828
 #define IDC_COMPARE_ENCODINGS 3829
+
+// A message box: its icon, heading, text and footer. Its procedure makes
+// its buttons: each choice takes IDC_MESSAGE_CHOICE plus its index, so the
+// IDs after it up to 4499 stay free, and Cancel is IDCANCEL.
+#define IDD_MESSAGE 136
+#define IDC_MESSAGE_ICON 4401
+#define IDC_MESSAGE_HEADING 4402
+#define IDC_MESSAGE_BODY 4403
+#define IDC_MESSAGE_FOOTER_ICON 4404
+#define IDC_MESSAGE_FOOTER 4405
+#define IDC_MESSAGE_CHOICE 4410

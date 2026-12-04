@@ -10,15 +10,14 @@ use crate::core::layout::{Px, Rect};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-    DwmSetWindowAttribute,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-    DC_BRUSH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, FillRect,
-    GetMonitorInfoW, GetStockObject, GetSysColor, HBRUSH, HDC, LOGFONTW, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromRect, PAINTSTRUCT, RGBQUAD, SelectObject, SetBkMode, SetDCBrushColor,
-    SetTextColor, TRANSPARENT,
+    BeginPaint, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, DC_BRUSH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    EndPaint, FillRect, GetMonitorInfoW, GetStockObject, GetSysColor, HBRUSH, HDC, LOGFONTW,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PAINTSTRUCT, RGBQUAD, SelectObject,
+    SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
@@ -275,17 +274,10 @@ impl State {
     fn apply_theme(&self, window: Hwnd) {
         let mut palette = Palette::read(self.transparency.get());
         palette.blur = set_blur(window, self.buffered && palette.blur) && palette.blur;
-        let dark = BOOL(0);
         let corners = DWMWCP_ROUND;
-        // SAFETY: these attributes read their correctly sized values only
-        // during the call; older Windows versions simply reject them.
+        // SAFETY: the attribute reads its correctly sized value only during
+        // the call; older Windows versions simply reject it.
         unsafe {
-            let _ = DwmSetWindowAttribute(
-                window.0,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark).cast(),
-                size_of::<BOOL>() as u32,
-            );
             let _ = DwmSetWindowAttribute(
                 window.0,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -575,12 +567,12 @@ impl Palette {
         let foreground = if contrast {
             color(COLOR_WINDOWTEXT)
         } else {
-            COLORREF(0)
+            super::dark::color(COLOR_WINDOWTEXT).unwrap_or(COLORREF(0))
         };
         let background = if contrast {
             color(COLOR_WINDOW)
         } else {
-            COLORREF(0xf3f3f3)
+            super::dark::color(COLOR_BTNFACE).unwrap_or(COLORREF(0xf3f3f3))
         };
         Self {
             foreground,

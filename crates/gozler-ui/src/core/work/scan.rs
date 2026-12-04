@@ -148,7 +148,8 @@ fn exception(file: &str, function: &str) -> bool {
         // The low-level keyboard hook inherently owns a native message loop.
         "win/shortcut.rs" => function == "run_hook",
         // Private native helpers are reached through the worker-only Session,
-        // token-gated registry functions, or startup registry migration.
+        // token-gated registry functions, startup registry migration, or
+        // the read of Windows' app mode before the first window exists.
         "win/shell.rs" => matches!(
             function,
             "execute"

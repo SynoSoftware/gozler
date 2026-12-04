@@ -5,9 +5,9 @@ use gozler_core::include::FolderCheck;
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Controls::{
-    HTREEITEM, SetWindowTheme, TREE_VIEW_ITEM_STATE_FLAGS, TVE_EXPAND, TVGN_CARET, TVGN_CHILD,
-    TVGN_FIRSTVISIBLE, TVGN_NEXT, TVGN_NEXTVISIBLE, TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_CHILDREN,
-    TVIF_PARAM, TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVIS_STATEIMAGEMASK,
+    HTREEITEM, TREE_VIEW_ITEM_STATE_FLAGS, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_FIRSTVISIBLE,
+    TVGN_NEXT, TVGN_NEXTVISIBLE, TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_CHILDREN, TVIF_PARAM,
+    TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVIS_STATEIMAGEMASK,
     TVITEMEXW_CHILDREN, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMSTATE,
     TVM_GETITEMW, TVM_GETNEXTITEM, TVM_GETVISIBLECOUNT, TVM_INSERTITEMW, TVM_SELECTITEM,
     TVM_SETEXTENDEDSTYLE, TVM_SETITEMW, TVS_CHECKBOXES, TVS_EX_AUTOHSCROLL, TVS_EX_DOUBLEBUFFER,
@@ -17,7 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GWL_STYLE, GetWindowLongPtrW, HWND_MESSAGE, KillTimer, SetParent, SetTimer,
     SetWindowLongPtrW,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::PWSTR;
 
 /// An item of a [`FolderTree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,8 +60,7 @@ impl FolderTree {
             extended as usize,
             extended as isize,
         );
-        // SAFETY: plain values; a missing theme leaves the classic look.
-        let _ = unsafe { SetWindowTheme(self.0.0, w!("Explorer"), PCWSTR::null()) };
+        crate::win::dark::explorer(self.0);
     }
 
     /// Adds the item `text`, carrying `data` and showing `check`, as the

@@ -217,6 +217,15 @@ fn allowed(file: &str, function: &str) -> bool {
             function,
             "procedure" | "paint" | "draw_control" | "new" | "solid" | "text"
         ),
+        // The menu bar while dark: its ground, each top item's ground and
+        // text, and the line under it, because Windows draws a window's
+        // menu bar only light. The owner approved it on 2026-12-01 (dark
+        // mode, decision 2, option 1); in light mode and in high contrast
+        // Windows draws the bar.
+        "win/dark.rs" => matches!(
+            function,
+            "draw_menu_bar" | "draw_menu_item" | "draw_bar_line"
+        ),
         _ => false,
     }
 }
@@ -296,6 +305,7 @@ fn presents(call: &str, file: &str, function: &str) -> bool {
                         | "select_none"
                         | "show_file_icon"
                         | "show_glyph"
+                        | "show_icon"
                         | "set_checked"
                         | "set_moving"
                         | "set_measured"

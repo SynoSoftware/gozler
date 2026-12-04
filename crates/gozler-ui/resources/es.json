@@ -27,6 +27,7 @@
     "turkish": "&Turco"
   },
   "command": {
+    "dark_mode": "&Modo oscuro",
     "search": "&Búsqueda",
     "synchronize": "Sincroni&zar carpetas…",
     "compare": "Comparar por con&tenido…",
@@ -183,6 +184,9 @@
     "windows": "Win"
   },
   "status": {
+    "dark_mode": "Modo oscuro",
+    "dark_mode_contrast": "El modo oscuro no está disponible mientras haya un tema de contraste activado.",
+    "dark_mode_unsupported": "Esta versión de Windows no tiene controles oscuros.",
     "results_one": "{0} resultado",
     "results_other": "{0} resultados",
     "filtered": "{0} · Filtrado",
@@ -529,6 +533,8 @@
     "no": "No"
   },
   "custom_date": {
+    "cue": "AAAA-MM-DD",
+    "not_a_date": "Escriba una fecha como {0}.",
     "title": "Fecha personalizada",
     "from": "&Desde:",
     "to": "&Hasta:",
@@ -578,6 +584,9 @@
     "admin_note": "Esta configuración se aplica a todos en este equipo. Necesitarás permiso de administrador para cambiarla."
   },
   "settings_general": {
+    "theme": "T&ema:",
+    "light": "Claro",
+    "dark": "Oscuro",
     "language": "&Idioma:",
     "windows_default": "Predeterminado de Windows",
     "display": "Idioma y visualización",

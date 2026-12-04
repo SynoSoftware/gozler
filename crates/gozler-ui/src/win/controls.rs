@@ -21,30 +21,29 @@ use crate::core::commands::Keystroke;
 use crate::core::glyph::Glyph;
 use crate::core::layout::column_sizing;
 use crate::core::layout::{self, Dpi, Px, Size, glyph_gap, icon_glyph_height};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT;
 use windows::Win32::UI::Controls::{
     BCM_GETIMAGELIST, BCM_SETIMAGELIST, BCM_SETSHIELD, BCM_SETSPLITINFO, BCSIF_STYLE, BCSS_NOSPLIT,
     BS_SPLITBUTTON, BST_CHECKED, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN,
     BUTTON_IMAGELIST_ALIGN_CENTER, BUTTON_IMAGELIST_ALIGN_LEFT, BUTTON_SPLITINFO, CB_SETCUEBANNER,
-    COMBOBOXINFO, DTM_GETSYSTEMTIME, DTM_SETSYSTEMTIME, EM_GETCUEBANNER, EM_GETMARGINS, EM_GETSEL,
-    EM_LIMITTEXT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETSEL, GDT_NONE, GDT_VALID, GetComboBoxInfo,
-    HIMAGELIST, HKM_GETHOTKEY, HKM_SETHOTKEY, HKM_SETRULES, HOTKEYF_ALT, HOTKEYF_CONTROL,
-    HOTKEYF_EXT, HOTKEYF_SHIFT, ICC_BAR_CLASSES, ICC_DATE_CLASSES, ICC_HOTKEY_CLASS,
-    ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES,
-    ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT,
-    LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE,
-    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
-    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
-    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP,
-    LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
-    LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,
-    PROGRESS_CLASSW, SetWindowTheme, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS,
-    TTF_TRACK, TTM_ADDTOOLW, TTM_GETTEXTW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
-    TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32,
-    WC_LISTVIEWW,
+    COMBOBOXINFO, EM_GETCUEBANNER, EM_GETMARGINS, EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL,
+    EM_SETCUEBANNER, EM_SETSEL, GetComboBoxInfo, HIMAGELIST, HKM_GETHOTKEY, HKM_SETHOTKEY,
+    HKM_SETRULES, HOTKEYF_ALT, HOTKEYF_CONTROL, HOTKEYF_EXT, HOTKEYF_SHIFT, ICC_BAR_CLASSES,
+    ICC_HOTKEY_CLASS, ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
+    ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
+    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT,
+    LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
+    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE,
+    LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
+    LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_NOCOLUMNHEADER, LVS_REPORT,
+    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSCW_AUTOSIZE, LVSIL_SMALL,
+    PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE, PROGRESS_CLASSW, TOOLTIPS_CLASSW,
+    TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTEXTW,
+    TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW,
+    TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
@@ -71,7 +70,6 @@ pub(crate) fn initialize() {
             | ICC_LISTVIEW_CLASSES
             | ICC_BAR_CLASSES
             | ICC_LINK_CLASS
-            | ICC_DATE_CLASSES
             | ICC_HOTKEY_CLASS
             | ICC_TREEVIEW_CLASSES
             | ICC_UPDOWN_CLASS,
@@ -80,9 +78,10 @@ pub(crate) fn initialize() {
     let _ = unsafe { InitCommonControlsEx(&classes) };
 }
 
-/// Creates a visible child of `parent`; its place comes later from the
-/// layout. It clips its siblings (DESIGN.md: Painting), so where children
-/// overlap, the one created first lies above.
+/// Creates a visible child of `parent`, light or dark as the window is
+/// (`win::dark`); its place comes later from the layout. It clips its
+/// siblings (DESIGN.md: Painting), so where children overlap, the one
+/// created first lies above.
 pub(super) fn child(
     parent: Hwnd,
     class: PCWSTR,
@@ -108,6 +107,7 @@ pub(super) fn child(
             None,
         )
     }?;
+    super::dark::control(Hwnd(hwnd));
     Ok(Hwnd(hwnd))
 }
 
@@ -555,8 +555,8 @@ impl FileIconLabel {
 }
 
 /// A static control that shows a glyph, such as the File operations card's
-/// kind icon. The icon is the one [`glyph_icon`] keeps for the thread, so
-/// the control never destroys it.
+/// kind icon, or an icon that its owner keeps. The glyph's icon is the one
+/// [`glyph_icon`] keeps for the thread, so the control never destroys it.
 #[derive(Clone, Copy)]
 pub(crate) struct GlyphLabel(Hwnd);
 
@@ -585,6 +585,19 @@ impl GlyphLabel {
                 send(self.0, STM_SETIMAGE, IMAGE_ICON.0 as usize, icon.0 as isize)
             });
         }
+    }
+
+    /// Shows `icon`, which the caller keeps until the control is destroyed,
+    /// such as a message box's warning icon.
+    pub(super) fn show_icon(self, icon: &Icon) {
+        super::present::mark_after(self.0, || {
+            send(
+                self.0,
+                STM_SETIMAGE,
+                IMAGE_ICON.0 as usize,
+                icon.0.0 as isize,
+            )
+        });
     }
 }
 
@@ -1099,8 +1112,7 @@ impl IconList {
             extended as usize,
             extended as isize,
         );
-        // SAFETY: plain values; a missing theme leaves the classic look.
-        let _ = unsafe { SetWindowTheme(self.0.0, w!("Explorer"), PCWSTR::null()) };
+        super::dark::explorer(self.0);
         let column = LVCOLUMNW {
             mask: LVCF_WIDTH,
             ..Default::default()
@@ -1298,62 +1310,6 @@ pub(crate) fn show_heading_icon(icon: GlyphLabel, title: Hwnd, glyph: Glyph) {
     ]);
 }
 
-/// A date picker with a check box, which a dialog's template declares.
-#[derive(Clone, Copy)]
-pub(crate) struct DatePicker(Hwnd);
-
-impl DatePicker {
-    /// The date picker `id` of a dialog whose template declares one.
-    pub(crate) fn of_dialog(dialog: Hwnd, id: u16) -> Option<DatePicker> {
-        super::dialog::item(dialog, id).map(DatePicker)
-    }
-
-    /// The day it shows, or `None` while its check box is cleared.
-    pub(crate) fn day(self) -> Option<jiff::civil::Date> {
-        let mut time = SYSTEMTIME::default();
-        // SAFETY: `time` is a local the picker fills in.
-        let result = unsafe { send_pointer(self.0, DTM_GETSYSTEMTIME, 0, &raw mut time) };
-        if result != GDT_VALID.0 as isize {
-            return None;
-        }
-        jiff::civil::Date::new(
-            i16::try_from(time.wYear).ok()?,
-            i8::try_from(time.wMonth).ok()?,
-            i8::try_from(time.wDay).ok()?,
-        )
-        .ok()
-    }
-
-    /// Shows `day` with its check box set, or clears the check box.
-    pub(crate) fn set_day(self, day: Option<jiff::civil::Date>) {
-        if self.day() == day {
-            return;
-        }
-        match day {
-            Some(day) => {
-                let time = SYSTEMTIME {
-                    wYear: day.year() as u16,
-                    wMonth: day.month() as u16,
-                    wDay: day.day() as u16,
-                    ..SYSTEMTIME::default()
-                };
-                // SAFETY: `time` outlives the call, which reads it.
-                unsafe {
-                    send_pointer(
-                        self.0,
-                        DTM_SETSYSTEMTIME,
-                        GDT_VALID.0 as usize,
-                        &raw const time,
-                    )
-                };
-            }
-            None => {
-                send(self.0, DTM_SETSYSTEMTIME, GDT_NONE.0 as usize, 0);
-            }
-        }
-    }
-}
-
 /// A balloon tip that points at a control and says what to enter there
 /// (DESIGN.md: Dialogs). Windows destroys it with its owner.
 pub(crate) struct Balloon {
@@ -1385,6 +1341,7 @@ impl Balloon {
             tip: Hwnd(tip),
             owner,
         };
+        super::dark::control(balloon.tip);
         let mut empty = wide("");
         let tool = balloon.tool(&mut empty);
         // SAFETY: `tool` and its text outlive the call, which copies them.
@@ -1470,6 +1427,7 @@ impl Tooltip {
             tip: Hwnd(tip),
             parent,
         };
+        super::dark::control(tooltip.tip);
         for &control in controls {
             let mut empty = wide("");
             let tool = tooltip.tool(control, &mut empty);
@@ -1821,8 +1779,7 @@ impl ReportList {
             extended as usize,
             extended as isize,
         );
-        // SAFETY: plain values; a missing theme leaves the classic look.
-        let _ = unsafe { SetWindowTheme(self.0.0, w!("Explorer"), PCWSTR::null()) };
+        super::dark::explorer(self.0);
         for (index, (header, _, right_aligned)) in columns.iter().enumerate() {
             let mut header = wide(header);
             let column = LVCOLUMNW {

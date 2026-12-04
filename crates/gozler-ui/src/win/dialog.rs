@@ -6,42 +6,43 @@
 //! controls use until it ends, and ends it on an OK or Cancel that its
 //! procedure leaves alone. A page, such as Settings > General, is a child
 //! dialog of its own template inside the dialog ([`create_page`]), whose
-//! controls the dialog's procedure handles.
+//! controls the dialog's procedure handles. [`ask`], [`choose`],
+//! [`error_box`] and [`info_box`] show gozler's one message box, a dialog
+//! of this kind too.
+
+mod message;
+
+pub(crate) use message::{ask, choose, error_box, info_box};
 
 use super::controls::{Button, TreeItem, has_image};
-use super::gdi::{Font, TextMeter, icons_shown};
+use super::gdi::{Font, StaticColors, TextMeter, icons_shown};
 use super::notify::DispInfo;
 use super::{Hwnd, wide};
-use crate::core::captions::{
-    ButtonIcon, DialogCaptions, DialogItem, Guard, Question, QuestionBody,
-};
+use crate::core::captions::{ButtonIcon, DialogCaptions, DialogItem};
 use crate::core::commands::Keystroke;
 use crate::core::glyph::Glyph;
-use crate::core::ids::DialogId;
+use crate::core::ids::{ControlId, DialogId};
 use crate::core::layout::{self, Px, Rect, Size};
 use std::cell::RefCell;
 use std::rc::Rc;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, S_OK, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    DTN_DATETIMECHANGE, EMF_CENTERED, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW,
-    LVN_GETEMPTYMARKUP, LVN_GETINFOTIPW, LVN_ITEMCHANGED, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR,
-    NMLISTVIEW, NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVGETINFOTIPW, NMTREEVIEWW, NMTVITEMCHANGE,
-    TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TASKDIALOGCONFIG, TASKDIALOGCONFIG_0,
-    TASKDIALOGCONFIG_1, TD_INFORMATION_ICON, TD_WARNING_ICON, TDF_ALLOW_DIALOG_CANCELLATION,
-    TDF_POSITION_RELATIVE_TO_WINDOW, TDM_SET_BUTTON_ELEVATION_REQUIRED_STATE, TDN_CREATED,
-    TVE_EXPAND, TVIS_STATEIMAGEMASK, TVN_ITEMCHANGEDW, TVN_ITEMEXPANDINGW, TaskDialogIndirect,
+    EMF_CENTERED, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_GETEMPTYMARKUP,
+    LVN_GETINFOTIPW, LVN_ITEMCHANGED, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMLISTVIEW,
+    NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVGETINFOTIPW, NMTREEVIEWW, NMTVITEMCHANGE, TVE_EXPAND,
+    TVIS_STATEIMAGEMASK, TVN_ITEMCHANGEDW, TVN_ITEMEXPANDINGW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, CBN_EDITCHANGE, CBN_SELCHANGE,
     CBN_SELENDOK, CBS_DROPDOWN, CreateDialogParamW, DialogBoxParamW, EN_CHANGE, EN_KILLFOCUS,
     EN_SETFOCUS, EN_UPDATE, EndDialog, EnumChildWindows, GWL_STYLE, GetDlgCtrlID, GetDlgItem,
-    GetParent, GetWindowLongPtrW, IDCANCEL, IDOK, MB_ICONERROR, MB_ICONINFORMATION, MB_OK,
-    MESSAGEBOX_STYLE, MINMAXINFO, MapDialogRect, MessageBoxW, SendMessageW, SetWindowLongPtrW,
-    WINDOW_LONG_PTR_INDEX, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_GETMINMAXINFO, WM_INITDIALOG,
-    WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_TIMER,
+    GetParent, GetWindowLongPtrW, IDOK, MINMAXINFO, MapDialogRect, SendMessageW, SetWindowLongPtrW,
+    WINDOW_LONG_PTR_INDEX, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_GETMINMAXINFO, WM_INITDIALOG, WM_NCDESTROY, WM_NOTIFY, WM_SIZE,
+    WM_SYSCOLORCHANGE, WM_TIMER,
 };
-use windows::core::{BOOL, HRESULT, HSTRING, PCWSTR};
+use windows::core::{BOOL, PCWSTR};
 
 /// `DWLP_USER`: the dialog's pointer-sized slot after its result and its
 /// procedure.
@@ -211,6 +212,10 @@ pub(crate) trait DialogProc {
     fn keeps_width(&self, _id: u16) -> bool {
         false
     }
+    /// Draws again the icons that the dialog set itself, in the new text
+    /// colour, after the system colours or light and dark changed. The
+    /// captions' button icons and the Clear icons are drawn again already.
+    fn colors_changed(&self, _dialog: Hwnd) {}
 }
 
 /// How a dialog ended.
@@ -386,8 +391,26 @@ unsafe extern "system" fn procedure<D: DialogProc>(
     }
     let message = match msg {
         WM_INITDIALOG => {
+            // The template's controls first; `open` themes the ones the
+            // dialog then makes in code as it makes them.
+            super::dark::descendants(dialog);
+            thin_dividers(dialog);
             open(dialog, running);
+            super::dark::theme(dialog);
             // False: `open` has set the focus.
+            return 0;
+        }
+        WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC => {
+            // A dialog procedure answers these with the brush itself.
+            return control_colors(msg, wparam, lparam);
+        }
+        WM_SYSCOLORCHANGE => {
+            // The button icons are in the text colour of when they were set.
+            show_glyphs(dialog, running.captions);
+            for control in descendants(dialog) {
+                show_clear_glyph(control, running.state);
+            }
+            running.state.colors_changed(dialog);
             return 0;
         }
         WM_COMMAND => {
@@ -488,7 +511,7 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                 }
                 NM_CLICK | NM_RETURN => DialogMessage::LinkActivated { id },
                 NM_DBLCLK => DialogMessage::DoubleClicked { id },
-                DTN_DATETIMECHANGE | LVN_ITEMCHANGED => DialogMessage::Edited { id },
+                LVN_ITEMCHANGED => DialogMessage::Edited { id },
                 TVN_ITEMEXPANDINGW => {
                     // SAFETY: TVN_ITEMEXPANDINGW's lparam points to an
                     // NMTREEVIEWW.
@@ -628,8 +651,33 @@ pub(crate) fn create_page(
             control.set_text(text);
         }
     }
+    // After the captions, because a link's text makes its links anew, with
+    // their colours as light mode has them.
+    super::dark::descendants(page);
+    thin_dividers(page);
     show_glyphs(page, captions);
     Ok(page)
+}
+
+/// Gives each divider in `window` the one pixel of height that the main
+/// window's dividers have, in place of its template's one dialog unit,
+/// which is two pixels or more.
+fn thin_dividers(window: Hwnd) {
+    let moves: Vec<(Hwnd, Rect)> = descendants(window)
+        .into_iter()
+        .filter(|control| control_id(*control) == ControlId::Divider.id())
+        .map(|divider| {
+            let rect = divider.rect_in(divider.parent());
+            (
+                divider,
+                Rect {
+                    height: Px(1),
+                    ..rect
+                },
+            )
+        })
+        .collect();
+    super::move_children(&moves);
 }
 
 /// Gives the push buttons of `dialog`, a dialog or a page, the icons of
@@ -655,6 +703,7 @@ unsafe extern "system" fn page_procedure(
     match msg {
         // False: the hidden page takes no focus when it is created.
         WM_INITDIALOG => 0,
+        WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC => control_colors(msg, wparam, lparam),
         WM_COMMAND | WM_NOTIFY => {
             // SAFETY: the dialog receives the message as the page did, with
             // its pointer valid while this call runs.
@@ -793,6 +842,17 @@ pub(crate) fn size_buttons<D: DialogProc>(dialog: Hwnd, state: &D) -> Px {
     width
 }
 
+/// Gives the Clear button `clear` only its icon while icons show, and its
+/// caption while they are hidden; any other button stays as it is.
+fn show_clear_glyph<D: DialogProc>(clear: Hwnd, state: &D) {
+    let id = control_id(clear);
+    if let Some(glyph) = state.clear_glyph(id)
+        && let Some(button) = Button::of_dialog(clear.parent(), id)
+    {
+        button.set_lone_icon(icons_shown().then_some(glyph));
+    }
+}
+
 /// Gives the push buttons of `page`, which its dialog made after
 /// [`size_buttons`] ran, the `width` that it returned, placed as it placed
 /// the other pages' buttons. The dialog's [`DialogProc::later_captions`]
@@ -877,10 +937,7 @@ impl Children {
         // its box, ends its gap before it.
         for clear in clears {
             let parent = clear.parent();
-            let id = control_id(clear);
-            if let Some(button) = Button::of_dialog(parent, id) {
-                button.set_lone_icon(state.clear_glyph(id).filter(|_| icons_shown()));
-            }
+            show_clear_glyph(clear, state);
             let beside: Vec<Hwnd> = others
                 .iter()
                 .copied()
@@ -904,6 +961,15 @@ impl Children {
             super::move_children(&moves);
         }
     }
+}
+
+/// A dialog's or a page's answer to a `WM_CTLCOLOR*` message: a divider's
+/// brush, which fills it, and otherwise dark mode's colours.
+fn control_colors(message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
+    if control_id(Hwnd(HWND(lparam.0 as *mut _))) == ControlId::Divider.id() {
+        return StaticColors::from_wparam(wparam).divider().0;
+    }
+    super::dark::answer(message, wparam, super::dark::Ground::Dialog).map_or(0, |answer| answer.0)
 }
 
 /// The control ID of `control`, a dialog's or a page's.
@@ -969,270 +1035,13 @@ fn horizontal_units(dialog: Hwnd, units: i32) -> Px {
     Px(rect.right)
 }
 
-/// The confirm button of [`ask`].
-const CONFIRM: i32 = 100;
-
-/// Asks `question` in a Windows task dialog owned by `owner`, with two
-/// buttons, the default and the icon as its [`Guard`] says. Returns whether
-/// the person chose the confirm button; `Esc` and the close button choose
-/// Cancel.
-pub(crate) fn ask(owner: Hwnd, question: &Question) -> bool {
-    let body = match &question.body {
-        QuestionBody::Text(text) => text.clone(),
-        QuestionBody::Lines(lines) => aligned(owner, lines),
+/// `units` vertical dialog units of `dialog`, in pixels.
+fn vertical_units(dialog: Hwnd, units: i32) -> Px {
+    let mut rect = RECT {
+        bottom: units,
+        ..RECT::default()
     };
-    let [title, instruction, details, footer, confirm, cancel] = [
-        question.title.as_str(),
-        &question.instruction,
-        &body,
-        question.footer.as_deref().unwrap_or_default(),
-        &question.confirm,
-        &question.cancel,
-    ]
-    .map(wide);
-    let warning = question.guard == Guard::Warning;
-    let buttons = [
-        TASKDIALOG_BUTTON {
-            nButtonID: CONFIRM,
-            pszButtonText: PCWSTR(confirm.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: IDCANCEL.0,
-            pszButtonText: PCWSTR(cancel.as_ptr()),
-        },
-    ];
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner.0,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        pszWindowTitle: PCWSTR(title.as_ptr()),
-        Anonymous1: TASKDIALOGCONFIG_0 {
-            pszMainIcon: if warning {
-                TD_WARNING_ICON
-            } else {
-                PCWSTR::null()
-            },
-        },
-        pszMainInstruction: PCWSTR(instruction.as_ptr()),
-        pszContent: PCWSTR(details.as_ptr()),
-        // Lines of labels and values, and a footer, which name versions and
-        // folders, stay unwrapped; Windows wraps plain sentences, so a long
-        // name in them never widens the dialog.
-        cxWidth: match (&question.body, &question.footer) {
-            (QuestionBody::Text(_), None) => 0,
-            _ => unwrapped_width(
-                owner,
-                [question.instruction.as_str()],
-                body.lines(),
-                warning,
-                question.footer.as_deref(),
-            ),
-        },
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: match question.guard {
-            Guard::None => CONFIRM,
-            Guard::CancelFirst | Guard::Warning => IDCANCEL.0,
-        },
-        Anonymous2: TASKDIALOGCONFIG_1 {
-            pszFooterIcon: match &question.footer {
-                Some(_) => TD_INFORMATION_ICON,
-                None => PCWSTR::null(),
-            },
-        },
-        pszFooter: match &question.footer {
-            Some(_) => PCWSTR(footer.as_ptr()),
-            None => PCWSTR::null(),
-        },
-        pfCallback: if question.elevates {
-            Some(shield_on_confirm)
-        } else {
-            None
-        },
-        ..Default::default()
-    };
-    let mut chosen = 0;
-    let _modal = super::present::modal_loop();
-    // SAFETY: the texts and the buttons outlive the call, which returns
-    // when the dialog closes.
-    let shown = unsafe { TaskDialogIndirect(&config, Some(&raw mut chosen), None, None) };
-    shown.is_ok() && chosen == CONFIRM
-}
-
-/// Asks `instruction` in a Windows task dialog titled `title`, owned by
-/// `owner`, with a button for each of `choices`, the first the default,
-/// and `cancel` last, as Notepad asks to save. Returns the index of the
-/// chosen one; `None` for Cancel, `Esc` and the close button.
-pub(crate) fn choose(
-    owner: Hwnd,
-    title: &str,
-    instruction: &str,
-    choices: &[&str],
-    cancel: &str,
-) -> Option<usize> {
-    let [title, instruction, cancel] = [title, instruction, cancel].map(wide);
-    let texts: Vec<Vec<u16>> = choices.iter().map(|choice| wide(choice)).collect();
-    let buttons: Vec<TASKDIALOG_BUTTON> = (texts.iter().enumerate())
-        .map(|(index, text)| TASKDIALOG_BUTTON {
-            nButtonID: CONFIRM + index as i32,
-            pszButtonText: PCWSTR(text.as_ptr()),
-        })
-        .chain([TASKDIALOG_BUTTON {
-            nButtonID: IDCANCEL.0,
-            pszButtonText: PCWSTR(cancel.as_ptr()),
-        }])
-        .collect();
-    let config = TASKDIALOGCONFIG {
-        cbSize: size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: owner.0,
-        dwFlags: TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW,
-        pszWindowTitle: PCWSTR(title.as_ptr()),
-        pszMainInstruction: PCWSTR(instruction.as_ptr()),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: CONFIRM,
-        ..Default::default()
-    };
-    let mut chosen = 0;
-    let _modal = super::present::modal_loop();
-    // SAFETY: the texts and the buttons outlive the call, which returns
-    // when the dialog closes.
-    let shown = unsafe { TaskDialogIndirect(&config, Some(&raw mut chosen), None, None) };
-    shown.ok()?;
-    usize::try_from(chosen - CONFIRM)
-        .ok()
-        .filter(|index| *index < choices.len())
-}
-
-/// Shows the administrator shield on [`ask`]'s confirm button, as Windows'
-/// own buttons that ask for permission show it.
-unsafe extern "system" fn shield_on_confirm(
-    dialog: HWND,
-    notification: TASKDIALOG_NOTIFICATIONS,
-    _: WPARAM,
-    _: LPARAM,
-    _: isize,
-) -> HRESULT {
-    if notification == TDN_CREATED {
-        // SAFETY: plain values, sent to the task dialog that notifies.
-        unsafe {
-            SendMessageW(
-                dialog,
-                TDM_SET_BUTTON_ELEVATION_REQUIRED_STATE.0 as u32,
-                Some(WPARAM(CONFIRM as usize)),
-                Some(LPARAM(1)),
-            )
-        };
-    }
-    S_OK
-}
-
-/// `lines` of labels and values as one body for [`ask`], with spaces after
-/// each shorter label, so the values start within half a space of each
-/// other in the dialog's message font, which is proportional.
-fn aligned(owner: Hwnd, lines: &[(String, String)]) -> String {
-    let Ok(font) = Font::message(owner.dpi()) else {
-        return lines
-            .iter()
-            .map(|(label, value)| format!("{label} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-    };
-    let meter = TextMeter::new(&font);
-    // Measured between letters, because a line's width leaves out a
-    // trailing space.
-    let space = (meter.width("x x").0 - meter.width("xx").0).max(1);
-    let widths: Vec<i32> = lines
-        .iter()
-        .map(|(label, _)| meter.width(label).0)
-        .collect();
-    let widest = widths.iter().copied().max().unwrap_or(0);
-    lines
-        .iter()
-        .zip(widths)
-        .map(|((label, value), width)| {
-            let spaces = 1 + ((widest - width + space / 2) / space).max(0) as usize;
-            format!("{label}{}{value}", " ".repeat(spaces))
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The client width, in dialog units, that shows each text of `heading` in
-/// a task dialog's instruction font and each of `body` in its body font on
-/// one line, after an icon when `icon`, such as the warning icon or a
-/// command link's arrow, and `footer`; at most the width of the owner's
-/// monitor's work area, and 0, which lets Windows choose, when the font
-/// cannot be made. Windows' own width wraps a long line, which makes a path
-/// or a version line hard to read, and shortens a path longer than a line
-/// with "…".
-fn unwrapped_width<'a>(
-    owner: Hwnd,
-    heading: impl IntoIterator<Item = &'a str>,
-    body: impl IntoIterator<Item = &'a str>,
-    icon: bool,
-    footer: Option<&str>,
-) -> u32 {
-    // The room beside the text, in dialog units: the dialog's margins, the
-    // icon with its gap, and the footer's small icon with its gap.
-    const MARGINS: f64 = 24.0;
-    const ICON: f64 = 26.0;
-    const FOOTER_ICON: f64 = 12.0;
-    let Ok(body_font) = Font::message(owner.dpi()) else {
-        return 0;
-    };
-    let Ok(heading_font) = body_font.instruction() else {
-        return 0;
-    };
-    let meter = TextMeter::new(&body_font);
-    // A dialog unit is a quarter of the average width of the font's
-    // letters, as Windows counts it.
-    let unit = f64::from(
-        meter
-            .width("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
-            .0,
-    ) / 52.0
-        / 4.0;
-    if unit <= 0.0 {
-        return 0;
-    }
-    let units = |width: Px| f64::from(width.0) / unit;
-    let heading_meter = TextMeter::new(&heading_font);
-    let widest = body
-        .into_iter()
-        .map(|text| meter.width(text))
-        .chain(heading.into_iter().map(|text| heading_meter.width(text)))
-        .max()
-        .unwrap_or_default();
-    let icon = if icon { ICON } else { 0.0 };
-    let footer = footer.map_or(0.0, |footer| units(meter.width(footer)) + FOOTER_ICON);
-    let needed = (units(widest) + icon).max(footer) + MARGINS;
-    let most = units(owner.work_area_width());
-    needed.min(most).ceil().max(0.0) as u32
-}
-
-/// Shows an error message box. With no owner it blocks only the calling
-/// thread, as the panic hook needs (DESIGN.md: window rule 11).
-pub(crate) fn error_box(owner: Option<Hwnd>, text: &str, title: &str) {
-    message_box(owner, text, title, MB_ICONERROR);
-}
-
-/// Shows a message box that informs, such as the Viewer's Find that found
-/// nothing.
-pub(crate) fn info_box(owner: Hwnd, text: &str, title: &str) {
-    message_box(Some(owner), text, title, MB_ICONINFORMATION);
-}
-
-fn message_box(owner: Option<Hwnd>, text: &str, title: &str, icon: MESSAGEBOX_STYLE) {
-    let text = wide(text);
-    let _modal = super::present::modal_loop();
-    // SAFETY: both texts are NUL-terminated and outlive the call.
-    unsafe {
-        MessageBoxW(
-            owner.map(|o| o.0),
-            PCWSTR(text.as_ptr()),
-            &HSTRING::from(title),
-            MB_OK | icon,
-        );
-    }
+    // SAFETY: `rect` is a local the call converts in place.
+    let _ = unsafe { MapDialogRect(dialog.0, &mut rect) };
+    Px(rect.bottom)
 }

@@ -43,6 +43,7 @@ pub(crate) mod status_bar;
 pub(crate) mod status_transfer;
 pub(crate) mod synchronize;
 pub(crate) mod text;
+pub(crate) mod theme;
 pub(crate) mod typed;
 pub(crate) mod update;
 pub(crate) mod viewer;

@@ -81,6 +81,9 @@ pub(in crate::app) struct Work {
     /// Each disk's health, which Settings > SSD wear shows; the service's
     /// answer can wait on a disk.
     disks: Task<(), Result<Vec<Disk>, Box<DaemonFailure>>>,
+    /// Whether Windows' app mode is dark, read again when Windows says it
+    /// may have changed.
+    app_mode: Task<(), bool>,
     registry: Option<Task<Registry, RegistryAnswer>>,
     registry_write: Option<Id>,
     retired: Retirement,
@@ -97,6 +100,10 @@ impl Work {
             account_names: Task::new(waker.clone(), Replacement::Cancel, read_account_names)
                 .background(),
             disks: Task::new(waker.clone(), Replacement::Cancel, read_disks),
+            app_mode: Task::new(waker.clone(), Replacement::Cancel, |(), worker, _| {
+                crate::win::dark::apps_dark(worker)
+            })
+            .background(),
             registry: Some(Task::new(waker, Replacement::Finish, registry)),
             registry_write: None,
             retired: Retirement::default(),
@@ -240,6 +247,14 @@ impl Work {
         self.disks.take().map(|(_, disks)| disks)
     }
 
+    pub(in crate::app) fn read_app_mode(&mut self) {
+        self.app_mode.replace(());
+    }
+
+    pub(in crate::app) fn take_app_mode(&mut self) -> Option<bool> {
+        self.app_mode.take().map(|(_, dark)| dark)
+    }
+
     pub(super) fn pairing_waiting(&self, surface: Surface, now: Instant) -> Option<Waiting> {
         (self.pairing_surface == surface)
             .then(|| self.pairing.waiting(now))
@@ -297,10 +312,12 @@ impl Work {
         self.labels.cancel();
         self.account_names.cancel();
         self.disks.cancel();
+        self.app_mode.cancel();
         self.retired.append(self.pairing.close_delivery());
         self.retired.append(self.labels.close_delivery());
         self.retired.append(self.account_names.close_delivery());
         self.retired.append(self.disks.close_delivery());
+        self.retired.append(self.app_mode.close_delivery());
         let prefixes = std::mem::take(&mut self.label_prefixes);
         let items = prefixes.len();
         self.retired.push(prefixes, items);

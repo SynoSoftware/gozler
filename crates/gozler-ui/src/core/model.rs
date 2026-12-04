@@ -38,6 +38,7 @@ use super::settings::{
     SettingsPage, ViewerState,
 };
 use super::text::{self, LanguageChoice, Strings};
+use super::theme::{SystemTheme, Theme};
 use super::update;
 use super::work::{INLINE_ITEMS, Retirement};
 use gozler_core::escompat::EsPlan;
@@ -107,6 +108,7 @@ pub(crate) struct Model {
     /// The app's own working set, read when it last asked for status;
     /// `None` when Windows could not say.
     app_working_set: Option<u64>,
+    system_theme: SystemTheme,
     pub(super) export: Export,
     fix: Fixer,
     /// Work and replies retain the accepted fix's identity before its launch.
@@ -347,6 +349,7 @@ impl Model {
             service_version: None,
             programs: Programs::UNKNOWN,
             app_working_set: None,
+            system_theme: SystemTheme::default(),
             export: Export::Idle,
             fix: Fixer::Idle,
             fix_generation: None,
@@ -719,10 +722,49 @@ impl Model {
         }
     }
 
+    /// What Windows says about dark mode, which the Dark mode command's
+    /// check mark and availability read.
+    pub(crate) fn system_theme(&self) -> SystemTheme {
+        self.system_theme
+    }
+
+    /// Whether the window is dark now (DESIGN.md: Look).
+    pub(crate) fn is_dark(&self) -> bool {
+        self.system_theme.is_dark(self.choices().theme)
+    }
+
+    /// Records what Windows says about dark mode now.
+    pub(crate) fn set_system_theme(&mut self, system: SystemTheme) -> Accepted {
+        if system == self.system_theme {
+            return Accepted::default();
+        }
+        self.system_theme = system;
+        Accepted {
+            touched: Areas::NONE,
+            effects: vec![Effect::Theme],
+        }
+    }
+
+    /// The Dark mode command: the choice becomes the opposite of what the
+    /// window shows, Light or Dark. The Theme box is the way back to
+    /// Windows' choice.
+    pub(crate) fn toggle_dark(&mut self) -> Accepted {
+        self.settings.choices.theme = if self.is_dark() {
+            Theme::Light
+        } else {
+            Theme::Dark
+        };
+        Accepted {
+            touched: Areas::NONE,
+            effects: vec![Effect::Theme, Effect::NoteSavedState],
+        }
+    }
+
     /// Settings applied `choices`. Showing every file for an empty search
     /// changes what the empty search shows, so it runs again.
     pub(crate) fn set_choices(&mut self, choices: Choices) -> Accepted {
         let search_again = choices.show_all_when_empty != self.choices().show_all_when_empty;
+        let theme_changed = choices.theme != self.choices().theme;
         self.settings.choices = choices;
         {
             let mut accepted = Accepted {
@@ -739,6 +781,9 @@ impl Model {
             accepted
                 .effects
                 .extend(search_again.then(|| Effect::SearchAgain(vec![List::Search])));
+            accepted
+                .effects
+                .extend(theme_changed.then_some(Effect::Theme));
             accepted
                 .effects
                 .extend([Effect::Polling, Effect::NoteSavedState]);

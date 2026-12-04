@@ -449,11 +449,10 @@ it twice at a start in dark.
   609) the same way.
 - A flip walks every top-level window of the thread and themes each
   descendant again.
-- A task dialog is Windows' window, so none of the three owners above
-  reaches it when it is made. Its callback is the fourth owner: when the
-  dialog reports that it was created, the callback runs `control` on the
-  dialog window, with the task dialog's family, then the descendant walk,
-  then `theme`.
+- A message box is a dialog of gozler's own template (`IDD_MESSAGE`), so
+  the descendant walk themes it as it themes every dialog. A Windows task
+  dialog would need a fourth owner, and it cannot be made readable: see
+  "Windows' own dialogs".
 - `control` also keeps the class brush of a descendant whose class gozler
   registered, by the rule of "One palette": it sets the brush when it
   differs from the palette's. The filter pane is such a child. It has its
@@ -472,16 +471,15 @@ it twice at a start in dark.
   "Explorer" style (below).
 
 **The family for each class.** One family for every control is too coarse:
-the probe shows that `DarkMode_DarkTheme` is wrong for a task dialog. So
-`win::dark` holds a small table from the control's class to its dark family.
-In light mode the control gets its own style back.
+`DarkMode_DarkTheme` draws a light 3-pixel line in a list view's columns.
+So `win::dark` holds a small table from the control's class to its dark
+family. In light mode the control gets its own style back.
 
 | Control | Dark family | Why |
 | --- | --- | --- |
 | Button, edit box, combo box, list box, static, status bar, toolbar, progress bar, up-down control, header, link, tooltip | `DarkMode_DarkTheme` | the probe's dark grounds and white text |
 | A list or tree that asks for the "Explorer" style | `DarkMode_Explorer` | the dark form of the style it has in light mode |
-| A task dialog | `DarkMode_Explorer` | `DarkMode_DarkTheme::TaskDialog` has a light panel and black text |
-| Search's list and the panels' lists (`ListView::create`, `win/controls/list_view.rs` line 105) | `DarkMode_DarkTheme` | it needs the dark scroll bars. See the note on its rows below |
+| Search's list and the panels' lists (`ListView::create`, `win/controls/list_view.rs` line 105) | `DarkMode_Explorer` | it needs the dark scroll bars, and its column line is a faint dark grey 2 pixels (`#414141` and `#1D2630`), not `DarkMode_DarkTheme`'s light one. See the note on its rows below |
 
 Four places ask for "Explorer" today: `IconList` (`win/controls.rs` line
 1103), `ReportList::set_columns` (line 1825), the File operations list
@@ -492,12 +490,15 @@ flip finds it without a second list.
 
 **Search's list and its rows.** The owner decided that this list keeps
 Windows' default list style, without "Explorer" (`docs/DESIGN.md` line 661).
-Plain `ListView` has no list item part, and `DarkMode_DarkTheme::ListView`
-has one, so in dark mode Windows may draw the rows in a themed way that
-light mode never shows. gozler fills a selected or focused row only in the
-list that has the focus (`win/notify.rs` lines 580 to 589); Windows draws
-the selection of a list without the focus, and a hover if the theme has one.
-Both are in "Unverified until a build", with their next step.
+Plain `ListView` has no list item part, and `DarkMode_Explorer::ListView`
+has one, so in dark mode Windows draws the rows in a themed way that light
+mode never shows. gozler fills a selected or focused row only in the list
+that has the focus (`win/notify.rs` lines 580 to 589); Windows draws the
+selection of a list without the focus, and a hover if the theme has one.
+The themed rows also end each cell's text before the column line, and a
+list that was dark keeps that after a flip to light. So the column fit
+leaves room for the line in both modes (`win::dark::column_line_of`), or
+a value that just fits would show cut.
 
 **Tooltips.** A tooltip is an owned popup, not a descendant, so no walk
 reaches it. One function, `win::dark::tip`, themes one tooltip. Two callers
@@ -584,7 +585,7 @@ control falls back to its light style and still works.
 | --- | --- | --- | --- |
 | Date picker (`SysDateTimePick32`) | Custom date, `gozler-ui.rc` lines 86 and 88 | The visual style has no dark `DatePicker`, and the control has no colour message for its field | An edit box for a typed date, in light and in dark, with the date format as its cue text. `gozler-core` already reads typed dates for a query (`query/dates.rs`) |
 | Hot key control (`msctls_hotkey32`) | Shortcut, `gozler-ui.rc` line 457; `HotkeyControl`, `win/controls.rs` from line 1732 | It has no visual style and draws in the system colours. This part did not verify whether it asks its parent for colours | First try: the `WM_CTLCOLOR*` answer. If its field stays light: a read-only edit box that shows the keys the person presses, in light and in dark |
-| Message box (`MessageBoxW`) | `message_box`, `win/dialog.rs` lines 1226 to 1236 | Windows owns the dialog and its two-colour ground | `TaskDialogIndirect`, which `ask` and `choose` already use (lines 1058 and 1100) |
+| Message box (`MessageBoxW`) and task dialog (`TaskDialogIndirect`) | `error_box`, `info_box`, `ask` and `choose` in `win::dialog` | Windows owns the dialog. A message box has a two-colour ground; a task dialog's texts stay dark (see "Windows' own dialogs") | One dialog of gozler's own template, `IDD_MESSAGE` (`win::dialog::message`), of native controls, which the dialog walk themes |
 | Etched lines (`SS_ETCHEDHORZ`) | 12 in `gozler-ui.rc` | An etched line is drawn in two system colours, one of them white | If `DarkMode_DarkTheme::Static` leaves the white line: a plain static that its `WM_CTLCOLORSTATIC` brush fills, as the main window's `Divider` is (`win/controls.rs` line 494) |
 
 One edit box for each of the first two controls, in both modes, keeps one
@@ -595,15 +596,15 @@ would be two.
 
 gozler opens these, and Windows draws them. gozler can only ask.
 
-- **Task dialogs** (`ask`, `choose`): when the task dialog tells its
-  callback that it was created, the callback runs `win::dark::control` on
-  the dialog window, the descendant walk and then `win::dark::theme` (the
-  fourth owner in "Each control is themed once"). `control` gives the
-  dialog window the family `DarkMode_Explorer`, whose `TaskDialog` class is dark in the
-  panels and texts the probe read. Its button section (part 10) holds the
-  fill `#ff0000` and its verification text (part 14) the fill `#000000`; a
-  build must show that the red is not drawn. `DarkMode_Explorer` is still
-  the better family of the two.
+- **Task dialogs** are not used. A task dialog's texts come from the
+  visual style's `TextStyle` class, which is `#003399` for the main
+  instruction and `#000000` for the content in every family,
+  `DarkMode_Explorer` and `DarkMode_DarkTheme` included. Theming the
+  dialog with `DarkMode_Explorer` when it is created, with
+  `WM_THEMECHANGED`, or through a CBT hook on every window it makes
+  darkened only its grounds and buttons: the texts stayed dark blue and
+  near-black on the dark ground. So `ask`, `choose`, `error_box` and
+  `info_box` show gozler's own message box (`IDD_MESSAGE`).
 - **The folder and file pickers** (`IFileOpenDialog`, `win/shell.rs` lines
   547 and 641) and **Properties** (`SHObjectProperties`, line 383): they
   follow `SetPreferredAppMode`. This part does not know what they show when
@@ -856,7 +857,7 @@ its next step, so no result stops the work.
 | --- | --- |
 | Does each control use the white text its theme class holds: check box, radio button and group box captions, the status bar, toolbar text? | Toolbar text: a colour in its `NM_CUSTOMDRAW`, which paints nothing. Status bar: request 2. A group box: a label and a divider. A check box or radio button: report to the owner; no native way is known |
 | Does the header need the list view's subclass for its text? | The subclass is planned; when the header is right without it, it is left out |
-| Does Search's list, with `DarkMode_DarkTheme`, draw its rows as in light mode: no border around a selected row, no hover, and a readable selection in the list without the focus? | The fill that the owner approved (`fill`, `win/notify.rs`) also fills the selection of the list without the focus while dark. A hover or a border that stays is reported to the owner, because it touches the decision at `docs/DESIGN.md` line 661 |
+| Does Search's list, with `DarkMode_Explorer`, draw its rows as in light mode: no border around a selected row, no hover, and a readable selection in the list without the focus? | The fill that the owner approved (`fill`, `win/notify.rs`) also fills the selection of the list without the focus while dark. A hover or a border that stays is reported to the owner, because it touches the decision at `docs/DESIGN.md` line 661 |
 | Does `LIS_DEFAULTCOLORS` give the link a readable colour? | Report to the owner |
 | Do the grounds that gozler fills meet the grounds that Windows draws without a seam? | The palette reads another part of the same class. For the status bar's labels, which have a constant, the constant is corrected |
 | Does `DrawTextW` draw the titles in the menu font at the window's DPI? It uses the font that is in the device context, and this part does not know whether Windows selected the menu font there | gozler selects the menu font from `SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS)`, as it takes the message font (`docs/DESIGN.md` line 662) |
@@ -865,7 +866,7 @@ its next step, so no result stops the work.
 | Do the `WM_UAHDRAWMENU` structures still match the public descriptions on build 26300? | The handlers' checks pass the messages on, and Windows draws the bar itself, light. A change the checks do not catch draws wrong; report either to the owner |
 | Does the title bar change at once on a flip? | `SetWindowPos` with `SWP_FRAMECHANGED`, then the activation messages that Part 1 describes |
 | Do `SetPreferredAppMode` values 2 and 3 force the menus' mode? | Value 1, and the menus follow Windows as Everything's do |
-| Does a task dialog take the theme from its callback, and is it dark in every part, with no red button section? | A dialog template with the same texts and buttons |
+| Does a task dialog take the theme from its callback, and is it dark in every part, with no red button section? | Answered no: its texts stay dark. A dialog template with the same texts and buttons replaces it (`IDD_MESSAGE`) |
 | Do the folder picker and Properties follow gozler when Windows is in the other mode? | Report to the owner; Windows owns them |
 | Does the hot key control take colours from its parent? | The edit box of "Controls that have no dark form" |
 | Do the tree's check boxes, the balloon and the editable combo box's edit follow the theme? | The tree builds its check boxes again when its check box style is set again; the rest is reported |

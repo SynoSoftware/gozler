@@ -27,6 +27,7 @@
     "turkish": "&Turks"
   },
   "command": {
+    "dark_mode": "&Donkere modus",
     "search": "&Zoeken",
     "synchronize": "Mappen s&ynchroniseren…",
     "compare": "Op inhoud &vergelijken…",
@@ -183,6 +184,9 @@
     "windows": "Win"
   },
   "status": {
+    "dark_mode": "Donkere modus",
+    "dark_mode_contrast": "Donkere modus is niet beschikbaar zolang een contrastthema aan staat.",
+    "dark_mode_unsupported": "Deze versie van Windows heeft geen donkere besturingselementen.",
     "results_one": "{0} resultaat",
     "results_other": "{0} resultaten",
     "filtered": "{0} · Gefilterd",
@@ -529,6 +533,8 @@
     "no": "Nee"
   },
   "custom_date": {
+    "cue": "JJJJ-MM-DD",
+    "not_a_date": "Typ een datum zoals {0}.",
     "title": "Aangepaste datum",
     "from": "&Van:",
     "to": "&Tot:",
@@ -578,6 +584,9 @@
     "admin_note": "Deze instellingen gelden voor iedereen op deze pc. U hebt beheerdersmachtiging nodig om ze te wijzigen."
   },
   "settings_general": {
+    "theme": "M&odus:",
+    "light": "Licht",
+    "dark": "Donker",
     "language": "Taa&l:",
     "windows_default": "Windows-standaard",
     "display": "Taal en weergave",

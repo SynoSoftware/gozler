@@ -234,7 +234,8 @@ impl Search {
     /// The fit of each of the shown columns at `indexes`, from its header
     /// and its cells in [`ListView::fit_rows`].
     pub(super) fn fits_of(&self, window: &MainWindow, indexes: Range<usize>) -> Vec<ColumnFit> {
-        let (rows, label) = window.created().controls.search.list.fit_rows();
+        let list = window.created().controls.search.list;
+        let (rows, label) = list.fit_rows();
         // The model is borrowed while the texts are formatted, and the
         // measuring follows.
         let measured = {
@@ -271,7 +272,7 @@ impl Search {
                 })
                 .collect::<Vec<_>>()
         };
-        measure_fits(window, measured, label)
+        measure_fits(window, measured, label, list.column_line())
     }
 
     /// The arrow on the sorted column's header (DESIGN.md: Results list).

@@ -34,9 +34,9 @@ use crate::core::captions::{
 };
 use crate::core::clipboard::ClipboardFormat;
 use crate::core::commands::{
-    self, CommandButton, CommandId, Focus, HIDE_DETAILS, INSPECTOR_BUTTONS, INSPECTOR_COPY_FOLDER,
-    INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, KeyAction, Keystroke, MenuItem, SHOW_DETAILS,
-    SelectKey, State, TabStop, ViewKey,
+    self, CommandButton, CommandId, DARK_MODE, Focus, HIDE_DETAILS, INSPECTOR_BUTTONS,
+    INSPECTOR_COPY_FOLDER, INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, KeyAction, Keystroke,
+    MenuItem, SHOW_DETAILS, SelectKey, State, TabStop, ViewKey,
 };
 use crate::core::dates::{DateFormat, Dates};
 use crate::core::drop_target::{Dragged, DropEffect, DropKeys, DropMenu, SourceEffects};
@@ -237,6 +237,7 @@ impl Controls {
         ]
         .into_iter()
         .chain(self.status.show_details())
+        .chain(self.status.dark_mode())
     }
 
     /// Gives every control the window's font, at creation and on a monitor
@@ -290,8 +291,11 @@ impl Controls {
         for copy in [inspector.copy_name, inspector.copy_folder] {
             copy.show_images(heights.copy);
         }
-        if let Some(show) = self.status.show_details() {
-            show.show_images(heights.status);
+        for status_tool in [self.status.show_details(), self.status.dark_mode()]
+            .into_iter()
+            .flatten()
+        {
+            status_tool.show_images(heights.status);
         }
         self.filters.kind.set_icons(&Kind::ALL.map(Kind::glyph));
         for (button, control) in inspector.text_buttons() {
@@ -936,9 +940,45 @@ impl MainWindow {
             images,
         });
         self.apply_text(hwnd, &captions);
+        self.show_dark_mode();
         self.measure(&captions, dpi);
         self.layout(hwnd);
         true
+    }
+
+    /// Records what Windows says about dark mode now, with Windows' app mode
+    /// `apps_dark` when it was read again; a change can flip the window.
+    fn follow_system_theme(&self, hwnd: Hwnd, apps_dark: Option<bool>) {
+        let apps_dark = apps_dark.unwrap_or_else(|| self.model.borrow().system_theme().apps_dark);
+        let system = win::dark::system_theme(apps_dark);
+        let accepted = self.model.borrow_mut().set_system_theme(system);
+        self.apply(hwnd, accepted);
+    }
+
+    /// Shows every window of the thread light or dark as the model says,
+    /// and Dark mode with it (DESIGN.md: Look).
+    fn follow_theme(&self) {
+        let dark = self.model.borrow().is_dark();
+        win::dark::show(dark);
+        let caption = captions::dark_mode_caption(&self.model.borrow());
+        let id = DARK_MODE.control.id();
+        let mut tips = self.tool_tips.borrow_mut();
+        if let Some((_, tip)) = tips.iter_mut().find(|(control, _)| *control == id) {
+            *tip = caption.tip;
+        }
+        drop(tips);
+        self.show_dark_mode();
+    }
+
+    /// Dark mode's check mark and availability, from the model.
+    fn show_dark_mode(&self) {
+        let Some(button) = self.controls().status.dark_mode() else {
+            return;
+        };
+        let id = DARK_MODE.control.id();
+        let model = self.model.borrow();
+        button.set_checked(id, model.is_dark());
+        button.set_enabled(id, model.system_theme().allows_dark());
     }
 
     /// Gives the controls and the memory figures their icons at `dpi`, in
@@ -1041,7 +1081,11 @@ impl MainWindow {
                 ControlId::StatusShowDetails.id(),
                 captions.show_details.tip.clone(),
             ),
+            (DARK_MODE.control.id(), captions.dark_mode.tip.clone()),
         ]);
+        if let Some(dark) = controls.status.dark_mode() {
+            dark.set_text(DARK_MODE.control.id(), &captions.dark_mode.caption);
+        }
         self.show_status(&captions.status);
         self.controls()
             .search
@@ -1366,7 +1410,7 @@ impl MainWindow {
     }
 
     /// Asks the person whether to download the setup the fix found, in a
-    /// task dialog, and goes on as they answer (DESIGN.md: Service fixes).
+    /// message box, and goes on as they answer (DESIGN.md: Service fixes).
     fn confirm_setup(&self, hwnd: Hwnd) {
         let question = captions::setup_question(&self.model.borrow(), &*self.numbers.borrow());
         let Some(question) = question else {
@@ -2223,6 +2267,7 @@ impl MainWindow {
                 CommandId::SearchInThisFolder => self.model.borrow_mut().search_in_this_folder(),
                 CommandId::Filters => self.model.borrow_mut().toggle_filter_pane(),
                 CommandId::Inspector => self.model.borrow_mut().toggle_inspector(),
+                CommandId::DarkMode => self.model.borrow_mut().toggle_dark(),
                 CommandId::ClearFilters => self.model.borrow_mut().clear_filters(),
                 CommandId::Settings => return self.settings.open_settings(self, hwnd),
                 CommandId::ShowSearch => return self.show_mode(hwnd, Mode::Search),
@@ -3317,6 +3362,10 @@ impl MainWindow {
         if let Some(disks) = disks {
             self.settings.accept_disks(disks);
         }
+        let apps_dark = self.created().work.borrow_mut().settings.take_app_mode();
+        if apps_dark.is_some() {
+            self.follow_system_theme(hwnd, apps_dark);
+        }
         let copied = self.created().work.borrow_mut().clipboard.take();
         match copied {
             Some(CopyNotice::Retry) => hwnd.set_timer(
@@ -3562,6 +3611,12 @@ impl MainWindow {
             .is_some_and(|show| show.clicked(event) == Some(SHOW_DETAILS.control.id()))
         {
             self.run(hwnd, MenuItem::Run(SHOW_DETAILS.command));
+        } else if controls
+            .status
+            .dark_mode()
+            .is_some_and(|dark| dark.clicked(event) == Some(DARK_MODE.control.id()))
+        {
+            self.run(hwnd, MenuItem::Run(DARK_MODE.command));
         } else {
             controls.filters.on_filter(self, hwnd, event);
         }
@@ -5514,8 +5569,14 @@ struct MeasuredColumn {
 }
 
 /// The fits of `columns` (DESIGN.md: Results list); the first column's
-/// cells start `label` after its left edge.
-fn measure_fits(window: &MainWindow, columns: Vec<MeasuredColumn>, label: Px) -> Vec<ColumnFit> {
+/// cells start `label` after its left edge, and each cell's text ends
+/// before the list's `column_line` ([`ListView::column_line`]).
+fn measure_fits(
+    window: &MainWindow,
+    columns: Vec<MeasuredColumn>,
+    label: Px,
+    column_line: Px,
+) -> Vec<ColumnFit> {
     let created = window.created();
     let dpi = created.metrics.get().dpi;
     let fonts = created.fonts.borrow();
@@ -5525,7 +5586,7 @@ fn measure_fits(window: &MainWindow, columns: Vec<MeasuredColumn>, label: Px) ->
         .map(|measured| {
             let texts = (measured.cells.iter())
                 .filter(|(text, _)| !text.is_empty())
-                .map(|(text, parts)| matched_width(&plain, &bold, text, parts));
+                .map(|(text, parts)| matched_width(&plain, &bold, text, parts) + column_line);
             let label = if measured.first { label } else { Px(0) };
             ColumnFit::of(
                 measured.column,
@@ -5959,8 +6020,19 @@ impl WindowProc for MainWindow {
                 None
             }
             Message::SettingChange { .. } => None,
+            Message::AppModeChange => {
+                self.created().work.borrow_mut().settings.read_app_mode();
+                None
+            }
             Message::SysColorChange => {
+                // The menu items' icons are bitmaps in the menu text colour.
+                self.replace_menu_bar(hwnd);
                 self.apply_glyphs(hwnd.dpi());
+                self.follow_system_theme(hwnd, None);
+                None
+            }
+            Message::ThemeChanged => {
+                self.follow_system_theme(hwnd, None);
                 None
             }
             Message::EndSession { ending: true } => {

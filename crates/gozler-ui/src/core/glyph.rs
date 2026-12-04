@@ -115,6 +115,8 @@ pub(crate) enum Glyph {
     PowerButton,
     /// Gears: the group of the service.
     Processing,
+    /// A crescent moon: Dark mode.
+    QuietHours,
     /// An arrow turning forward: Multi-Rename's Next step.
     Redo,
     /// A circular arrow: Refresh.
@@ -149,7 +151,7 @@ pub(crate) enum Glyph {
 }
 
 impl Glyph {
-    pub(crate) const ALL: [Glyph; 64] = [
+    pub(crate) const ALL: [Glyph; 65] = [
         Glyph::Accept,
         Glyph::Add,
         Glyph::BackToWindow,
@@ -199,6 +201,7 @@ impl Glyph {
         Glyph::Play,
         Glyph::PowerButton,
         Glyph::Processing,
+        Glyph::QuietHours,
         Glyph::Redo,
         Glyph::Refresh,
         Glyph::Remove,
@@ -269,6 +272,7 @@ impl Glyph {
             Glyph::Play => '\u{E768}',
             Glyph::PowerButton => '\u{E7E8}',
             Glyph::Processing => '\u{E9F5}',
+            Glyph::QuietHours => '\u{E708}',
             Glyph::Redo => '\u{E7A6}',
             Glyph::Refresh => '\u{E72C}',
             Glyph::Remove => '\u{E738}',

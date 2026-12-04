@@ -26,7 +26,7 @@ use windows::Win32::UI::Controls::{
     LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_INFOTIP, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
     LVS_SINGLESEL, LVSIL_NORMAL, LVTILEVIEWINFO, LVTVIF_FIXEDWIDTH, LVTVIM_COLUMNS,
     LVTVIM_TILESIZE, NM_DBLCLK, NMLISTVIEW, NMLVEMPTYMARKUP, NMLVKEYDOWN, PBM_GETSTATE,
-    PBM_SETSTATE, PBST_NORMAL, PBST_PAUSED, SetWindowTheme, WC_LISTVIEWW,
+    PBM_SETSTATE, PBST_NORMAL, PBST_PAUSED, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE;
 use windows::Win32::UI::Shell::{
@@ -35,7 +35,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_NO, LoadCursorW, SetCursor, WINDOW_EX_STYLE, WS_EX_CLIENTEDGE, WS_TABSTOP,
 };
-use windows::core::{PCWSTR, PWSTR, w};
+use windows::core::{PWSTR, w};
 
 /// The message the file operations' queue posts to the main window after
 /// an operation's state changed.
@@ -156,8 +156,7 @@ impl QueueList {
             extended as usize,
             extended as isize,
         );
-        // SAFETY: plain values; a missing theme leaves the classic look.
-        let _ = unsafe { SetWindowTheme(list.0, w!("Explorer"), PCWSTR::null()) };
+        super::dark::explorer(list);
         send(list, LVM_SETVIEW, LV_VIEW_TILE as usize, 0);
         // A tile shows its item's text as its title and the columns its
         // item names as its further lines, so the list needs a second

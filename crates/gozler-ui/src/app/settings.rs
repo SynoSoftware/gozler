@@ -33,6 +33,7 @@ use crate::core::shortcuts::{
 };
 use crate::core::speed::{self, ENGINES, Speed, SpeedNumber, SpeedPreset, ring_blocks};
 use crate::core::text::{LANGUAGES, LanguageChoice, SizeFormat, Strings, without_access_key};
+use crate::core::theme::Theme;
 use crate::core::work::{self, Id, Interest, Waiting};
 use crate::win::controls::{
     Balloon, Button, CheckBox, DropDownList, Edit, GlyphLabel, HotkeyControl, HotkeyValue,
@@ -543,6 +544,13 @@ impl<'a> SettingsDialog<'a> {
         )
     }
 
+    fn theme_list(&self) -> Option<DropDownList> {
+        DropDownList::of_dialog(
+            self.page(SettingsPage::General)?,
+            ControlId::GeneralTheme.id(),
+        )
+    }
+
     fn size_list(&self) -> Option<DropDownList> {
         DropDownList::of_dialog(
             self.page(SettingsPage::General)?,
@@ -614,6 +622,11 @@ impl<'a> SettingsDialog<'a> {
                         // default; it stays saved unless the person chooses.
                         let place = values.choices.language.shipped();
                         list.select(place.map_or(0, |index| index + 1));
+                    }
+                    let theme = values.choices.theme;
+                    let place = Theme::ALL.iter().position(|each| *each == theme);
+                    if let (Some(list), Some(place)) = (self.theme_list(), place) {
+                        list.select(place);
                     }
                     let format = values.choices.size_format;
                     let place = SizeFormat::ALL.iter().position(|each| *each == format);
@@ -1766,6 +1779,11 @@ impl<'a> SettingsDialog<'a> {
                             .collect();
                     list.set_items(&items, 0);
                 }
+                if let Some(list) = self.theme_list() {
+                    let names: Vec<&str> =
+                        Theme::ALL.iter().map(|theme| text(theme.label())).collect();
+                    list.set_items(&names, 0);
+                }
                 if let Some(list) = self.size_list() {
                     let names: Vec<&str> = SizeFormat::ALL
                         .iter()
@@ -2617,6 +2635,14 @@ impl<'a> SettingsDialog<'a> {
                 self.draft.borrow_mut().edited.choices.language =
                     LanguageChoice::at(index.checked_sub(1));
             }
+        } else if is(id, ControlId::GeneralTheme) {
+            let chosen = self
+                .theme_list()
+                .and_then(DropDownList::selected)
+                .and_then(|place| Theme::ALL.get(place).copied());
+            if let Some(theme) = chosen {
+                self.draft.borrow_mut().edited.choices.theme = theme;
+            }
         } else if is(id, ControlId::GeneralSizes) {
             let chosen = self
                 .size_list()
@@ -2849,6 +2875,15 @@ impl<'a> SettingsDialog<'a> {
 }
 
 impl DialogProc for SettingsDialog<'_> {
+    fn colors_changed(&self, dialog: Hwnd) {
+        self.show_page_icons(dialog);
+        for page in self.pages.iter().filter_map(Cell::get) {
+            self.show_group_icons(page);
+        }
+        self.show_button_glyphs(dialog);
+        self.update_apply(dialog);
+    }
+
     fn closed(&self, dialog: Hwnd) {
         dialog.kill_timer(WAIT_TIMER);
         self.capture.take();

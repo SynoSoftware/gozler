@@ -1838,24 +1838,28 @@ pub(crate) struct StatusLayout {
     pub(crate) progress: Rect,
     pub(crate) cancel: Rect,
     minimum_middle: Px,
-    /// Show inspector, a square icon at the right end before the size grip,
-    /// in a part of its own, while the inspector is hidden.
+    /// Show inspector, a square icon before Dark mode, in the last part,
+    /// while the inspector is hidden.
     pub(crate) show_details: Option<Rect>,
-    /// The main window's memory group, in parts of its own before Show
-    /// inspector and the size grip, while Settings > General shows it.
+    /// Dark mode, a square icon at the main window's right end before the
+    /// size grip, in the last part, where it stays in both modes.
+    pub(crate) dark_mode: Option<Rect>,
+    /// The main window's memory group, in parts of its own before the last
+    /// part, while Settings > General shows it.
     pub(crate) memory: Option<MemoryLayout>,
     /// The main window's right group's width, which its parts share, to
-    /// the memory group, Show inspector or the size grip; `None` in the
-    /// Settings dialog, whose right group is one part.
+    /// the memory group or the last part; `None` in the Settings dialog,
+    /// whose right group is one part.
     right: Option<Px>,
     /// What the right end takes from the bar's width: the memory group,
-    /// Show inspector and the size grip.
+    /// the icons of the last part and the size grip.
     end: Px,
 }
 
 /// The main window's status bar's right end, which the Settings dialog's
-/// lacks: the memory group while Settings > General shows it, then Show
-/// details while the inspector is hidden, then the size grip.
+/// lacks: the memory group while Settings > General shows it, then the
+/// last part, with Show inspector while the inspector is hidden, Dark mode
+/// and the size grip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WindowEnd {
     /// The status bar's width.
@@ -2059,21 +2063,29 @@ impl StatusLayout {
         };
         // Left of the size grip, as wide as a scroll bar.
         let grip = |end: &WindowEnd| end.width - px(SCROLL_BAR);
-        let show_details = window_end.filter(|end| end.show_details).map(|end| Rect {
-            x: grip(end) - px(STATUS_INSET) - button_height,
+        // A square icon that ends an inset before `right`.
+        let icon_before = |right: Px| Rect {
+            x: right - px(STATUS_INSET) - button_height,
             y: centred(button_height),
             width: button_height,
             height: button_height,
-        });
+        };
+        let dark_mode = window_end.map(|end| icon_before(grip(end)));
+        let show_details = dark_mode
+            .zip(window_end)
+            .filter(|(_, end)| end.show_details)
+            .map(|(dark, _)| icon_before(dark.x));
+        // Where the last part's icons start.
+        let icons = show_details.or(dark_mode).map(|icon| icon.x);
         let memory = window_end.and_then(|end| {
-            let right = show_details.map_or(grip(end), |show| show.x - px(STATUS_INSET));
+            let right = icons.map_or(grip(end), |x| x - px(STATUS_INSET));
             let widths = end.memory.as_ref()?;
             Some(MemoryLayout::compute(widths, end.icons, right, height, dpi))
         });
         // Where the right group ends while a part follows it.
         let right_end = memory
             .map(|memory| memory.service.x)
-            .or(show_details.map(|show| show.x - px(STATUS_INSET)));
+            .or(icons.map(|x| x - px(STATUS_INSET)));
         StatusLayout {
             middle: Rect {
                 x: groups[0],
@@ -2087,6 +2099,7 @@ impl StatusLayout {
             cancel,
             minimum_middle,
             show_details,
+            dark_mode,
             memory,
             right: window_end
                 .map(|end| (right_end.unwrap_or(grip(end)) - groups[0] - groups[1]).max(Px(0))),
@@ -2125,10 +2138,10 @@ impl StatusLayout {
         }
     }
 
-    /// Whether a part follows the right group: the memory group's or Show
-    /// details'.
+    /// Whether a part follows the right group: the memory group's or the
+    /// last part with its icons.
     fn followed(&self) -> bool {
-        self.memory.is_some() || self.show_details.is_some()
+        self.memory.is_some() || self.dark_mode.is_some()
     }
 
     /// Which of the right group's parts show and in which form: the first
@@ -2159,7 +2172,7 @@ impl StatusLayout {
     /// The widths of the status bar's parts but the last, which takes the
     /// rest: the left and middle groups, the right group's shown parts,
     /// which need `right`, the last taking the rest of the group, and the
-    /// memory figures' parts, the app's only when Show inspector has the last
+    /// memory figures' parts, the app's only when the icons have the last
     /// part.
     pub(crate) fn part_widths(&self, right: &[Px]) -> Vec<Px> {
         let before_last = right.split_last().map_or(&[][..], |(_, before)| before);
@@ -2169,7 +2182,7 @@ impl StatusLayout {
             (room - used).max(Px(0))
         });
         let memory = self.memory.map(|memory| {
-            let app = self.show_details.map(|_| memory.app.width);
+            let app = self.dark_mode.map(|_| memory.app.width);
             std::iter::once(memory.service.width).chain(app)
         });
         self.groups

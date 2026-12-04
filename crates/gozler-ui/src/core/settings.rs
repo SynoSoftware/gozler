@@ -16,6 +16,7 @@ use super::query::{Filters, Matching};
 use super::shortcuts::{CommandShortcuts, ShowShortcut};
 use super::speed::{OutOfRange, Speed, SpeedNumber};
 use super::text::{LanguageChoice, SizeFormat};
+use super::theme::Theme;
 use gozler_core::include::IndexSettings;
 use gozler_core::proto::WearLimits;
 use gozler_core::types::SortSpec;
@@ -71,6 +72,8 @@ pub(crate) struct Choices {
     /// captions and the status bar's totals (DESIGN.md: Look).
     #[serde(default = "on", deserialize_with = "on_or_default")]
     pub(crate) show_icons: bool,
+    #[serde(default, deserialize_with = "or_default")]
+    pub(crate) theme: Theme,
     /// The status bar's memory group (DESIGN.md: Status bar).
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) show_memory: bool,
@@ -306,6 +309,7 @@ impl Default for Choices {
             warn_repeats: false,
             wear_alarm: WearAlarm::default(),
             show_icons: on(),
+            theme: Theme::Windows,
             show_memory: false,
             select_folders: on(),
             size_format: SizeFormat::Kb,
@@ -541,6 +545,7 @@ impl SettingsValues {
                 choices.keep_running = defaults.keep_running;
                 choices.one_window = defaults.one_window;
                 choices.show_icons = defaults.show_icons;
+                choices.theme = defaults.theme;
                 choices.show_memory = defaults.show_memory;
                 choices.select_folders = defaults.select_folders;
                 choices.size_format = defaults.size_format;

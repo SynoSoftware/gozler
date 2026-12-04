@@ -667,7 +667,7 @@ pub(crate) struct CompareLayout {
     pub(crate) progress: Rect,
     pub(crate) cancel: Rect,
     pub(crate) sides: [Rect; 2],
-    /// Each side's line numbers, inside the side's border and above its
+    /// Each side's line numbers, at the side's left and above its
     /// horizontal scroll bar, so their rows line up with the side's.
     pub(crate) numbers: [Rect; 2],
     /// Why no comparison shows, in the sides' place.
@@ -700,7 +700,7 @@ pub(crate) fn compare_layout(
     };
     // The message stands as far below the top of the sides' place as the
     // Viewer's below its area's.
-    let (margin, gap, edge, scroll_bar, message_top) = (px(11), px(7), px(2), px(17), px(60));
+    let (margin, gap, scroll_bar, message_top) = (px(11), px(7), px(17), px(60));
     let rect = |x: i32, y: i32, width: i32, height: i32| Rect {
         x: Px(x),
         y: Px(y),
@@ -770,7 +770,7 @@ pub(crate) fn compare_layout(
     );
     let top = running.y.0 + line + gap;
     let list_height = if two_line_list {
-        2 * sizes.row.0 + 2 * edge + px(4)
+        2 * sizes.row.0 + px(4)
     } else {
         0
     };
@@ -790,19 +790,14 @@ pub(crate) fn compare_layout(
         ]
     };
     for (index, side) in sides.into_iter().enumerate() {
-        // The line numbers stand inside the side's left edge, and the
-        // side's text starts after them.
+        // The line numbers stand at the side's left, and the side's text
+        // starts after them.
         let numbers = (sizes.numbers[index].0 + px(4)).min(side.width.0 / 2);
-        layout.numbers[index] = rect(
-            side.x.0 + edge,
-            side.y.0 + edge,
-            numbers,
-            side.height.0 - 2 * edge - scroll_bar,
-        );
+        layout.numbers[index] = rect(side.x.0, side.y.0, numbers, side.height.0 - scroll_bar);
         layout.sides[index] = rect(
-            side.x.0 + edge + numbers,
+            side.x.0 + numbers,
             side.y.0,
-            side.width.0 - edge - numbers,
+            side.width.0 - numbers,
             side.height.0,
         );
     }
@@ -852,7 +847,7 @@ mod tests {
         assert!(beside.sides[0].right() <= beside.numbers[1].x);
         assert_eq!(beside.numbers[0].right(), beside.sides[0].x);
         assert!(beside.numbers[0].bottom() < beside.sides[0].bottom());
-        assert_eq!(beside.list.height, Px(2 * 15 + 2 * 2 + 4));
+        assert_eq!(beside.list.height, Px(2 * 15 + 4));
         assert!(beside.list.y > beside.sides[0].bottom());
         let above = compare_layout(area, &sizes(), true, false, dpi);
         assert!(above.sides[0].bottom() < above.sides[1].y);

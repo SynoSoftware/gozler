@@ -1,6 +1,7 @@
 //! Fonts, text measurement, the system image list, the icons, and the
 //! colours the windows give their labels and the main window's dividers.
-//! Every colour comes from `GetSysColor`, so high contrast works.
+//! Every colour comes from `GetSysColor`, so high contrast works, or from
+//! `win::dark`'s palette while the window is dark.
 
 use super::Hwnd;
 use crate::core::glyph::Glyph;
@@ -17,9 +18,9 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
     DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_SEMIBOLD,
     GGI_MARK_NONEXISTING_GLYPHS, GdiFlush, GetDC, GetGlyphIndicesW, GetObjectW, GetSysColor,
-    GetSysColorBrush, GetTextFaceW, GetTextMetricsW, HBITMAP, HDC, HFONT, HGDIOBJ, LOGFONTW,
-    ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW,
-    TRANSPARENT,
+    GetSysColorBrush, GetTextFaceW, GetTextMetricsW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    LOGFONTW, ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode, SetTextColor,
+    TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -65,8 +66,8 @@ impl Font {
         Font::from_logfont(&metrics.lfMessageFont)
     }
 
-    /// This font a third larger, as a task dialog's main instruction is
-    /// beside its text.
+    /// This font a third larger, as a message box's heading is beside its
+    /// text.
     pub(crate) fn instruction(&self) -> windows::core::Result<Font> {
         let mut logfont = logfont(self.0)?;
         logfont.lfHeight = logfont.lfHeight * 4 / 3;
@@ -325,10 +326,22 @@ fn font_has(dc: HDC, glyph: Glyph) -> bool {
     converted as usize == text.len() && indexes[..text.len()].iter().all(|i| *i != 0xffff)
 }
 
-/// The colour of the system colour `index`.
+/// The colour of the system colour `index`, or its dark form while the
+/// window is dark (`win::dark`).
 pub(super) fn system_color(index: SYS_COLOR_INDEX) -> COLORREF {
-    // SAFETY: plain values.
-    COLORREF(unsafe { GetSysColor(index) })
+    super::dark::color(index).unwrap_or_else(|| {
+        // SAFETY: plain values.
+        COLORREF(unsafe { GetSysColor(index) })
+    })
+}
+
+/// A brush of [`system_color`]'s colour, which no one deletes.
+pub(super) fn system_brush(index: SYS_COLOR_INDEX) -> HBRUSH {
+    match super::dark::color(index) {
+        Some(color) => super::dark::brush(color),
+        // SAFETY: plain values; system brushes are never freed.
+        None => unsafe { GetSysColorBrush(index) },
+    }
 }
 
 /// The image list of a push button that shows `glyph` before its caption,
@@ -915,11 +928,10 @@ impl StaticColors {
         self.on(COLOR_HIGHLIGHTTEXT, COLOR_HIGHLIGHT)
     }
 
-    /// The brush of a divider between the main window's panes, which fills
-    /// the whole control.
+    /// The brush of a divider between the main window's panes or a
+    /// dialog's groups, which fills the whole control.
     pub(crate) fn divider(self) -> LRESULT {
-        // SAFETY: system brushes are never freed.
-        LRESULT(unsafe { GetSysColorBrush(COLOR_3DLIGHT) }.0 as isize)
+        LRESULT(system_brush(COLOR_3DLIGHT).0 as isize)
     }
 
     fn on_window(self, text: SYS_COLOR_INDEX) -> LRESULT {
@@ -927,13 +939,12 @@ impl StaticColors {
     }
 
     fn on(self, text: SYS_COLOR_INDEX, ground: SYS_COLOR_INDEX) -> LRESULT {
-        // SAFETY: a stale DC makes the calls fail; system brushes are never
-        // freed.
+        // SAFETY: a stale DC makes the calls fail.
         unsafe {
-            SetTextColor(self.0, COLORREF(GetSysColor(text)));
-            SetBkColor(self.0, COLORREF(GetSysColor(ground)));
-            LRESULT(GetSysColorBrush(ground).0 as isize)
+            SetTextColor(self.0, system_color(text));
+            SetBkColor(self.0, system_color(ground));
         }
+        LRESULT(system_brush(ground).0 as isize)
     }
 }
 

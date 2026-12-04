@@ -7,12 +7,11 @@
 use super::Hwnd;
 use crate::core::layout::Px;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, HBRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetParent, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW,
-    SB_VERT, SCROLLINFO, SIF_PAGE, SIF_POS, SIF_RANGE, SendMessageW, WM_COMMAND, WM_CTLCOLORSTATIC,
+    CreateWindowExW, DefWindowProcW, GetParent, HMENU, IDC_ARROW, LoadCursorW, SB_VERT, SCROLLINFO,
+    SIF_PAGE, SIF_POS, SIF_RANGE, SendMessageW, WM_COMMAND, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
     WM_NOTIFY, WM_VSCROLL, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_EX_CONTROLPARENT, WS_VISIBLE, WS_VSCROLL,
 };
@@ -30,16 +29,10 @@ pub(crate) fn register() -> windows::core::Result<()> {
         hInstance: instance.into(),
         // SAFETY: IDC_ARROW is a predefined cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
-        // The documented way to name a system colour as a class brush.
-        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
         lpszClassName: CLASS,
         ..Default::default()
     };
-    // SAFETY: `class` is complete.
-    if unsafe { RegisterClassExW(&class) } == 0 {
-        return Err(windows::core::Error::from_thread());
-    }
-    Ok(())
+    super::dark::register_class(class, super::window::Background::Window)
 }
 
 /// Creates the pane in `parent`. The access keys reach the pane's
@@ -65,6 +58,8 @@ pub(crate) fn create(parent: Hwnd, id: u16) -> windows::core::Result<Hwnd> {
             None,
         )
     }?;
+    // Its scroll bar.
+    super::dark::control(Hwnd(hwnd));
     Ok(Hwnd(hwnd))
 }
 
@@ -112,7 +107,7 @@ unsafe extern "system" fn procedure(
         }
     };
     match msg {
-        WM_COMMAND | WM_NOTIFY | WM_CTLCOLORSTATIC => forward(lparam),
+        WM_COMMAND | WM_NOTIFY | WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC => forward(lparam),
         WM_VSCROLL => forward(LPARAM(hwnd.0 as isize)),
         // SAFETY: the parameters are the ones Windows passed.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

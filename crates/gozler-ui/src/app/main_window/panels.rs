@@ -834,7 +834,7 @@ impl Panels {
                 })
                 .collect::<Vec<_>>()
         };
-        measure_fits(window, measured, label)
+        measure_fits(window, measured, label, c.list.column_line())
     }
 
     /// Starts reading both panels' folders, or a search panel's search,

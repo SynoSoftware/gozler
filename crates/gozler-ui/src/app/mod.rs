@@ -234,7 +234,11 @@ pub(crate) fn run() {
         .resolve(&win::locale::display_languages());
     set_panic_report(|report| report.language = Some(language));
     let elevated = win::instance::is_elevated();
-    let model = Model::new(Strings::load(language), settings, instance, elevated);
+    let mut model = Model::new(Strings::load(language), settings, instance, elevated);
+    // Before the first window, so it is created dark and never shows light.
+    let system_theme = win::dark::system_theme(win::dark::initial_apps_dark());
+    let _ = model.set_system_theme(system_theme);
+    win::dark::show(model.is_dark());
 
     win::window::register_class::<MainWindow>(
         &window_class,
@@ -354,6 +358,8 @@ fn compare_alone(files: &[PathBuf; 2], settings_file: &Path) {
     win::shell::initialize_ole();
     win::controls::initialize();
     let settings = work::load_settings(settings_file);
+    let system_theme = win::dark::system_theme(win::dark::initial_apps_dark());
+    win::dark::show(system_theme.is_dark(settings.choices.theme));
     let language = settings
         .choices
         .language

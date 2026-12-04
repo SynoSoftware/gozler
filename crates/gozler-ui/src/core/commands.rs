@@ -42,6 +42,7 @@ pub(crate) enum CommandId {
     SearchInThisFolder,
     Filters,
     Inspector,
+    DarkMode,
     Columns,
     Language,
     Refresh,
@@ -107,7 +108,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    pub(crate) const ALL: [CommandId; 76] = [
+    pub(crate) const ALL: [CommandId; 77] = [
         CommandId::Open,
         CommandId::OpenFileLocation,
         CommandId::ShowInCommander,
@@ -125,6 +126,7 @@ impl CommandId {
         CommandId::SearchInThisFolder,
         CommandId::Filters,
         CommandId::Inspector,
+        CommandId::DarkMode,
         CommandId::Columns,
         CommandId::Language,
         CommandId::Refresh,
@@ -329,6 +331,14 @@ impl CommandId {
                 Some(|s| s.model.panes().inspector),
                 None,
                 SEARCH,
+            ),
+            C::DarkMode => (
+                "command.dark_mode",
+                &[],
+                |s| s.model.system_theme().allows_dark(),
+                Some(|s| s.model.is_dark()),
+                None,
+                Both,
             ),
             C::Columns => ("command.columns", &[], always, None, None, Both),
             C::Language => ("menu.language", &[], always, None, None, Both),
@@ -2267,6 +2277,7 @@ fn every_menu() -> Vec<Menu> {
                         groups: vec![Column::ALL.into_iter().map(MenuItem::Column).collect()],
                     },
                 ],
+                run(&[C::DarkMode]),
                 vec![Entry::Submenu {
                     label: C::SortBy.row().label,
                     groups: vec![
@@ -2492,6 +2503,15 @@ pub(crate) const SHOW_DETAILS: CommandButton = CommandButton {
     command: CommandId::Inspector,
     caption: None,
     tip: Some("inspector.show"),
+};
+
+/// Dark mode, the icon at the right end of the main window's status bar,
+/// checked while the window is dark (DESIGN.md: Look).
+pub(crate) const DARK_MODE: CommandButton = CommandButton {
+    control: ControlId::StatusDarkMode,
+    command: CommandId::DarkMode,
+    caption: None,
+    tip: Some("status.dark_mode"),
 };
 
 /// `groups` as a context menu in the language of `strings`. A context menu

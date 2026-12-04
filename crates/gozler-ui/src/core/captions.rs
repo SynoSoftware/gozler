@@ -40,7 +40,7 @@ use inspector::FIELD_LABELS;
 use status::status_widest;
 
 use super::commands::{
-    self, CommandButton, HIDE_DETAILS, INSPECTOR_BUTTONS, INSPECTOR_COPY_FOLDER,
+    self, CommandButton, DARK_MODE, HIDE_DETAILS, INSPECTOR_BUTTONS, INSPECTOR_COPY_FOLDER,
     INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, MenuNode, SHOW_DETAILS,
 };
 use super::fetch::{DaemonFailure, LocalService};
@@ -81,6 +81,7 @@ pub(crate) struct WindowCaptions {
     pub(crate) copy_folder: ButtonCaption,
     pub(crate) hide_details: ButtonCaption,
     pub(crate) show_details: ButtonCaption,
+    pub(crate) dark_mode: ButtonCaption,
     /// Every caption a button below the list's message can show, with
     /// whether the administrator shield shows beside it.
     pub(crate) list_buttons: Vec<(String, bool)>,
@@ -137,6 +138,27 @@ impl ButtonCaption {
             }
         }
     }
+}
+
+/// Dark mode's name, with a tooltip that says why the window cannot be dark
+/// while it cannot.
+pub(crate) fn dark_mode_caption(model: &Model) -> ButtonCaption {
+    let strings = model.strings();
+    let mut caption = ButtonCaption::new(strings, DARK_MODE);
+    let system = model.system_theme();
+    // High contrast first: its lack of a visual style also fails the test
+    // for the dark controls.
+    let reason = if system.high_contrast {
+        Some("status.dark_mode_contrast")
+    } else if !system.dark_controls {
+        Some("status.dark_mode_unsupported")
+    } else {
+        None
+    };
+    if let Some(key) = reason {
+        caption.tip = strings.text(key).to_owned();
+    }
+    caption
 }
 
 /// A control of a dialog that a caption goes to.
@@ -484,6 +506,7 @@ impl CaptionTable {
                         Control(C::GeneralLanguageLabel),
                         "settings_general.language",
                     ),
+                    (Control(C::GeneralThemeLabel), "settings_general.theme"),
                     (Control(C::GeneralSizesLabel), "settings_general.sizes"),
                     (Control(C::GeneralDatesLabel), "settings_general.dates"),
                     (Control(C::GeneralSignIn), "settings_general.sign_in"),
@@ -914,6 +937,13 @@ impl CaptionTable {
                 )],
                 plain: &[(Ok, "button.ok"), (Cancel, "button.cancel")],
             },
+            // Nothing reads this table: the caller of a message box gives
+            // every text, its title too (`win::dialog::ask`).
+            DialogId::Message => CaptionTable {
+                title: "window.title",
+                keyed: &[],
+                plain: &[],
+            },
         }
     }
 
@@ -954,7 +984,8 @@ impl CaptionTable {
             | DialogId::ServiceReport
             | DialogId::Wear
             | DialogId::FileOperationsFailed
-            | DialogId::CommandShortcut => None,
+            | DialogId::CommandShortcut
+            | DialogId::Message => None,
         }
     }
 }
@@ -1060,6 +1091,7 @@ impl WindowCaptions {
             copy_folder: ButtonCaption::new(strings, INSPECTOR_COPY_FOLDER),
             hide_details: ButtonCaption::new(strings, HIDE_DETAILS),
             show_details: ButtonCaption::new(strings, SHOW_DETAILS),
+            dark_mode: dark_mode_caption(model),
             list_buttons: [
                 ListButton::ClearFilters,
                 ListButton::SearchEverywhere,
@@ -1196,7 +1228,7 @@ fn too_many(strings: &Strings, numbers: &dyn Numbers, count: u64) -> String {
     )
 }
 
-/// A task dialog's question (DESIGN.md: Service fixes).
+/// A message box's question (DESIGN.md: Feedback).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Question {
     /// The dialog's title, which names the command, as Windows' own

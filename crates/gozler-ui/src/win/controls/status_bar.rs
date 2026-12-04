@@ -12,8 +12,8 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetParent, GetWindowRect, IsChild, SendMessageW, WM_COMMAND, WM_NCDESTROY, WM_NOTIFY, WM_SIZE,
-    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
+    GetParent, GetWindowRect, IsChild, SendMessageW, WM_COMMAND, WM_CTLCOLORMSGBOX,
+    WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
 };
 
 /// The status bar, which sizes itself to its font at the window's bottom.
@@ -195,7 +195,7 @@ impl StatusBar {
 
 /// The procedure of the status bar, before its own: it passes the
 /// notifications of the controls in its parts to its parent, which handles
-/// them as its own controls'.
+/// them as its own controls', and answers their colour requests while dark.
 unsafe extern "system" fn status_bar_procedure(
     hwnd: HWND,
     msg: u32,
@@ -213,6 +213,14 @@ unsafe extern "system" fn status_bar_procedure(
         _ => false,
     };
     match msg {
+        // The labels in its parts, on its ground.
+        WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC => {
+            if let Some(answer) =
+                crate::win::dark::answer(msg, wparam, crate::win::dark::Ground::Status)
+            {
+                return answer;
+            }
+        }
         _ if forwarded => {
             // SAFETY: the parameters are the ones Windows passed, and the
             // parent decodes them as its own controls'.

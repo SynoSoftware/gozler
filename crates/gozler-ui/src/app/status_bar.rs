@@ -69,6 +69,8 @@ pub(super) struct StatusBar {
     indexing: RefCell<Vec<Indexing>>,
     /// The main window's Show inspector, a toolbar of its one icon.
     show_details: Option<Toolbar>,
+    /// The main window's Dark mode, a toolbar of its one icon.
+    dark_mode: Option<Toolbar>,
     /// The tooltips of the main window's memory figures and files total.
     part_tips: Option<Tooltip>,
     transfer: Option<Transfer>,
@@ -79,7 +81,7 @@ pub(super) struct StatusBar {
 impl StatusBar {
     /// Creates the main window's status bar at the bottom of `parent`, with
     /// the size grip, because the person resizes the window, the memory
-    /// group and Show inspector.
+    /// group, Show inspector and Dark mode.
     pub(super) fn for_window(parent: Hwnd) -> windows::core::Result<StatusBar> {
         let mut status = StatusBar::create(parent, true)?;
         status.transfer = Some(Transfer::create(status.bar.hwnd())?);
@@ -94,6 +96,16 @@ impl StatusBar {
         )?;
         show.hwnd().set_visible(false);
         status.show_details = Some(show);
+        let id = ControlId::StatusDarkMode.id();
+        let dark = Toolbar::create(
+            status.bar.hwnd(),
+            id,
+            &[Tool::Icon {
+                id,
+                glyph: Glyph::QuietHours,
+            }],
+        )?;
+        status.dark_mode = Some(dark);
         Ok(status)
     }
 
@@ -118,6 +130,7 @@ impl StatusBar {
             .collect::<windows::core::Result<_>>()?,
             indexing: RefCell::new(Vec::new()),
             show_details: None,
+            dark_mode: None,
             part_tips: Some(Tooltip::create_areas(bar.hwnd(), 5)?),
             transfer: None,
             split: Cell::new(None),
@@ -136,6 +149,12 @@ impl StatusBar {
         if let Some(show) = self.show_details {
             show.set_text(ControlId::StatusShowDetails.id(), caption);
         }
+    }
+
+    /// The main window's Dark mode, whose tooltip, name, check mark and
+    /// availability the main window gives.
+    pub(super) fn dark_mode(&self) -> Option<Toolbar> {
+        self.dark_mode
     }
 
     /// The controls that show text in their parent's font.
@@ -239,6 +258,9 @@ impl StatusBar {
                 moves.push((show.hwnd(), rect));
             }
             show.hwnd().set_visible(layout.show_details.is_some());
+        }
+        if let (Some(dark), Some(rect)) = (self.dark_mode, layout.dark_mode) {
+            moves.push((dark.hwnd(), rect));
         }
         win::move_children(&moves);
     }

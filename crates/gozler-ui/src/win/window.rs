@@ -18,8 +18,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, COLOR_WINDOW, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromRect, MonitorFromWindow, ScreenToClient,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
+    ScreenToClient,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -39,21 +39,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_IBEAM, IDC_SIZENS, IMAGE_ICON, IsDialogMessageW,
     KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadImageW, MINMAXINFO, MSG, MSGF_DIALOGBOX,
     MSGF_MESSAGEBOX, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, PostThreadMessageW, QS_ALLINPUT, RegisterClassExW, SB_BOTTOM, SB_LINEDOWN,
-    SB_LINEUP, SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT,
-    SC_KEYMENU, SCROLLINFO, SIF_TRACKPOS, SM_CXICON, SM_CXSMICON, SW_SHOWMAXIMIZED,
-    SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SYSTEM_METRICS_INDEX, SendMessageW, SetCursor, SetTimer,
-    SetWindowLongPtrW, SetWindowPlacement, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, WA_INACTIVE, WH_MSGFILTER, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA,
-    WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
-    WM_DROPFILES, WM_ENABLE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_HOTKEY, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY,
-    WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR,
-    WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_VSCROLL,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
+    PostQuitMessage, PostThreadMessageW, QS_ALLINPUT, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
+    SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SC_KEYMENU,
+    SCROLLINFO, SIF_TRACKPOS, SM_CXICON, SM_CXSMICON, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNORMAL, SYSTEM_METRICS_INDEX, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
+    WH_MSGFILTER, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_CTLCOLOREDIT,
+    WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_ENABLE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CONTROLPARENT, WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -180,8 +180,13 @@ pub(crate) enum Message<'a> {
     SettingChange {
         regional_format: bool,
     },
+    /// Windows' app mode, light or dark, may have changed
+    /// (`WM_SETTINGCHANGE` for `ImmersiveColorSet`).
+    AppModeChange,
     /// The system colours changed, as a high contrast theme does.
     SysColorChange,
+    /// The visual style changed, as high contrast turning on or off does.
+    ThemeChanged,
     /// Windows asks whether the session may end. A handler answers 1 to
     /// let it, or 0 to hold it after [`Hwnd::block_shutdown`].
     QueryEndSession,
@@ -225,8 +230,8 @@ pub(crate) trait WindowProc: 'static {
     fn message(&self, hwnd: Hwnd, message: Message<'_>) -> Option<LRESULT>;
 }
 
-/// The system colour that a window class fills its windows' background
-/// with.
+/// The colour that a window class fills its windows' background with: a
+/// system colour, or its dark form (`win::dark`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Background {
     /// The window colour, as File Explorer's views have.
@@ -292,22 +297,10 @@ pub(crate) fn register_class<W: WindowProc>(
         hIconSm: load_icon(icon, SM_CXSMICON),
         // SAFETY: IDC_ARROW is a predefined cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
-        // The documented way to name a system colour as a class brush.
-        hbrBackground: HBRUSH(
-            (match background {
-                Background::Window => COLOR_WINDOW,
-                Background::Dialog => COLOR_BTNFACE,
-            }
-            .0 + 1) as isize as *mut _,
-        ),
         lpszClassName: PCWSTR(name.as_ptr()),
         ..Default::default()
     };
-    // SAFETY: `class` is complete, and RegisterClassExW copies the name.
-    if unsafe { RegisterClassExW(&class) } == 0 {
-        return Err(windows::core::Error::from_thread());
-    }
-    Ok(())
+    super::dark::register_class(class, background)
 }
 
 /// Creates a hidden top-level window of the class `class`, owned by `state`.
@@ -977,6 +970,10 @@ unsafe extern "system" fn procedure<W: WindowProc>(
         // SAFETY: the parameters are the ones Windows passed.
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    // SAFETY: as above.
+    if let Some(answer) = unsafe { super::dark::menu_bar(Hwnd(hwnd), msg, wparam, lparam) } {
+        return answer;
+    }
     if msg == WM_NCCREATE {
         // SAFETY: WM_NCCREATE's lparam is the CREATESTRUCTW of the
         // CreateWindowExW call, whose lpCreateParams is the Rc::into_raw
@@ -1018,7 +1015,23 @@ unsafe extern "system" fn procedure<W: WindowProc>(
     }
     // SAFETY: each pointer is decoded only for the message that carries it.
     let message = unsafe { decode(msg, wparam, lparam) };
-    match state.message(Hwnd(hwnd), message) {
+    let answer = state.message(Hwnd(hwnd), message);
+    if msg == WM_CREATE {
+        // The window's controls exist now, and it is not shown yet.
+        let window = Hwnd(hwnd);
+        if window.styles().0.contains(WS_CHILD) {
+            super::dark::control(window);
+        } else {
+            super::dark::theme(window);
+        }
+    }
+    let answer = answer.or_else(|| {
+        (WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC)
+            .contains(&msg)
+            .then(|| super::dark::answer(msg, wparam, super::dark::ground_of(Hwnd(hwnd))))
+            .flatten()
+    });
+    match answer {
         Some(result) => result,
         // SAFETY: the parameters are the ones Windows passed.
         None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1168,14 +1181,21 @@ unsafe fn decode<'a>(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Message<'a> {
                 None => Message::Other(msg),
             }
         }
-        WM_SETTINGCHANGE => Message::SettingChange {
+        WM_SETTINGCHANGE => {
             // SAFETY: WM_SETTINGCHANGE's lparam is null or a NUL-terminated
             // string that names the changed area.
-            regional_format: lparam.0 != 0
-                && unsafe { PCWSTR(lparam.0 as *const u16).to_string() }
-                    .is_ok_and(|area| area == "intl"),
-        },
+            let area = (lparam.0 != 0)
+                .then(|| unsafe { PCWSTR(lparam.0 as *const u16).to_string() }.ok())
+                .flatten();
+            match area.as_deref() {
+                Some("ImmersiveColorSet") => Message::AppModeChange,
+                area => Message::SettingChange {
+                    regional_format: area == Some("intl"),
+                },
+            }
+        }
         WM_SYSCOLORCHANGE => Message::SysColorChange,
+        WM_THEMECHANGED => Message::ThemeChanged,
         WM_QUERYENDSESSION => Message::QueryEndSession,
         WM_ENDSESSION => Message::EndSession {
             ending: wparam.0 != 0,
@@ -1352,12 +1372,6 @@ impl Hwnd {
         // SAFETY: a stale handle gives 0, which falls back to 96.
         let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.0) };
         Dpi::new(dpi).unwrap_or(Dpi::new(96).expect("96 is not zero"))
-    }
-
-    /// The width of the work area of the monitor that shows the window,
-    /// which leaves out the taskbar.
-    pub(crate) fn work_area_width(self) -> Px {
-        self.work_area().width
     }
 
     /// The work area of the monitor that shows the window, which leaves out

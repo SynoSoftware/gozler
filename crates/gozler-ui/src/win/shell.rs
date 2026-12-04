@@ -752,7 +752,7 @@ fn set_string_in(root: HKEY, key: &str, name: Option<&str>, value: &str) -> io::
 /// Reads the value `name` of the current user's key `key` into `data`, of
 /// the type `kind`, and returns its length in bytes; with no `data`, it
 /// only asks whether the value exists.
-fn get_value(
+pub(super) fn get_value(
     key: &str,
     name: Option<&str>,
     kind: REG_ROUTINE_FLAGS,

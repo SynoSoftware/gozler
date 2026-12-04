@@ -3,7 +3,7 @@
 
 use super::Hwnd;
 use super::clipboard::CopyFailure;
-use super::gdi::{Font, muted_text, system_color};
+use super::gdi::{Font, muted_text, system_brush, system_color};
 use super::window::offer_key;
 use crate::core::layout::{Dpi, Px};
 use crate::core::viewer::{Encoding, char_offset};
@@ -11,8 +11,8 @@ use crate::core::viewer_window::{Found, ScrollBar, ShownRow};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, ETO_CLIPPED,
-    ETO_OPAQUE, EndPaint, ExtTextOutW, FillRect, GetSysColorBrush, HBRUSH, HDC, HGDIOBJ,
-    PAINTSTRUCT, SelectObject, SetBkColor, SetTextColor,
+    ETO_OPAQUE, EndPaint, ExtTextOutW, FillRect, HDC, HGDIOBJ, PAINTSTRUCT, SelectObject,
+    SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
@@ -22,7 +22,7 @@ use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateCaret, CreateWindowExW, DLGC_WANTARROWS, DLGC_WANTCHARS, DefWindowProcW,
-    DestroyCaret, GetParent, HMENU, IDC_ARROW, LoadCursorW, RegisterClassExW, SB_VERT, SCROLLINFO,
+    DestroyCaret, GetParent, HMENU, IDC_ARROW, LoadCursorW, SB_VERT, SCROLLINFO,
     SIF_DISABLENOSCROLL, SIF_PAGE, SIF_POS, SIF_RANGE, SM_CYCAPTION, SPI_GETCARETWIDTH,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetCaretPos, ShowCaret,
     SystemParametersInfoW, WM_ERASEBKGND, WM_GETDLGCODE, WM_KEYDOWN, WM_KILLFOCUS,
@@ -70,16 +70,10 @@ pub(crate) fn register_area() -> windows::core::Result<()> {
         hInstance: instance.into(),
         // SAFETY: IDC_ARROW is a predefined cursor.
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
-        // The documented way to name a system colour as a class brush.
-        hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
         lpszClassName: AREA_CLASS,
         ..Default::default()
     };
-    // SAFETY: `class` is complete.
-    if unsafe { RegisterClassExW(&class) } == 0 {
-        return Err(windows::core::Error::from_thread());
-    }
-    Ok(())
+    super::dark::register_class(class, super::window::Background::Window)
 }
 
 /// Creates the area in `parent`. `Tab` reaches it, and it keeps the arrow
@@ -104,6 +98,8 @@ pub(crate) fn create_area(parent: Hwnd, id: u16) -> windows::core::Result<Hwnd> 
             None,
         )
     }?;
+    // Its scroll bar.
+    super::dark::control(Hwnd(hwnd));
     Ok(Hwnd(hwnd))
 }
 
@@ -204,7 +200,7 @@ pub(crate) fn paint_area(area: Hwnd, text: &AreaText) {
         );
         let dc = if buffer == 0 { screen } else { buffered };
         let previous = SelectObject(dc, HGDIOBJ(text.font.handle().0));
-        let window = GetSysColorBrush(COLOR_WINDOW);
+        let window = system_brush(COLOR_WINDOW);
         SetBkColor(dc, system_color(COLOR_WINDOW));
         let fill = |top: i32, bottom: i32| {
             if top < bottom {

@@ -11,6 +11,7 @@ pub(crate) mod accounts;
 pub(crate) mod clipboard;
 pub(crate) mod compare;
 pub(crate) mod controls;
+pub(crate) mod dark;
 pub(crate) mod dialog;
 pub(crate) mod drop_target;
 pub(crate) mod file_operations;

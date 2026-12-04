@@ -56,7 +56,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PASTE,
     WM_RBUTTONDOWN, WM_SETTEXT, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WM_UNDO, WM_UNICHAR,
-    WM_VSCROLL, WS_EX_CLIENTEDGE, WS_HSCROLL, WS_TABSTOP, WS_VSCROLL,
+    WM_VSCROLL, WS_HSCROLL, WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -211,7 +211,7 @@ impl RichText {
         // height and the two scroll as far.
         let style =
             ES_AUTOVSCROLL as u32 | ES_DISABLENOSCROLL | WS_TABSTOP.0 | WS_VSCROLL.0 | WS_HSCROLL.0;
-        let side = Self::create(parent, id, style, WS_EX_CLIENTEDGE, RichKind::Side, 0)?;
+        let side = Self::create(parent, id, style, RichKind::Side, 0)?;
         send(
             side.0,
             EM_SETEVENTMASK,
@@ -229,34 +229,34 @@ impl RichText {
     ) -> windows::core::Result<RichText> {
         let data = side.0.0.0 as usize;
         let style = ES_AUTOVSCROLL as u32;
-        Self::create(
-            parent,
-            id,
-            style,
-            WINDOW_EX_STYLE(0),
-            RichKind::Numbers,
-            data,
-        )
+        Self::create(parent, id, style, RichKind::Numbers, data)
     }
 
     pub(crate) fn create_list(parent: Hwnd, id: u16) -> windows::core::Result<RichText> {
         let style = WS_TABSTOP.0 | WS_HSCROLL.0;
-        Self::create(parent, id, style, WS_EX_CLIENTEDGE, RichKind::List, 0)
+        Self::create(parent, id, style, RichKind::List, 0)
     }
 
     /// Creates the control in `parent`, read-only, without wrapping or
-    /// undo, and with no limit on its text; its subclass keeps `data`.
+    /// undo, and with no limit on its text; its subclass keeps `data`. It
+    /// has no edge: RichEdit draws only the classic 3D one, which no visual
+    /// style reaches, and its own ground already sets it apart.
     fn create(
         parent: Hwnd,
         id: u16,
         style: u32,
-        ex_style: WINDOW_EX_STYLE,
         kind: RichKind,
         data: usize,
     ) -> windows::core::Result<RichText> {
         load_rich_edit()?;
         let base = (ES_MULTILINE | ES_READONLY | ES_AUTOHSCROLL) as u32 | ES_NOOLEDRAGDROP;
-        let hwnd = child(parent, RICH_EDIT_CLASS, base | style, ex_style, id)?;
+        let hwnd = child(
+            parent,
+            RICH_EDIT_CLASS,
+            base | style,
+            WINDOW_EX_STYLE(0),
+            id,
+        )?;
         send(hwnd, EM_SETUNDOLIMIT, 0, 0);
         send(hwnd, EM_EXLIMITTEXT, 0, 0x7FFF_FFFE);
         // A target device of none with a line width of 1 turns wrapping off.
@@ -813,10 +813,15 @@ pub(crate) fn palette() -> Palette {
             gap_back: rgb(system_color(COLOR_BTNFACE)),
         };
     }
-    // Fluent's red for errors and removals. As in Total Commander, the
-    // words that differ show in red on the text's own background, and a row
-    // that differs, or has no line, is grey in the line-number column.
-    let red = Rgb(0xC4, 0x2B, 0x1C);
+    // Fluent's red for errors and removals, the lighter one on a dark
+    // ground. As in Total Commander, the words that differ show in red on
+    // the text's own background, and a row that differs, or has no line, is
+    // grey in the line-number column.
+    let red = if super::dark::is_dark() {
+        Rgb(0xFF, 0x99, 0xA4)
+    } else {
+        Rgb(0xC4, 0x2B, 0x1C)
+    };
     let grey = window.mixed(text, 8);
     Palette {
         text,

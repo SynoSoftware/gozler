@@ -14,8 +14,8 @@ use std::ops::Range;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_GRAYTEXT, COLOR_WINDOWTEXT, DC_BRUSH, DT_CALCRECT, DT_END_ELLIPSIS, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, DrawFocusRect, FillRect, GetStockObject, GetSysColor, HBRUSH,
-    HGDIOBJ, SelectObject, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
+    DT_SINGLELINE, DT_VCENTER, DrawFocusRect, FillRect, GetStockObject, HBRUSH, HGDIOBJ,
+    SelectObject, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::UI::Controls::{
     BCN_DROPDOWN, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDIS_FOCUS,
@@ -23,12 +23,12 @@ use windows::Win32::UI::Controls::{
     CDRF_NOTIFYPOSTPAINT, CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, HDI_WIDTH,
     HDN_DIVIDERDBLCLICKW, HDN_ENDDRAG, HDN_ITEMCHANGEDW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT,
     LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED, LVIS_OVERLAYMASK,
-    LVIS_SELECTED, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW, LVM_GETSUBITEMRECT, LVN_BEGINDRAG,
-    LVN_BEGINRDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_GETINFOTIPW, LVN_ITEMACTIVATE,
-    LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_ODCACHEHINT, LVN_ODFINDITEMW, LVN_ODSTATECHANGED,
-    NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RCLICK, NM_SETFOCUS, NMHDR, NMHEADERW,
-    NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVGETINFOTIPW, NMLVODSTATECHANGE,
-    NMMOUSE,
+    LVIS_SELECTED, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW, LVM_GETSUBITEMRECT, LVM_GETTEXTBKCOLOR,
+    LVM_GETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINRDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW,
+    LVN_GETINFOTIPW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_ODCACHEHINT,
+    LVN_ODFINDITEMW, LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS,
+    NM_RCLICK, NM_SETFOCUS, NMHDR, NMHEADERW, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW,
+    NMLVDISPINFOW, NMLVGETINFOTIPW, NMLVODSTATECHANGE, NMMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
@@ -438,10 +438,10 @@ const CLR_DEFAULT: COLORREF = COLORREF(0xFF00_0000);
 /// `clrTextBk` that has the list draw text without filling behind it.
 const CLR_NONE: COLORREF = COLORREF(0xFFFF_FFFF);
 
-/// The fill of a selected row in the list that has the focus: File
-/// Explorer's light blue, behind the text and the icon, without the border
-/// that the "Explorer" visual style draws around each row (DESIGN.md:
-/// Selecting entries).
+/// The fill of a selected row in the list that has the focus while light:
+/// File Explorer's light blue, behind the text and the icon, without the
+/// border that the "Explorer" visual style draws around each row
+/// (DESIGN.md: Selecting entries). `win::dark` gives the dark fills.
 const SELECTED_FILL: COLORREF = COLORREF(0x00FF_E8CC);
 
 /// The fill of the focused row when it is not selected: a light gray, so
@@ -579,12 +579,14 @@ impl CustomDraw<'_> {
         // File Explorer's does; high contrast keeps the system colours.
         let (focused, selected) = self.list.row_state(row as u64);
         let in_focus = Hwnd::focused() == Some(self.list.hwnd());
+        let (selected_fill, focused_fill) =
+            super::dark::row_fills().unwrap_or((SELECTED_FILL, FOCUSED_FILL));
         let fill = if high_contrast() {
             None
         } else if selected && (in_focus || keys_here) {
-            Some(SELECTED_FILL)
+            Some(selected_fill)
         } else if focused && !selected && (in_focus || keys_here) {
-            Some(FOCUSED_FILL)
+            Some(focused_fill)
         } else {
             None
         };
@@ -600,8 +602,9 @@ impl CustomDraw<'_> {
         if let Some(colour) = fill {
             self.fill_row(colour);
         } else if self.draw.clrTextBk == CLR_NONE {
-            // The list keeps the colours it was given for the rows after.
-            self.draw.clrTextBk = CLR_DEFAULT;
+            // The list keeps the colours it was given for the rows after, so
+            // this row gets the list's own back, the dark one while dark.
+            self.draw.clrTextBk = self.list_colour(LVM_GETTEXTBKCOLOR);
         }
         if outlined {
             self.draw.nmcd.uItemState.0 &= !CDIS_FOCUS.0;
@@ -681,13 +684,24 @@ impl CustomDraw<'_> {
         (index, (overlay != 0).then_some(overlay))
     }
 
+    /// The colour that `message`, `LVM_GETTEXTCOLOR` or `LVM_GETTEXTBKCOLOR`,
+    /// reads of the list being drawn.
+    fn list_colour(&self, message: u32) -> COLORREF {
+        // SAFETY: plain values, sent to the list that is drawing.
+        let colour = unsafe { SendMessageW(self.list.hwnd().0, message, None, None) };
+        COLORREF(colour.0 as u32)
+    }
+
     /// Has the list draw the row at `DrawStage::Row` in grey, unless the
     /// list gives the row a colour of its own, as a selected row has in high
     /// contrast, where grey on the selection would not read. The list then
     /// draws every cell, its icon, its alignment and its ellipsis as in any
     /// row. Answer [`DrawAnswer::NewColour`].
     pub(crate) fn draw_row_grey(&mut self) {
-        if self.draw.clrText == CLR_DEFAULT {
+        // A list that `win::dark` themed has a text colour of its own, which
+        // every row that has none of its own is given.
+        let text = self.draw.clrText;
+        if text == CLR_DEFAULT || text == self.list_colour(LVM_GETTEXTCOLOR) {
             self.draw.clrText = system_color(COLOR_GRAYTEXT);
         }
     }
@@ -817,13 +831,15 @@ impl CustomDraw<'_> {
         rect
     }
 
-    /// The colour the list gives the text of the row's state.
+    /// The colour the list gives the text of the row's state. A row with no
+    /// colour of its own, such as the row under the pointer, takes the
+    /// list's, as the list's own cells do: dark mode's light text while dark.
     fn text_colour(&self) -> COLORREF {
         match self.draw.clrText {
-            CLR_DEFAULT => COLORREF(
-                // SAFETY: no parameters.
-                unsafe { GetSysColor(COLOR_WINDOWTEXT) },
-            ),
+            CLR_DEFAULT => match self.list_colour(LVM_GETTEXTCOLOR) {
+                CLR_DEFAULT => system_color(COLOR_WINDOWTEXT),
+                colour => colour,
+            },
             colour => colour,
         }
     }

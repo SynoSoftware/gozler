@@ -354,13 +354,19 @@ pub(crate) enum DateRange {
 /// Why the Custom date dialog's input is not a range (DESIGN.md: Dialogs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DateRangeError {
-    /// Neither check box is on.
+    FromNotADate,
+    ToNotADate,
+    /// Both boxes are empty.
     Neither,
     FromAfterTo,
 }
 
 impl DateRange {
-    pub(crate) fn new(from: Option<Day>, to: Option<Day>) -> Result<DateRange, DateRangeError> {
+    /// The range of the dialog's `from` and `to`, each a day written as a
+    /// range is saved, such as `2026-10-11`, or empty for an open end.
+    pub(crate) fn parse(from: &str, to: &str) -> Result<DateRange, DateRangeError> {
+        let from = day(from).ok_or(DateRangeError::FromNotADate)?;
+        let to = day(to).ok_or(DateRangeError::ToNotADate)?;
         match (from, to) {
             (None, None) => Err(DateRangeError::Neither),
             (Some(from), None) => Ok(DateRange::From(from)),
@@ -370,14 +376,27 @@ impl DateRange {
         }
     }
 
-    /// The days the dialog shows, From and To.
-    pub(crate) fn days(self) -> (Option<Day>, Option<Day>) {
-        match self {
+    /// The dialog's From and To for the range, as [`DateRange::parse`]
+    /// reads them back.
+    pub(crate) fn fields(self) -> (String, String) {
+        let (from, to) = match self {
             DateRange::From(from) => (Some(from), None),
             DateRange::Until(to) => (None, Some(to)),
             DateRange::Between(from, to) => (Some(from), Some(to)),
-        }
+        };
+        let field = |day: Option<Day>| day.map_or_else(String::new, |day| day.0.to_string());
+        (field(from), field(to))
     }
+}
+
+/// The day `text` writes: `Some(None)` when it is empty, `None` when it is
+/// not a date.
+fn day(text: &str) -> Option<Option<Day>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(None);
+    }
+    text.parse().ok().map(|date| Some(Day(date)))
 }
 
 /// The Date modified group's choice.
@@ -901,6 +920,26 @@ mod tests {
         assert_eq!(
             filters.chosen_folders,
             [r"C:\two", r"C:\c", r"C:\d", r"C:\e", r"C:\six"]
+        );
+    }
+
+    /// An empty box is an open end, and a typo names its box, so the
+    /// dialog points its balloon at the right one.
+    #[test]
+    fn a_custom_date_reads_typed_days_and_open_ends() {
+        let day = |text: &str| Day(text.parse().expect("the literal is a date"));
+        assert_eq!(
+            DateRange::parse(" 2026-10-11 ", ""),
+            Ok(DateRange::From(day("2026-10-11")))
+        );
+        assert_eq!(
+            DateRange::parse("", "11.10.2026"),
+            Err(DateRangeError::ToNotADate)
+        );
+        assert_eq!(DateRange::parse("", " "), Err(DateRangeError::Neither));
+        assert_eq!(
+            DateRange::parse("2026-10-12", "2026-10-11"),
+            Err(DateRangeError::FromAfterTo)
         );
     }
 
