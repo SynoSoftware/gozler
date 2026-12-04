@@ -2783,7 +2783,7 @@ fn visit_candidates<const READS_PATH: bool>(
         let matched = Matched::Every {
             slots: index.slot_count(),
         };
-        scan.keep_in_name_order(index.names_by_key(dir == SortDir::Desc), matched);
+        scan.keep_ordered(index.names_by_key(dir == SortDir::Desc), matched);
         return;
     }
 
@@ -2894,7 +2894,7 @@ fn visit_candidates<const READS_PATH: bool>(
             && !index.has_orphans()
         {
             if let Some(dir) = scan.limited_name_sort()
-                && scan.keep_names_in_order(&names, dir)
+                && scan.keep_named(&names, dir)
             {
                 return;
             }
@@ -3042,7 +3042,7 @@ fn visit_where<const READS_PATH: bool>(
 const SLOT_PASS_SHARE: usize = 16;
 
 /// The share of a volume's names, as one in this many, from which
-/// [`Scan::keep_names_in_order`] finds the first matched names in key order
+/// [`Scan::keep_named`] finds the first matched names in key order
 /// by a walk of every name in that order ([`VolumeIndex::names_by_key`])
 /// instead of a sort of the matched names' keys. The walk stops at the page,
 /// after about the limit times this many names when the matched names lie
@@ -3187,8 +3187,12 @@ fn for_each_name_containing(
         // most of the pass. `max` moves past an empty needle, which matches
         // at every position.
         let start = pairs[cursor].folded as usize;
-        let len = index.folded_name_of(cursor as NameId).len();
-        let next_name = (start + len + 1).max(pos + 1);
+        // The next name starts right after this one's NUL, at the end of the
+        // arena for the last name.
+        let end = pairs
+            .get(cursor + 1)
+            .map_or(hay.len(), |next| next.folded as usize);
+        let next_name = end.max(pos + 1);
         // The NUL around a name is no letter or digit, so it reads as the
         // edge of the name, as the edge of a text does in [`occurrences`].
         let counts = match term_match {
@@ -3536,7 +3540,7 @@ impl<'q, 'i> Scan<'q, 'i> {
 
     /// The direction of the sort when [`find_matches`] keeps the matches for
     /// a limited page sorted by name, which a walk of the names in key order
-    /// fills ([`Self::keep_in_name_order`]).
+    /// fills ([`Self::keep_ordered`]).
     fn limited_name_sort(&self) -> Option<SortDir> {
         self.kept
             .as_ref()
@@ -3550,7 +3554,7 @@ impl<'q, 'i> Scan<'q, 'i> {
     /// name, until the records fill the limit and hold every entry whose
     /// keys equal the last one's. `matched` is every match. It tests no
     /// entry, so only a stopped request ends it, not the time limit.
-    fn keep_in_name_order(&mut self, names: impl Iterator<Item = (u32, NameId)>, matched: Matched) {
+    fn keep_ordered(&mut self, names: impl Iterator<Item = (u32, NameId)>, matched: Matched) {
         let index = self.index;
         let limit = (self.kept.as_ref())
             .expect("a sort by name keeps its matches")
@@ -3586,11 +3590,11 @@ impl<'q, 'i> Scan<'q, 'i> {
     /// that the names alone decide: every entry that bears one of `names`.
     /// One pass over every slot sets the bit of each match, which reads no
     /// key, and the records come from the first names in the order of their
-    /// keys ([`Self::keep_in_name_order`]), so only the page's entries are
+    /// keys ([`Self::keep_ordered`]), so only the page's entries are
     /// keyed. Returns `false`, keeping nothing, when the names hold at most
     /// one entry in [`SLOT_PASS_SHARE`] of the volume: then a visit of each
     /// entry through its name's chain costs less than the pass.
-    fn keep_names_in_order(&mut self, names: &[NameId], dir: SortDir) -> bool {
+    fn keep_named(&mut self, names: &[NameId], dir: SortDir) -> bool {
         let index = self.index;
         let Some(named) = slot_pass(index, names) else {
             return false;
@@ -3609,7 +3613,7 @@ impl<'q, 'i> Scan<'q, 'i> {
             kept.matched = Matched::Slots(matched);
         } else if names.len() * NAME_WALK_SHARE >= index.name_pairs().len() {
             let in_order = index.names_by_key(descending);
-            self.keep_in_name_order(
+            self.keep_ordered(
                 in_order.filter(|&(_, id)| named.contains(id)),
                 Matched::Slots(matched),
             );
@@ -3622,7 +3626,7 @@ impl<'q, 'i> Scan<'q, 'i> {
             if descending {
                 in_order.reverse();
             }
-            self.keep_in_name_order(in_order.into_iter(), Matched::Slots(matched));
+            self.keep_ordered(in_order.into_iter(), Matched::Slots(matched));
         }
         true
     }
@@ -4023,8 +4027,9 @@ struct Kept {
     /// [`Matched::Records`] while the records hold every match, so a search
     /// that keeps them all allocates no bit for each slot of the volume, and
     /// from the first dropped match on, the slot of every match. A walk that
-    /// gives up visits its matches again in the scan after it, which sets
-    /// their bits again, so each counts once.
+    /// gives up clears the records, and the scan after it visits its matches
+    /// again: as slots they set their bits again, and as records they are
+    /// kept again, so each counts once.
     matched: Matched,
     sort: SortSpec,
     /// How many records the rows take, or `usize::MAX` for every one.
