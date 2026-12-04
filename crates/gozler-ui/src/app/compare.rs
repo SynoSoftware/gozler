@@ -581,7 +581,7 @@ impl Controls {
             RichText::create_numbers(hwnd, ControlId::CompareRightNumbers.id(), sides[1])?,
         ];
         let list = RichText::create_list(hwnd, ControlId::CompareList.id())?;
-        let status = StatusBar::create(hwnd, ControlId::CompareStatus.id(), true)?;
+        let status = StatusBar::create(hwnd, ControlId::CompareStatus.id())?;
         let tips = Tooltip::create(
             hwnd,
             &[

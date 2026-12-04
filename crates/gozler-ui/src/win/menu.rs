@@ -1,26 +1,31 @@
 //! The menu bar and the accelerator table, built from what
 //! `core::commands` says (DESIGN.md: window rule 9).
 
-use super::gdi::{menu_bitmap, system_color};
+use super::gdi::{icon_bitmap, menu_bitmap, system_color};
 use super::keys::virtual_key;
 use super::{Hwnd, wide};
 use crate::core::commands::{Keystroke, Mark, MenuNode};
 use crate::core::glyph::Glyph;
 use crate::core::layout::{Px, icon_glyph_height};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_GRAYTEXT, COLOR_MENUTEXT, HBITMAP};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_GRAYTEXT, COLOR_MENUTEXT, HBITMAP, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
+};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::UI::Accessibility::{CAccPropServices, IAccPropServices, PROPID_ACC_NAME};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_DOWN;
 use windows::Win32::UI::WindowsAndMessaging::{
     ACCEL, ACCEL_VIRT_FLAGS, CheckMenuItem, CreateAcceleratorTableW, CreateMenu, CreatePopupMenu,
     DestroyAcceleratorTable, DestroyMenu, EnableMenuItem, FALT, FCONTROL, FSHIFT, FVIRTKEY,
-    GetMenu, GetMenuInfo, GetMenuItemCount, GetMenuItemInfoW, HACCEL, HMENU, InsertMenuItemW,
-    MENU_ITEM_TYPE, MENUINFO, MENUITEMINFOW, MF_BYCOMMAND, MF_CHECKED, MF_ENABLED, MF_GRAYED,
-    MF_UNCHECKED, MFT_RADIOCHECK, MFT_RIGHTJUSTIFY, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP,
-    MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STRING, MIIM_SUBMENU, MIM_MENUDATA, MIM_STYLE,
-    MNS_CHECKORBMP, MSG, PostMessageW, SetMenu, SetMenuDefaultItem, SetMenuInfo, SetMenuItemInfoW,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateAcceleratorW, WM_KEYDOWN, WM_NULL,
+    GetMenu, GetMenuInfo, GetMenuItemCount, GetMenuItemID, GetMenuItemInfoW, HACCEL, HMENU,
+    InsertMenuItemW, MENU_ITEM_STATE, MENU_ITEM_TYPE, MENUINFO, MENUITEMINFOW, MF_BYCOMMAND,
+    MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_UNCHECKED, MFS_ENABLED, MFS_GRAYED, MFT_RADIOCHECK,
+    MFT_RIGHTJUSTIFY, MFT_SEPARATOR, MFT_STRING, MIIM_BITMAP, MIIM_DATA, MIIM_FTYPE, MIIM_ID,
+    MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, MIM_MENUDATA, MIM_STYLE, MNS_CHECKORBMP, MSG,
+    PostMessageW, SetMenu, SetMenuDefaultItem, SetMenuInfo, SetMenuItemInfoW, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateAcceleratorW, WM_KEYDOWN, WM_NULL,
 };
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 /// A menu handle, and the side of its items' icons in its window's pixels.
 /// A menu bar that a window shows is destroyed with the window or by
@@ -31,10 +36,10 @@ pub(crate) struct Menu {
     icon_side: Px,
 }
 
-/// Gives `window` a menu bar of `menus`, each a [`MenuNode::Submenu`], and
-/// destroys the bar it had, which no window shows any more. The window
-/// calls it again when its DPI changes, because the icons are bitmaps of
-/// one size.
+/// Gives `window` a menu bar of `menus`, each a [`MenuNode::Submenu`] or a
+/// [`MenuNode::BarIcon`], and destroys the bar it had, which no window shows
+/// any more. The window calls it again when its DPI changes, because the
+/// icons are bitmaps of one size.
 ///
 /// A bar with the same titles at the same DPI keeps its items and gets only
 /// new menus, so it is not drawn again (DESIGN.md: Painting); `SetMenu`
@@ -43,7 +48,13 @@ pub(crate) fn replace_menu_bar(window: Hwnd, menus: &[MenuNode]) -> windows::cor
     let old = Menu::of(window);
     if let Some(old) = old.filter(|old| old.built_side() == old.icon_side && old.has_titles(menus))
     {
-        return old.replace_submenus(menus);
+        old.replace_submenus(menus)?;
+        for node in menus {
+            if let MenuNode::BarIcon { id, enabled, .. } = node {
+                set_bar_icon(window, *id, *enabled);
+            }
+        }
+        return Ok(());
     }
     let bar = Menu {
         // SAFETY: no parameters.
@@ -71,9 +82,95 @@ pub(crate) fn replace_menu_bar(window: Hwnd, menus: &[MenuNode]) -> windows::cor
         return Err(error);
     }
     if let Some(old) = old {
+        old.remove_names();
         old.destroy();
     }
     Ok(())
+}
+
+/// Greys or enables the icon `id` of `window`'s menu bar and gives it the
+/// menu's colours of now, and marks the window's frame to be drawn again
+/// only when that changes the item.
+pub(crate) fn set_bar_icon(window: Hwnd, id: u16, enabled: bool) {
+    let Some(bar) = Menu::of(window) else {
+        return;
+    };
+    let mut item = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_STATE | MIIM_BITMAP | MIIM_DATA,
+        ..Default::default()
+    };
+    // SAFETY: `item` is a local that the call fills in; an ID the menu
+    // lacks fails.
+    if unsafe { GetMenuItemInfoW(bar.handle, u32::from(id), false, &mut item) }.is_err() {
+        return;
+    }
+    let Some(glyph) = Glyph::from_data(item.dwItemData) else {
+        return;
+    };
+    let (bitmap, state) = bar_icon_look(glyph, bar.built_side(), enabled);
+    // Windows adds other bits, such as the highlight, to the state it
+    // reports.
+    let greyed = item.fState.0 & MFS_GRAYED.0 != 0;
+    if item.hbmpItem == bitmap && greyed != enabled {
+        return;
+    }
+    item.fMask = MIIM_STATE | MIIM_BITMAP;
+    item.fState = state;
+    item.hbmpItem = bitmap;
+    // SAFETY: plain values; the bitmap lives as long as the thread.
+    if unsafe { SetMenuItemInfoW(bar.handle, u32::from(id), false, &item) }.is_ok() {
+        // SAFETY: plain values; the presenter paints what is marked when
+        // the update ends.
+        let _ = unsafe { RedrawWindow(Some(window.0), None, None, RDW_INVALIDATE | RDW_FRAME) };
+    }
+}
+
+/// The bitmap and state of an icon of the menu bar, in the menu's colours of
+/// now; no bitmap when the icon font lacks the glyph or GDI fails.
+fn bar_icon_look(glyph: Glyph, side: Px, enabled: bool) -> (HBITMAP, MENU_ITEM_STATE) {
+    let (color, state) = if enabled {
+        (COLOR_MENUTEXT, MFS_ENABLED)
+    } else {
+        (COLOR_GRAYTEXT, MFS_GRAYED)
+    };
+    let bitmap = icon_bitmap(glyph, side, system_color(color)).unwrap_or_default();
+    (bitmap, state)
+}
+
+/// The side of the icons of the menu bar `bar`, as it was built.
+pub(super) fn bar_icon_side(bar: HMENU) -> Px {
+    Menu {
+        handle: bar,
+        icon_side: Px(0),
+    }
+    .built_side()
+}
+
+/// Gives the item at `position` of `menu` the name `name` for screen
+/// readers, because it shows only an icon; `None` removes it. Windows keeps
+/// the name by the menu's handle, which it reuses, so a bar's names go
+/// before the bar does. The window's thread has COM; without it the item has
+/// no name.
+fn set_item_name(menu: HMENU, position: u32, name: Option<&str>) {
+    // SAFETY: a COM object that Windows documents for this use.
+    let services: windows::core::Result<IAccPropServices> =
+        unsafe { CoCreateInstance(&CAccPropServices, None, CLSCTX_INPROC_SERVER) };
+    let Ok(services) = services else {
+        return;
+    };
+    // A menu's items are its accessible children, counted from 1.
+    let child = position + 1;
+    let Some(name) = name else {
+        // SAFETY: plain values and a slice that outlives the call.
+        let _ = unsafe { services.ClearHmenuProps(menu, child, &[PROPID_ACC_NAME]) };
+        return;
+    };
+    let name = wide(name);
+    // SAFETY: `name` is a NUL-terminated string that outlives the call,
+    // which copies it.
+    let _ =
+        unsafe { services.SetHmenuPropStr(menu, child, PROPID_ACC_NAME, PCWSTR(name.as_ptr())) };
 }
 
 impl Menu {
@@ -129,11 +226,24 @@ impl Menu {
                     };
                     item.hSubMenu = submenu.handle;
                 }
+                MenuNode::BarIcon {
+                    id, glyph, enabled, ..
+                } => {
+                    item.fMask |= MIIM_ID | MIIM_STATE | MIIM_BITMAP | MIIM_DATA;
+                    // It stands at the right end, after the Language menu.
+                    item.fType = MFT_RIGHTJUSTIFY;
+                    item.wID = u32::from(*id);
+                    (item.hbmpItem, item.fState) = bar_icon_look(*glyph, self.icon_side, *enabled);
+                    item.dwItemData = glyph.data();
+                }
             }
             item.dwTypeData = PWSTR(text.as_mut_ptr());
             // SAFETY: `item` and its text outlive the call, which copies
             // them; a submenu then belongs to this menu.
             unsafe { InsertMenuItemW(self.handle, position as u32, true, &item) }?;
+            if let MenuNode::BarIcon { name, .. } = node {
+                set_item_name(self.handle, position as u32, Some(name));
+            }
         }
         Ok(())
     }
@@ -312,8 +422,22 @@ impl Menu {
         Px(i32::try_from(info.dwMenuData).unwrap_or(0))
     }
 
-    /// Whether the bar's items are the titles of `menus`, each a
-    /// [`MenuNode::Submenu`], in the same order and alignment.
+    /// Removes the names that [`set_item_name`] gave the bar's icons, the
+    /// items that have an ID, because a submenu's title has none.
+    fn remove_names(self) {
+        // SAFETY: plain values.
+        let count = unsafe { GetMenuItemCount(Some(self.handle)) };
+        for position in 0..count {
+            // SAFETY: plain values; a submenu answers -1.
+            if unsafe { GetMenuItemID(self.handle, position) } != u32::MAX {
+                set_item_name(self.handle, position.unsigned_abs(), None);
+            }
+        }
+    }
+
+    /// Whether the bar's items are those of `menus`: the titles of the
+    /// [`MenuNode::Submenu`]s and the IDs of the [`MenuNode::BarIcon`]s, in
+    /// the same order and alignment.
     fn has_titles(self, menus: &[MenuNode]) -> bool {
         // SAFETY: plain values.
         let count = unsafe { GetMenuItemCount(Some(self.handle)) };
@@ -321,6 +445,11 @@ impl Menu {
             return false;
         }
         menus.iter().enumerate().all(|(position, node)| {
+            if let MenuNode::BarIcon { id, .. } = node {
+                // SAFETY: plain values.
+                let shown = unsafe { GetMenuItemID(self.handle, position as i32) };
+                return shown == u32::from(*id);
+            }
             let MenuNode::Submenu {
                 text,
                 aligned_right,

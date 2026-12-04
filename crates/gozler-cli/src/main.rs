@@ -483,6 +483,7 @@ mod win {
                     left_out: Vec::new(),
                     caller_sees: CallerSees::EveryFile,
                     links: None,
+                    ntfs_memory: None,
                 })
                 .len()
             };

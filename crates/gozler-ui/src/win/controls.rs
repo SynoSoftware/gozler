@@ -1668,6 +1668,7 @@ impl ProgressBar {
             };
             if changed != style {
                 SetWindowLongPtrW(self.0.0, GWL_STYLE, changed);
+                super::dark::restyle(self.0);
             }
         }
     }

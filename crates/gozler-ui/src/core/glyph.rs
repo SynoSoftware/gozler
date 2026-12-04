@@ -68,7 +68,8 @@ pub(crate) enum Glyph {
     FolderOpen,
     /// A globe: the General page's Language and display group.
     Globe,
-    /// A hard drive: the Drives and service page and its drive group.
+    /// A hard drive: the Drives and service page and its drive group, and
+    /// the file system driver's memory in the status bar.
     HardDrive,
     /// A question mark: Search syntax.
     Help,
@@ -115,7 +116,7 @@ pub(crate) enum Glyph {
     PowerButton,
     /// Gears: the group of the service.
     Processing,
-    /// A crescent moon: Dark mode.
+    /// A crescent moon: Dark mode, in the menu bar.
     QuietHours,
     /// An arrow turning forward: Multi-Rename's Next step.
     Redo,

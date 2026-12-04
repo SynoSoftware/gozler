@@ -22,6 +22,7 @@ use gozler_core::proto::WearLimits;
 use gozler_core::types::SortSpec;
 use gozler_fileops::{DeleteWorkers, Policy, TransferLimit};
 use serde::de::DeserializeOwned;
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -155,22 +156,25 @@ impl Choices {
         }
     }
 
+    /// Each warning of the SSD wear page, on or off, in the page's order:
+    /// the one list of them.
+    fn wear_warnings(&self) -> impl Iterator<Item = bool> {
+        let lines = WearLine::ALL.map(|line| self.wear_alarm.line(line).on);
+        std::iter::once(self.warn_repeats)
+            .chain(lines)
+            .chain([self.wear_alarm.ntfs_memory])
+    }
+
     /// Whether the first window holds a wear request: a warning of the SSD
     /// wear page is on.
     pub(crate) fn watches_wear(&self) -> bool {
-        self.warn_repeats
-            || WearLine::ALL
-                .iter()
-                .any(|&line| self.wear_alarm.line(line).on)
+        self.wear_warnings().any(|on| on)
     }
 
     /// Whether a warning of the SSD wear page is on here and off in
     /// `before`, which asks to keep Gozler running.
     pub(crate) fn turns_on_wear(&self, before: &Choices) -> bool {
-        (self.warn_repeats && !before.warn_repeats)
-            || WearLine::ALL
-                .iter()
-                .any(|&line| self.wear_alarm.line(line).on && !before.wear_alarm.line(line).on)
+        (self.wear_warnings().zip(before.wear_warnings())).any(|(now, was)| now && !was)
     }
 }
 
@@ -232,11 +236,18 @@ pub(crate) struct WearLimit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WearAlarm {
     lines: [WearLimit; WearLine::ALL.len()],
+    /// The warning about the memory that `ntfs.sys` holds. It has no number:
+    /// the service owns its levels.
+    pub(crate) ntfs_memory: bool,
 }
 
+/// The name of [`WearAlarm::ntfs_memory`] in `ui.json`.
+const NTFS_MEMORY_KEY: &str = "ntfs_memory";
+
 impl Default for WearAlarm {
-    /// The weekly disk limit and the count of writes to one file start on.
-    /// Hourly byte limits are available for investigation (DESIGN.md: Wear alarm).
+    /// The weekly disk limit, the count of writes to one file and the
+    /// driver's memory start on. Hourly byte limits are available for
+    /// investigation (DESIGN.md: Wear alarm).
     fn default() -> WearAlarm {
         let limit = |on, value| WearLimit { on, value };
         WearAlarm {
@@ -247,14 +258,19 @@ impl Default for WearAlarm {
                 WearLine::ProgramWritten => limit(false, 8),
                 WearLine::DiskWeek => limit(true, 10),
             }),
+            ntfs_memory: true,
         }
     }
 }
 
 impl Serialize for WearAlarm {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let lines = WearLine::ALL.map(|line| (line.key(), self.lines[line as usize]));
-        serializer.collect_map(lines)
+        let mut map = serializer.serialize_map(Some(WearLine::ALL.len() + 1))?;
+        for line in WearLine::ALL {
+            map.serialize_entry(line.key(), &self.lines[line as usize])?;
+        }
+        map.serialize_entry(NTFS_MEMORY_KEY, &self.ntfs_memory)?;
+        map.end()
     }
 }
 
@@ -268,6 +284,12 @@ impl<'de> Deserialize<'de> for WearAlarm {
                 *alarm.line_mut(line) = limit;
             }
         }
+        // A file from before the warning follows the weekly disk line, which
+        // the installer's alerts choice set, so an upgrade keeps a choice to
+        // have no alerts.
+        alarm.ntfs_memory = (saved.get(NTFS_MEMORY_KEY))
+            .and_then(Value::as_bool)
+            .unwrap_or(alarm.line(WearLine::DiskWeek).on);
         Ok(alarm)
     }
 }
@@ -298,7 +320,21 @@ impl WearAlarm {
             folder_written: gb(WearLine::FolderWritten),
             program_written: gb(WearLine::ProgramWritten),
             disk_week: on(WearLine::DiskWeek).map(|limit| limit.value),
+            ntfs_memory: self.ntfs_memory,
         }
+    }
+
+    /// Whether the warnings that the installer's alerts choice sets are on:
+    /// either of them.
+    pub(crate) fn alerts(&self) -> bool {
+        self.line(WearLine::DiskWeek).on || self.ntfs_memory
+    }
+
+    /// Sets the warnings that the installer's alerts choice sets: the weekly
+    /// disk limit and the driver's memory.
+    pub(crate) fn set_alerts(&mut self, on: bool) {
+        self.line_mut(WearLine::DiskWeek).on = on;
+        self.ntfs_memory = on;
     }
 }
 
@@ -1403,14 +1439,38 @@ mod tests {
     use gozler_fileops::Count;
 
     #[test]
-    fn new_settings_watch_frequent_file_writes_and_weekly_disk_writes() {
+    fn new_settings_watch_file_writes_weekly_disk_writes_and_the_drivers_memory() {
         assert_eq!(
             Choices::default().wear_alarm.limits(),
             WearLimits {
                 file_writes: Some(3_600),
                 disk_week: Some(10),
+                ntfs_memory: true,
                 ..WearLimits::default()
             }
+        );
+    }
+
+    /// A `ui.json` from before the driver's memory warning follows the
+    /// weekly disk line, which the installer's alerts choice set; a plain
+    /// default would turn on a warning that the person declined at install.
+    #[test]
+    fn a_saved_alarm_without_the_drivers_memory_follows_the_weekly_disk_line() {
+        let load = |disk_week_on| {
+            let saved = serde_json::json!({
+                "disk_week": { "on": disk_week_on, "value": 10 },
+            });
+            serde_json::from_value::<WearAlarm>(saved)
+                .unwrap()
+                .ntfs_memory
+        };
+        assert!(load(true));
+        assert!(!load(false));
+        let saved = serde_json::json!({ "ntfs_memory": false });
+        assert!(
+            !serde_json::from_value::<WearAlarm>(saved)
+                .unwrap()
+                .ntfs_memory
         );
     }
 

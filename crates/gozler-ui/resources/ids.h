@@ -28,8 +28,6 @@
 // Show inspector, at the right end of the status bar while the inspector is
 // hidden.
 #define IDC_STATUS_SHOW_DETAILS 63
-// Dark mode, at the right end of the main window's status bar.
-#define IDC_STATUS_DARK_MODE 3049
 // The toolbars of the search row (Clear, Match case and Match path) and of
 // the filter pane's header (Clear and Hide filters); a toolbar of one
 // button takes that button's ID.
@@ -518,6 +516,7 @@
 #define IDC_SSD_WEAR_DISK_WEEK 4320
 #define IDC_SSD_WEAR_DISK_WEEK_NUMBER 4321
 #define IDC_SSD_WEAR_DISK_WEEK_UNIT 4322
+#define IDC_SSD_WEAR_NTFS 4323
 
 // Settings > File operations: the speed settings of copies, moves and
 // deletes.

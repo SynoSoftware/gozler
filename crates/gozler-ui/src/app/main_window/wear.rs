@@ -109,6 +109,13 @@ impl Wear {
         }
     }
 
+    /// Words the lead text of `dialog` from the rows.
+    fn set_lead(&self, dialog: Hwnd, strings: &Strings) {
+        if let Some(text) = dialog::item(dialog, ControlId::WearText.id()) {
+            text.set_text(&self.shared.warnings.borrow().lead(strings));
+        }
+    }
+
     /// Words the open window in the language of `strings`.
     pub(in crate::app) fn set_strings(&self, strings: &Strings) {
         let Some(dialog) = self.shared.dialog.get() else {
@@ -122,6 +129,7 @@ impl Wear {
             }
         }
         Self::set_headers(dialog, strings);
+        self.set_lead(dialog, strings);
     }
 
     /// Closes the window, as Exit does.
@@ -239,6 +247,7 @@ impl MainWindow {
                 }
             },
         };
+        self.wear.set_lead(dialog, &strings);
         if let Some(list) = ReportList::of_dialog(dialog, ControlId::WearList.id()) {
             let shown = shared.shown.replace(cells.clone());
             list.update_rows(&shown, &cells);

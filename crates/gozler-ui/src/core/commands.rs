@@ -1931,6 +1931,7 @@ impl MenuItem {
             0x700 if n == 1 => Some(MenuItem::AutoFit),
             0x800 => PanelAction::ALL.get(n).copied().map(MenuItem::Panel),
             0x900 => Mode::ALL.get(n).copied().map(MenuItem::Mode),
+            BAR_DARK_MODE if n == 0 => Some(MenuItem::Run(CommandId::DarkMode)),
             _ => None,
         }
     }
@@ -2325,7 +2326,20 @@ pub(crate) enum MenuNode {
         children: Vec<MenuNode>,
         aligned_right: bool,
     },
+    /// A command that stands at the right end of the menu bar as its icon
+    /// alone, which therefore shows also with Show icons off. `name` is
+    /// what screen readers say.
+    BarIcon {
+        id: u16,
+        name: String,
+        glyph: Glyph,
+        enabled: bool,
+    },
 }
+
+/// The ID of Dark mode's icon in the menu bar, apart from View > Dark
+/// mode's, so that setting one item's state never reaches the other.
+pub(crate) const BAR_DARK_MODE: u16 = 0xA00;
 
 /// The header's context menu, opened on the header of `column` or on
 /// none (DESIGN.md: Results list): Fit column for that column, then Auto
@@ -2503,15 +2517,6 @@ pub(crate) const SHOW_DETAILS: CommandButton = CommandButton {
     command: CommandId::Inspector,
     caption: None,
     tip: Some("inspector.show"),
-};
-
-/// Dark mode, the icon at the right end of the main window's status bar,
-/// checked while the window is dark (DESIGN.md: Look).
-pub(crate) const DARK_MODE: CommandButton = CommandButton {
-    control: ControlId::StatusDarkMode,
-    command: CommandId::DarkMode,
-    caption: None,
-    tip: Some("status.dark_mode"),
 };
 
 /// `groups` as a context menu in the language of `strings`. A context menu

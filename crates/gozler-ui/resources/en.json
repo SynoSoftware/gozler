@@ -184,9 +184,6 @@
     "windows": "Win"
   },
   "status": {
-    "dark_mode": "Dark mode",
-    "dark_mode_contrast": "Dark mode is unavailable while a contrast theme is on.",
-    "dark_mode_unsupported": "This version of Windows has no dark controls.",
     "results_one": "{0} result",
     "results_other": "{0} results",
     "filtered": "{0} · Filtered",
@@ -220,9 +217,11 @@
     "update_available": "Gozler {0} is available. Select to update.",
     "service_memory": "Service {0}",
     "ui_memory": "UI {0}",
+    "ntfs_memory": "NTFS {0}",
     "memory_unknown": "—",
     "service_memory_tooltip": "Memory the service uses: {0}, as Task Manager's Working set column shows it.",
-    "ui_memory_tooltip": "Memory the UI uses: {0}, as Task Manager's Working set column shows it."
+    "ui_memory_tooltip": "Memory the UI uses: {0}, as Task Manager's Working set column shows it.",
+    "ntfs_memory_tooltip": "Memory that the file system driver ntfs.sys holds: {0}. If it keeps growing, only restarting Windows frees it."
   },
   "list": {
     "no_results": "No items match your search.",
@@ -496,8 +495,10 @@
     "credits": "Credits"
   },
   "wear": {
-    "title": "SSD wear",
-    "text": "These write far more than usual, which fills the disk and wears out an SSD. Select one and choose Show to see it.",
+    "title": "Warnings",
+    "text_writes": "These write far more than usual, which fills the disk and wears out an SSD.",
+    "text_memory": "A Windows driver holds memory that it does not give back, so the PC slows down. Restarting Windows frees it.",
+    "text_show": "Select one and choose Show to see it.",
     "name": "Name",
     "kind": "Kind",
     "amount": "Amount",
@@ -507,6 +508,7 @@
     "kind_folder": "Folder",
     "kind_program": "Program",
     "kind_disk": "Disk",
+    "kind_driver": "Driver",
     "copies_one": "{0} copy",
     "copies_other": "{0} copies",
     "writes_one": "{0} write",
@@ -802,6 +804,8 @@
     "disk_week_tip": "Warns when the disk writes more in the last 7 days than this many typical users. A typical user writes about {0} GB a day, {1} GB a week (Intel's SSD manual, 2008). Only NVMe disks report what they have written.",
     "warn": "Warn me about runaway &folder copies",
     "tooltip": "Some tools copy a folder into itself again and again, as in C:\\Backup\\Backup\\Backup. This fills the drive and wears out an SSD. You get a warning when a folder's path repeats {0} times.",
+    "ntfs": "Warn me when ntfs.sys holds too much &memory",
+    "ntfs_tip": "The file system driver ntfs.sys can keep memory that it never gives back, which slows the PC. Only restarting Windows frees it. You get a warning when it holds {0} MB, and again each time that doubles.",
     "needs_newer": "Needs a newer service",
     "warnings_need_newer": "These warnings need a newer service.",
     "question": "The warnings come only while the app runs. Turn these on too?",

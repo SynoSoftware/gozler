@@ -189,6 +189,9 @@ fn answer(
         Viewer::Filtered(may_list) => Some(may_list),
     };
     let new = |number: u64| above.is_some_and(|above| number > above) && number <= highest;
+    // A first request learns `highest` and warns about nothing older, but a
+    // state that still lasts is not older news (see `alarms::reported`).
+    let current = |number: u64| wanted == Wanted::Nothing && number <= highest;
     let limits = request.limits;
     let mut events = Vec::new();
     let mut alarms = Vec::new();
@@ -207,7 +210,8 @@ fn answer(
         let reaches = |w: &Warning<Crossed>| new(w.number) && reaches_file(&limits, w);
         alarms.extend(files.reported(index, volume.mount_prefix(), reaches, may_list));
     }
-    let (others, others_dropped) = crate::alarms::reported(&limits, new, may_list.is_none());
+    let (others, others_dropped) =
+        crate::alarms::reported(&limits, new, current, may_list.is_none());
     alarms.extend(others);
     dropped += others_dropped;
     // A crossing is read against the highest watched limit it reached,
@@ -274,6 +278,8 @@ fn own_limit(limits: &WearLimits, what: &Alarmed) -> Option<u64> {
         Alarmed::FolderWritten { .. } => limits.folder_written,
         Alarmed::ProgramWritten { .. } => limits.program_written,
         Alarmed::DiskWeek { .. } => limits.disk_week.map(week_allowance),
+        // The level reached stays: the request names none.
+        Alarmed::NtfsMemory => None,
     }
 }
 
@@ -287,6 +293,7 @@ fn path_bytes(alarm: &Alarm) -> usize {
         Alarmed::DiskWeek { model, mounts, .. } => {
             model.as_deref().map_or(0, str::len) + mounts.iter().map(String::len).sum::<usize>()
         }
+        Alarmed::NtfsMemory => 0,
     }
 }
 

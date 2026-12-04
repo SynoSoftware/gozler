@@ -205,11 +205,12 @@ fn allowed(file: &str, function: &str) -> bool {
         // of a file of any size, because an edit control holds all its text
         // in memory. The owner approved it.
         "win/viewer.rs" => matches!(function, "area_procedure" | "paint_area"),
-        // The presenter's cover copies the main window's client as Windows
-        // painted it, so a paint pass of several controls, which takes
-        // longer than a frame, appears in one step. No native control
-        // holds the old picture. The owner approved it.
-        "win/present.rs" => function == "copy_client",
+        // The presenter's cover copies the main window's client and menu bar
+        // as Windows painted them, so a paint pass of several controls,
+        // which takes longer than a frame, appears in one step. No native
+        // control holds the old picture. The owner approved it, and its
+        // menu bar on 2026-12-03.
+        "win/present.rs" => function == "copy_picture",
         // The owner requested TinyTorrent's acrylic About surface, including
         // its painted text and buttons, on 2026-10-30. Native controls retain
         // the captions, accessibility and activation.
@@ -220,8 +221,9 @@ fn allowed(file: &str, function: &str) -> bool {
         // The menu bar while dark: its ground, each top item's ground and
         // text, and the line under it, because Windows draws a window's
         // menu bar only light. The owner approved it on 2026-12-01 (dark
-        // mode, decision 2, option 1); in light mode and in high contrast
-        // Windows draws the bar.
+        // mode, decision 2, option 1), and the icon of Dark mode's item on
+        // 2026-12-02; in light mode and in high contrast Windows draws the
+        // bar.
         "win/dark.rs" => matches!(
             function,
             "draw_menu_bar" | "draw_menu_item" | "draw_bar_line"

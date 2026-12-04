@@ -3,25 +3,28 @@
 //! service on the right. The main window and the Settings dialog each have
 //! one; Settings shows only its changes and its own work. It owns the native
 //! job controls and, in the main window, the transfer summary, memory group
-//! and Show inspector. The core supplies the captions and layout; Windows draws
-//! every control.
+//! and Show inspector. The core supplies the captions and layout; Windows
+//! draws every control.
 
 mod indexing;
 mod work;
 
 use self::indexing::Indexing;
 use self::work::Work;
-use crate::core::captions::{IndexingCaption, JobCaption, JobProgress, MemoryCaptions, ValuePart};
+use crate::core::captions::{
+    IndexingCaption, JobCaption, JobProgress, MEMORY_FIGURES, MemoryCaptions, ValuePart,
+};
 use crate::core::glyph::Glyph;
 use crate::core::ids::ControlId;
 use crate::core::layout::{Px, Rect, RightWidth, StatusLayout, TextForm};
 use crate::core::status_transfer::Input;
 use crate::win::controls::{self, Label, Tooltip};
-use crate::win::gdi::{Font, TextMeter};
+use crate::win::gdi::{Font, TextMeter, severity_color};
 use crate::win::notify::{ControlEvent, Notification};
 use crate::win::status_transfer::Transfer;
 use crate::win::toolbar::{Tool, Toolbar};
 use crate::win::{self, Hwnd};
+use gozler_core::alarm::Severity;
 use std::cell::{Cell, RefCell};
 
 const VIEW_GROUP: usize = 0;
@@ -31,12 +34,12 @@ const JOB_GROUP: usize = 1;
 /// then the memory figures' parts while they show.
 const RIGHT_GROUP: usize = 2;
 /// The tooltip areas of the main window's status bar: the memory figures,
-/// then the files total.
-const SERVICE_MEMORY: usize = 0;
-const APP_MEMORY: usize = 1;
-const FILES_TOTAL: usize = 2;
-const ACTIVITY_TEXT: usize = 3;
-const VIEW_TEXT: usize = 4;
+/// in their order, then the files total.
+const MEMORY: usize = 0;
+const FILES_TOTAL: usize = MEMORY + MEMORY_FIGURES;
+const ACTIVITY_TEXT: usize = FILES_TOTAL + 1;
+const VIEW_TEXT: usize = ACTIVITY_TEXT + 1;
+const TIP_AREAS: usize = VIEW_TEXT + 1;
 
 #[derive(Clone, Copy)]
 pub(super) enum Slot {
@@ -69,8 +72,6 @@ pub(super) struct StatusBar {
     indexing: RefCell<Vec<Indexing>>,
     /// The main window's Show inspector, a toolbar of its one icon.
     show_details: Option<Toolbar>,
-    /// The main window's Dark mode, a toolbar of its one icon.
-    dark_mode: Option<Toolbar>,
     /// The tooltips of the main window's memory figures and files total.
     part_tips: Option<Tooltip>,
     transfer: Option<Transfer>,
@@ -80,10 +81,9 @@ pub(super) struct StatusBar {
 
 impl StatusBar {
     /// Creates the main window's status bar at the bottom of `parent`, with
-    /// the size grip, because the person resizes the window, the memory
-    /// group, Show inspector and Dark mode.
+    /// the memory group and Show inspector.
     pub(super) fn for_window(parent: Hwnd) -> windows::core::Result<StatusBar> {
-        let mut status = StatusBar::create(parent, true)?;
+        let mut status = StatusBar::create(parent)?;
         status.transfer = Some(Transfer::create(status.bar.hwnd())?);
         let id = ControlId::StatusShowDetails.id();
         let show = Toolbar::create(
@@ -96,26 +96,16 @@ impl StatusBar {
         )?;
         show.hwnd().set_visible(false);
         status.show_details = Some(show);
-        let id = ControlId::StatusDarkMode.id();
-        let dark = Toolbar::create(
-            status.bar.hwnd(),
-            id,
-            &[Tool::Icon {
-                id,
-                glyph: Glyph::QuietHours,
-            }],
-        )?;
-        status.dark_mode = Some(dark);
         Ok(status)
     }
 
     /// Creates a dialog's status bar at the bottom of `dialog`.
     pub(super) fn for_dialog(dialog: Hwnd) -> windows::core::Result<StatusBar> {
-        StatusBar::create(dialog, false)
+        StatusBar::create(dialog)
     }
 
-    fn create(parent: Hwnd, size_grip: bool) -> windows::core::Result<StatusBar> {
-        let bar = controls::StatusBar::create(parent, ControlId::Status.id(), size_grip)?;
+    fn create(parent: Hwnd) -> windows::core::Result<StatusBar> {
+        let bar = controls::StatusBar::create(parent, ControlId::Status.id())?;
         let status = StatusBar {
             bar,
             view: Label::create_heading(bar.hwnd(), ControlId::StatusView.id())?,
@@ -130,8 +120,7 @@ impl StatusBar {
             .collect::<windows::core::Result<_>>()?,
             indexing: RefCell::new(Vec::new()),
             show_details: None,
-            dark_mode: None,
-            part_tips: Some(Tooltip::create_areas(bar.hwnd(), 5)?),
+            part_tips: Some(Tooltip::create_areas(bar.hwnd(), TIP_AREAS)?),
             transfer: None,
             split: Cell::new(None),
             work_width: Cell::new(Px(0)),
@@ -149,12 +138,6 @@ impl StatusBar {
         if let Some(show) = self.show_details {
             show.set_text(ControlId::StatusShowDetails.id(), caption);
         }
-    }
-
-    /// The main window's Dark mode, whose tooltip, name, check mark and
-    /// availability the main window gives.
-    pub(super) fn dark_mode(&self) -> Option<Toolbar> {
-        self.dark_mode
     }
 
     /// The controls that show text in their parent's font.
@@ -245,12 +228,13 @@ impl StatusBar {
         }
         if let Some(tips) = &self.part_tips {
             // A hidden group's tips cover nothing.
-            let (service, app) = layout
+            let figures = layout
                 .memory
-                .map(|memory| (memory.service, memory.app))
+                .map(|memory| memory.figures)
                 .unwrap_or_default();
-            tips.place_area(SERVICE_MEMORY, service);
-            tips.place_area(APP_MEMORY, app);
+            for (area, rect) in (MEMORY..).zip(figures) {
+                tips.place_area(area, rect);
+            }
         }
         let mut moves = Vec::new();
         if let Some(show) = self.show_details {
@@ -258,9 +242,6 @@ impl StatusBar {
                 moves.push((show.hwnd(), rect));
             }
             show.hwnd().set_visible(layout.show_details.is_some());
-        }
-        if let (Some(dark), Some(rect)) = (self.dark_mode, layout.dark_mode) {
-            moves.push((dark.hwnd(), rect));
         }
         win::move_children(&moves);
     }
@@ -562,51 +543,56 @@ impl StatusBar {
         self.bar.set_parts(&part_widths);
         if right_group > RIGHT_GROUP {
             self.bar.set_text(JOB_GROUP + 1, "");
-            self.bar.set_icon(JOB_GROUP + 1, None);
+            self.bar
+                .set_icon(JOB_GROUP + 1, None, severity_color(Severity::Normal));
             self.bar.set_tip(JOB_GROUP + 1, "");
         }
         let memory = memory.filter(|_| layout.memory.is_some());
         if let (Some(tips), Some(memory)) = (&self.part_tips, memory) {
-            tips.set_area(SERVICE_MEMORY, &memory.service_tip);
-            tips.set_area(APP_MEMORY, &memory.app_tip);
+            for (area, figure) in (MEMORY..).zip(&memory.figures) {
+                tips.set_area(area, &figure.tip);
+            }
         }
-        let figures = memory.map(|memory| [&memory.service, &memory.app]);
+        let figures = memory.map(|memory| &memory.figures);
         // The text of a right part is the one its form says.
         let right_items = (right.iter().zip(&forms)).map(|(item, form)| {
             let text = match (&item.narrow, form) {
                 (Some(narrow), TextForm::Short) => narrow.text.as_str(),
                 _ => item.text.as_str(),
             };
-            Some((item, text))
+            Some((item, text, Severity::Normal))
         });
         // The right group has a part also while it shows nothing.
         let items = right_items.chain((shown == 0).then_some(None)).chain(
             figures
                 .into_iter()
                 .flatten()
-                .map(|figure| Some((figure, figure.text.as_str()))),
+                .map(|figure| Some((&figure.part, figure.part.text.as_str(), figure.severity))),
         );
         // The parts after them, Show inspector's or none, show nothing.
         let parts = (right_group..=part_widths.len()).zip(items.chain(std::iter::repeat(None)));
         for (part, item) in parts {
-            let text = item.map_or("", |(_, text)| text);
-            let connected = item.and_then(|(item, _)| {
+            let text = item.map_or("", |(_, text, _)| text);
+            let connected = item.and_then(|(item, _, _)| {
                 item.connector
                     .as_ref()
                     .filter(|_| part + 1 < right_group + shown)
                     .map(|connector| format!("{text} {connector}"))
             });
             let text = connected.as_deref().unwrap_or(text);
-            let total = item
-                .is_some_and(|(item, _)| matches!(item.glyph, Some(Glyph::Page | Glyph::Folder)));
+            let total = item.is_some_and(|(item, _, _)| {
+                matches!(item.glyph, Some(Glyph::Page | Glyph::Folder))
+            });
             self.bar.set_text_with_border(part, text, !total);
             // A part's tip shows only while its text is cut off. The files
             // total has the tooltip of its own, which also shows while its
             // text is whole but shortened.
-            let own_tip = item.is_some_and(|(item, _)| item.narrow.is_some());
+            let own_tip = item.is_some_and(|(item, _, _)| item.narrow.is_some());
             self.bar.set_tip(part, if own_tip { "" } else { text });
-            self.bar
-                .set_icon(part, item.and_then(|(item, _)| item.glyph));
+            let (glyph, severity) = item.map_or((None, Severity::Normal), |(item, _, severity)| {
+                (item.glyph, severity)
+            });
+            self.bar.set_icon(part, glyph, severity_color(severity));
         }
         self.show_files_tip(right, &forms);
         self.place_controls(&layout);

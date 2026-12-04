@@ -31,6 +31,53 @@ pub const TYPICAL_DAY: u64 = 20 << 30;
 pub const DAY_TICKS: i64 = 24 * 60 * 60 * 10_000_000;
 pub const WEEK_TICKS: i64 = 7 * DAY_TICKS;
 
+/// The pool tag under which `ntfs.sys` can hold memory that it does not
+/// free. The service measures this tag's nonpaged bytes
+/// ([`crate::pool::nonpaged_bytes`]), not all of the driver's pool.
+pub const NTFS_TAG: [u8; 4] = *b"NtFC";
+
+/// The bytes of [`NTFS_TAG`] at which a warning comes, lowest first. It
+/// comes again at each higher level, because the memory only grows until
+/// Windows restarts and the person should see how far it went. The first
+/// level is far above a healthy PC's.
+pub const NTFS_MEMORY_LEVELS: [u64; 9] = [
+    256 << 20,
+    512 << 20,
+    1 << 30,
+    2 << 30,
+    4 << 30,
+    8 << 30,
+    16 << 30,
+    32 << 30,
+    64 << 30,
+];
+
+/// The bytes of [`NTFS_TAG`] from which the memory figure is red.
+pub const NTFS_MEMORY_HIGH: u64 = 2 << 30;
+
+/// How much the memory of [`NTFS_TAG`] says to the person, which the status
+/// bar shows as the colour of an icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Normal,
+    /// From the level at which the warning starts.
+    Elevated,
+    /// From [`NTFS_MEMORY_HIGH`].
+    Critical,
+}
+
+/// The state of `bytes` of [`NTFS_TAG`] memory. Its first level is the
+/// warning's, so the figure and the warning never disagree.
+pub fn ntfs_severity(bytes: u64) -> Severity {
+    if bytes >= NTFS_MEMORY_HIGH {
+        Severity::Critical
+    } else if bytes >= NTFS_MEMORY_LEVELS[0] {
+        Severity::Elevated
+    } else {
+        Severity::Normal
+    }
+}
+
 /// The most crossings a list of [`Warnings`] keeps.
 const WARNINGS: usize = 64;
 
@@ -60,6 +107,11 @@ pub struct Levels(Vec<u64>);
 impl Levels {
     pub fn is_off(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// The levels of [`NTFS_MEMORY_LEVELS`].
+    pub fn ntfs_memory() -> Levels {
+        Levels(NTFS_MEMORY_LEVELS.to_vec())
     }
 
     /// Adds `limit` when it is on.
@@ -139,6 +191,11 @@ pub struct Warning<S> {
 }
 
 impl<S> Warning<S> {
+    /// Whether the subject is still over the limit it crossed.
+    pub fn is_over(&self) -> bool {
+        self.over
+    }
+
     /// The crossing as a reply sends it, with `what` crossed the limit.
     pub fn alarm(&self, what: Alarmed) -> Alarm {
         Alarm {
@@ -638,5 +695,17 @@ mod tests {
         let (fresh, saved) = weeks.add("disk", day(7.7), 5 * GB);
         assert_eq!(fresh.written, 0);
         assert!(saved);
+    }
+
+    /// The memory figure turns elevated where the warning starts and
+    /// critical at the high mark. A figure that turned at another point
+    /// would show a colour before its warning, or never.
+    #[test]
+    fn the_memory_figure_changes_state_where_the_warning_starts_and_at_the_high_mark() {
+        let first = NTFS_MEMORY_LEVELS[0];
+        assert_eq!(ntfs_severity(first - 1), Severity::Normal);
+        assert_eq!(ntfs_severity(first), Severity::Elevated);
+        assert_eq!(ntfs_severity(NTFS_MEMORY_HIGH - 1), Severity::Elevated);
+        assert_eq!(ntfs_severity(NTFS_MEMORY_HIGH), Severity::Critical);
     }
 }

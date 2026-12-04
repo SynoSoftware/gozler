@@ -30,7 +30,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, ClientToScreen, CombineRgn, CreateCompatibleDC,
     CreateDIBSection, CreateRectRgn, CreateRoundRectRgn, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-    GdiFlush, GetDC, GetUpdateRect, GetUpdateRgn, HBITMAP, HGDIOBJ, InvalidateRect,
+    GdiFlush, GetUpdateRect, GetUpdateRgn, GetWindowDC, HBITMAP, HGDIOBJ, InvalidateRect,
     MapWindowPoints, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
     REDRAW_WINDOW_FLAGS, RGN_DIFF, RedrawWindow, ReleaseDC, SRCCOPY, SelectObject, SetWindowRgn,
     UpdateWindow,
@@ -43,16 +43,16 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, EnumThreadWindows, GA_ROOT, GW_HWNDPREV, GetAncestor, GetClientRect,
-    GetQueueStatus, GetScrollBarInfo, GetWindow, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
-    IMAGE_BITMAP, OBJID_HSCROLL, OBJID_VSCROLL, QS_INPUT, QS_PAINT, QS_POSTMESSAGE,
-    QUEUE_STATUS_FLAGS, SCROLLBARINFO, SET_WINDOW_POS_FLAGS, STM_SETIMAGE, SWP_HIDEWINDOW,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SendMessageW, SetWindowPos, WINDOW_STYLE, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT, WM_NOTIFY,
-    WM_PRINTCLIENT, WM_SETCURSOR, WM_SETREDRAW, WM_SYNCPAINT, WM_WINDOWPOSCHANGING, WS_CHILD,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL, WS_POPUP, WS_VISIBLE,
-    WS_VSCROLL,
+    GetMenuBarInfo, GetQueueStatus, GetScrollBarInfo, GetWindow, GetWindowRect, HWND_NOTOPMOST,
+    HWND_TOPMOST, IMAGE_BITMAP, MENUBARINFO, OBJID_HSCROLL, OBJID_MENU, OBJID_VSCROLL, QS_INPUT,
+    QS_PAINT, QS_POSTMESSAGE, QUEUE_STATUS_FLAGS, SCROLLBARINFO, SET_WINDOW_POS_FLAGS,
+    STM_SETIMAGE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos, WINDOW_STYLE, WM_CTLCOLORMSGBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
+    WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCPAINT, WM_NOTIFY, WM_PRINTCLIENT, WM_SETCURSOR, WM_SETREDRAW, WM_SIZE, WM_SYNCPAINT,
+    WM_WINDOWPOSCHANGING, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL,
+    WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -80,8 +80,22 @@ struct Main {
     window: Hwnd,
     /// The cover ([`create_cover`]), when Windows made it.
     cover: Option<Hwnd>,
-    /// The client's size at the last pass that wanted the cover.
-    covered_size: Option<(i32, i32)>,
+    surface: Surface,
+}
+
+/// What the main window's surface holds, which decides whether the cover
+/// may copy it ([`raise_cover`]).
+#[derive(Clone, Copy)]
+enum Surface {
+    /// No pass has painted the client yet.
+    Unpainted,
+    /// A whole picture: a pass painted the client at this size, and the
+    /// client has kept it since.
+    Painted((i32, i32)),
+    /// The client changed size after the last pass painted it. Returning to
+    /// the painted size, as after a minimize, does not bring the picture
+    /// back: a smaller surface lost the rest of it.
+    Resized,
 }
 
 /// The cover's bitmap and the client size it was made for.
@@ -134,7 +148,7 @@ pub(crate) fn set_main_window(main: Hwnd) {
     MAIN.set(Some(Main {
         window: main,
         cover: create_cover(main),
-        covered_size: None,
+        surface: Surface::Unpainted,
     }));
 }
 
@@ -287,6 +301,7 @@ pub(super) unsafe fn enter(window: HWND, message: u32, lparam: LPARAM) -> Scope 
             present: Present::Arrived,
             ..DEFERRED_PAINT.get()
         }),
+        WM_SIZE => note_size(Hwnd(window)),
         WM_DESTROY if MAIN.get().is_some_and(|main| main.window == Hwnd(window)) => {
             if let Some(cover) = MAIN.take().and_then(|main| main.cover) {
                 send_image(cover, None);
@@ -318,11 +333,16 @@ unsafe fn painting(message: u32, lparam: LPARAM) -> Option<Hwnd> {
     match message {
         WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC => Some(Hwnd(HWND(lparam.0 as *mut _))),
         WM_NOTIFY if lparam.0 != 0 => {
+            // SAFETY: WM_NOTIFY carries the live NMHDR that the caller
+            // promised.
+            let header = unsafe { &*(lparam.0 as *const NMHDR) };
+            if header.code != NM_CUSTOMDRAW {
+                return None;
+            }
             // SAFETY: a custom draw's notification is an NMCUSTOMDRAW,
             // which starts with its NMHDR.
             let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
-            (draw.hdr.code == NM_CUSTOMDRAW && draw.dwDrawStage == CDDS_PREPAINT)
-                .then_some(Hwnd(draw.hdr.hwndFrom))
+            (draw.dwDrawStage == CDDS_PREPAINT).then_some(Hwnd(header.hwndFrom))
         }
         _ => None,
     }
@@ -830,7 +850,29 @@ fn publish(
         let _ =
             unsafe { RedrawWindow(Some(window.0), None, None, RDW_UPDATENOW | RDW_ALLCHILDREN) };
     }
+    if let Some(main) = main.filter(|main| windows.contains(main))
+        && let Some(mut state) = MAIN.get()
+    {
+        let size = main.client_size();
+        state.surface = Surface::Painted((size.width.0, size.height.0));
+        MAIN.set(Some(state));
+    }
     (outcome, raise, ticks() - before)
+}
+
+/// Notes a `WM_SIZE` of `window`: when the main window's client leaves the
+/// size that a pass painted, its surface no longer holds that picture.
+fn note_size(window: Hwnd) {
+    let Some(mut main) = MAIN.get().filter(|main| main.window == window) else {
+        return;
+    };
+    let size = window.client_size();
+    if let Surface::Painted(painted) = main.surface
+        && painted != (size.width.0, size.height.0)
+    {
+        main.surface = Surface::Resized;
+        MAIN.set(Some(main));
+    }
 }
 
 /// The cover while it shows over an update; dropping it takes the cover
@@ -845,7 +887,7 @@ impl Drop for Raised {
     }
 }
 
-/// Shows `cover` over `main`'s client, holding what the client shows now,
+/// Shows `cover` over `main`'s client and menu bar, holding what they show now,
 /// and says whether it shows. A pass that paints `area` pixels, less
 /// than a quarter of the client, such as a list row and the status bar,
 /// finishes well inside a frame, so it goes without the cover, which costs
@@ -861,32 +903,41 @@ fn raise_cover(main: Hwnd, cover: Hwnd, area: i64) -> Cover {
         GetClientRect(main.0, &mut client).is_ok() && ClientToScreen(main.0, &mut origin).as_bool()
     };
     let (width, height) = (client.right, client.bottom);
-    let Some(mut measured) = MAIN.get() else {
+    let Some(state) = MAIN.get() else {
         return Cover::ShowFailed;
     };
-    let covered_size = measured.covered_size.replace((width, height));
-    MAIN.set(Some(measured));
     let small = area * 4 < i64::from(width) * i64::from(height);
     if !placed {
         return Cover::ShowFailed;
     }
-    // After a resize, the part of the surface that the window gained holds
-    // nothing yet, and a copy would show it so.
-    match covered_size {
-        None => return Cover::First,
-        Some(size) if size != (width, height) => return Cover::Resized,
-        Some(_) => {}
+    // After a resize the surface holds no whole picture until a pass has
+    // painted it, and a copy showed the cover's grey ground instead. During
+    // a drag of the border, input keeps passes waiting, so the update after
+    // a resize can come before any pass at the new size.
+    match state.surface {
+        Surface::Unpainted => return Cover::First,
+        Surface::Painted(size) if size == (width, height) => {}
+        Surface::Painted(_) | Surface::Resized => return Cover::Resized,
     }
     if small || width <= 0 || height <= 0 {
         return Cover::Small;
     }
-    let Some(copy) = copy_client(main, width, height) else {
+    // The cover holds the menu bar too, which lies right above the client
+    // and paints into the same surface: a Dark mode flip redraws the bar
+    // inside its changes, about 80 ms before the client.
+    let bar = menu_bar_height(main, origin.y);
+    let top = POINT {
+        x: origin.x,
+        y: origin.y - bar,
+    };
+    let height = height + bar;
+    let Some(copy) = copy_picture(main, top, width, height) else {
         return Cover::CopyFailed;
     };
     // The control keeps a bitmap without alpha as it is. It never owns the
     // bitmap: [`COPY`] does, so what it gives back is not deleted.
     send_image(cover, Some(copy));
-    shape_cover(main, cover, origin, width, height);
+    shape_cover(main, cover, top, width, height);
     // SAFETY: plain values.
     let above = unsafe { GetWindow(main.0, GW_HWNDPREV) }.ok();
     // The cover takes the main window's band, topmost or not: a cover in
@@ -906,8 +957,8 @@ fn raise_cover(main: Hwnd, cover: Hwnd, area: i64) -> Cover {
         SetWindowPos(
             cover.0,
             after,
-            origin.x,
-            origin.y,
+            top.x,
+            top.y,
             width,
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW | order,
@@ -979,12 +1030,12 @@ fn delete_bitmap(bitmap: HBITMAP) {
     let _ = unsafe { DeleteObject(HGDIOBJ(bitmap.0)) };
 }
 
-/// Gives `cover` the shape of `main`'s client, `width` by `height` at
-/// `origin` on the screen, less each scroll bar shown in it, out to its
-/// control's outer edge. Windows 11 draws a scroll bar's track above the
-/// window's surface, so the copy has none, and a cover with the copy's
-/// scroll bars made each track flash and the list's border show; the real
-/// scroll bars show through instead. The bottom corners are cut as round
+/// Gives `cover` the shape of `main`'s client and menu bar, `width` by
+/// `height` at `origin` on the screen, less each scroll bar shown in it,
+/// out to its control's outer edge. Windows 11 draws a scroll bar's track
+/// above the window's surface, so the copy has none, and a cover with the
+/// copy's scroll bars made each track flash and the list's border show; the
+/// real scroll bars show through instead. The bottom corners are cut as round
 /// as Windows 11 rounds the main window's, so the cover's square corners
 /// do not show at both ends of the status bar.
 fn shape_cover(main: Hwnd, cover: Hwnd, origin: POINT, width: i32, height: i32) {
@@ -1040,14 +1091,32 @@ fn shape_cover(main: Hwnd, cover: Hwnd, origin: POINT, width: i32, height: i32) 
     }
 }
 
-/// A bitmap of what `main`'s client, `width` by `height`, shows now. The
-/// controls are in it too, because they paint into the main window's
-/// surface. It has no alpha channel: GDI leaves the alpha of the text it
-/// draws at zero, and the static control would show such pixels as
-/// transparent, so every text would be missing from the cover. The bitmap
-/// is [`COPY`]'s: it is made again only when the size changes, and the
-/// copy overwrites every pixel of it.
-fn copy_client(main: Hwnd, width: i32, height: i32) -> Option<HBITMAP> {
+/// The height of `main`'s menu bar, which ends where the client starts, at
+/// `client_top` on the screen, the line under it included; 0 without one.
+fn menu_bar_height(main: Hwnd, client_top: i32) -> i32 {
+    let mut info = MENUBARINFO {
+        cbSize: size_of::<MENUBARINFO>() as u32,
+        ..MENUBARINFO::default()
+    };
+    // SAFETY: `info` is a local the call fills in; a window without a menu
+    // bar fails.
+    if unsafe { GetMenuBarInfo(main.0, OBJID_MENU, 0, &mut info) }.is_err()
+        || info.rcBar.bottom > client_top
+    {
+        return 0;
+    }
+    client_top - info.rcBar.top
+}
+
+/// A bitmap of what `main` shows now, `width` by `height` from `top` on
+/// the screen: its client and its menu bar. The controls are in it too,
+/// because they paint into the main window's surface. It has no alpha
+/// channel: GDI leaves the alpha of the text it draws at zero, and the
+/// static control would show such pixels as transparent, so every text
+/// would be missing from the cover. The bitmap is [`COPY`]'s: it is made
+/// again only when the size changes, and the copy overwrites every pixel
+/// of it.
+fn copy_picture(main: Hwnd, top: POINT, width: i32, height: i32) -> Option<HBITMAP> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -1063,7 +1132,9 @@ fn copy_client(main: Hwnd, width: i32, height: i32) -> Option<HBITMAP> {
     // SAFETY: each handle is checked before use and released here; the
     // bitmap leaves the memory DC before the DC is deleted.
     unsafe {
-        let window = GetDC(Some(main.0));
+        let mut frame = RECT::default();
+        GetWindowRect(main.0, &mut frame).ok()?;
+        let window = GetWindowDC(Some(main.0));
         if window.is_invalid() {
             return None;
         }
@@ -1090,7 +1161,8 @@ fn copy_client(main: Hwnd, width: i32, height: i32) -> Option<HBITMAP> {
         let memory = CreateCompatibleDC(Some(window));
         let copied = !memory.is_invalid() && !copy.is_invalid() && {
             let previous = SelectObject(memory, HGDIOBJ(copy.0));
-            let copied = BitBlt(memory, 0, 0, width, height, Some(window), 0, 0, SRCCOPY).is_ok();
+            let (x, y) = (top.x - frame.left, top.y - frame.top);
+            let copied = BitBlt(memory, 0, 0, width, height, Some(window), x, y, SRCCOPY).is_ok();
             SelectObject(memory, previous);
             copied
         };
@@ -1108,7 +1180,7 @@ mod tests {
     use super::*;
     use std::rc::Rc;
     use windows::Win32::Foundation::LRESULT;
-    use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetBkColor, GetSysColor};
+    use windows::Win32::Graphics::Gdi::{COLOR_BTNFACE, GetBkColor, GetDC, GetSysColor};
 
     struct WhiteWindow;
 

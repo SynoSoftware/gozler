@@ -6,6 +6,7 @@
 use super::Hwnd;
 use crate::core::glyph::Glyph;
 use crate::core::layout::{Dpi, Px};
+use gozler_core::alarm::Severity;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -335,6 +336,24 @@ pub(super) fn system_color(index: SYS_COLOR_INDEX) -> COLORREF {
     })
 }
 
+/// The colour of an icon that shows `severity` beside text, in the system
+/// colours of now; the text keeps its own colour. Elevated is WinUI's
+/// caution yellow and critical its red, the lighter ones on a dark ground,
+/// as the comparison's red is (`compare::palette`). High contrast has no
+/// colour that stands out, so every state keeps the text's colour there.
+pub(crate) fn severity_color(severity: Severity) -> COLORREF {
+    let rgb = |red: u32, green: u32, blue: u32| COLORREF(red | green << 8 | blue << 16);
+    let dark = super::dark::is_dark();
+    match severity {
+        _ if high_contrast() => system_color(COLOR_BTNTEXT),
+        Severity::Normal => system_color(COLOR_BTNTEXT),
+        Severity::Elevated if dark => rgb(0xFC, 0xE1, 0x00),
+        Severity::Elevated => rgb(0x9D, 0x5D, 0x00),
+        Severity::Critical if dark => rgb(0xFF, 0x99, 0xA4),
+        Severity::Critical => rgb(0xC4, 0x2B, 0x1C),
+    }
+}
+
 /// A brush of [`system_color`]'s colour, which no one deletes.
 pub(super) fn system_brush(index: SYS_COLOR_INDEX) -> HBRUSH {
     match super::dark::color(index) {
@@ -439,6 +458,12 @@ pub(super) fn menu_bitmap(glyph: Glyph, side: Px, color: COLORREF) -> Option<HBI
     if !icons_shown() {
         return None;
     }
+    icon_bitmap(glyph, side, color)
+}
+
+/// As [`menu_bitmap`], also while icons are hidden: for a menu bar item
+/// that shows only its icon, because it has no text.
+pub(super) fn icon_bitmap(glyph: Glyph, side: Px, color: COLORREF) -> Option<HBITMAP> {
     IconFont::with(|icons| icons.bitmap(glyph, side, color))
 }
 

@@ -30,8 +30,8 @@ pub(crate) use settings::{
     with_mounts,
 };
 pub(crate) use status::{
-    IndexingCaption, JobCaption, JobProgress, MemoryCaptions, MemoryWidest, StatusCaptions,
-    StatusWidest, shows_update,
+    IndexingCaption, JobCaption, JobProgress, MEMORY_FIGURES, MemoryCaptions, MemoryWidest,
+    StatusCaptions, StatusWidest, shows_update,
 };
 #[cfg(test)]
 pub(crate) use status::{export_status, index_status, results_status, selection_status};
@@ -40,8 +40,9 @@ use inspector::FIELD_LABELS;
 use status::status_widest;
 
 use super::commands::{
-    self, CommandButton, DARK_MODE, HIDE_DETAILS, INSPECTOR_BUTTONS, INSPECTOR_COPY_FOLDER,
-    INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, MenuNode, SHOW_DETAILS,
+    self, BAR_DARK_MODE, CommandButton, CommandId, HIDE_DETAILS, INSPECTOR_BUTTONS,
+    INSPECTOR_COPY_FOLDER, INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, MenuItem, MenuNode,
+    SHOW_DETAILS,
 };
 use super::fetch::{DaemonFailure, LocalService};
 use super::fixer::SetupFix;
@@ -81,7 +82,6 @@ pub(crate) struct WindowCaptions {
     pub(crate) copy_folder: ButtonCaption,
     pub(crate) hide_details: ButtonCaption,
     pub(crate) show_details: ButtonCaption,
-    pub(crate) dark_mode: ButtonCaption,
     /// Every caption a button below the list's message can show, with
     /// whether the administrator shield shows beside it.
     pub(crate) list_buttons: Vec<(String, bool)>,
@@ -140,25 +140,26 @@ impl ButtonCaption {
     }
 }
 
-/// Dark mode's name, with a tooltip that says why the window cannot be dark
-/// while it cannot.
-pub(crate) fn dark_mode_caption(model: &Model) -> ButtonCaption {
+/// The main window's menu bar as `model` says: the menus of its mode, and
+/// Dark mode's icon after Language, at the bar's right end, greyed where
+/// Windows rules dark mode out.
+pub(crate) fn menu_bar(model: &Model) -> Vec<MenuNode> {
     let strings = model.strings();
-    let mut caption = ButtonCaption::new(strings, DARK_MODE);
-    let system = model.system_theme();
-    // High contrast first: its lack of a visual style also fails the test
-    // for the dark controls.
-    let reason = if system.high_contrast {
-        Some("status.dark_mode_contrast")
-    } else if !system.dark_controls {
-        Some("status.dark_mode_unsupported")
-    } else {
-        None
-    };
-    if let Some(key) = reason {
-        caption.tip = strings.text(key).to_owned();
-    }
-    caption
+    let mode = model.mode();
+    let mut bar = commands::render(
+        &commands::menu_bar(mode),
+        strings,
+        &model.choices().shortcuts,
+        mode,
+    );
+    let name = MenuItem::Run(CommandId::DarkMode).label(strings);
+    bar.push(MenuNode::BarIcon {
+        id: BAR_DARK_MODE,
+        name: text::without_access_key(&name),
+        glyph: Glyph::QuietHours,
+        enabled: model.system_theme().allows_dark(),
+    });
+    bar
 }
 
 /// A control of a dialog that a caption goes to.
@@ -745,6 +746,7 @@ impl CaptionTable {
                     ),
                     (Control(C::SsdWearDiskWeek), "settings_ssd_wear.disk_week"),
                     (Control(C::SsdWearWarn), "settings_ssd_wear.warn"),
+                    (Control(C::SsdWearNtfs), "settings_ssd_wear.ntfs"),
                     (Control(C::SsdWearRestore), "settings.reset"),
                 ],
                 plain: &[
@@ -908,10 +910,8 @@ impl CaptionTable {
             DialogId::Wear => CaptionTable {
                 title: "wear.title",
                 keyed: &[(Control(C::WearShow), "wear.show")],
-                plain: &[
-                    (Control(C::WearText), "wear.text"),
-                    (Cancel, "button.close"),
-                ],
+                // The lead text follows the rows (`wear::Warnings::lead`).
+                plain: &[(Cancel, "button.close")],
             },
             DialogId::ServiceReport => CaptionTable {
                 title: "service_report.title",
@@ -1071,12 +1071,7 @@ impl WindowCaptions {
         WindowCaptions {
             icons: model.choices().show_icons,
             title: title(model),
-            menu_bar: commands::render(
-                &commands::menu_bar(model.mode()),
-                strings,
-                &model.choices().shortcuts,
-                model.mode(),
-            ),
+            menu_bar: menu_bar(model),
             search_cue: strings.text("search.cue").to_owned(),
             clear_search: strings.text("button.clear").to_owned(),
             match_label: strings.text("match.label").to_owned(),
@@ -1095,7 +1090,6 @@ impl WindowCaptions {
             copy_folder: ButtonCaption::new(strings, INSPECTOR_COPY_FOLDER),
             hide_details: ButtonCaption::new(strings, HIDE_DETAILS),
             show_details: ButtonCaption::new(strings, SHOW_DETAILS),
-            dark_mode: dark_mode_caption(model),
             list_buttons: [
                 ListButton::ClearFilters,
                 ListButton::SearchEverywhere,

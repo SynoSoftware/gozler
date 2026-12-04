@@ -136,6 +136,11 @@ pub struct WearLimits {
     /// week (`alarm::TYPICAL_DAY`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_week: Option<u32>,
+    /// Whether to warn when the memory that `ntfs.sys` holds reaches a level
+    /// of [`alarm::NTFS_MEMORY_LEVELS`](crate::alarm::NTFS_MEMORY_LEVELS).
+    /// The service owns the levels, so the request carries no number.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ntfs_memory: bool,
 }
 
 impl WearLimits {
@@ -161,6 +166,7 @@ impl WearLimits {
             folder_written: bytes(self.folder_written),
             program_written: bytes(self.program_written),
             disk_week: self.disk_week.map(|l| l.clamp(1, Self::MOST_FACTOR)),
+            ntfs_memory: self.ntfs_memory,
         }
     }
 }
@@ -258,6 +264,10 @@ pub enum Alarmed {
         mounts: Vec<String>,
         since: i64,
     },
+    /// [`WearLimits::ntfs_memory`]: the bytes `ntfs.sys` holds are in
+    /// [`Alarm::value`], and the level reached in [`Alarm::limit`]. Only a
+    /// request with the limit on can cause it.
+    NtfsMemory,
 }
 
 /// One physical disk in a [`Response::DiskHealth`]. Each value the disk
@@ -729,6 +739,12 @@ pub struct DaemonStatus {
     /// holds ([`Request::Status`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<Links>,
+    /// The bytes of nonpaged pool that `ntfs.sys` holds under
+    /// [`alarm::NTFS_TAG`](crate::alarm::NTFS_TAG), as of the service's last
+    /// sample. `None` before the first sample, after a read that failed, and
+    /// from a service that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ntfs_memory: Option<u64>,
 }
 
 /// The bytes the daemon's indexes hold from Windows in pages of their own,
@@ -1167,6 +1183,7 @@ mod tests {
                 link: r"C:\repo\artifacts".into(),
                 target: r"V:\artifacts".into(),
             }])),
+            ntfs_memory: Some(134 << 20),
         }));
     }
 

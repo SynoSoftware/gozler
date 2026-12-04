@@ -320,7 +320,7 @@ impl Viewer {
             message: Label::create_centred(hwnd, ControlId::ViewerMessage.id())?,
             retry: Button::create(hwnd, ControlId::ViewerRetry.id())?,
             area: create_area(hwnd, ControlId::ViewerArea.id())?,
-            status: StatusBar::create(hwnd, ControlId::ViewerStatus.id(), true)?,
+            status: StatusBar::create(hwnd, ControlId::ViewerStatus.id())?,
         };
         let _ = self.controls.set(controls);
         self.apply_fonts(hwnd);

@@ -1,7 +1,7 @@
 //! Explicit requests from another program, shared by startup and window handoff.
 
 use super::query::MatchMode;
-use super::settings::{Choices, WearLine};
+use super::settings::Choices;
 use super::shortcuts::ShowShortcut;
 use gozler_core::types::{SortDir, SortKey};
 use serde::{Deserialize, Serialize};
@@ -120,7 +120,10 @@ pub(crate) enum Cleanup {
 pub(crate) struct SetupChoices {
     pub(crate) sign_in: Option<bool>,
     pub(crate) keep_running: Option<bool>,
-    pub(crate) disk_warning: Option<bool>,
+    /// Setup's alerts component ([`WearAlarm::set_alerts`]).
+    ///
+    /// [`WearAlarm::set_alerts`]: super::settings::WearAlarm::set_alerts
+    pub(crate) alerts: Option<bool>,
     /// The outer `None` keeps the saved shortcut; `Some(None)` clears it.
     pub(crate) shortcut: Option<Option<ShowShortcut>>,
 }
@@ -135,7 +138,7 @@ impl SetupChoices {
         };
         let sign_in = toggle()?;
         let keep_running = toggle()?;
-        let disk_warning = toggle()?;
+        let alerts = toggle()?;
         let shortcut = match value(&mut args, SETUP_ARGUMENT)?.as_str() {
             "keep" => None,
             "-" => Some(None),
@@ -149,7 +152,7 @@ impl SetupChoices {
         Ok(Self {
             sign_in,
             keep_running,
-            disk_warning,
+            alerts,
             shortcut,
         })
     }
@@ -163,7 +166,7 @@ pub(crate) fn setup_answer(choices: &Choices, sign_in: bool, offered: ShowShortc
     let saved = choices.show_shortcut;
     256 | i32::from(sign_in)
         | i32::from(choices.keep_running) << 1
-        | i32::from(choices.wear_alarm.line(WearLine::DiskWeek).on) << 2
+        | i32::from(choices.wear_alarm.alerts()) << 2
         | i32::from(saved == Some(offered)) << 3
         | i32::from(saved.is_some_and(|key| key != offered)) << 4
 }
@@ -389,7 +392,7 @@ mod tests {
         let choices = arguments.setup.unwrap();
         assert_eq!(choices.sign_in, Some(true));
         assert_eq!(choices.keep_running, Some(true));
-        assert_eq!(choices.disk_warning, Some(true));
+        assert_eq!(choices.alerts, Some(true));
         assert_eq!(
             serde_json::to_string(&choices.shortcut).unwrap(),
             "\"Ctrl+Alt+G\""
@@ -401,7 +404,7 @@ mod tests {
             Some(SetupChoices {
                 sign_in: None,
                 keep_running: None,
-                disk_warning: None,
+                alerts: None,
                 shortcut: None,
             })
         );
@@ -411,7 +414,7 @@ mod tests {
             .unwrap();
         assert_eq!(independent.sign_in, Some(false));
         assert_eq!(independent.keep_running, Some(false));
-        assert_eq!(independent.disk_warning, Some(true));
+        assert_eq!(independent.alerts, Some(true));
         assert_eq!(independent.shortcut.flatten().unwrap().name(), "Win+S");
         assert!(matches!(
             parse(&[SETUP_ARGUMENT, "1", "1", "1", "-", "--sign-in"]),
@@ -469,13 +472,18 @@ mod tests {
             show_shortcut: None,
             ..Choices::default()
         };
-        choices.wear_alarm.line_mut(WearLine::DiskWeek).on = false;
+        choices.wear_alarm.set_alerts(false);
         assert_eq!(setup_answer(&choices, false, win_s), 256);
         choices.show_shortcut = Some(win_s);
         assert_eq!(setup_answer(&choices, true, win_s), 256 + 1 + 8);
         choices.keep_running = true;
-        choices.wear_alarm.line_mut(WearLine::DiskWeek).on = true;
+        choices.wear_alarm.set_alerts(true);
         choices.show_shortcut = ShowShortcut::from_name("Ctrl+Alt+G");
+        assert_eq!(setup_answer(&choices, false, win_s), 256 + 2 + 4 + 16);
+        // Either warning that alerts controls reads as alerts on, so Setup
+        // never shows the box cleared while one of them warns.
+        choices.wear_alarm.set_alerts(false);
+        choices.wear_alarm.ntfs_memory = true;
         assert_eq!(setup_answer(&choices, false, win_s), 256 + 2 + 4 + 16);
     }
 

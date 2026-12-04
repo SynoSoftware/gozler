@@ -14,8 +14,10 @@
 //! `WM_THEMECHANGED` and opens the theme data again.
 
 use super::Hwnd;
-use super::gdi::draw_text;
+use super::gdi::{draw_text, glyph_icon};
+use super::menu::bar_icon_side;
 use super::window::Background;
+use crate::core::glyph::Glyph;
 use crate::core::layout::{Dpi, Px};
 use crate::core::theme::SystemTheme;
 use std::cell::{Cell, RefCell};
@@ -40,22 +42,24 @@ use windows::Win32::UI::Controls::{
     BP_CHECKBOX, CBS_UNCHECKEDNORMAL, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
     COMBOBOXINFO, CloseThemeData, DRAWITEMSTRUCT, EP_EDITTEXT, ETS_NORMAL, GetComboBoxInfo,
     GetThemeColor, GetThemePartSize, LIF_ITEMINDEX, LIF_STATE, LIS_DEFAULTCOLORS, LISS_NORMAL,
-    LITEM, LM_SETITEM, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
-    LVP_COLUMNDETAIL, LVP_LISTITEM, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, ODS_DISABLED, ODS_GRAYED,
-    ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED, ODT_MENU, OpenThemeData, SetWindowTheme,
-    THEME_PROPERTY_SYMBOL_ID, TMT_FILLCOLOR, TMT_TEXTCOLOR, TS_TRUE, TVM_SETBKCOLOR,
-    TVM_SETLINECOLOR, TVM_SETTEXTCOLOR,
+    LITEM, LM_SETITEM, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
+    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVP_COLUMNDETAIL, LVP_LISTITEM, NM_CUSTOMDRAW,
+    NMCUSTOMDRAW, NMHDR, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL,
+    ODS_SELECTED, ODT_MENU, OpenThemeData, PBS_MARQUEE, SetWindowTheme, THEME_PROPERTY_SYMBOL_ID,
+    TMT_FILLCOLOR, TMT_TEXTCOLOR, TS_TRUE, TVM_SETBKCOLOR, TVM_SETLINECOLOR, TVM_SETTEXTCOLOR,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, EnumThreadWindows, GCLP_HBRBACKGROUND, GCW_ATOM, GetClassLongPtrW,
-    GetClassNameW, GetMenu, GetMenuBarInfo, GetMenuItemInfoW, GetPropW, GetWindowRect, HMENU,
-    MENUBARINFO, MENUITEMINFOW, MIIM_STRING, OBJID_MENU, RegisterClassExW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetPropW,
-    SetWindowPos, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
-    WM_CTLCOLORMSGBOX, WM_CTLCOLORSCROLLBAR, WM_CTLCOLORSTATIC, WM_NCACTIVATE, WM_NCDESTROY,
-    WM_NCPAINT, WM_NOTIFY, WM_SYSCOLORCHANGE, WNDCLASSEXW,
+    DI_NORMAL, DefWindowProcW, DrawIconEx, EnumThreadWindows, GCLP_HBRBACKGROUND, GCW_ATOM,
+    GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClassNameW, GetMenu, GetMenuBarInfo,
+    GetMenuItemInfoW, GetPropW, GetWindowLongPtrW, GetWindowRect, HMENU, MENUBARINFO,
+    MENUITEMINFOW, MIIM_DATA, MIIM_STRING, OBJID_MENU, RegisterClassExW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetClassLongPtrW, SetPropW, SetWindowLongPtrW, SetWindowPos, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
+    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORMSGBOX, WM_CTLCOLORSCROLLBAR,
+    WM_CTLCOLORSTATIC, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SYSCOLORCHANGE,
+    WNDCLASSEXW, WS_BORDER, WS_EX_CLIENTEDGE,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, w};
 
@@ -497,6 +501,8 @@ const RECORD: PCWSTR = w!("gozler.dark");
 const DARK_LOOK: usize = 1;
 /// It asked for the "Explorer" visual style, whose dark form it gets.
 const EXPLORER: usize = 2;
+/// Its sunken edge is a thin border while dark ([`edge`]).
+const THIN_EDGE: usize = 4;
 /// Its list colours are the system colours that [`control`] set.
 const SYSTEM_COLOURS: usize = 8;
 /// [`theme`] gave the top-level window its dark menus and title bar. It is
@@ -526,20 +532,29 @@ pub(crate) fn control(control: Hwnd) {
         return;
     }
     let class = class_name(control);
-    let family = if dark {
+    let family = if dark && class == "msctls_progress32" {
+        Some(progress_family(control))
+    } else if dark {
         dark_family(&class, record, registered(control).is_some())
     } else if record & EXPLORER != 0 {
         Some(w!("Explorer"))
     } else {
         None
     };
+    // A progress bar asks the dark styles by names that they lack, and draws
+    // the classic look, which stays light, unless its class is named here.
+    let classes = if dark && class == "msctls_progress32" {
+        w!("Progress")
+    } else {
+        PCWSTR::null()
+    };
     // SAFETY: plain values; a missing visual style leaves the classic look,
     // and a null name gives the control its own style back.
-    let _ = unsafe { SetWindowTheme(control.0, family.unwrap_or(PCWSTR::null()), PCWSTR::null()) };
+    let _ = unsafe { SetWindowTheme(control.0, family.unwrap_or(PCWSTR::null()), classes) };
     let mut record = record ^ DARK_LOOK;
     match class.as_str() {
         "syslistview32" => {
-            record = list_colours(control, record);
+            record = edge(control, list_colours(control, record));
             if dark {
                 header_text(control);
             }
@@ -582,12 +597,35 @@ fn dark_family(class: &str, record: usize, own: bool) -> Option<PCWSTR> {
     }
     match class {
         "button" | "edit" | "combobox" | "listbox" | "static" | "msctls_statusbar32"
-        | "toolbarwindow32" | "msctls_progress32" | "msctls_updown32" | "sysheader32"
-        | "syslink" | "tooltips_class32" => Some(w!("DarkMode_DarkTheme")),
+        | "toolbarwindow32" | "msctls_updown32" | "sysheader32" | "syslink"
+        | "tooltips_class32" => Some(w!("DarkMode_DarkTheme")),
         "systreeview32" | "syslistview32" | "richedit50w" | "combolbox" => {
             Some(w!("DarkMode_Explorer"))
         }
         _ => None,
+    }
+}
+
+/// The dark visual style of the progress bar `bar`. Windows keeps one for a
+/// bar that measures and another for a bar that only moves; with the first, a
+/// moving bar looks full.
+fn progress_family(bar: Hwnd) -> PCWSTR {
+    // SAFETY: plain values; a stale handle gives 0.
+    let style = unsafe { GetWindowLongPtrW(bar.0, GWL_STYLE) };
+    if style & PBS_MARQUEE as isize != 0 {
+        w!("DarkMode_DarkTheme_Indeterminate")
+    } else {
+        w!("DarkMode_DarkTheme")
+    }
+}
+
+/// Themes `control` again after its owner changed a window style that its
+/// dark look depends on. A light control follows its style by itself.
+pub(crate) fn restyle(control: Hwnd) {
+    let record = record(control);
+    if record & DARK_LOOK != 0 {
+        set_record(control, record & !DARK_LOOK);
+        self::control(control);
     }
 }
 
@@ -598,6 +636,53 @@ fn class_name(window: Hwnd) -> String {
     let length = unsafe { GetClassNameW(window.0, &mut name) };
     let length = usize::try_from(length).unwrap_or(0).min(name.len());
     String::from_utf16_lossy(&name[..length]).to_ascii_lowercase()
+}
+
+/// Gives the list view `list` a thin border for its sunken edge while dark,
+/// and the edge back while light. Windows draws the edge in light mode's
+/// colour under the dark styles too, and the thin border in a darker grey.
+/// The first column takes the change of the width inside, so columns that
+/// fill the list still do. Returns the record with that noted.
+fn edge(list: Hwnd, record: usize) -> usize {
+    let dark = is_dark();
+    let before = list.client_size().width;
+    // SAFETY: plain values; a stale handle gives 0.
+    let (style, extended) = unsafe {
+        (
+            GetWindowLongPtrW(list.0, GWL_STYLE),
+            GetWindowLongPtrW(list.0, GWL_EXSTYLE),
+        )
+    };
+    let (sunken, border) = (WS_EX_CLIENTEDGE.0 as isize, WS_BORDER.0 as isize);
+    let (style, extended) = if dark && extended & sunken != 0 {
+        (style | border, extended & !sunken)
+    } else if !dark && record & THIN_EDGE != 0 {
+        (style & !border, extended | sunken)
+    } else {
+        return record;
+    };
+    // SAFETY: plain values on a window of this thread; the frame is measured
+    // again for the new styles.
+    unsafe {
+        SetWindowLongPtrW(list.0, GWL_STYLE, style);
+        SetWindowLongPtrW(list.0, GWL_EXSTYLE, extended);
+        let _ = SetWindowPos(
+            list.0,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    // A list that has no column yet answers 0, and its owner fits it later.
+    let column = super::controls::send(list, LVM_GETCOLUMNWIDTH, 0, 0);
+    let change = (list.client_size().width - before).0 as isize;
+    if column > 0 && change != 0 {
+        super::controls::send(list, LVM_SETCOLUMNWIDTH, 0, column + change);
+    }
+    record ^ THIN_EDGE
 }
 
 /// A list view's ground, its text's ground and its text: the palette's
@@ -786,7 +871,9 @@ pub(crate) fn theme(window: Hwnd) {
                 (&raw const attribute).cast(),
                 size_of::<BOOL>() as u32,
             );
-            // The title bar keeps its colour until the frame is drawn again.
+            // The title bar keeps its colour until the frame is drawn again,
+            // which [`show`] leaves to the presenter's pass, so the frame
+            // and the client switch together.
             if window.is_visible() {
                 let _ = SetWindowPos(
                     window.0,
@@ -795,7 +882,12 @@ pub(crate) fn theme(window: Hwnd) {
                     0,
                     0,
                     0,
-                    SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    SWP_FRAMECHANGED
+                        | SWP_NOREDRAW
+                        | SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE,
                 );
             }
         }
@@ -872,6 +964,12 @@ pub(crate) fn show(dark: bool) {
             !super::present::is_cover(*window) && class_name(*window) != "tooltips_class32"
         })
         .collect();
+    // The main window's handlers of the messages below can paint before
+    // the update ends, so the cover holds the old picture from the start.
+    for &window in &windows {
+        let size = window.client_size();
+        super::present::cover_now(window, i64::from(size.width.0) * i64::from(size.height.0));
+    }
     for &window in &windows {
         let mut controls = Vec::new();
         super::dialog::add_descendants(window, &mut controls);
@@ -1013,7 +1111,7 @@ fn draw_menu_item(item: &UahDrawMenuItem, colours: MenuBar) {
     let mut text = [0u16; 256];
     let mut info = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
-        fMask: MIIM_STRING,
+        fMask: MIIM_STRING | MIIM_DATA,
         dwTypeData: windows::core::PWSTR(text.as_mut_ptr()),
         cch: text.len() as u32 - 1,
         ..Default::default()
@@ -1054,6 +1152,18 @@ fn draw_menu_item(item: &UahDrawMenuItem, colours: MenuBar) {
         SetTextColor(dc, foreground);
     }
     draw_text(dc, &title, &mut rect, flags);
+    // The item that shows only an icon, centred, in the colour its text
+    // would have; a title has no glyph.
+    let side = bar_icon_side(item.menu.menu);
+    let icon =
+        Glyph::from_data(info.dwItemData).and_then(|glyph| glyph_icon(glyph, side, foreground));
+    if let Some(icon) = icon {
+        let left = (rect.left + rect.right - side.0) / 2;
+        let top = (rect.top + rect.bottom - side.0) / 2;
+        // SAFETY: the message's DC, and an icon that lives as long as the
+        // thread.
+        let _ = unsafe { DrawIconEx(dc, left, top, icon, side.0, side.0, 0, None, DI_NORMAL) };
+    }
 }
 
 /// Covers the light line that Windows draws under the menu bar, after it

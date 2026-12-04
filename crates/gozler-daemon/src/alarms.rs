@@ -1,12 +1,15 @@
 //! The wear alarm's checks that no volume holds ([`gozler_core::alarm`]):
 //! what each program wrote in the last hour, from the processes' write
-//! counters, and what each disk wrote in the last week, from the lifetime
-//! total it reports. Two samplers, one for the programs and one for the
-//! disks, each sample every 5 minutes while a window watches their limit
-//! ([`crate::wear::watched`]), on the blocking pool, and each waits for its
-//! last sample. So a disk query that hangs stops only the disks' samples,
-//! and holds one thread, which a `DiskHealth` request that comes meanwhile
-//! waits on too ([`crate::disks::read_shared`]).
+//! counters, what each disk wrote in the last week, from the lifetime
+//! total it reports, and how much memory `ntfs.sys` holds under
+//! [`NTFS_TAG`]. Three samplers, one for each, sample every 5 minutes on the
+//! blocking pool, and each waits for its last sample. The programs' and the
+//! disks' run while a window watches their limit ([`crate::wear::watched`]).
+//! The driver's runs always: it is one cheap call, and the status reply
+//! shows its figure to a window that never asked for the warning. So a disk
+//! query that hangs stops only the disks' samples, and holds one thread,
+//! which a `DiskHealth` request that comes meanwhile waits on too
+//! ([`crate::disks::read_shared`]).
 //!
 //! The disks' daily samples are kept in the registry beside the Include
 //! settings, where only administrators and the system can write, so no
@@ -18,9 +21,11 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
 use gozler_core::alarm::{
-    DiskWeeks, Levels, Process, Programs, Warning, Warnings, Watched, disk_key, week_allowance,
+    DiskWeeks, Levels, NTFS_TAG, Process, Programs, Warning, Warnings, Watched, disk_key,
+    week_allowance,
 };
 use gozler_core::include::SETTINGS_KEY;
+use gozler_core::pool;
 use gozler_core::proto::{Alarm, Alarmed, WearLimits};
 use gozler_winfs::ProcessWrites;
 
@@ -48,6 +53,9 @@ struct State {
     disk_warnings: Warnings<String>,
     /// What a reply names each disk by, by [`disk_key`].
     disks: HashMap<String, DiskName>,
+    /// The levels of the driver's memory crossed; its one subject is the
+    /// driver.
+    ntfs_warnings: Warnings<()>,
 }
 
 struct DiskName {
@@ -62,12 +70,15 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     program_warnings.number_from(&NUMBERS);
     let mut disk_warnings = Warnings::allocate();
     disk_warnings.number_from(&NUMBERS);
+    let mut ntfs_warnings = Warnings::allocate();
+    ntfs_warnings.number_from(&NUMBERS);
     Mutex::new(State {
         programs: None,
         program_warnings,
         weeks: None,
         disk_warnings,
         disks: HashMap::new(),
+        ntfs_warnings,
     })
 });
 
@@ -75,10 +86,25 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Samples the program and the disk counters every 5 minutes, for as long
-/// as the pipe server's runtime runs.
+/// The bytes of [`NTFS_TAG`] memory at the last sample, which the status
+/// reply sends; `None` before the first sample and after a read that
+/// failed. It stands apart from [`STATE`], so a status request never waits
+/// on a check.
+static NTFS_MEMORY: Mutex<Option<u64>> = Mutex::new(None);
+
+/// The bytes `ntfs.sys` held under [`NTFS_TAG`] at the last sample.
+pub(crate) fn ntfs_memory() -> Option<u64> {
+    *NTFS_MEMORY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Samples the program and the disk counters and the driver's memory every
+/// 5 minutes, for as long as the pipe server's runtime runs.
 pub(crate) async fn sample_every_step() {
-    tokio::join!(every_step(sample_programs), every_step(sample_disks));
+    tokio::join!(
+        every_step(sample_programs),
+        every_step(sample_disks),
+        every_step(sample_ntfs)
+    );
 }
 
 /// Runs `sample` with the watched limits every 5 minutes. The next sample
@@ -137,7 +163,40 @@ fn sample_disks(watched: &Watched) {
     }
 }
 
+/// Reads the memory `ntfs.sys` holds, keeps it for the status reply, and
+/// wakes the held wear requests when it reached a level. A read that fails
+/// keeps no figure and leaves the warning as it was, so one failure does
+/// not make a standing warning warn again.
+fn sample_ntfs(_: &Watched) {
+    let now = gozler_winfs::system_time();
+    let read = gozler_winfs::pool_tags()
+        .map_err(|e| e.to_string())
+        .and_then(|table| pool::nonpaged_bytes(&table, NTFS_TAG).map_err(|e| e.to_string()));
+    let bytes = match read {
+        Ok(bytes) => Some(bytes),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the pool tags");
+            None
+        }
+    };
+    *NTFS_MEMORY.lock().unwrap_or_else(PoisonError::into_inner) = bytes;
+    if let Some(bytes) = bytes
+        && state().check_ntfs(now, bytes)
+    {
+        crate::wear::wake();
+    }
+}
+
 impl State {
+    /// Answers whether the driver's memory reached a level.
+    fn check_ntfs(&mut self, now: i64, bytes: u64) -> bool {
+        let levels = Levels::ntfs_memory();
+        self.ntfs_warnings.rearm(|_| Some((bytes, &levels)));
+        levels
+            .reading(bytes, false, now)
+            .is_some_and(|reading| self.ntfs_warnings.check((), reading))
+    }
+
     /// Answers whether a program crossed a limit.
     fn check_programs(&mut self, now: i64, processes: &[ProcessWrites], limits: &Levels) -> bool {
         let programs = self.programs.get_or_insert_with(Programs::default);
@@ -231,14 +290,18 @@ fn read_weeks() -> DiskWeeks {
     })
 }
 
-/// The programs and disks that crossed a limit and that `wanted` keeps by
-/// their number, as a reply to a request with `limits` sends them, and how
-/// many crossings the lists dropped. A client that does not see every file
-/// gets only a program's file name, because the service sees every user's
-/// programs.
+/// The programs, disks and the driver that crossed a limit and that
+/// `wanted` keeps by their number, as a reply to a request with `limits`
+/// sends them, and how many crossings the lists dropped. The driver's
+/// memory is a state, not an event, so `current` also keeps a crossing that
+/// is still over and that a window starting now has not seen: a window
+/// started after the crossing still hears of it. A client that does not see
+/// every file gets only a program's file name, because the service sees
+/// every user's programs.
 pub(crate) fn reported(
     limits: &WearLimits,
     wanted: impl Fn(u64) -> bool,
+    current: impl Fn(u64) -> bool,
     sees_everything: bool,
 ) -> (Vec<Alarm>, u64) {
     let state = state();
@@ -268,6 +331,54 @@ pub(crate) fn reported(
             alarms.push(warning.alarm(what));
         }
     }
+    if limits.ntfs_memory {
+        let reaches = |w: &&Warning<()>| wanted(w.number) || (w.is_over() && current(w.number));
+        alarms.extend(
+            (state.ntfs_warnings.iter())
+                .filter(reaches)
+                .map(|warning| warning.alarm(Alarmed::NtfsMemory)),
+        );
+    }
     let dropped = state.program_warnings.dropped() + state.disk_warnings.dropped();
     (alarms, dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gozler_core::alarm::NTFS_MEMORY_LEVELS;
+
+    /// The driver's memory is a state: a window that starts after the
+    /// crossing must still be told of it while it lasts, and a request that
+    /// did not ask for it must never get the variant, which an older window
+    /// cannot decode.
+    #[test]
+    fn a_driver_crossing_reaches_a_new_watcher_while_it_lasts_and_only_a_request_that_asks() {
+        assert!(state().check_ntfs(1, NTFS_MEMORY_LEVELS[0]));
+        let number = state()
+            .ntfs_warnings
+            .iter()
+            .next()
+            .expect("a crossing")
+            .number;
+        let asks = WearLimits {
+            ntfs_memory: true,
+            ..WearLimits::default()
+        };
+        let sees = |limits: &WearLimits, wanted: bool, current: bool| {
+            reported(limits, |_| wanted, |n| current && n <= number, true).0
+        };
+        // A request that did not ask gets nothing, as a new event or as a
+        // first request.
+        assert!(sees(&WearLimits::default(), true, true).is_empty());
+        // One that asks gets it as a new event, and as a first request.
+        let kinds = |alarms: Vec<Alarm>| alarms.into_iter().map(|a| a.what).collect::<Vec<_>>();
+        assert_eq!(kinds(sees(&asks, true, false)), [Alarmed::NtfsMemory]);
+        assert_eq!(kinds(sees(&asks, false, true)), [Alarmed::NtfsMemory]);
+        // One that has seen it gets it again only as a new event.
+        assert!(sees(&asks, false, false).is_empty());
+        // Once the memory is under the level, a first request is not told.
+        assert!(!state().check_ntfs(2, 0));
+        assert!(sees(&asks, false, true).is_empty());
+    }
 }

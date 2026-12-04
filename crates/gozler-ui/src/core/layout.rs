@@ -5,7 +5,7 @@
 //! between related controls, 23 px tall text boxes and lists, 17 px check
 //! boxes.
 
-use super::captions::{MODIFIED_ROW, MemoryWidest, StatusWidest, WindowCaptions};
+use super::captions::{MEMORY_FIGURES, MODIFIED_ROW, MemoryWidest, StatusWidest, WindowCaptions};
 use super::commands::INSPECTOR_BUTTONS;
 use super::query::Kind;
 use super::settings::Mode;
@@ -367,24 +367,16 @@ impl StatusWidths {
 }
 
 /// The measured widths of the main window's memory group (DESIGN.md: Status
-/// bar).
+/// bar): each figure's widest text, in the order of [`MemoryWidest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct MemoryWidths {
-    /// The service's widest figure.
-    service: Px,
-    /// The app's widest figure.
-    app: Px,
-}
+pub(crate) struct MemoryWidths([Px; MEMORY_FIGURES]);
 
 impl MemoryWidths {
     /// Measures with `measure`, as [`CaptionWidths::measure`] does.
     fn measure(widest: &MemoryWidest, measure: &dyn Fn(&str) -> Px) -> MemoryWidths {
         let widest_of =
-            |texts: &[String]| texts.iter().map(|t| measure(t)).max().unwrap_or_default();
-        MemoryWidths {
-            service: widest_of(&widest.service),
-            app: widest_of(&widest.app),
-        }
+            |texts: &Vec<String>| texts.iter().map(|t| measure(t)).max().unwrap_or_default();
+        MemoryWidths(widest.figures.each_ref().map(widest_of))
     }
 }
 
@@ -531,7 +523,7 @@ pub(crate) fn image_button_width(caption: Px, dpi: Dpi) -> Px {
 }
 
 /// The width of a status bar's last part, for a text `text` wide: the
-/// part's borders and inset, and the size grip.
+/// part's borders and inset, and the right margin.
 pub(crate) fn status_last_part(text: Px, dpi: Dpi) -> Px {
     text + STATUS_PART_PADDING.to_px(dpi) + SCROLL_BAR.to_px(dpi)
 }
@@ -1852,12 +1844,9 @@ pub(crate) struct StatusLayout {
     pub(crate) progress: Rect,
     pub(crate) cancel: Rect,
     minimum_middle: Px,
-    /// Show inspector, a square icon before Dark mode, in the last part,
-    /// while the inspector is hidden.
+    /// Show inspector, a square icon at the main window's right end before
+    /// the right margin, in the last part, while the inspector is hidden.
     pub(crate) show_details: Option<Rect>,
-    /// Dark mode, a square icon at the main window's right end before the
-    /// size grip, in the last part, where it stays in both modes.
-    pub(crate) dark_mode: Option<Rect>,
     /// The main window's memory group, in parts of its own before the last
     /// part, while Settings > General shows it.
     pub(crate) memory: Option<MemoryLayout>,
@@ -1866,14 +1855,14 @@ pub(crate) struct StatusLayout {
     /// whose right group is one part.
     right: Option<Px>,
     /// What the right end takes from the bar's width: the memory group,
-    /// the icons of the last part and the size grip.
+    /// the icons of the last part and the right margin.
     end: Px,
 }
 
 /// The main window's status bar's right end, which the Settings dialog's
 /// lacks: the memory group while Settings > General shows it, then the
-/// last part, with Show inspector while the inspector is hidden, Dark mode
-/// and the size grip.
+/// last part, with Show inspector while the inspector is hidden, and the
+/// right margin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct WindowEnd {
     /// The status bar's width.
@@ -1884,37 +1873,35 @@ pub(crate) struct WindowEnd {
     pub(crate) show_details: bool,
 }
 
-/// The status bar parts of the memory group's figures, each an icon and its
-/// text, in the status bar's coordinates. Each part has the width of its
-/// figure's widest form, so a changing figure never moves the next
-/// (DESIGN.md: Look).
+/// The status bar parts of the memory group's figures, side by side in the
+/// order of [`MemoryWidest`], each an icon and its text, in the status
+/// bar's coordinates. Each part has the width of its figure's widest form,
+/// so a changing figure never moves the next (DESIGN.md: Look).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryLayout {
-    pub(crate) service: Rect,
-    pub(crate) app: Rect,
+    pub(crate) figures: [Rect; MEMORY_FIGURES],
 }
 
 impl MemoryLayout {
-    /// The parts, the app's ending at `right`, as tall as the bar's
-    /// `height`, with room for the icon that the bar shows before each
-    /// figure while `icons` show.
-    fn compute(
-        widths: &MemoryWidths,
-        icons: bool,
-        right: Px,
-        height: Px,
-        dpi: Dpi,
-    ) -> MemoryLayout {
-        let part_width = |text: Px| status_part_width(text, icons, dpi);
-        let part = |right: Px, width: Px| Rect {
-            x: right - width,
-            y: Px(0),
-            width,
-            height,
-        };
-        let app = part(right, part_width(widths.app));
-        let service = part(app.x, part_width(widths.service));
-        MemoryLayout { service, app }
+    /// The parts of `end`'s memory group, the last ending at `right`, as
+    /// tall as the bar's `height`, with room for the icon that the bar
+    /// shows before each figure while icons show; `None` while the group
+    /// is hidden.
+    fn compute(end: &WindowEnd, right: Px, height: Px, dpi: Dpi) -> Option<MemoryLayout> {
+        let widths = end.memory.as_ref()?;
+        let mut figures = [Rect::default(); MEMORY_FIGURES];
+        let mut right = right;
+        for (figure, text) in figures.iter_mut().zip(widths.0).rev() {
+            let width = status_part_width(text, end.icons, dpi);
+            *figure = Rect {
+                x: right - width,
+                y: Px(0),
+                width,
+                height,
+            };
+            right = figure.x;
+        }
+        Some(MemoryLayout { figures })
     }
 }
 
@@ -2075,8 +2062,8 @@ impl StatusLayout {
             width: px(PROGRESS_WIDTH),
             height: px(PROGRESS_HEIGHT),
         };
-        // Left of the size grip, as wide as a scroll bar.
-        let grip = |end: &WindowEnd| end.width - px(SCROLL_BAR);
+        // Left of the right margin, as wide as a scroll bar.
+        let inner = |end: &WindowEnd| end.width - px(SCROLL_BAR);
         // A square icon that ends an inset before `right`.
         let icon_before = |right: Px| Rect {
             x: right - px(STATUS_INSET) - button_height,
@@ -2084,21 +2071,18 @@ impl StatusLayout {
             width: button_height,
             height: button_height,
         };
-        let dark_mode = window_end.map(|end| icon_before(grip(end)));
-        let show_details = dark_mode
-            .zip(window_end)
-            .filter(|(_, end)| end.show_details)
-            .map(|(dark, _)| icon_before(dark.x));
-        // Where the last part's icons start.
-        let icons = show_details.or(dark_mode).map(|icon| icon.x);
+        let show_details = window_end
+            .filter(|end| end.show_details)
+            .map(|end| icon_before(inner(end)));
+        // Where the last part's icon starts.
+        let icons = show_details.map(|icon| icon.x);
         let memory = window_end.and_then(|end| {
-            let right = icons.map_or(grip(end), |x| x - px(STATUS_INSET));
-            let widths = end.memory.as_ref()?;
-            Some(MemoryLayout::compute(widths, end.icons, right, height, dpi))
+            let right = icons.map_or(inner(end), |x| x - px(STATUS_INSET));
+            MemoryLayout::compute(end, right, height, dpi)
         });
         // Where the right group ends while a part follows it.
         let right_end = memory
-            .map(|memory| memory.service.x)
+            .map(|memory| memory.figures[0].x)
             .or(icons.map(|x| x - px(STATUS_INSET)));
         StatusLayout {
             middle: Rect {
@@ -2113,10 +2097,9 @@ impl StatusLayout {
             cancel,
             minimum_middle,
             show_details,
-            dark_mode,
             memory,
             right: window_end
-                .map(|end| (right_end.unwrap_or(grip(end)) - groups[0] - groups[1]).max(Px(0))),
+                .map(|end| (right_end.unwrap_or(inner(end)) - groups[0] - groups[1]).max(Px(0))),
             end: window_end
                 .zip(right_end)
                 .map_or(Px(0), |(end, right_end)| end.width - right_end),
@@ -2135,7 +2118,7 @@ impl StatusLayout {
 
     /// Widens the middle group of a bar `width` wide so the right group
     /// keeps only `right`, as Commander mode draws it. The right group ends
-    /// where the memory group starts, or before the size grip when it is
+    /// where the memory group starts, or before the right margin when it is
     /// the last part. The running job's progress bar and Cancel stay beside
     /// its text.
     fn give_middle_the_rest(&mut self, right: Px, width: Px, dpi: Dpi) {
@@ -2155,7 +2138,7 @@ impl StatusLayout {
     /// Whether a part follows the right group: the memory group's or the
     /// last part with its icons.
     fn followed(&self) -> bool {
-        self.memory.is_some() || self.dark_mode.is_some()
+        self.memory.is_some() || self.show_details.is_some()
     }
 
     /// Which of the right group's parts show and in which form: the first
@@ -2186,19 +2169,19 @@ impl StatusLayout {
     /// The widths of the status bar's parts but the last, which takes the
     /// rest: the left and middle groups, the right group's shown parts,
     /// which need `right`, the last taking the rest of the group, and the
-    /// memory figures' parts, the app's only when the icons have the last
-    /// part.
+    /// memory figures' parts. The last part is then the right margin, with
+    /// Show inspector or nothing, so no figure depends on how the dark
+    /// visual style draws the bar's last part, where a grip would be.
     pub(crate) fn part_widths(&self, right: &[Px]) -> Vec<Px> {
         let before_last = right.split_last().map_or(&[][..], |(_, before)| before);
         // The right group's last part ends where the next part starts.
-        let last = self.right.filter(|_| self.followed()).map(|room| {
+        let last = self.right.map(|room| {
             let used = before_last.iter().fold(Px(0), |used, width| used + *width);
             (room - used).max(Px(0))
         });
-        let memory = self.memory.map(|memory| {
-            let app = self.dark_mode.map(|_| memory.app.width);
-            std::iter::once(memory.service.width).chain(app)
-        });
+        let memory = self
+            .memory
+            .map(|memory| memory.figures.into_iter().map(|figure| figure.width));
         self.groups
             .iter()
             .chain(before_last)
@@ -2239,7 +2222,7 @@ mod tests {
         let parts = status.part_widths(&[]);
         assert_eq!(
             parts[0] + parts[1] + parts[2],
-            status.memory.unwrap().service.x
+            status.memory.unwrap().figures[0].x
         );
         assert!(status.middle.width > Px(1000), "{:?}", status);
     }
@@ -2648,12 +2631,23 @@ mod tests {
                         );
                         assert_eq!(status.memory.is_some(), show_memory);
                         if let Some(memory) = status.memory {
+                            let [first, .., last] = memory.figures;
                             assert!(
-                                view + middle + STATUS_REST_MIN_WIDTH.to_px(dpi)
-                                    <= memory.service.x
-                                    && memory.app.right() <= client.width - Dip(17).to_px(dpi),
+                                view + middle + STATUS_REST_MIN_WIDTH.to_px(dpi) <= first.x
+                                    && last.right() <= client.width - Dip(17).to_px(dpi),
                                 "the memory group leaves the right group its room and stays \
-                                 left of the size grip: {status:?} at {dpi:?}, stretch {stretch}"
+                                 left of the right margin: {status:?} at {dpi:?}, stretch {stretch}"
+                            );
+                            assert!(
+                                memory
+                                    .figures
+                                    .windows(2)
+                                    .all(|pair| pair[0].right() <= pair[1].x)
+                                    && status
+                                        .show_details
+                                        .is_none_or(|icon| last.right() <= icon.x),
+                                "each memory figure has its own part, left of the last part's \
+                                 icon: {status:?} at {dpi:?}, stretch {stretch}"
                             );
                         }
                         // A running job's text, which the status bar draws

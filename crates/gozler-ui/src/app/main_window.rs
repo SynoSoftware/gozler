@@ -34,9 +34,9 @@ use crate::core::captions::{
 };
 use crate::core::clipboard::ClipboardFormat;
 use crate::core::commands::{
-    self, CommandButton, CommandId, DARK_MODE, Focus, HIDE_DETAILS, INSPECTOR_BUTTONS,
-    INSPECTOR_COPY_FOLDER, INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, KeyAction, Keystroke,
-    MenuItem, SHOW_DETAILS, SelectKey, State, TabStop, ViewKey,
+    self, CommandButton, CommandId, Focus, HIDE_DETAILS, INSPECTOR_BUTTONS, INSPECTOR_COPY_FOLDER,
+    INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, KeyAction, Keystroke, MenuItem, SHOW_DETAILS,
+    SelectKey, State, TabStop, ViewKey,
 };
 use crate::core::dates::{DateFormat, Dates};
 use crate::core::drop_target::{Dragged, DropEffect, DropKeys, DropMenu, SourceEffects};
@@ -237,7 +237,6 @@ impl Controls {
         ]
         .into_iter()
         .chain(self.status.show_details())
-        .chain(self.status.dark_mode())
     }
 
     /// Gives every control the window's font, at creation and on a monitor
@@ -291,11 +290,8 @@ impl Controls {
         for copy in [inspector.copy_name, inspector.copy_folder] {
             copy.show_images(heights.copy);
         }
-        for status_tool in [self.status.show_details(), self.status.dark_mode()]
-            .into_iter()
-            .flatten()
-        {
-            status_tool.show_images(heights.status);
+        if let Some(show_details) = self.status.show_details() {
+            show_details.show_images(heights.status);
         }
         self.filters.kind.set_icons(&Kind::ALL.map(Kind::glyph));
         for (button, control) in inspector.text_buttons() {
@@ -940,7 +936,6 @@ impl MainWindow {
             images,
         });
         self.apply_text(hwnd, &captions);
-        self.show_dark_mode();
         self.measure(&captions, dpi);
         self.layout(hwnd);
         true
@@ -956,29 +951,14 @@ impl MainWindow {
     }
 
     /// Shows every window of the thread light or dark as the model says,
-    /// and Dark mode with it (DESIGN.md: Look).
-    fn follow_theme(&self) {
-        let dark = self.model.borrow().is_dark();
-        win::dark::show(dark);
-        let caption = captions::dark_mode_caption(&self.model.borrow());
-        let id = DARK_MODE.control.id();
-        let mut tips = self.tool_tips.borrow_mut();
-        if let Some((_, tip)) = tips.iter_mut().find(|(control, _)| *control == id) {
-            *tip = caption.tip;
-        }
-        drop(tips);
-        self.show_dark_mode();
-    }
-
-    /// Dark mode's check mark and availability, from the model.
-    fn show_dark_mode(&self) {
-        let Some(button) = self.controls().status.dark_mode() else {
-            return;
+    /// and Dark mode's icon with it (DESIGN.md: Look).
+    fn follow_theme(&self, hwnd: Hwnd) {
+        let (dark, allowed) = {
+            let model = self.model.borrow();
+            (model.is_dark(), model.system_theme().allows_dark())
         };
-        let id = DARK_MODE.control.id();
-        let model = self.model.borrow();
-        button.set_checked(id, model.is_dark());
-        button.set_enabled(id, model.system_theme().allows_dark());
+        win::dark::show(dark);
+        win::menu::set_bar_icon(hwnd, commands::BAR_DARK_MODE, allowed);
     }
 
     /// Gives the controls and the memory figures their icons at `dpi`, in
@@ -1081,11 +1061,7 @@ impl MainWindow {
                 ControlId::StatusShowDetails.id(),
                 captions.show_details.tip.clone(),
             ),
-            (DARK_MODE.control.id(), captions.dark_mode.tip.clone()),
         ]);
-        if let Some(dark) = controls.status.dark_mode() {
-            dark.set_text(DARK_MODE.control.id(), &captions.dark_mode.caption);
-        }
         self.show_status(&captions.status);
         self.controls()
             .search
@@ -2975,14 +2951,8 @@ impl MainWindow {
     fn replace_menu_bar(&self, hwnd: Hwnd) {
         let (menu_bar, shortcuts, mode) = {
             let model = self.model.borrow();
-            let shortcuts = &model.choices().shortcuts;
-            let menu_bar = commands::render(
-                &commands::menu_bar(model.mode()),
-                model.strings(),
-                shortcuts,
-                model.mode(),
-            );
-            (menu_bar, shortcuts.clone(), model.mode())
+            let shortcuts = model.choices().shortcuts.clone();
+            (captions::menu_bar(&model), shortcuts, model.mode())
         };
         let _ = win::menu::replace_menu_bar(hwnd, &menu_bar);
         if let Ok(table) = accelerator_table(&shortcuts, mode) {
@@ -3028,7 +2998,8 @@ impl MainWindow {
     /// whose values it reads again when `values` ([`Model::read_visible`]),
     /// and for a folder panel reads its free space again. Nothing while the
     /// person's own work with the lists comes first: an open menu, dialog or
-    /// drag, whose rows must not move under it, or a command that waits for
+    /// drag, whose rows must not move under it, or a move or resize of the
+    /// window, or a command that waits for
     /// the list's selection. A search again, which holds the list's place,
     /// also waits while rows past the first chunk show, which its rows do not
     /// reach, so they would show empty until read again, or while the
@@ -3645,12 +3616,6 @@ impl MainWindow {
             .is_some_and(|show| show.clicked(event) == Some(SHOW_DETAILS.control.id()))
         {
             self.run(hwnd, MenuItem::Run(SHOW_DETAILS.command));
-        } else if controls
-            .status
-            .dark_mode()
-            .is_some_and(|dark| dark.clicked(event) == Some(DARK_MODE.control.id()))
-        {
-            self.run(hwnd, MenuItem::Run(DARK_MODE.command));
         } else {
             controls.filters.on_filter(self, hwnd, event);
         }

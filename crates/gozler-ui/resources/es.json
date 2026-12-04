@@ -184,9 +184,6 @@
     "windows": "Win"
   },
   "status": {
-    "dark_mode": "Modo oscuro",
-    "dark_mode_contrast": "El modo oscuro no está disponible mientras haya un tema de contraste activado.",
-    "dark_mode_unsupported": "Esta versión de Windows no tiene controles oscuros.",
     "results_one": "{0} resultado",
     "results_other": "{0} resultados",
     "filtered": "{0} · Filtrado",
@@ -220,9 +217,11 @@
     "update_available": "Gozler {0} está disponible. Selecciona para actualizar.",
     "service_memory": "Servicio {0}",
     "ui_memory": "Interfaz {0}",
+    "ntfs_memory": "NTFS {0}",
     "memory_unknown": "—",
     "service_memory_tooltip": "Memoria que usa el servicio: {0}, como la muestra la columna Conjunto de trabajo del Administrador de tareas.",
-    "ui_memory_tooltip": "Memoria que usa la interfaz: {0}, como la muestra la columna Conjunto de trabajo del Administrador de tareas."
+    "ui_memory_tooltip": "Memoria que usa la interfaz: {0}, como la muestra la columna Conjunto de trabajo del Administrador de tareas.",
+    "ntfs_memory_tooltip": "Memoria que retiene el controlador del sistema de archivos ntfs.sys: {0}. Si sigue creciendo, solo reiniciar Windows la libera."
   },
   "list": {
     "no_results": "Ningún elemento coincide con la búsqueda.",
@@ -496,8 +495,10 @@
     "credits": "Créditos"
   },
   "wear": {
-    "title": "Desgaste del SSD",
-    "text": "Estos escriben mucho más de lo normal, lo que llena el disco y desgasta un SSD. Selecciona uno y elige Mostrar para verlo.",
+    "title": "Advertencias",
+    "text_writes": "Estos escriben mucho más de lo normal, lo que llena el disco y desgasta un SSD.",
+    "text_memory": "Un controlador de Windows retiene memoria que no devuelve, por lo que el PC se ralentiza. Reiniciar Windows la libera.",
+    "text_show": "Selecciona uno y elige Mostrar para verlo.",
     "name": "Nombre",
     "kind": "Tipo",
     "amount": "Cantidad",
@@ -507,6 +508,7 @@
     "kind_folder": "Carpeta",
     "kind_program": "Programa",
     "kind_disk": "Disco",
+    "kind_driver": "Controlador",
     "copies_one": "{0} copia",
     "copies_other": "{0} copias",
     "writes_one": "{0} escritura",
@@ -802,6 +804,8 @@
     "disk_week_tip": "Avisa cuando el disco escribe en los últimos 7 días más que esta cantidad de usuarios típicos. Un usuario típico escribe unos {0} GB al día, {1} GB a la semana (manual de SSD de Intel, 2008). Solo los discos NVMe informan de lo que han escrito.",
     "warn": "Avisarme de &copias de carpetas descontroladas",
     "tooltip": "Algunas herramientas copian una carpeta dentro de sí misma una y otra vez, como en C:\\Backup\\Backup\\Backup. Esto llena la unidad y desgasta un SSD. Recibirás un aviso cuando la ruta de una carpeta se repita {0} veces.",
+    "ntfs": "Avisarme cuando ntfs.sys retenga demasiada &memoria",
+    "ntfs_tip": "El controlador del sistema de archivos ntfs.sys puede retener memoria que nunca devuelve, lo que ralentiza el PC. Solo reiniciar Windows la libera. Recibirás un aviso cuando retenga {0} MB, y otra vez cada vez que esa cifra se duplique.",
     "needs_newer": "Requiere un servicio más reciente",
     "warnings_need_newer": "Estas advertencias requieren un servicio más reciente.",
     "question": "Los avisos solo llegan mientras la aplicación se ejecuta. ¿Activar también estas opciones?",

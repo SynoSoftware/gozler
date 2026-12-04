@@ -43,7 +43,7 @@ use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
 use crate::win::gdi::{Font, TextMeter};
 use crate::win::shortcut::{self, Capture};
 use crate::win::{self, Hwnd};
-use gozler_core::alarm::{TYPICAL_DAY, week_allowance};
+use gozler_core::alarm::{NTFS_MEMORY_LEVELS, TYPICAL_DAY, week_allowance};
 use gozler_core::include::IndexSettings;
 use gozler_core::index::repeats::EVENT_COPIES;
 use gozler_core::proto::CallerSees;
@@ -116,7 +116,7 @@ fn heading(page: SettingsPage) -> ControlId {
 type Field<T> = fn(&mut SettingsValues) -> &mut T;
 
 /// Each check box, its page, and the value it shows.
-const CHECK_BOXES: [(SettingsPage, ControlId, Field<bool>); 12] = [
+const CHECK_BOXES: [(SettingsPage, ControlId, Field<bool>); 13] = [
     (SettingsPage::General, ControlId::GeneralSignIn, |v| {
         &mut v.start_at_sign_in
     }),
@@ -131,6 +131,9 @@ const CHECK_BOXES: [(SettingsPage, ControlId, Field<bool>); 12] = [
     }),
     (SettingsPage::SsdWear, ControlId::SsdWearWarn, |v| {
         &mut v.choices.warn_repeats
+    }),
+    (SettingsPage::SsdWear, ControlId::SsdWearNtfs, |v| {
+        &mut v.choices.wear_alarm.ntfs_memory
     }),
     (SettingsPage::General, ControlId::GeneralShowIcons, |v| {
         &mut v.choices.show_icons
@@ -1937,8 +1940,9 @@ impl<'a> SettingsDialog<'a> {
     }
 
     /// Gives `page`, whose window is `hwnd`, its tooltip: its Reset says
-    /// which settings it restores, the copy warning's check box says what it
-    /// warns about, each alarm line's check box and number box say what the
+    /// which settings it restores, the copy warning's and the driver
+    /// memory warning's check boxes say what they warn about, each alarm
+    /// line's check box and number box say what the
     /// line counts, the Use Total Commander link says what it
     /// does, the Service group's fix buttons say what their fix does, Clear
     /// says its name, because it can show only its icon, and the shortcut
@@ -1965,6 +1969,10 @@ impl<'a> SettingsDialog<'a> {
                 wear_tips.push((number, tip));
             }
             wear_tips.push((ControlId::SsdWearWarn, warn_tip));
+            // The first level, in MB of 2^20 bytes, as the window shows sizes.
+            let first = (NTFS_MEMORY_LEVELS[0] >> 20).to_string();
+            let ntfs_tip = self.strings.format("settings_ssd_wear.ntfs_tip", &[&first]);
+            wear_tips.push((ControlId::SsdWearNtfs, ntfs_tip));
         }
         let wear: Vec<(ControlId, &str)> = (wear_tips.iter())
             .map(|(control, tip)| (*control, tip.as_str()))

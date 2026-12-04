@@ -240,6 +240,7 @@ mod tests {
             left_out: Vec::new(),
             caller_sees: CallerSees::EveryFile,
             links: None,
+            ntfs_memory: None,
         };
         assert!(summary_drives_changed(None, &before));
 

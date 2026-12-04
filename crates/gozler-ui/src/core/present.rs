@@ -63,6 +63,12 @@ impl Updates {
     /// A message starts. An outermost message that `opens` starts an
     /// update, at `start`, or continues the open one.
     pub(crate) fn enter(&mut self, opens: bool, start: impl FnOnce() -> Start) -> Call {
+        // A level never outlives the message that runs its loop, so a level
+        // that an unbalanced start and end left behind cannot keep every
+        // later message from being outermost.
+        while self.levels.last().is_some_and(|&level| level > self.depth) {
+            self.levels.pop();
+        }
         self.depth += 1;
         let outermost = opens && self.is_outermost();
         if outermost && self.open.is_none() {
@@ -189,9 +195,10 @@ pub(crate) enum Cover {
     /// It went up during the changes, before one that paints at once, and
     /// stayed while the windows painted.
     Early,
-    /// The client changed size, so the old picture would not fit.
+    /// The client changed size since the last pass painted it, so the
+    /// window's surface does not hold a whole picture to copy.
     Resized,
-    /// No earlier pass measured the client, so it went without the cover,
+    /// No earlier pass painted the client, so it went without the cover,
     /// as after a resize.
     First,
     /// The pass paints too little to need it.
@@ -340,5 +347,38 @@ mod tests {
         let again = updates.enter(true, at(Cause::Message(32770), 4));
         updates.deferred_arrived();
         assert_eq!(cause(updates.exit(again)), Some((Cause::Message(32769), 1)));
+    }
+
+    #[test]
+    fn a_level_left_by_a_message_entered_twice_ends_with_that_message() {
+        let mut updates = Updates::default();
+        // The main window's command runs a dialog, whose subclass and dialog
+        // procedure both enter each message; a drag of the dialog follows.
+        let command = updates.enter(true, at(Cause::Message(273), 1));
+        let _ = updates.own_loop_started(false);
+        let twice = |updates: &mut Updates, message: u32| {
+            let first = updates.enter(true, at(Cause::Message(message), 2));
+            (first, updates.enter(true, at(Cause::Message(message), 2)))
+        };
+        let click = twice(&mut updates, 161);
+        let drag = twice(&mut updates, 274);
+        let enter = updates.enter(true, at(Cause::Message(561), 3));
+        let _ = updates.native_loop_started();
+        let enter_again = updates.enter(true, at(Cause::Message(561), 3));
+        let _ = updates.native_loop_started();
+        updates.exit(enter_again);
+        updates.exit(enter);
+        let leave = updates.enter(true, at(Cause::Message(562), 4));
+        let _ = updates.native_loop_ended(at(Cause::LoopEnded, 5));
+        let leave_again = updates.enter(true, at(Cause::Message(562), 4));
+        let _ = updates.native_loop_ended(at(Cause::LoopEnded, 5));
+        for call in [leave_again, leave, drag.1, drag.0, click.1, click.0] {
+            updates.exit(call);
+        }
+        let _ = updates.own_loop_ended(false, at(Cause::LoopEnded, 6));
+        updates.exit(command);
+        let key = updates.enter(true, at(Cause::Message(256), 7));
+        assert!(!updates.in_loop());
+        assert_eq!(cause(updates.exit(key)), Some((Cause::Message(256), 7)));
     }
 }

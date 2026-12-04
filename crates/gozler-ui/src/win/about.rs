@@ -479,8 +479,8 @@ unsafe extern "system" fn procedure(
 ) -> LRESULT {
     // SAFETY: the box is retained until this subclass is removed.
     let state = unsafe { &*(data as *const State) };
-    // SAFETY: these are the original parameters of this native message.
-    let _update = unsafe { super::present::enter(hwnd, message, second) };
+    // No `present::enter` here: the dialog procedure enters each message
+    // this one forwards, and a second entry would count it as two messages.
     let window = Hwnd(hwnd);
     match message {
         WM_NCCALCSIZE | WM_NCLBUTTONDBLCLK => return LRESULT(0),

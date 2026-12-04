@@ -699,6 +699,17 @@ impl Model {
         }
     }
 
+    /// The memory `ntfs.sys` holds ([`DaemonStatus::ntfs_memory`]), which
+    /// the status bar shows; `None` while the service does not answer, as
+    /// for [`Self::service_working_set`], and while it sends no value. 0 is
+    /// a value: the tag holds nothing.
+    pub(crate) fn ntfs_memory(&self) -> Option<u64> {
+        match (&self.status, &self.failure) {
+            (Some(status), None) => status.ntfs_memory,
+            _ => None,
+        }
+    }
+
     /// The version of the service the window is connected to, which About
     /// shows; `None` while the service does not answer.
     pub(crate) fn service_version(&self) -> Option<&str> {
@@ -4988,6 +4999,7 @@ pub(crate) mod tests {
                     left_out: Vec::new(),
                     caller_sees: CallerSees::EveryFile,
                     links: None,
+                    ntfs_memory: None,
                 },
                 "0.4.0".to_owned(),
                 Box::new(Programs::UNKNOWN),

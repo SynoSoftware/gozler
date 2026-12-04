@@ -184,9 +184,6 @@
     "windows": "Win"
   },
   "status": {
-    "dark_mode": "Donkere modus",
-    "dark_mode_contrast": "Donkere modus is niet beschikbaar zolang een contrastthema aan staat.",
-    "dark_mode_unsupported": "Deze versie van Windows heeft geen donkere besturingselementen.",
     "results_one": "{0} resultaat",
     "results_other": "{0} resultaten",
     "filtered": "{0} · Gefilterd",
@@ -220,9 +217,11 @@
     "update_available": "Gozler {0} is beschikbaar. Selecteer om bij te werken.",
     "service_memory": "Service {0}",
     "ui_memory": "Interface {0}",
+    "ntfs_memory": "NTFS {0}",
     "memory_unknown": "—",
     "service_memory_tooltip": "Geheugen dat de service gebruikt: {0}, zoals de kolom Werkset van Taakbeheer het toont.",
-    "ui_memory_tooltip": "Geheugen dat de interface gebruikt: {0}, zoals de kolom Werkset van Taakbeheer het toont."
+    "ui_memory_tooltip": "Geheugen dat de interface gebruikt: {0}, zoals de kolom Werkset van Taakbeheer het toont.",
+    "ntfs_memory_tooltip": "Geheugen dat het bestandssysteemstuurprogramma ntfs.sys vasthoudt: {0}. Als het blijft groeien, maakt alleen Windows opnieuw opstarten het vrij."
   },
   "list": {
     "no_results": "Geen items komen overeen met uw zoekopdracht.",
@@ -496,8 +495,10 @@
     "credits": "Credits"
   },
   "wear": {
-    "title": "SSD-slijtage",
-    "text": "Deze schrijven veel meer dan normaal. Dat vult de schijf en slijt een SSD. Selecteer er een en kies Tonen om het te zien.",
+    "title": "Waarschuwingen",
+    "text_writes": "Deze schrijven veel meer dan normaal. Dat vult de schijf en slijt een SSD.",
+    "text_memory": "Een Windows-stuurprogramma houdt geheugen vast dat het niet teruggeeft, waardoor de pc trager wordt. Windows opnieuw opstarten maakt het vrij.",
+    "text_show": "Selecteer er een en kies Tonen om het te zien.",
     "name": "Naam",
     "kind": "Soort",
     "amount": "Hoeveelheid",
@@ -507,6 +508,7 @@
     "kind_folder": "Map",
     "kind_program": "Programma",
     "kind_disk": "Schijf",
+    "kind_driver": "Stuurprogramma",
     "copies_one": "{0} kopie",
     "copies_other": "{0} kopieën",
     "writes_one": "{0} schrijfactie",
@@ -802,6 +804,8 @@
     "disk_week_tip": "Waarschuwt wanneer de schijf in de afgelopen 7 dagen meer schrijft dan dit aantal gewone gebruikers. Een gewone gebruiker schrijft ongeveer {0} GB per dag, {1} GB per week (SSD-handleiding van Intel, 2008). Alleen NVMe-schijven melden wat ze hebben geschreven.",
     "warn": "Waarschuwen bij op &hol geslagen mapkopieën",
     "tooltip": "Sommige hulpprogramma's kopiëren een map steeds opnieuw in zichzelf, zoals in C:\\Backup\\Backup\\Backup. Dit vult de schijf en slijt een SSD. Je krijgt een waarschuwing wanneer het pad van een map {0} keer wordt herhaald.",
+    "ntfs": "Waarschuwen als ntfs.sys te veel geheugen &vasthoudt",
+    "ntfs_tip": "Het bestandssysteemstuurprogramma ntfs.sys kan geheugen vasthouden dat het nooit teruggeeft, waardoor de pc trager wordt. Alleen Windows opnieuw opstarten maakt het vrij. Je krijgt een waarschuwing wanneer het {0} MB vasthoudt, en opnieuw telkens wanneer dat verdubbelt.",
     "needs_newer": "Vereist een nieuwere service",
     "warnings_need_newer": "Deze waarschuwingen vereisen een nieuwere service.",
     "question": "De waarschuwingen komen alleen terwijl de app actief is. Deze ook inschakelen?",

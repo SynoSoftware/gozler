@@ -1,19 +1,19 @@
 use super::{child, send, send_pointer};
 use crate::core::glyph::Glyph;
 use crate::core::layout::{self, Px, icon_glyph_height};
-use crate::win::gdi::{Font, TextMeter, glyph_icon, icons_shown, system_color};
+use crate::win::gdi::{Font, TextMeter, glyph_icon, icons_shown};
 use crate::win::{Hwnd, wide};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::COLOR_BTNTEXT;
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::UI::Controls::{
     NMHDR, SB_GETICON, SB_GETPARTS, SB_GETRECT, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_GETTIPTEXTW,
-    SB_SETICON, SB_SETMINHEIGHT, SB_SETPARTS, SB_SETTEXTW, SB_SETTIPTEXTW, SBARS_SIZEGRIP,
-    SBARS_TOOLTIPS, SBT_NOBORDERS, STATUSCLASSNAMEW,
+    SB_SETICON, SB_SETMINHEIGHT, SB_SETPARTS, SB_SETTEXTW, SB_SETTIPTEXTW, SBARS_TOOLTIPS,
+    SBT_NOBORDERS, STATUSCLASSNAMEW,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetParent, GetWindowRect, IsChild, SendMessageW, WM_COMMAND, WM_CTLCOLORMSGBOX,
-    WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT,
+    GWL_STYLE, GetParent, GetWindowLongPtrW, GetWindowRect, IsChild, SendMessageW,
+    SetWindowLongPtrW, WM_COMMAND, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_NOTIFY,
+    WM_SIZE, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_THICKFRAME,
 };
 
 /// The status bar, which sizes itself to its font at the window's bottom.
@@ -28,21 +28,35 @@ impl StatusBar {
     /// Creates the status bar as the parent of the controls in its parts,
     /// whose notifications it passes to `parent`. `Tab` and the access keys
     /// reach them, as `WS_EX_CONTROLPARENT` lets `IsDialogMessageW` look
-    /// inside it. A parent that the person resizes gets the size grip. A
-    /// part's tooltip shows only while its text is cut off.
-    pub(crate) fn create(
-        parent: Hwnd,
-        id: u16,
-        size_grip: bool,
-    ) -> windows::core::Result<StatusBar> {
-        let grip = if size_grip { SBARS_SIZEGRIP } else { 0 };
+    /// inside it. A part's tooltip shows only while its text is cut off.
+    ///
+    /// No bar has a size grip: the dark visual style draws no panel for a
+    /// grip's part, which then shows the bar's lighter ground, and a bar
+    /// keeps the grip it was created with across a flip. A bar gives itself
+    /// a grip when its parent can be resized, whatever its own style says,
+    /// as the main window's bar did, so the parent's sizing border is off
+    /// while the bar is created. Without `SWP_FRAMECHANGED` the parent's
+    /// frame stays as it is.
+    pub(crate) fn create(parent: Hwnd, id: u16) -> windows::core::Result<StatusBar> {
+        // SAFETY: plain values on the parent, a window of this thread.
+        let style = unsafe { GetWindowLongPtrW(parent.0, GWL_STYLE) };
+        let sizing = style & WS_THICKFRAME.0 as isize != 0;
+        if sizing {
+            // SAFETY: as above.
+            unsafe { SetWindowLongPtrW(parent.0, GWL_STYLE, style & !(WS_THICKFRAME.0 as isize)) };
+        }
         let bar = child(
             parent,
             STATUSCLASSNAMEW,
-            grip | SBARS_TOOLTIPS | WS_CLIPCHILDREN.0,
+            SBARS_TOOLTIPS | WS_CLIPCHILDREN.0,
             WS_EX_CONTROLPARENT,
             id,
-        )?;
+        );
+        if sizing {
+            // SAFETY: as above.
+            unsafe { SetWindowLongPtrW(parent.0, GWL_STYLE, style) };
+        }
+        let bar = bar?;
         // SAFETY: the procedure uses no data, and removes itself on
         // WM_NCDESTROY, the status bar's last message.
         if !unsafe { SetWindowSubclass(bar.0, Some(status_bar_procedure), 0, 0) }.as_bool() {
@@ -102,8 +116,14 @@ impl StatusBar {
         self.set_text_with_border(part, text, true);
     }
 
+    /// While dark every part has its border, because the visual style draws a
+    /// part without one on the bar's lighter ground.
     pub(crate) fn set_text_with_border(self, part: usize, text: &str, border: bool) {
-        let style = if border { 0 } else { SBT_NOBORDERS as usize };
+        let style = if border || crate::win::dark::is_dark() {
+            0
+        } else {
+            SBT_NOBORDERS as usize
+        };
         let current = (send(self.0, SB_GETTEXTLENGTHW, part, 0) >> 16) as usize;
         if self.text(part) == text && current == style {
             return;
@@ -126,18 +146,19 @@ impl StatusBar {
         String::from_utf16_lossy(&text[..length])
     }
 
-    /// Shows `glyph` before the text of `part`, at the bar's DPI, in the
-    /// system colours of now and only while icons show, or no icon for
-    /// `None`, so the owner calls this again when any of them changes.
-    pub(crate) fn set_icon(self, part: usize, glyph: Option<Glyph>) {
+    /// Shows `glyph` before the text of `part` in `color`, at the bar's DPI
+    /// and only while icons show, or no icon for `None`, so the owner calls
+    /// this again when any of them or the system colours change.
+    pub(crate) fn set_icon(self, part: usize, glyph: Option<Glyph>, color: COLORREF) {
         let side = icon_glyph_height(self.0.dpi());
         let icon = glyph
             .filter(|_| icons_shown())
-            .and_then(|glyph| glyph_icon(glyph, side, system_color(COLOR_BTNTEXT)))
+            .and_then(|glyph| glyph_icon(glyph, side, color))
             .unwrap_or_default();
         // The bar keeps the icon without owning it, and `glyph_icon` keeps
-        // it alive; one that it shows already is not set again, because each
-        // setting draws the part again.
+        // one for each glyph, size and colour alive; one that it shows
+        // already is not set again, because each setting draws the part
+        // again.
         if send(self.0, SB_GETICON, part, 0) != icon.0 as isize {
             self.mark_part_after(part, || send(self.0, SB_SETICON, part, icon.0 as isize));
         }

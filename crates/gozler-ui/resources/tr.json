@@ -184,9 +184,6 @@
     "windows": "Win"
   },
   "status": {
-    "dark_mode": "Koyu mod",
-    "dark_mode_contrast": "Bir karşıtlık teması açıkken koyu mod kullanılamaz.",
-    "dark_mode_unsupported": "Bu Windows sürümünde koyu denetimler yok.",
     "results_one": "{0} sonuç",
     "results_other": "{0} sonuç",
     "filtered": "{0} · Filtrelendi",
@@ -220,9 +217,11 @@
     "update_available": "Gozler {0} kullanılabilir. Güncelleştirmek için seçin.",
     "service_memory": "Hizmet {0}",
     "ui_memory": "Arabirim {0}",
+    "ntfs_memory": "NTFS {0}",
     "memory_unknown": "—",
     "service_memory_tooltip": "Hizmetin kullandığı bellek: {0}, Görev Yöneticisi'nin Çalışma kümesi sütununun gösterdiği gibi.",
-    "ui_memory_tooltip": "Arabirimin kullandığı bellek: {0}, Görev Yöneticisi'nin Çalışma kümesi sütununun gösterdiği gibi."
+    "ui_memory_tooltip": "Arabirimin kullandığı bellek: {0}, Görev Yöneticisi'nin Çalışma kümesi sütununun gösterdiği gibi.",
+    "ntfs_memory_tooltip": "Dosya sistemi sürücüsü ntfs.sys'nin tuttuğu bellek: {0}. Büyümeye devam ederse yalnızca Windows'u yeniden başlatmak onu serbest bırakır."
   },
   "list": {
     "no_results": "Aramanızla eşleşen öğe yok.",
@@ -496,8 +495,10 @@
     "credits": "Katkıda bulunanlar"
   },
   "wear": {
-    "title": "SSD aşınması",
-    "text": "Bunlar normalden çok daha fazla yazıyor; bu, diski doldurur ve SSD'yi yıpratır. Birini seçin ve görmek için Göster'i seçin.",
+    "title": "Uyarılar",
+    "text_writes": "Bunlar normalden çok daha fazla yazıyor; bu, diski doldurur ve SSD'yi yıpratır.",
+    "text_memory": "Bir Windows sürücüsü geri vermediği belleği tutuyor ve bilgisayar yavaşlıyor. Windows'u yeniden başlatmak belleği serbest bırakır.",
+    "text_show": "Birini seçin ve görmek için Göster'i seçin.",
     "name": "Ad",
     "kind": "Tür",
     "amount": "Miktar",
@@ -507,6 +508,7 @@
     "kind_folder": "Klasör",
     "kind_program": "Program",
     "kind_disk": "Disk",
+    "kind_driver": "Sürücü",
     "copies_one": "{0} kopya",
     "copies_other": "{0} kopya",
     "writes_one": "{0} yazma",
@@ -802,6 +804,8 @@
     "disk_week_tip": "Disk son 7 günde bu kadar tipik kullanıcıdan daha fazla yazdığında uyarır. Tipik bir kullanıcı günde yaklaşık {0} GB, haftada {1} GB yazar (Intel SSD kılavuzu, 2008). Yalnızca NVMe diskler ne kadar yazdığını bildirir.",
     "warn": "Kontrolsüz klasör &kopyalamaları için uyar",
     "tooltip": "Bazı araçlar bir klasörü tekrar tekrar kendi içine kopyalar, örneğin C:\\Backup\\Backup\\Backup gibi. Bu, sürücüyü doldurur ve SSD'yi yıpratır. Bir klasörün yolu {0} kez tekrarlandığında uyarı alırsınız.",
+    "ntfs": "ntfs.sys çok fazla &bellek tuttuğunda beni uyar",
+    "ntfs_tip": "Dosya sistemi sürücüsü ntfs.sys hiç geri vermediği belleği tutabilir ve bilgisayarı yavaşlatır. Yalnızca Windows'u yeniden başlatmak onu serbest bırakır. {0} MB tuttuğunda ve bu miktar her ikiye katlandığında yeniden uyarı alırsınız.",
     "needs_newer": "Daha yeni bir hizmet gerekir",
     "warnings_need_newer": "Bu uyarılar için daha yeni bir hizmet gerekir.",
     "question": "Uyarılar yalnızca uygulama çalışırken gelir. Bunlar da açılsın mı?",

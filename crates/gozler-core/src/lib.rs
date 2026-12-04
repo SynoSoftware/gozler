@@ -21,6 +21,7 @@ pub mod index;
 pub mod layout;
 pub mod links;
 pub mod output;
+pub mod pool;
 pub mod proto;
 pub mod query;
 pub mod scope;

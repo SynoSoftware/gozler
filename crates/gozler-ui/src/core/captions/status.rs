@@ -12,6 +12,7 @@ use crate::core::search_list::SearchList;
 use crate::core::selection::{SELECTION_LIMIT, Selection};
 use crate::core::settings::Mode;
 use crate::core::text::{self, Numbers, Strings};
+use gozler_core::alarm::{Severity, ntfs_severity};
 use gozler_core::types::{IndexProgress, VolumePhase};
 use std::path::PathBuf;
 
@@ -38,56 +39,94 @@ pub(crate) struct IndexingCaption {
     pub(crate) progress: JobProgress,
 }
 
-/// The status bar's memory group: the working sets of the service and of
-/// the app, each after its icon, with a tooltip for each.
+/// What a figure of the memory group shows: its text's and tooltip's keys,
+/// its icon, the bytes it shows and the state its icon's colour shows.
+struct Figure {
+    text: &'static str,
+    tip: &'static str,
+    glyph: Glyph,
+    bytes: fn(&Model) -> Option<u64>,
+    severity: fn(u64) -> Severity,
+}
+
+/// The memory group's figures from the left, from the machine to the
+/// window. Every list of the group's parts, from the captions to the
+/// status bar's tooltips, has this order.
+const FIGURES: [Figure; 3] = [
+    Figure {
+        text: "status.ntfs_memory",
+        tip: "status.ntfs_memory_tooltip",
+        glyph: Glyph::HardDrive,
+        bytes: Model::ntfs_memory,
+        severity: ntfs_severity,
+    },
+    Figure {
+        text: "status.service_memory",
+        tip: "status.service_memory_tooltip",
+        glyph: Glyph::Component,
+        bytes: Model::service_working_set,
+        severity: |_| Severity::Normal,
+    },
+    Figure {
+        text: "status.ui_memory",
+        tip: "status.ui_memory_tooltip",
+        glyph: Glyph::Favicon,
+        bytes: Model::app_working_set,
+        severity: |_| Severity::Normal,
+    },
+];
+
+pub(crate) const MEMORY_FIGURES: usize = FIGURES.len();
+
+/// The status bar's memory group: the memory that `ntfs.sys`, the service
+/// and the app hold, in the order of [`FIGURES`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemoryCaptions {
-    pub(crate) service: ValuePart,
-    pub(crate) app: ValuePart,
-    pub(crate) service_tip: String,
-    pub(crate) app_tip: String,
+    pub(crate) figures: [MemoryFigure; MEMORY_FIGURES],
+}
+
+/// A figure of the memory group, after its icon, with its tooltip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryFigure {
+    pub(crate) part: ValuePart,
+    pub(crate) tip: String,
+    /// What the icon's colour shows; the text keeps the text colour.
+    pub(crate) severity: Severity,
 }
 
 impl MemoryCaptions {
     fn new(model: &Model, numbers: &dyn Numbers) -> MemoryCaptions {
         let strings = model.strings();
-        let figure = |bytes: Option<u64>| {
-            bytes.map_or_else(
+        let figures = FIGURES.map(|figure| {
+            let bytes = (figure.bytes)(model);
+            let value = bytes.map_or_else(
                 || strings.text("status.memory_unknown").to_owned(),
                 |bytes| text::bytes(strings, numbers, bytes),
-            )
-        };
-        let service = figure(model.service_working_set());
-        let app = figure(model.app_working_set());
-        MemoryCaptions {
-            service: ValuePart {
-                connector: None,
-                glyph: Some(Glyph::Component),
-                text: strings.format("status.service_memory", &[&service]),
-                narrow: None,
-            },
-            app: ValuePart {
-                connector: None,
-                glyph: Some(Glyph::Favicon),
-                text: strings.format("status.ui_memory", &[&app]),
-                narrow: None,
-            },
-            service_tip: strings.format("status.service_memory_tooltip", &[&service]),
-            app_tip: strings.format("status.ui_memory_tooltip", &[&app]),
-        }
+            );
+            MemoryFigure {
+                part: ValuePart {
+                    connector: None,
+                    glyph: Some(figure.glyph),
+                    text: strings.format(figure.text, &[&value]),
+                    narrow: None,
+                },
+                tip: strings.format(figure.tip, &[&value]),
+                severity: bytes.map_or(Severity::Normal, figure.severity),
+            }
+        });
+        MemoryCaptions { figures }
     }
 }
 
-/// The memory group's widest texts, which its fixed width fits (DESIGN.md:
-/// Look).
+/// The memory group's widest texts, in the order of [`FIGURES`], which its
+/// fixed widths fit (DESIGN.md: Look).
 pub(crate) struct MemoryWidest {
-    pub(crate) service: Vec<String>,
-    pub(crate) app: Vec<String>,
+    pub(crate) figures: [Vec<String>; MEMORY_FIGURES],
 }
 
 impl MemoryWidest {
     /// Every form of a figure in MB and in GB, the units a process's
-    /// working set takes, and the unknown figure.
+    /// working set and the driver's memory take, and the unknown figure.
     pub(super) fn new(strings: &Strings, numbers: &dyn Numbers) -> MemoryWidest {
         let figures: Vec<String> = (2..=3)
             .flat_map(|unit| [9.99, 99.9, 999.0].map(|value| (value * 1024f64.powi(unit)) as u64))
@@ -101,8 +140,7 @@ impl MemoryWidest {
                 .collect()
         };
         MemoryWidest {
-            service: all("status.service_memory"),
-            app: all("status.ui_memory"),
+            figures: FIGURES.map(|figure| all(figure.text)),
         }
     }
 }

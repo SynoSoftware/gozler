@@ -485,6 +485,7 @@ impl ListView {
             DispatchMessageW, GetCursorPos, GetMessageW, MSG, PostQuitMessage, TranslateMessage,
             WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
         };
+        let _modal = crate::win::present::modal_loop();
         // SAFETY: this thread owns the list, which keeps the mouse until the
         // loop below ends.
         unsafe { SetCapture(self.0.0) };

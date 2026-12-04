@@ -1169,6 +1169,7 @@ fn build_status(
         left_out: include.left_out(),
         caller_sees,
         links: None,
+        ntfs_memory: crate::alarms::ntfs_memory(),
     }
 }
 

@@ -60,6 +60,8 @@ mod pipe_sd;
 #[cfg(windows)]
 mod pipe_trust;
 #[cfg(windows)]
+mod pool;
+#[cfg(windows)]
 mod processes;
 #[cfg(windows)]
 mod registry;
@@ -170,6 +172,9 @@ pub use pipe_sd::{PipeSecurity, build_pipe_security};
 
 #[cfg(windows)]
 pub use pipe_trust::pipe_server_is_trusted;
+
+#[cfg(windows)]
+pub use pool::pool_tags;
 
 #[cfg(windows)]
 pub use processes::{ProcessWrites, process_writes};

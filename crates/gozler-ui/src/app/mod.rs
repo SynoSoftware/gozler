@@ -18,7 +18,6 @@ pub(crate) mod work;
 
 use crate::core::ids::IconId;
 use crate::core::model::{Instance, Model};
-use crate::core::settings::WearLine;
 use crate::core::startup::{self, Arguments, Request, SetupChoices};
 use crate::core::text::{LANGUAGES, Language, Strings};
 use crate::win;
@@ -402,9 +401,8 @@ fn save_setup_choices(
 ) -> std::io::Result<()> {
     // `keep` leaves ui.json untouched: writing rewrites a file it cannot read
     // with the defaults.
-    let edits_file = choices.keep_running.is_some()
-        || choices.disk_warning.is_some()
-        || choices.shortcut.is_some();
+    let edits_file =
+        choices.keep_running.is_some() || choices.alerts.is_some() || choices.shortcut.is_some();
     let written = if edits_file {
         let path = data_dir.join("ui.json");
         let saved = work::load_settings(&path);
@@ -415,8 +413,8 @@ fn save_setup_choices(
         if let Some(shortcut) = choices.shortcut {
             settings.choices.show_shortcut = shortcut;
         }
-        if let Some(disk_warning) = choices.disk_warning {
-            settings.choices.wear_alarm.line_mut(WearLine::DiskWeek).on = disk_warning;
+        if let Some(alerts) = choices.alerts {
+            settings.choices.wear_alarm.set_alerts(alerts);
         }
         work::write_settings(&path, settings.changes(&saved), worker)
     } else {

@@ -41,6 +41,33 @@ owner has run it, and file an issue for each item that fails.
   open file and watch Written grow. The release window leaves the frame log
   alone.
 
+## The ntfs.sys memory warning
+
+- Settings > SSD wear shows "Warn me when ntfs.sys holds too much memory"
+  under the folder-copy warning, on by default on a fresh install. The page,
+  the Disk health list and Reset still fit. Settings > General has no new
+  check box.
+- With "Show memory use in the status bar" on, the status bar's right end
+  shows "NTFS 134 MB", "Service" and "UI", each after its icon, within
+  5 minutes of the service starting. The NTFS icon is normal below 256 MB,
+  yellow from 256 MB and red from 2 GB; the text never changes colour. With
+  the setting off none of the three shows. With icons off no icon shows and
+  the labels stay. Nothing flashes, moves or resizes while the figure grows,
+  and with the service stopped the figure shows "—". The yellow and red
+  icons are readable in light, dark and high contrast themes. The tooltip
+  names what the figure is.
+- At a narrow window the three figures keep their places and the totals give
+  up width first.
+- The setup's alerts choice, cleared and selected on an upgrade, clears and
+  selects both the weekly disk limit and the warning box; leaving it
+  unchanged keeps a box you set by hand. The memory figures are not touched
+  by it.
+- With the warning box on, the warning window is titled "Warnings". On a PC
+  whose ntfs.sys memory passes 256 MB, the row appears with the amount and
+  level, updates in place at the next doubling, and appears again after
+  Gozler restarts. A leak cannot be made on demand; the unit tests stand in
+  for it.
+
 ## The service
 
 - With the service stopped, the list says that the Gozler service is stopped

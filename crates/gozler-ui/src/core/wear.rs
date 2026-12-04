@@ -1,7 +1,8 @@
-//! The rows of the SSD wear window: the folders that the service saw copied
-//! into themselves, and the files, folders, programs and disks that crossed
-//! a limit of the wear alarm. Each warns at most once a day while Gozler
-//! runs, so one that keeps going updates its row instead of warning again.
+//! The rows of the warning window: the folders that the service saw copied
+//! into themselves, the files, folders, programs and disks that crossed
+//! a limit of the wear alarm, and the memory that `ntfs.sys` holds. Each
+//! warns at most once a day while Gozler runs, so one that keeps going
+//! updates its row instead of warning again.
 
 use super::captions::with_mounts;
 use super::startup::{Request, Search};
@@ -41,6 +42,7 @@ impl Row {
                 let model = model.as_deref().unwrap_or("");
                 ("disk week", Some(format!("{model}|{}", mounts.join("|"))))
             }
+            Alarmed::NtfsMemory => ("ntfs memory", Some(String::new())),
         };
         match name {
             Some(name) => format!("{kind}|{}", name.to_lowercase()),
@@ -53,7 +55,8 @@ impl Row {
     /// a disk, a search of its drives sorted by Written, most first, which
     /// shows what writes there now; the main window also shows the Writes
     /// and Written columns for it. `None` for a file or folder that is
-    /// gone, and for a program the service named only by its file name.
+    /// gone, for a program the service named only by its file name, and for
+    /// the driver's memory, which has nothing to open.
     pub(crate) fn show(&self) -> Option<Request> {
         let alarm = match self {
             Row::Copies { top, .. } => return Some(Request::Reveal(top.clone())),
@@ -88,6 +91,7 @@ impl Row {
                     })
                 })
             }
+            Alarmed::NtfsMemory => None,
         }
     }
 
@@ -147,6 +151,13 @@ impl Row {
                     strings.format("wear.per_week", &[&bytes(alarm.limit)]),
                 )
             }
+            // The driver's own name, which no language translates.
+            Alarmed::NtfsMemory => (
+                "ntfs.sys".to_owned(),
+                "wear.kind_driver",
+                bytes(alarm.value),
+                bytes(alarm.limit),
+            ),
         };
         let amount = if alarm.at_least {
             text::at_least(&amount)
@@ -155,6 +166,15 @@ impl Row {
         };
         [name, strings.text(kind).to_owned(), amount, limit]
     }
+}
+
+/// Why the rows of the window warn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reasons {
+    /// Some file, folder, program, disk or copy writes too much.
+    writes: bool,
+    /// The driver holds a lot of memory.
+    memory: bool,
 }
 
 #[derive(Default)]
@@ -205,6 +225,32 @@ impl Warnings {
         &self.rows
     }
 
+    /// Why the rows warn: some write or copy, and the driver's memory.
+    fn reasons(&self) -> Reasons {
+        let memory = |row: &Row| matches!(row, Row::Alarm(a) if a.what == Alarmed::NtfsMemory);
+        Reasons {
+            writes: self.rows.iter().any(|row| !memory(row)),
+            memory: self.rows.iter().any(memory),
+        }
+    }
+
+    /// The window's lead text: why the rows warn, then how to see one. It
+    /// follows the rows, so a row never stands under words about another
+    /// kind, and says how to see a row only while one has something to show.
+    pub(crate) fn lead(&self, strings: &Strings) -> String {
+        let reasons = self.reasons();
+        [
+            reasons.writes.then_some("wear.text_writes"),
+            reasons.memory.then_some("wear.text_memory"),
+            reasons.writes.then_some("wear.text_show"),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|key| strings.text(key))
+        .collect::<Vec<_>>()
+        .join(" ")
+    }
+
     /// The window closed: its rows go, and what they named stays quiet.
     pub(crate) fn clear(&mut self) {
         self.rows.clear();
@@ -232,5 +278,40 @@ fn same(a: &Row, b: &Row) -> bool {
                 && a.time == b.time
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alarm(what: Alarmed) -> Alarm {
+        Alarm {
+            number: 1,
+            what,
+            value: 1,
+            at_least: false,
+            limit: 1,
+            time: 0,
+        }
+    }
+
+    /// The lead text follows the rows; a memory row under words about
+    /// writes to an SSD would tell the person the wrong cause.
+    #[test]
+    fn the_reasons_follow_the_kinds_of_rows() {
+        let now = Instant::now();
+        let reasons = |alarms: &[Alarm]| {
+            let mut warnings = Warnings::default();
+            warnings.take(&[], alarms, now);
+            warnings.reasons()
+        };
+        let memory = alarm(Alarmed::NtfsMemory);
+        let writes = alarm(Alarmed::FileWrites { path: None });
+        let only = |writes, memory| Reasons { writes, memory };
+        assert_eq!(reasons(&[]), only(false, false));
+        assert_eq!(reasons(std::slice::from_ref(&memory)), only(false, true));
+        assert_eq!(reasons(std::slice::from_ref(&writes)), only(true, false));
+        assert_eq!(reasons(&[writes, memory]), only(true, true));
     }
 }
