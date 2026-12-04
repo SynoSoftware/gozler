@@ -22,7 +22,11 @@
 //! the compatibility decomposition (`ﬁ` is `fi`), drops the combining
 //! diacritical marks (U+0300 to U+036F), and spells the letters that carry
 //! their accent inside them as Everything does (`ß` is `ss`, `ø` is `o`). A
-//! mark with no letter before it is kept, so no name folds to nothing. The
+//! mark with no letter before it is kept, so no name folds to nothing. A
+//! non-ASCII character whose compatibility decomposition holds `\`, `/`, `:`
+//! or `.` keeps its own form, because a folded name would read as a
+//! separator, a drive or an extension that it never held (full-width `＼` and
+//! `：`, the dot leaders `․` `…`). The
 //! index keeps names in this form only, because a second folded copy of every
 //! name would cost memory on every volume; a name that only accents tell
 //! apart from another is told apart by [`fold`] of its stored name.
@@ -131,8 +135,8 @@ fn fold_accents_non_ascii(bytes: &[u8], out: &mut Vec<u8>) {
         match char::from_u32(cp) {
             // A lowercase letter can decompose again, so its marks are
             // dropped too.
-            Some(c) => decompose_compatible(c, |d| {
-                decompose_compatible(lower_char(d), |e| push_without_accent(&mut run, e));
+            Some(c) => decompose_for_search(c, |d| {
+                decompose_for_search(lower_char(d), |e| push_without_accent(&mut run, e));
             }),
             None => {
                 compose_into(&mut run, out);
@@ -141,6 +145,23 @@ fn fold_accents_non_ascii(bytes: &[u8], out: &mut Vec<u8>) {
         }
     }
     compose_into(&mut run, out);
+}
+
+/// Gives `f` the compatibility decomposition of `c`, except for a non-ASCII
+/// character whose decomposition holds `\`, `/`, `:` or `.` (full-width `＼`,
+/// the dot leaders, ...): its canonical decomposition, which is itself, so
+/// that folding never makes a path separator, a drive's colon or an
+/// extension's dot of text that is none. `parent:C:\a＼b` then names one
+/// folder, and `a\b` does not match `a＼b`.
+fn decompose_for_search(c: char, f: impl FnMut(char)) {
+    if !c.is_ascii() {
+        let mut syntax = false;
+        decompose_compatible(c, |d| syntax |= matches!(d, '\\' | '/' | ':' | '.'));
+        if syntax {
+            return decompose_canonical(c, f);
+        }
+    }
+    decompose_compatible(c, f);
 }
 
 /// Appends decomposed lowercase `c` to `run` without its accent: a
@@ -222,7 +243,7 @@ pub(crate) fn folded_lengths(text: &str) -> Vec<(usize, usize)> {
 fn starts_segment(c: char) -> bool {
     let first = |c: char| {
         let mut first = None;
-        decompose_compatible(c, |d| {
+        decompose_for_search(c, |d| {
             first.get_or_insert(d);
         });
         first.unwrap_or(c)
@@ -388,5 +409,17 @@ mod tests {
         fn fold_never_panics_on_arbitrary_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..128)) {
             let _ = fold(&bytes);
         }
+    }
+    /// Folding makes no path syntax of a character that is none: full-width
+    /// `＼` and `：` and the dot leaders keep their form, while other
+    /// full-width letters still fold. Otherwise `a＼b` would match the path
+    /// term `a\b`.
+    #[test]
+    fn folding_makes_no_path_syntax() {
+        for kept in ["\u{FF3C}", "\u{FF1A}", "\u{2024}", "\u{2026}"] {
+            assert_eq!(fold_accents(kept.as_bytes()), kept.as_bytes(), "{kept:?}");
+        }
+        assert_eq!(fold_accents(r"C:\a＼B".as_bytes()), r"c:\a＼b".as_bytes());
+        assert_eq!(fold_accents("ｆｕｌｌ".as_bytes()), b"full");
     }
 }
