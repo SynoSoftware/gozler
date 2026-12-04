@@ -709,17 +709,21 @@ impl ListView {
         self.fill_width() + width - self.0.screen_rect().width
     }
 
-    /// The width the columns fill: the list's inside less a vertical scroll
-    /// bar, whether the bar shows or not, so rows that bring the bar never
-    /// push the columns past the right edge.
+    /// The width the columns fill: the list's whole inside, less the
+    /// vertical scroll bar only while the rows need it. It decides from the
+    /// rows, not from the bar the list shows now, so a width read just
+    /// after the rows change is the width the list takes with them.
     pub(crate) fn fill_width(self) -> Px {
         let inside = self.0.client_size().width;
+        let bar = scroll_bar_width(self.0.dpi());
         // SAFETY: plain values.
         let style = unsafe { GetWindowLongPtrW(self.0.0, GWL_STYLE) } as u32;
-        if style & WS_VSCROLL.0 != 0 {
-            inside
-        } else {
-            inside - scroll_bar_width(self.0.dpi())
+        let shows = style & WS_VSCROLL.0 != 0;
+        let needs = self.count() > send(self.0, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as u64;
+        match (shows, needs) {
+            (true, false) => inside + bar,
+            (false, true) => inside - bar,
+            _ => inside,
         }
     }
 

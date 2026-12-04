@@ -293,6 +293,24 @@ impl ColumnSizing {
         Some(self.fill_with(width, fits))
     }
 
+    /// Rows brought or took away the list's vertical scroll bar, so the
+    /// columns, which are `columns` in the list's order, fill `width` now:
+    /// the bar never brings a horizontal one, and no strip stays empty
+    /// when it goes. They fill from their fits at the last fill and
+    /// measure nothing, because the rows that brought the bar may not have
+    /// arrived yet, and a wait that runs still fills after it. `None` when
+    /// the columns filled `width` last, or a column has no fit yet.
+    pub(crate) fn scroll_bar_changed(&mut self, columns: &[Column], width: Px) -> Option<Vec<Px>> {
+        if !self.automatic || self.filled_width.is_none() || self.filled_width == Some(width) {
+            return None;
+        }
+        let fits = (columns.iter())
+            .map(|&column| self.fits.iter().find(|fit| fit.column == column).copied())
+            .collect::<Option<Vec<_>>>()?;
+        self.filled_width = Some(width);
+        Some(fill_widths(&fits, width))
+    }
+
     pub(crate) fn drag_started(&mut self) {
         // Fits measured before this drag were measured on other rows.
         self.drag = Some(Drag::default());
@@ -624,6 +642,32 @@ mod tests {
         assert_eq!(calls.get(), 1);
         assert!(sizing.drag_ended(Px(400), measure(&calls)).is_some());
         assert_eq!(calls.get(), 2);
+    }
+
+    /// Rows that bring the scroll bar narrow the columns at once from the
+    /// last fits, without a measure, and a different list's wait still
+    /// fills after it; a column with no fit yet waits for that fill.
+    #[test]
+    fn a_scroll_bar_narrows_the_columns_without_a_measure() {
+        let calls = Cell::new(0);
+        let mut sizing = ColumnSizing::new(true);
+        sizing.resized(Px(800), measure(&calls));
+        sizing.new_rows(NewRows::Different);
+        assert_eq!(sizing.rows_shown(Px(800), measure(&calls)), Fill::Wait);
+        assert_eq!(
+            sizing.scroll_bar_changed(&[Column::Name, Column::Path], Px(780)),
+            Some(vec![Px(195), Px(585)])
+        );
+        assert_eq!(calls.get(), 1);
+        assert!(
+            sizing
+                .waited(&[Px(195), Px(585)], Px(780), measure(&calls))
+                .is_some()
+        );
+        assert_eq!(
+            sizing.scroll_bar_changed(&[Column::Name, Column::Size], Px(800)),
+            None
+        );
     }
 
     /// The widths are in the old DPI's pixels, so the same width in pixels

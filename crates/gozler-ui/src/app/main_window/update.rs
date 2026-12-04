@@ -324,13 +324,13 @@ impl MainWindow {
                 self.list_control(list).select_only(None);
                 self.seed_native_selection(list, Vec::new().into());
             }
-            Effect::SetCount { list, count } => self.list_control(list).set_count(count),
+            Effect::SetCount { list, count } => self.set_count(list, count),
             Effect::Rows { list, rows, count } => {
                 let control = self.list_control(list);
                 if control.count() == count {
                     control.redraw_rows(rows);
                 } else {
-                    control.set_count(count);
+                    self.set_count(list, count);
                 }
                 self.rows_shown(list);
             }

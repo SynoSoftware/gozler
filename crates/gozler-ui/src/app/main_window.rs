@@ -1855,9 +1855,12 @@ impl MainWindow {
             }),
             Body::Search(_) => [(Px(0), false); 2],
         };
-        let fill_columns = |before_move| {
+        let fill_columns = |before_move: bool| {
             if let Some((width, narrows)) = search_width {
-                if narrows == before_move {
+                // After the move too when it narrowed, because the new
+                // height can bring or take away the vertical scroll bar,
+                // as for the panels.
+                if narrows || !before_move {
                     controls.search.fill_on_resize(self, width);
                 }
             } else {
@@ -2558,6 +2561,25 @@ impl MainWindow {
             Fill::Keep => {}
             Fill::Widths(widths) => control.set_column_widths(widths.into_iter().enumerate()),
             Fill::Wait => self.wait_to_fill(list),
+        }
+    }
+
+    /// Gives `list` `count` rows. When they bring or take away its
+    /// vertical scroll bar, its columns fill the new width at once
+    /// ([`ColumnSizing::scroll_bar_changed`]).
+    pub(super) fn set_count(&self, list: List, count: u64) {
+        let control = self.list_control(list);
+        control.set_count(count);
+        let columns = match list {
+            List::Search => self.model.borrow().columns().to_vec(),
+            List::Panel(side) => (self.panel(side).columns().into_iter())
+                .map(|column| column.search_column())
+                .collect(),
+        };
+        let widths = (self.column_sizing(list).borrow_mut())
+            .scroll_bar_changed(&columns, control.fill_width());
+        if let Some(widths) = widths {
+            control.set_column_widths(widths.into_iter().enumerate());
         }
     }
 

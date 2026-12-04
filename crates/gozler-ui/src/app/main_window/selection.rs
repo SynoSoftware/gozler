@@ -1237,7 +1237,7 @@ impl MainWindow {
         self.created().work.borrow_mut().retire(retired);
         if let (List::Panel(_), Origin::Remap { .. }) = (list, origin) {
             // The panel's rows may have changed with the place.
-            control.set_count(count);
+            self.set_count(list, count);
         }
         self.apply_native_place(list);
     }
