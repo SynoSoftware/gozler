@@ -646,10 +646,11 @@ impl VolumeIndex {
     /// whose record has not arrived, or a child of a removed folder.
     ///
     /// False means every entry's walk ends at the root, but an entry whose
-    /// walk is longer than `MAX_PATH_HOPS` still has no full path. The
-    /// query engine uses this single load to skip its per-directory
-    /// presentability walk on a healthy index, so such an entry counts in a
-    /// search's total and is left out only when its page is read.
+    /// walk is longer than `MAX_PATH_HOPS` still has no full path. On such
+    /// an index the query engine skips its test of whether an entry lies
+    /// below lost+found, and a search with nothing to test of each entry
+    /// keeps the entries without visiting them; so such an entry counts in
+    /// a search's total and is left out only when its page is read.
     pub fn has_orphans(&self) -> bool {
         self.entries.first_child(self.lost_found) != NIL
     }
