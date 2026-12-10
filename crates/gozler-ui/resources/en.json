@@ -1140,7 +1140,8 @@
     "percent": "{0}%",
     "copy_too_large_text": "{0} is too large to copy. Copy takes files up to {1} as text.",
     "copy_too_large_hex": "{0} is too large to copy. Copy takes files up to {1} as hex.",
-    "copy_too_large_selection": "The selection is too large to copy. Copy takes up to {0} of text."
+    "copy_too_large_selection": "The selection is too large to copy. Copy takes up to {0} of text.",
+    "changed": "{0} changed since it was opened. Press {1} to read it again."
   },
   "compare": {
     "window": "Compare",

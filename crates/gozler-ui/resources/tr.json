@@ -1140,7 +1140,8 @@
     "percent": "%{0}",
     "copy_too_large_text": "{0} kopyalanamayacak kadar büyük. Kopyala, metin olarak en fazla {1} boyutundaki dosyaları kopyalar.",
     "copy_too_large_hex": "{0} kopyalanamayacak kadar büyük. Kopyala, onaltılık olarak en fazla {1} boyutundaki dosyaları kopyalar.",
-    "copy_too_large_selection": "Seçim kopyalanamayacak kadar büyük. Kopyala, en fazla {0} metin kopyalar."
+    "copy_too_large_selection": "Seçim kopyalanamayacak kadar büyük. Kopyala, en fazla {0} metin kopyalar.",
+    "changed": "{0}, açıldığından beri değişti. Yeniden okumak için {1} tuşuna basın."
   },
   "compare": {
     "window": "Karşılaştır",

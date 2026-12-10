@@ -1140,7 +1140,8 @@
     "percent": "{0}%",
     "copy_too_large_text": "{0} is te groot om te kopiëren. Kopiëren werkt voor bestanden tot {1} als tekst.",
     "copy_too_large_hex": "{0} is te groot om te kopiëren. Kopiëren werkt voor bestanden tot {1} als hex.",
-    "copy_too_large_selection": "De selectie is te groot om te kopiëren. Kopiëren werkt voor tekst tot {0}."
+    "copy_too_large_selection": "De selectie is te groot om te kopiëren. Kopiëren werkt voor tekst tot {0}.",
+    "changed": "{0} is gewijzigd sinds het werd geopend. Druk op {1} om het opnieuw te lezen."
   },
   "compare": {
     "window": "Vergelijken",

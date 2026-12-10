@@ -2089,7 +2089,7 @@ impl ViewerCommand {
 
     /// The key the menu shows: the first of [`KEYS`] that runs it, and
     /// `Esc` for Close, which cancels a pending read first.
-    fn keystroke(self) -> Option<Keystroke> {
+    pub(crate) fn keystroke(self) -> Option<Keystroke> {
         if self == ViewerCommand::Close {
             return Some(Keystroke::plain(Key::Escape));
         }

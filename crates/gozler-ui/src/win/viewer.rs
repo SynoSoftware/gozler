@@ -372,6 +372,9 @@ pub(crate) enum ViewerEvent {
         looked_for: String,
         found: Option<Found>,
     },
+    /// Copy, or Find when `find`, did nothing, because a program wrote the
+    /// file since it opened (DESIGN.md: The Viewer).
+    Changed { find: bool },
     /// Windows could not open the file, or, when `opened`, read it.
     Failed { opened: bool, reason: String },
 }

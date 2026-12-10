@@ -884,6 +884,10 @@ impl Viewer {
                         self.not_found(hwnd, &looked_for);
                     }
                 }
+                ViewerEvent::Changed { find } => {
+                    go_on();
+                    self.changed(hwnd, find);
+                }
                 ViewerEvent::Failed { opened, reason } => {
                     // The file that `N` or `P` opens could not open: the
                     // message names it, and Retry opens it from its start.
@@ -1147,6 +1151,26 @@ impl Viewer {
             )
         };
         info_box(hwnd, &text, &title);
+    }
+
+    /// Says that Copy, or Find when `find`, did nothing because a program
+    /// wrote the file since it opened, and that Reload reads it again.
+    fn changed(&self, hwnd: Hwnd, find: bool) {
+        let (text, title) = {
+            let strings = self.strings.borrow();
+            let reload = ViewerCommand::Reload
+                .keystroke()
+                .expect("Reload has a key")
+                .text(&strings);
+            let title = if find {
+                strings.text("viewer.find_title").to_owned()
+            } else {
+                text::without_access_key(strings.text("command.copy"))
+            };
+            let text = strings.format("viewer.changed", &[&self.name.borrow(), &reload]);
+            (text, title)
+        };
+        error_box(Some(hwnd), &text, &title);
     }
 
     /// Puts the selected text on the clipboard. The reader reads the bytes

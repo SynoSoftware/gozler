@@ -193,6 +193,8 @@ struct Reading {
     file: Option<Entry>,
     failed: Option<(bool, String)>,
     len: u64,
+    /// The file's last-write time when it opened.
+    written: i64,
     mailbox: Arc<Mailbox>,
     /// The clipboard's sequence number after this Viewer's last copy.
     copied: AtomicU32,
@@ -230,7 +232,8 @@ impl Reading {
             return Ok(None);
         }
         let file = open_entry(&verbatim_wide(path), Access::Read, Reparse::Follow)?;
-        let len = file.stat()?.size;
+        let stat = file.stat()?;
+        let len = stat.size;
         let first = file_bytes(&file, len, 0..BLOCK_BYTES as u64)?;
         if !current() {
             return Ok(None);
@@ -252,7 +255,20 @@ impl Reading {
         self.failed = None;
         self.file = Some(file);
         self.len = len;
+        self.written = stat.last_write;
         Ok(Some(ViewerEvent::Opened { len, first }))
+    }
+
+    /// Whether a program wrote the file since it opened. The page shows the
+    /// file as it was then, so a selection or a search start on it can name
+    /// other text in the file now.
+    fn changed(&self) -> Result<bool, WinError> {
+        let file = self
+            .file
+            .as_ref()
+            .expect("only an open reading checks its file");
+        let stat = file.stat()?;
+        Ok(stat.size != self.len || stat.last_write != self.written)
     }
 
     fn bytes(&self, index: u64) -> Result<Vec<u8>, WinError> {
@@ -323,6 +339,9 @@ impl Reading {
                 start = end;
             }
         }
+        if self.changed()? {
+            return Ok(Some(ViewerEvent::Changed { find: true }));
+        }
         let Some(bytes) = found else {
             return answer(None);
         };
@@ -374,6 +393,9 @@ impl Reading {
             if short {
                 break;
             }
+        }
+        if self.changed()? {
+            return Ok(Some(ViewerEvent::Changed { find: false }));
         }
         bytes.truncate(usize::try_from(wanted).unwrap_or(usize::MAX));
         let skip = usize::try_from(copy.bytes.start - base)
@@ -432,6 +454,7 @@ pub(crate) fn run(session: Session, worker: &OffThread, cancel: &CancelToken) {
         file: None,
         failed: None,
         len: 0,
+        written: 0,
         mailbox: Arc::clone(&session.mailbox),
         copied: AtomicU32::new(0),
     };
@@ -539,6 +562,7 @@ mod tests {
                 file: None,
                 failed: None,
                 len: 0,
+                written: 0,
                 mailbox: Arc::clone(&mailbox),
                 copied: AtomicU32::new(0),
             };
@@ -596,6 +620,7 @@ mod tests {
                 file: None,
                 failed: None,
                 len: 0,
+                written: 0,
                 mailbox: Arc::default(),
                 copied: AtomicU32::new(0),
             };
@@ -642,6 +667,7 @@ mod tests {
                 file: None,
                 failed: None,
                 len: 0,
+                written: 0,
                 mailbox: Arc::default(),
                 copied: AtomicU32::new(0),
             };
@@ -653,6 +679,63 @@ mod tests {
                 let event = reading.read(index);
                 assert!(matches!(event, Ok(ViewerEvent::Block { index: got, .. }) if got == index));
             }
+        })
+        .join()
+        .expect("the reader finishes");
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// The page shows the file as it opened, so Find in a file that a
+    /// program rewrote since then answers that it changed, not a match at
+    /// offsets of other text.
+    #[test]
+    fn find_in_a_rewritten_file_answers_that_it_changed() {
+        let path = std::env::temp_dir().join(format!("gozler-changed-{}.txt", std::process::id()));
+        std::fs::write(&path, "old text").expect("the temp folder is writable");
+        let wide: Vec<u16> = path
+            .to_str()
+            .expect("the temp path is Unicode")
+            .encode_utf16()
+            .collect();
+        let rewritten = path.clone();
+        crate::win::work::spawn(move |_| {
+            let mut reading = Reading {
+                file: None,
+                failed: None,
+                len: 0,
+                written: 0,
+                mailbox: Arc::default(),
+                copied: AtomicU32::new(0),
+            };
+            assert!(
+                reading
+                    .open(&wide, 0, || true, |_, _| {})
+                    .expect("the file opens")
+                    .is_some()
+            );
+            std::fs::write(&rewritten, "a new text").expect("the open file is writable");
+            let query = Query {
+                text: "text".to_owned(),
+                match_case: false,
+                whole_words: false,
+                hex: false,
+            };
+            let at = FindIn {
+                mode: Mode::Text,
+                detected: crate::core::viewer::Detected {
+                    encoding: crate::core::viewer::Encoding::Utf8,
+                    data_start: 0,
+                },
+                len: 8,
+                from: 0,
+                backward: false,
+                start: 0,
+            };
+            let event = reading.find(&query, at, || true);
+            assert!(matches!(
+                event,
+                Ok(Some(ViewerEvent::Changed { find: true }))
+            ));
         })
         .join()
         .expect("the reader finishes");
