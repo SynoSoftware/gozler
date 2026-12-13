@@ -17,15 +17,16 @@ use crate::core::captions::{
 use crate::core::glyph::Glyph;
 use crate::core::ids::ControlId;
 use crate::core::layout::{Px, Rect, RightWidth, StatusLayout, TextForm};
-use crate::core::status_transfer::Input;
+use crate::core::status_transfer::Click;
 use crate::win::controls::{self, Label, Tooltip};
 use crate::win::gdi::{Font, TextMeter, severity_color};
-use crate::win::notify::{ControlEvent, Notification};
+use crate::win::notify::{ControlEvent, Notification, PartPress};
 use crate::win::status_transfer::Transfer;
 use crate::win::toolbar::{Tool, Toolbar};
 use crate::win::{self, Hwnd};
 use gozler_core::alarm::Severity;
 use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
 
 const VIEW_GROUP: usize = 0;
 const JOB_GROUP: usize = 1;
@@ -39,7 +40,8 @@ const MEMORY: usize = 0;
 const FILES_TOTAL: usize = MEMORY + MEMORY_FIGURES;
 const ACTIVITY_TEXT: usize = FILES_TOTAL + 1;
 const VIEW_TEXT: usize = ACTIVITY_TEXT + 1;
-const TIP_AREAS: usize = VIEW_TEXT + 1;
+const TRANSFER: usize = VIEW_TEXT + 1;
+const TIP_AREAS: usize = TRANSFER + 1;
 
 #[derive(Clone, Copy)]
 pub(super) enum Slot {
@@ -189,12 +191,6 @@ impl StatusBar {
         self.bar.hwnd().is_parent_of(control)
     }
 
-    pub(super) fn restore_transfer_focus(&self) {
-        if let Some(transfer) = self.transfer {
-            transfer.restore_focus();
-        }
-    }
-
     /// Places a dialog's groups and controls.
     pub(super) fn place(&self, layout: &StatusLayout) {
         self.bar.set_parts(&[layout.middle.x]);
@@ -314,7 +310,7 @@ impl StatusBar {
             self.place(layout);
             *layout
         };
-        let (transfer_rect, mut lost) =
+        let (transfer_rect, lost) =
             self.place_activity(&layout, &work, &activity, transfer_caption);
         if let Some(transfer) = self.transfer {
             self.split.set(
@@ -323,10 +319,17 @@ impl StatusBar {
                     .map(|rect| rect.x),
             );
             self.show_window_end(&layout, &right, memory);
-            lost |= match (transfer_caption, transfer_rect) {
+            match (transfer_caption, transfer_rect) {
                 (Some(caption), Some(rect)) => transfer.show(caption, rect),
                 _ => transfer.hide(),
-            };
+            }
+            if let Some(tips) = &self.part_tips {
+                tips.place_area(TRANSFER, transfer.entry().unwrap_or_default());
+                tips.set_area(
+                    TRANSFER,
+                    transfer_caption.map_or("", |caption| caption.summary_tip.as_str()),
+                );
+            }
         }
         lost
     }
@@ -662,8 +665,25 @@ impl StatusBar {
             .find_map(|(id, work)| work.cancel_clicked(event).then_some(*id))
     }
 
-    pub(super) fn transfer_input(&self, event: ControlEvent) -> Option<Input> {
-        self.transfer.and_then(|transfer| transfer.input(event))
+    /// What `notification` does to the transfer entry, when the person
+    /// pressed the bar on it. The entry's controls let the mouse through, so
+    /// a press on any of them reaches the bar.
+    pub(super) fn transfer_click(&self, notification: &Notification) -> Option<Click> {
+        let (press, point) = self.bar.pressed_at(notification)?;
+        self.transfer?
+            .entry()?
+            .contains(point)
+            .then_some(match press {
+                PartPress::Click => Click::Open,
+                PartPress::DoubleClick => Click::Maximize,
+                PartPress::RightClick => Click::Menu,
+            })
+    }
+
+    /// How long until the transfer entry needs another render to give back
+    /// room that its texts no longer need.
+    pub(super) fn transfer_remaining(&self, now: Instant) -> Option<Duration> {
+        self.transfer?.remaining(now)
     }
 
     fn right_group(&self) -> usize {

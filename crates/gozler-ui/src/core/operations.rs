@@ -778,7 +778,7 @@ mod tests {
             assert_eq!(caption.id, id(1));
             assert_eq!(caption.activity, "Copy: Completed with errors");
             assert_eq!(
-                caption.report.unwrap().command,
+                caption.report.unwrap(),
                 file_operations::QueueAction::Report
             );
         }
@@ -886,7 +886,7 @@ mod tests {
         let caption = operations.transfer_caption(&strings, &English).unwrap();
         assert_eq!(caption.id, id(2));
         assert_eq!(
-            caption.cancel.unwrap().command,
+            caption.cancel.unwrap(),
             file_operations::QueueAction::Cancel
         );
         operations.reported(id(1));
@@ -1113,7 +1113,7 @@ mod tests {
         operations.record(&snapshot[..1], now);
         let waiting_caption = operations.transfer_caption(&strings, &English).unwrap();
         assert_eq!(waiting_caption.activity, "Copy: Waiting");
-        assert_eq!(waiting_caption.pause.unwrap().command, QueueAction::Pause);
+        assert_eq!(waiting_caption.pause.unwrap(), QueueAction::Pause);
         assert!(waiting_caption.byte_rate.is_empty() && waiting_caption.file_rate.is_empty());
         let State::Running(running) = &mut snapshot[0].state else {
             panic!("the selected operation remains running")
@@ -1140,7 +1140,7 @@ mod tests {
         assert_eq!(caption.id, id(1));
         assert_eq!(caption.activity, "Copy: Paused");
         assert!(caption.paused);
-        assert_eq!(caption.pause.unwrap().command, QueueAction::Resume);
+        assert_eq!(caption.pause.unwrap(), QueueAction::Resume);
     }
 
     #[test]

@@ -560,12 +560,18 @@ pub(crate) fn move_step(rows: &Rows, id: OperationId, up: bool) -> Option<Option
 
 /// The context menu of a row in `phase`.
 pub(crate) fn row_menu(strings: &Strings, phase: RowPhase) -> Vec<MenuNode> {
+    menu_nodes(strings, &phase.menu())
+}
+
+/// The nodes of a context menu of `groups` of actions, with a separator
+/// between the groups: the row's, and the status bar's transfer entry's.
+pub(crate) fn menu_nodes(strings: &Strings, groups: &[Vec<QueueAction>]) -> Vec<MenuNode> {
     let mut nodes = Vec::new();
-    for (index, group) in phase.menu().into_iter().enumerate() {
+    for (index, group) in groups.iter().enumerate() {
         if index > 0 {
             nodes.push(MenuNode::Separator);
         }
-        nodes.extend(group.into_iter().map(|action| MenuNode::Item {
+        nodes.extend(group.iter().map(|action| MenuNode::Item {
             id: action.id(),
             text: strings.text(action.label()).to_owned(),
             mark: Mark::None,
@@ -580,7 +586,7 @@ pub(crate) fn glyph_of(request: &Request) -> Glyph {
     match request {
         _ if renamed(request).is_some() => Glyph::Rename,
         Request::Rename { .. } => Glyph::Rename,
-        Request::Copy { .. } => Glyph::Copy,
+        Request::Copy { .. } => Glyph::CopyTo,
         Request::Synchronize { .. } => Glyph::Refresh,
         Request::Move { .. } => Glyph::MoveToFolder,
         Request::Delete { .. } => Glyph::Delete,
@@ -611,7 +617,7 @@ fn renamed(request: &Request) -> Option<(String, String)> {
 /// The icons the queue list shows, in the order [`icon_index`] numbers.
 pub(crate) const ROW_GLYPHS: [Glyph; 6] = [
     Glyph::Refresh,
-    Glyph::Copy,
+    Glyph::CopyTo,
     Glyph::MoveToFolder,
     Glyph::Delete,
     Glyph::Rename,
@@ -1209,7 +1215,7 @@ pub(crate) fn transfer_caption(
     report: Option<OperationId>,
 ) -> super::status_transfer::Caption {
     use super::captions::JobProgress;
-    use super::status_transfer::{Action, Caption};
+    use super::status_transfer::Caption;
     let (kind, state, paused) = match operation {
         StatusOperation::Running {
             request, running, ..
@@ -1336,11 +1342,6 @@ pub(crate) fn transfer_caption(
             strings.text("file_operations.total_unknown").to_owned(),
         ),
     };
-    let action = |command: QueueAction| Action {
-        text: strings.text(command.caption()).to_owned(),
-        glyph: command.glyph(),
-        command,
-    };
     let rate = speed.filter(|_| active);
     Caption {
         id: if ended {
@@ -1352,7 +1353,7 @@ pub(crate) fn transfer_caption(
         status,
         activity: activity.clone(),
         glyph: Some(match kind {
-            "file_operations.copy" => Glyph::Copy,
+            "file_operations.copy" => Glyph::CopyTo,
             "sync.synchronize" | "sync.copy_sync" | "sync.move_sync" | "sync.copy_move_sync" => {
                 Glyph::Refresh
             }
@@ -1364,14 +1365,14 @@ pub(crate) fn transfer_caption(
         byte_rate: rate.map_or_else(String::new, |s| bytes_per_second(strings, numbers, s.bytes)),
         file_rate: rate.map_or_else(String::new, |s| items_per_second(strings, numbers, s)),
         pause: paused.map(|paused| {
-            action(if paused {
+            if paused {
                 QueueAction::Resume
             } else {
                 QueueAction::Pause
-            })
+            }
         }),
-        cancel: operation.can_cancel().then(|| action(QueueAction::Cancel)),
-        report: (ended && report.is_some()).then(|| action(QueueAction::Report)),
+        cancel: operation.can_cancel().then_some(QueueAction::Cancel),
+        report: (ended && report.is_some()).then_some(QueueAction::Report),
         summary_tip: activity,
     }
 }

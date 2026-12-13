@@ -316,6 +316,11 @@ _Avoid_: socket, group (for the position)
 One piece of status information, such as a transfer, an export or a memory
 figure, within a status slot.
 
+**Held width**:
+The width a status entry's changing text keeps, so what stands after it does
+not move. It grows at once, and shrinks only after the text has needed less
+for 3 seconds.
+
 **Search panel**:
 A panel that shows the results of a search in place of a folder. `Ctrl+F`
 turns the active panel into one, and `Esc` or `Backspace` shows its

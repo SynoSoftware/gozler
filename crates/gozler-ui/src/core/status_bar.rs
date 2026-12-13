@@ -34,6 +34,50 @@ pub(crate) fn work_widths(room: Px, wanted: &[Px], minimum: &[Px], gap: Px) -> V
         .collect()
 }
 
+/// The width that a changing text keeps, so a rate that goes from 50 bytes/s
+/// to 10,000 bytes/s and back does not move what stands after it. It grows
+/// at once, so the text is never cut, and shrinks only after the text needed
+/// less for [`SLOW`], to the widest text of that time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Held {
+    width: Px,
+    /// Since when the text needed less than `width`, and the most it needed
+    /// since.
+    narrower: Option<(Instant, Px)>,
+}
+
+impl Held {
+    /// The width to give a text that needs `needed` now.
+    pub(crate) fn fit(&mut self, needed: Px, now: Instant) -> Px {
+        if needed >= self.width {
+            *self = Held {
+                width: needed,
+                narrower: None,
+            };
+            return needed;
+        }
+        let (since, peak) = self.narrower.unwrap_or((now, needed));
+        let peak = peak.max(needed);
+        if now.saturating_duration_since(since) >= SLOW {
+            *self = Held {
+                width: peak,
+                narrower: (needed < peak).then_some((now, needed)),
+            };
+        } else {
+            self.narrower = Some((since, peak));
+        }
+        self.width
+    }
+
+    /// How long until a text that stays as narrow gives its room back. The
+    /// owner then calls [`Held::fit`] again, because work that has ended
+    /// brings no more updates.
+    pub(crate) fn remaining(self, now: Instant) -> Option<Duration> {
+        self.narrower
+            .map(|(since, _)| (since + SLOW).saturating_duration_since(now))
+    }
+}
+
 const NOTICE_DURATION: Duration = Duration::from_secs(5);
 
 /// Whether a job's entry shows in the middle group. A job that ends within
@@ -199,6 +243,30 @@ mod tests {
         );
     }
 
+    /// A rate that flips between a short and a long text must not move what
+    /// stands after it, and a text that stays short gives its room back.
+    #[test]
+    fn a_held_width_grows_at_once_and_shrinks_after_three_seconds() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut held = Held::default();
+        assert_eq!(held.fit(Px(40), start), Px(40));
+        assert_eq!(held.fit(Px(90), at(1)), Px(90));
+        assert_eq!(held.fit(Px(40), at(2)), Px(90));
+        assert_eq!(held.fit(Px(60), at(4)), Px(90));
+        // Needing 90 again ends the short time, so the 3 seconds start over.
+        assert_eq!(held.fit(Px(90), at(5)), Px(90));
+        assert_eq!(held.fit(Px(40), at(6)), Px(90));
+        assert_eq!(held.fit(Px(60), at(8)), Px(90));
+        // 3 seconds narrower: it shrinks to the widest text of those seconds.
+        assert_eq!(held.fit(Px(50), at(9)), Px(60));
+        // A text that then stays as it is gets its own width, with the same
+        // wait, and nothing is left to wait for.
+        assert_eq!(held.remaining(at(9)), Some(Duration::from_secs(3)));
+        assert_eq!(held.fit(Px(50), at(12)), Px(50));
+        assert_eq!(held.remaining(at(12)), None);
+    }
+
     #[test]
     fn repeated_updates_do_not_keep_a_completion_notice_alive() {
         let start = Instant::now();
@@ -269,13 +337,6 @@ mod tests {
     #[test]
     fn a_transfer_keeps_the_last_summary_until_it_runs_long() {
         use super::super::file_operations::QueueAction;
-        use super::super::glyph::Glyph;
-        use super::super::status_transfer::Action;
-        let action = |command| Action {
-            text: String::new(),
-            glyph: Glyph::Copy,
-            command,
-        };
         let caption = |id, running: bool| Caption {
             id: gozler_fileops::OperationId::for_tests(id),
             name: String::new(),
@@ -287,8 +348,8 @@ mod tests {
             percent: String::new(),
             byte_rate: String::new(),
             file_rate: String::new(),
-            pause: running.then(|| action(QueueAction::Pause)),
-            cancel: running.then(|| action(QueueAction::Cancel)),
+            pause: running.then_some(QueueAction::Pause),
+            cancel: running.then_some(QueueAction::Cancel),
             report: None,
             summary_tip: String::new(),
         };

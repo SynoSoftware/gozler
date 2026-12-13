@@ -1440,6 +1440,15 @@ impl Hwnd {
     }
 }
 
+/// Where the cursor is, in screen coordinates, such as where a context menu
+/// of a right click opens.
+pub(crate) fn cursor_screen() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a local the call fills in.
+    unsafe { GetCursorPos(&mut point).ok()? };
+    Some((point.x, point.y))
+}
+
 /// Ends this thread's mouse capture, which sends `WM_CAPTURECHANGED`.
 pub(crate) fn release_mouse() {
     // SAFETY: no parameters; releasing a capture nobody holds is no error

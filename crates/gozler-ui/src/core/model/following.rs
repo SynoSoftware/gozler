@@ -353,14 +353,14 @@ impl Model {
 
     pub(crate) fn transfer_caption(&self) -> Option<super::super::status_transfer::Caption> {
         let mut caption = self.following.presentation.as_ref()?.caption.clone()?;
-        let key = if self.inspector_content == super::super::layout::InspectorContent::Transfers
-            && self.settings.window.inspector
-        {
-            "file_operations.hide_tip"
-        } else {
-            "file_operations.show_tip"
-        };
-        caption.summary_tip = self.strings.text(key).to_owned();
+        // A click only shows the pane, so there is nothing to say once it shows.
+        if !self.transfers_shown() {
+            caption.summary_tip = format!(
+                "{}\r\n{}",
+                caption.activity,
+                self.strings.text("file_operations.show_tip")
+            );
+        }
         self.following.transfer.shown(caption)
     }
 

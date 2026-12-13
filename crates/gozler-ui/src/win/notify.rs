@@ -302,18 +302,44 @@ impl Button {
     }
 }
 
+/// How the person pressed a part of the status bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PartPress {
+    Click,
+    DoubleClick,
+    RightClick,
+}
+
 impl StatusBar {
     /// The index of the part that `notification` says was clicked, if this
     /// status bar sent it.
     pub(crate) fn clicked_part(self, notification: &Notification) -> Option<usize> {
+        let (press, mouse) = self.mouse(notification)?;
+        (press == PartPress::Click).then_some(mouse.dwItemSpec)
+    }
+
+    /// How `notification` says the status bar was pressed, and where in its
+    /// client area, if this status bar sent it.
+    pub(crate) fn pressed_at(self, notification: &Notification) -> Option<(PartPress, (i32, i32))> {
+        let (press, mouse) = self.mouse(notification)?;
+        Some((press, (mouse.pt.x, mouse.pt.y)))
+    }
+
+    fn mouse<'a>(self, notification: &'a Notification) -> Option<(PartPress, &'a NMMOUSE)> {
         let header = notification.header();
-        if header.hwndFrom != self.hwnd().0 || header.code != NM_CLICK {
+        if header.hwndFrom != self.hwnd().0 {
             return None;
         }
-        // SAFETY: a status bar sends NM_CLICK with an NMMOUSE, whose item
-        // is the part clicked, for the notification's lifetime.
+        let press = match header.code {
+            NM_CLICK => PartPress::Click,
+            NM_DBLCLK => PartPress::DoubleClick,
+            NM_RCLICK => PartPress::RightClick,
+            _ => return None,
+        };
+        // SAFETY: a status bar sends these notifications with an NMMOUSE,
+        // whose item is the part pressed, for the notification's lifetime.
         let mouse = unsafe { &*notification.header.cast::<NMMOUSE>() };
-        Some(mouse.dwItemSpec)
+        Some((press, mouse))
     }
 }
 

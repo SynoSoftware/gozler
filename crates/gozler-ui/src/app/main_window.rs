@@ -43,7 +43,7 @@ use crate::core::drop_target::{Dragged, DropEffect, DropKeys, DropMenu, SourceEf
 use crate::core::fetch::{
     ChunkAsk, DaemonFailure, Fetch, List, LocalService, Purpose, WriteFailure,
 };
-use crate::core::file_operations::{QueueAction, delete_question, exit_question};
+use crate::core::file_operations::{QueueAction, delete_question, exit_question, menu_nodes};
 use crate::core::fixer::SetupFix;
 use crate::core::glyph::Glyph;
 use crate::core::ids::{ControlId, DialogId};
@@ -76,6 +76,7 @@ use crate::core::selection::{DRAG_LIMIT, RowSelection, SELECTION_LIMIT, Selectio
 use crate::core::settings::{Choices, Mode, SettingsPage, SettingsValues};
 use crate::core::shortcuts::{CommandShortcuts, ShowShortcut};
 use crate::core::startup::{REQUEST_TAG, Request as StartupRequest};
+use crate::core::status_transfer::Click;
 use crate::core::text::{LanguageChoice, Numbers, Strings, Text, without_access_key};
 use crate::core::work::{Id, Retirement, Waiting};
 use crate::win::clipboard;
@@ -1078,9 +1079,13 @@ impl MainWindow {
     }
 
     fn update_status(&self) {
-        let remaining = self.model.borrow_mut().refresh_job_notice(Instant::now());
+        let notice = self.model.borrow_mut().refresh_job_notice(Instant::now());
+        let status = StatusCaptions::new(&self.model.borrow(), &*self.numbers.borrow());
+        self.show_status(&status);
+        // Read after the render, which starts or ends the wait.
+        let held = self.controls().status.transfer_remaining(Instant::now());
         let parent = self.panel(Side::Left).list.hwnd().parent();
-        if let Some(remaining) = remaining {
+        if let Some(remaining) = notice.into_iter().chain(held).min() {
             parent.set_timer(
                 Timer::StatusNotice.id(),
                 remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32,
@@ -1088,8 +1093,6 @@ impl MainWindow {
         } else {
             parent.kill_timer(Timer::StatusNotice.id());
         }
-        let status = StatusCaptions::new(&self.model.borrow(), &*self.numbers.borrow());
-        self.show_status(&status);
         self.show_taskbar();
     }
 
@@ -3570,31 +3573,6 @@ impl MainWindow {
     /// A control's notification in `WM_COMMAND`.
     fn on_control(&self, hwnd: Hwnd, event: ControlEvent) {
         let controls = self.controls();
-        if let Some(input) = controls.status.transfer_input(event) {
-            match input {
-                crate::core::status_transfer::Input::Toggle => {
-                    controls.status.restore_transfer_focus();
-                    self.controls().inspector.remember_inspector_focus(self);
-                    if self.file_operations.get().is_some() {
-                        self.model.borrow_mut().open_transfer_selection(None);
-                    }
-                    let accepted = self.model.borrow_mut().toggle_transfers();
-                    self.apply(hwnd, accepted);
-                    self.refresh_operations();
-                }
-                crate::core::status_transfer::Input::Action(id, QueueAction::Report) => {
-                    self.show_operations(Some(id));
-                    self.model
-                        .borrow_mut()
-                        .select_operation(crate::core::file_operations::Detail::Report(id));
-                    self.refresh_operations();
-                }
-                crate::core::status_transfer::Input::Action(id, action) => {
-                    self.act_operation(id, action);
-                }
-            }
-            return;
-        }
         if controls.inspector.on_control(self, hwnd, event)
             || controls.search.on_control(self, hwnd, event)
             || controls.panels.on_control(self, hwnd, event)
@@ -3618,6 +3596,54 @@ impl MainWindow {
             self.run(hwnd, MenuItem::Run(SHOW_DETAILS.command));
         } else {
             controls.filters.on_filter(self, hwnd, event);
+        }
+    }
+
+    /// A press on the status bar's transfer entry (DESIGN.md: Status bar).
+    fn on_transfer_click(&self, hwnd: Hwnd, click: Click) {
+        match click {
+            Click::Open => self.open_transfers(),
+            Click::Maximize => {
+                self.open_transfers();
+                let accepted = self.model.borrow_mut().maximize_transfers();
+                self.apply(hwnd, accepted);
+            }
+            Click::Menu => self.transfer_menu(hwnd),
+        }
+    }
+
+    /// Shows File transfers, which a pane that shows already keeps as it is.
+    fn open_transfers(&self) {
+        if !self.model.borrow().transfers_shown() {
+            self.show_operations(None);
+        }
+    }
+
+    /// The context menu of the transfer entry: what the transfer that the
+    /// status bar shows can do.
+    fn transfer_menu(&self, hwnd: Hwnd) {
+        let (id, nodes) = {
+            let model = self.model.borrow();
+            let Some(caption) = model.transfer_caption() else {
+                return;
+            };
+            (caption.id, menu_nodes(model.strings(), &caption.menu()))
+        };
+        let Some(point) = win::window::cursor_screen().filter(|_| !nodes.is_empty()) else {
+            return;
+        };
+        // The menu runs its own message loop, so nothing is borrowed here.
+        let chosen = win::menu::Menu::track_popup(hwnd, &nodes, point, &[], None);
+        match chosen.and_then(QueueAction::from_id) {
+            Some(QueueAction::Report) => {
+                self.show_operations(Some(id));
+                self.model
+                    .borrow_mut()
+                    .select_operation(crate::core::file_operations::Detail::Report(id));
+                self.refresh_operations();
+            }
+            Some(action) => self.act_operation(id, action),
+            None => {}
         }
     }
 
@@ -5769,6 +5795,12 @@ impl WindowProc for MainWindow {
                 }
                 if let Some(tip) = controls.filters.location.info_tip(&mut notification) {
                     return Some(self.controls().filters.location_tip(self, tip));
+                }
+                if let Some(click) = controls.status.transfer_click(&notification) {
+                    self.on_transfer_click(hwnd, click);
+                    // A right click that the menu answered gets no second
+                    // WM_CONTEXTMENU.
+                    return Some(LRESULT(isize::from(click == Click::Menu)));
                 }
                 if controls.status.service_clicked(&notification) {
                     self.on_status_click(hwnd);

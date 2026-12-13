@@ -38,10 +38,11 @@ pub(crate) enum Glyph {
     CommandPrompt,
     /// A processor chip: the service's memory in the status bar.
     Component,
-    /// Two pages: Copy, a copy in the File operations window, the File
-    /// operations page's copying group, and the inspector's copy icons.
+    /// Two pages: Copy, the File operations page's copying group, and the
+    /// inspector's copy icons.
     Copy,
-    /// A page with an arrow: Copy to folder….
+    /// Two pages with an arrow in a circle, as Move's has: Copy to folder…,
+    /// and a copy in the status bar and the File operations window.
     CopyTo,
     /// Scissors: Cut.
     Cut,

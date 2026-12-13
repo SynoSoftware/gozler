@@ -5,13 +5,6 @@ use super::layout::{Dpi, Px, Rect};
 use gozler_fileops::OperationId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Action {
-    pub(crate) text: String,
-    pub(crate) glyph: Glyph,
-    pub(crate) command: QueueAction,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Caption {
     pub(crate) id: OperationId,
     pub(crate) name: String,
@@ -23,9 +16,9 @@ pub(crate) struct Caption {
     pub(crate) percent: String,
     pub(crate) byte_rate: String,
     pub(crate) file_rate: String,
-    pub(crate) pause: Option<Action>,
-    pub(crate) cancel: Option<Action>,
-    pub(crate) report: Option<Action>,
+    pub(crate) pause: Option<QueueAction>,
+    pub(crate) cancel: Option<QueueAction>,
+    pub(crate) report: Option<QueueAction>,
     pub(crate) summary_tip: String,
 }
 
@@ -35,135 +28,138 @@ impl Caption {
     pub(crate) fn runs(&self) -> bool {
         self.cancel.is_some()
     }
+
+    /// The actions that the entry's context menu offers, in its order; a
+    /// separator goes between the groups.
+    pub(crate) fn menu(&self) -> Vec<Vec<QueueAction>> {
+        let actions: Vec<_> = [self.pause, self.cancel, self.report]
+            .into_iter()
+            .flatten()
+            .collect();
+        if actions.is_empty() {
+            Vec::new()
+        } else {
+            vec![actions]
+        }
+    }
 }
 
+/// What the person did to the transfer entry of the status bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Input {
-    Toggle,
-    Action(OperationId, QueueAction),
+pub(crate) enum Click {
+    /// A click: shows File transfers. A click never hides it, so the first
+    /// click of a double click never closes the pane that the second opens
+    /// full screen.
+    Open,
+    /// A double click: shows File transfers full screen.
+    Maximize,
+    /// A right click: the menu of what the transfer can do.
+    Menu,
 }
 
+/// What the entry needs, in pixels. The activity, the percent and the rates
+/// hold their widths (`Held`), so the entry does not move while they change.
 pub(crate) struct Widths {
+    pub(crate) icon: Px,
     pub(crate) name: Px,
     pub(crate) activity: Px,
-    pub(crate) icon: Px,
     pub(crate) percent: Px,
     pub(crate) byte_rate: Px,
     pub(crate) file_rate: Px,
-    pub(crate) separator: Px,
-    pub(crate) actions: [Option<Px>; 3],
+    /// Whether the entry shows a progress bar.
+    pub(crate) bar: bool,
+    /// The height of a line of text.
+    pub(crate) line: Px,
 }
 
+/// Where the parts of the entry stand. A part that has no room is `None`,
+/// and every part after it too, so the entry loses its rates first, then
+/// its percent and its bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
-    pub(crate) summary: Rect,
+    /// The whole entry, which the clicks and the tooltip belong to.
+    pub(crate) entry: Rect,
     pub(crate) icon: Option<Rect>,
+    pub(crate) name: Rect,
     pub(crate) activity: Rect,
     pub(crate) progress: Option<Rect>,
-    pub(crate) statistics: Rect,
-    pub(crate) files: bool,
-    pub(crate) actions: [Option<Rect>; 3],
+    pub(crate) percent: Option<Rect>,
+    pub(crate) byte_rate: Option<Rect>,
+    pub(crate) file_rate: Option<Rect>,
 }
 
 impl Layout {
-    pub(crate) fn compute(
-        middle: Rect,
-        widths: &Widths,
-        measured: bool,
-        font_height: Px,
-        dpi: Dpi,
-    ) -> Layout {
+    pub(crate) fn compute(middle: Rect, widths: &Widths, dpi: Dpi) -> Layout {
         let px = |value| Px(value).rescale(Dpi::new(96).expect("96 is not zero"), dpi);
         let gap = px(6);
-        let mut remaining = middle.width.max(Px(0));
-        let mut actions = [None; 3];
-        // Cancel survives Pause when another job leaves room for one action.
-        for (index, width) in widths.actions.iter().enumerate().rev() {
-            if let Some(width) = width
-                && *width + gap <= remaining
-            {
-                remaining = remaining - *width - gap;
-                actions[index] = Some(*width);
-            }
-        }
-        let available = remaining;
-        let inset = px(8).min(Px(available.0 / 2));
-        let icon_width = widths.icon.min((available - inset - inset).max(Px(0)));
-        let button = (inset + inset + icon_width + widths.name).min(available);
-        let activity_gap = gap.min((available - button).max(Px(0)));
-        let bar = if measured && button + activity_gap + px(64) + gap <= available {
-            px(64) + gap
-        } else {
-            Px(0)
-        };
-        let statistics = |files| {
-            let mut width = widths.percent;
-            for value in [
-                widths.byte_rate,
-                if files { widths.file_rate } else { Px(0) },
-            ] {
-                if value > Px(0) {
-                    if width > Px(0) {
-                        width = width + widths.separator;
-                    }
-                    width = width + value;
-                }
-            }
-            width
-        };
-        let fixed = button + activity_gap + bar;
-        let files = fixed + widths.activity + statistics(true) + gap <= available;
-        let statistics_width = statistics(files).min((available - fixed).max(Px(0)));
-        let activity = widths
-            .activity
-            .min((available - fixed - statistics_width - gap).max(Px(0)));
-        let summary_width = (fixed + activity + gap + statistics_width).min(available);
-        let mut x = middle.x;
-        let summary = Rect {
+        let end = middle.right();
+        let line = |x: Px, width: Px| Rect {
             x,
-            width: button,
-            ..middle
+            y: middle.y + Px((middle.height - widths.line).0 / 2),
+            width,
+            height: widths.line,
         };
-        let icon = (icon_width >= px(16)).then_some(Rect {
-            x: inset,
-            y: Px((middle.height - px(16)).0 / 2),
-            width: px(16),
-            height: px(16),
+        let mut x = middle.x;
+        let icon = (widths.icon > Px(0) && x + widths.icon <= end).then(|| {
+            let rect = Rect {
+                x,
+                y: middle.y + Px((middle.height - px(16)).0 / 2),
+                width: px(16),
+                height: px(16),
+            };
+            x = x + widths.icon;
+            rect
         });
-        let progress = (bar > Px(0)).then_some(Rect {
-            x: x + button + activity_gap + activity + gap,
-            y: middle.y + Px((middle.height - px(10)).0 / 2),
-            width: px(64),
-            height: px(10),
-        });
-        let statistics = Rect {
-            x: x + summary_width - statistics_width,
-            y: middle.y + Px((middle.height - font_height).0 / 2),
-            width: statistics_width,
-            height: font_height,
-        };
-        x = x + summary_width;
-        let actions = actions.map(|width| {
-            width.map(|width| {
-                x = x + gap;
-                let rect = Rect { x, width, ..middle };
-                x = x + width;
-                rect
+        let name = line(x, widths.name.min((end - x).max(Px(0))));
+        x = (name.right() + gap).min(end);
+        let activity = line(x, widths.activity.min((end - x).max(Px(0))));
+        x = (activity.right() + gap).min(end);
+        // Each part after the activity shows whole or not at all, and ends
+        // the entry when it does not fit. A part with no width, such as a
+        // rate that is not shown, ends nothing.
+        let mut fits = true;
+        let mut place = |width: Px, rect: &dyn Fn(Px, Px) -> Rect| {
+            if width <= Px(0) {
+                return None;
+            }
+            fits = fits && x + width <= end;
+            fits.then(|| {
+                let placed = rect(x, width);
+                x = placed.right() + gap;
+                placed
             })
-        });
+        };
+        let progress = widths
+            .bar
+            .then(|| {
+                place(px(64), &|x, width| Rect {
+                    x,
+                    y: middle.y + Px((middle.height - px(10)).0 / 2),
+                    width,
+                    height: px(10),
+                })
+            })
+            .flatten();
+        let percent = place(widths.percent, &line);
+        let byte_rate = place(widths.byte_rate, &line);
+        let file_rate = place(widths.file_rate, &line);
+        let last = [file_rate, byte_rate, percent, progress]
+            .into_iter()
+            .flatten()
+            .next()
+            .unwrap_or(activity);
         Layout {
-            summary,
-            icon,
-            activity: Rect {
-                x: summary.right() + activity_gap,
-                y: statistics.y,
-                width: activity,
-                height: font_height,
+            entry: Rect {
+                width: last.right() - middle.x,
+                ..middle
             },
+            icon,
+            name,
+            activity,
             progress,
-            statistics,
-            files,
-            actions,
+            percent,
+            byte_rate,
+            file_rate,
         }
     }
 }
@@ -172,58 +168,91 @@ impl Layout {
 mod tests {
     use super::*;
 
-    #[test]
-    fn narrow_summary_drops_files_before_clipping_activity_and_keeps_actions_separate() {
-        let middle = Rect {
+    fn widths(bar: bool) -> Widths {
+        Widths {
+            icon: Px(20),
+            name: Px(30),
+            activity: Px(60),
+            percent: Px(30),
+            byte_rate: Px(60),
+            file_rate: Px(70),
+            bar,
+            line: Px(16),
+        }
+    }
+
+    fn middle(width: i32) -> Rect {
+        Rect {
             x: Px(100),
             y: Px(0),
-            width: Px(420),
+            width: Px(width),
             height: Px(24),
-        };
-        let widths = Widths {
-            name: Px(30),
-            activity: Px(110),
-            icon: Px(20),
-            percent: Px(24),
-            byte_rate: Px(60),
-            file_rate: Px(60),
-            separator: Px(12),
-            actions: [Some(Px(24)), Some(Px(24)), None],
-        };
-        let layout = Layout::compute(middle, &widths, true, Px(16), Dpi::new(96).unwrap());
-        assert!(!layout.files);
-        assert_eq!(layout.activity.width, Px(110));
-        assert!(layout.summary.right() < layout.actions[0].unwrap().x);
-        assert!(layout.actions[1].unwrap().right() <= middle.right());
+        }
+    }
+
+    fn compute(width: i32, bar: bool) -> Layout {
+        Layout::compute(middle(width), &widths(bar), Dpi::new(96).unwrap())
+    }
+
+    /// The last parts are the least needed, so a narrow bar loses them
+    /// first and never shows half of one.
+    #[test]
+    fn a_narrow_room_drops_the_rates_before_the_percent_and_the_bar() {
+        let whole = compute(500, true);
+        assert!(whole.file_rate.is_some() && whole.progress.is_some());
+        assert_eq!(whole.entry.right(), whole.file_rate.unwrap().right());
+
+        let no_files = compute(whole.byte_rate.unwrap().right().0 - 100, true);
+        assert!(no_files.byte_rate.is_some() && no_files.file_rate.is_none());
+
+        let no_rates = compute(whole.percent.unwrap().right().0 - 100, true);
+        assert!(no_rates.percent.is_some() && no_rates.byte_rate.is_none());
+
+        let no_percent = compute(whole.progress.unwrap().right().0 - 100, true);
+        assert!(no_percent.progress.is_some() && no_percent.percent.is_none());
+
+        let only_text = compute(50, true);
+        assert!(only_text.progress.is_none() && only_text.percent.is_none());
+        assert!(only_text.activity.right() <= middle(50).right());
+    }
+
+    /// A transfer that has no bar still shows its rates, and its clicks
+    /// reach only what it shows.
+    #[test]
+    fn an_entry_without_a_bar_ends_at_its_last_part() {
+        let layout = compute(500, false);
+        assert!(layout.progress.is_none() && layout.percent.is_some());
+        assert_eq!(layout.entry.right(), layout.file_rate.unwrap().right());
+        assert!(layout.entry.right() <= middle(500).right());
     }
 
     #[test]
-    fn shared_job_cannot_push_transfer_controls_outside_their_remaining_room() {
-        let middle = Rect {
-            x: Px(470),
-            y: Px(0),
-            width: Px(30),
-            height: Px(24),
+    fn the_menu_offers_what_the_caption_can_do() {
+        let mut caption = Caption {
+            id: OperationId::for_tests(1),
+            name: String::new(),
+            status: String::new(),
+            activity: String::new(),
+            glyph: None,
+            progress: Default::default(),
+            paused: false,
+            percent: String::new(),
+            byte_rate: String::new(),
+            file_rate: String::new(),
+            pause: Some(QueueAction::Pause),
+            cancel: Some(QueueAction::Cancel),
+            report: None,
+            summary_tip: String::new(),
         };
-        let widths = Widths {
-            name: Px(30),
-            activity: Px(110),
-            icon: Px(20),
-            percent: Px(24),
-            byte_rate: Px(60),
-            file_rate: Px(60),
-            separator: Px(12),
-            actions: [Some(Px(24)), Some(Px(24)), None],
-        };
-        let layout = Layout::compute(middle, &widths, true, Px(16), Dpi::new(96).unwrap());
-        assert!(layout.progress.is_none());
-        assert!(layout.actions[0].is_none());
-        assert!(layout.actions[1].is_some());
-        assert!(layout.summary.x >= middle.x);
-        assert!(layout.summary.right() <= middle.right());
-        for action in layout.actions.into_iter().flatten() {
-            assert!(action.x >= layout.summary.right());
-            assert!(action.right() <= middle.right());
-        }
+        assert_eq!(
+            caption.menu(),
+            vec![vec![QueueAction::Pause, QueueAction::Cancel]]
+        );
+        caption.pause = None;
+        caption.cancel = None;
+        caption.report = Some(QueueAction::Report);
+        assert_eq!(caption.menu(), vec![vec![QueueAction::Report]]);
+        caption.report = None;
+        assert!(caption.menu().is_empty());
     }
 }

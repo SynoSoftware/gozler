@@ -1619,35 +1619,25 @@ impl Model {
         }
     }
 
-    pub(crate) fn toggle_transfers(&mut self) -> Accepted {
-        if self.inspector_content == super::layout::InspectorContent::Transfers
+    /// Whether the inspector shows File transfers.
+    pub(crate) fn transfers_shown(&self) -> bool {
+        self.inspector_content == super::layout::InspectorContent::Transfers
             && self.settings.window.inspector
-        {
-            self.settings.window.inspector = false;
-        } else {
-            self.inspector_content = super::layout::InspectorContent::Transfers;
-            self.settings.window.inspector = true;
-        }
-        Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::PaneFocus,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
-        }
     }
 
     pub(crate) fn maximize_inspector(&mut self) -> Accepted {
-        self.settings.window.inspector_maximized = !self.settings.window.inspector_maximized;
+        self.set_inspector_maximized(!self.settings.window.inspector_maximized)
+    }
+
+    /// File transfers full screen, as a double click on the status bar's
+    /// transfer entry asks. It sets and never restores, because the click
+    /// before it may have opened the pane with its saved size.
+    pub(crate) fn maximize_transfers(&mut self) -> Accepted {
+        self.set_inspector_maximized(true)
+    }
+
+    fn set_inspector_maximized(&mut self, maximized: bool) -> Accepted {
+        self.settings.window.inspector_maximized = maximized;
         Accepted {
             touched: Areas::TITLE
                 | Areas::SEARCH

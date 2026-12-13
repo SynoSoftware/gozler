@@ -268,6 +268,29 @@ environment checks passed.
   look the same, and the list's rows, header and selection look like File
   Explorer's.
 
+## The transfer summary in the status bar
+
+- Copy a large tree. The summary shows the Copy icon (two pages with an arrow,
+  not the clipboard icon), "Copy", the item count, the bar, the percent and
+  the rates, without a box or a button. Nothing after the rates moves while the
+  rate changes, and a Delete entry beside it does not move either. A rate that
+  drops from "118 MB/s" to "0 bytes/s" shows "  0 bytes/s" with spare room in
+  front, and shrinks to "0 bytes/s" after about 3 seconds.
+- Click the summary with the pane hidden: it opens. Click it with the pane
+  open: nothing happens. Double-click it with the pane hidden, open and
+  already full screen: the pane never closes and opens again, and it ends full
+  screen. Click and double-click on the text, the bar and the icon: each
+  works. A click on the indexing entry beside the summary does nothing to the
+  pane.
+- Right-click the summary while a copy runs, is paused, and has ended with
+  errors: Pause or Resume and Cancel, then Report. A copy younger than 3
+  seconds offers no Pause or Cancel yet. Choose each item.
+- Narrow the window: the file rate goes first, then the byte rate, the
+  percent and the bar. Do this in light, dark and high contrast, and at
+  another DPI.
+- Hover the summary: its tooltip names the activity, and "Show file
+  transfers." while the pane is hidden.
+
 ## Slow window tasks
 
 - On a sleeping disk, typing a Location uses its last observation; F5 refreshes
