@@ -562,7 +562,9 @@ fn operation_status(model: &Model, numbers: &dyn Numbers) -> (String, JobProgres
     let Some(operation) = model.operation() else {
         return (String::new(), JobProgress::None);
     };
-    if operation.is_transfer() {
+    // The transfer summary shows a transfer, and goes when the transfer ends
+    // without errors, so what its line alone says needs the line.
+    if operation.is_transfer() && !operation.reports_lookup() {
         return (String::new(), JobProgress::None);
     }
     let (mut text, bar) =

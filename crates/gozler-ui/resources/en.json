@@ -1035,7 +1035,9 @@
     "ended_new_folder": "Created {0}",
     "new_folder_failed": "Couldn't create {0}",
     "ended_failed_one": "{0} failed or skipped",
-    "ended_failed_other": "{0} failed or skipped"
+    "ended_failed_other": "{0} failed or skipped",
+    "lookup_slow": "The index took {0} ms to find the largest files, so the copy went on without it",
+    "lookup_failed": "The index couldn't find the largest files, so the copy went on without it"
   },
   "panel": {
     "items_one": "{0} item",

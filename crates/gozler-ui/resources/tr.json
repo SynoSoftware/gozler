@@ -1035,7 +1035,9 @@
     "ended_new_folder": "{0} oluşturuldu",
     "new_folder_failed": "{0} oluşturulamadı",
     "ended_failed_one": "{0} başarısız oldu veya atlandı",
-    "ended_failed_other": "{0} başarısız oldu veya atlandı"
+    "ended_failed_other": "{0} başarısız oldu veya atlandı",
+    "lookup_slow": "Dizin en büyük dosyaları bulmak için {0} ms harcadı, bu yüzden kopyalama onsuz devam etti",
+    "lookup_failed": "Dizin en büyük dosyaları bulamadı, bu yüzden kopyalama onsuz devam etti"
   },
   "panel": {
     "items_one": "{0} öğe",

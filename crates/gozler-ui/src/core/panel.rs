@@ -3232,7 +3232,7 @@ pub(crate) mod tests {
     /// copy does not say which ones it finished.
     #[test]
     fn unfinished_entries_are_the_sources_with_a_failure_below_them() {
-        use gozler_fileops::{Destination, End, Listed, Outcome, Policy, Reason, RingCounts};
+        use gozler_fileops::{Destination, End, Listed, Outcome, Policy, Reason, Shortfalls};
         let entries = vec![folder("Photos"), file("a.txt", 1, 0), file("b.txt", 1, 0)];
         let mut panels = showing(r"C:\d", entries);
         let sources = [r"C:\d\Photos", r"C:\d\a.txt", r"C:\d\b.txt"].map(std::path::PathBuf::from);
@@ -3247,7 +3247,7 @@ pub(crate) mod tests {
         };
         let mut unfinished = |end| {
             let listed = vec![failed(r"C:\d\Photos\2024\x.jpg"), failed(r"C:\d\b.txt")];
-            let outcome = Arc::new(Outcome::new(end, 3, 0, listed, RingCounts::default()));
+            let outcome = Arc::new(Outcome::new(end, 3, 0, listed, Shortfalls::default()));
             let matcher = Matcher::Paths(Paths::Unfinished(Arc::clone(&request), outcome));
             let answer = panels
                 .select_matching(Side::Left, matcher, Change::Select, Kinds::Both)

@@ -87,9 +87,9 @@ mod win32;
 
 pub use conflicts::Policy;
 pub use operation::{
-    Current, Destination, End, Listed, NoRoom, Operation, OperationId, OrderRefused, Outcome,
-    Prepared, Reason, Refusal, Rename, Renamed, Request, RingCounts, Running, RunningPhase,
-    SourcesFolder, State, Total, Wait,
+    Current, Destination, End, Listed, Lookup, NoRoom, Operation, OperationId, OrderRefused,
+    Outcome, Prepared, Reason, Refusal, Rename, Renamed, Request, Running, RunningPhase,
+    Shortfalls, SourcesFolder, State, Total, Wait,
 };
 #[cfg(windows)]
 pub use queue::{NotCompared, NotInterrupted, NotPrepared, Queue, ReservedId};

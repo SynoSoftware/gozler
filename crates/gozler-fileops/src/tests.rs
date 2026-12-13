@@ -34,8 +34,8 @@ use crate::totals::Index;
 use crate::volumes::{CopyPlan, VolumeClass};
 use crate::{
     Count, Destination, End, InUse, LargeFileLimit, Listed, OperationId, Outcome, Policy, Preset,
-    Queue, Reason, Refusal, Rename, Renamed, Request, RingBlock, RingBuffer, RingCounts,
-    RingHardDisk, RingSsd, SourcesFolder, SpeedSettings, State, Taken, Total,
+    Queue, Reason, Refusal, Rename, Renamed, Request, RingBlock, RingBuffer, RingHardDisk, RingSsd,
+    Shortfalls, SourcesFolder, SpeedSettings, State, Taken, Total,
 };
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -104,8 +104,9 @@ fn units(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().collect()
 }
 
-/// gozlerd as the tests see it: it never answers, so no prepare has a
-/// total, and no test depends on the gozlerd of the machine.
+/// gozlerd as the tests see it: it gives no total and names no large file,
+/// so no prepare has a total, and no test depends on the gozlerd of the
+/// machine.
 pub(super) struct NoIndex;
 
 impl Index for NoIndex {
@@ -621,6 +622,7 @@ fn copy_directly(
         pause: &Pause::default(),
         progress: &progress,
         io: &IoThreads::default(),
+        index: &NoIndex,
     };
     copy_with(sources, destination, &copying).listed
 }
@@ -658,6 +660,7 @@ fn copy_unlisted(
         pause: &Pause::default(),
         progress: &progress,
         io: &IoThreads::default(),
+        index: &NoIndex,
     };
     copy_listed(sources, destination, &copying, false).listed
 }
@@ -1594,6 +1597,7 @@ fn a_paused_copy_waits_until_resumed_or_cancelled() {
                         pause,
                         progress: &progress,
                         io: &IoThreads::default(),
+                        index: &NoIndex,
                     };
                     copy_with(std::slice::from_ref(&source), &out, &copying)
                 },
@@ -1613,7 +1617,7 @@ fn a_paused_copy_waits_until_resumed_or_cancelled() {
                 bytes > 0 && (bytes < size as u64 || completed == 1),
                 "{case}: {bytes} at the pause"
             );
-            assert_eq!(copied.ring.to_windows, 0, "{case}");
+            assert_eq!(copied.shortfalls.to_windows, 0, "{case}");
             let copy = out.join("big.bin");
             if cancelled && completed == 0 {
                 assert!(
@@ -1870,6 +1874,7 @@ fn continue_counts_the_bytes_of_done_files() {
         pause: &Pause::default(),
         progress: &progress,
         io: &IoThreads::default(),
+        index: &NoIndex,
     };
     let copied = copy_with(&[scratch.path(r"src\docs")], &scratch.path("out"), &copying);
     assert_eq!(copied.listed, []);
@@ -1946,7 +1951,7 @@ fn continue_resumes_every_unfinished_file() {
     assert_eq!((outcome.end, outcome.listed), (End::Complete, Vec::new()));
     // The ring resumed each file itself: none was written over from its
     // start by the Windows engine.
-    assert_eq!(outcome.ring, RingCounts::default());
+    assert_eq!(outcome.shortfalls, Shortfalls::default());
     for (name, source, _) in &cases {
         let copy = fs::read(out.join(name)).expect("the copy");
         assert!(copy == *source, "{name}: {} bytes", copy.len());
@@ -2007,7 +2012,7 @@ fn a_resumed_file_with_another_stream_is_copied_again() {
 
     let outcome = resume(&scratch);
     assert_eq!((outcome.end, outcome.listed), (End::Complete, Vec::new()));
-    assert_eq!(outcome.ring, RingCounts::default());
+    assert_eq!(outcome.shortfalls, Shortfalls::default());
     assert!(fs::read(&copy).expect("the copy") == bytes);
     assert!(fs::metadata(&extra).is_err());
 }
@@ -2169,6 +2174,7 @@ fn a_move_keeps_a_source_that_changes_during_its_copy() {
         pause: &Pause::default(),
         progress: &progress,
         io: &IoThreads::default(),
+        index: &NoIndex,
     };
     let listed = copy_with(std::slice::from_ref(&source), &out, &copying).listed;
     let ran = progress.at_first_report.lock().expect("no hook").is_none();
@@ -2499,6 +2505,7 @@ fn copy_ring(sources: &[PathBuf], destination: &Path, plan: CopyPlan) -> Copied 
         pause: &Pause::default(),
         progress: &progress,
         io: &IoThreads::default(),
+        index: &NoIndex,
     };
     copy_with(sources, destination, &copying)
 }
@@ -2614,7 +2621,7 @@ fn the_ring_copies_every_kind_of_file() {
         };
         let copied = copy_ring(&sources, &out, plan);
         assert_eq!(copied.listed, [], "{case}");
-        assert_eq!(copied.ring, RingCounts::default(), "{case}");
+        assert_eq!(copied.shortfalls, Shortfalls::default(), "{case}");
         for source in &sources {
             let copy = out.join(source.file_name().expect("a name"));
             let files = files_below(source);
@@ -2654,7 +2661,7 @@ fn the_ring_refuses_a_file_being_written() {
     let plan = CopyPlan::new(VolumeClass::HardDisk, &ring_settings(), Layout::TwoDisks);
     let copied = copy_ring(std::slice::from_ref(&log), &out, plan);
     assert_eq!(copied.listed, [failed(&log, ERROR_SHARING_VIOLATION)]);
-    assert_eq!(copied.ring, RingCounts::default());
+    assert_eq!(copied.shortfalls, Shortfalls::default());
     assert!(fs::read_dir(&out).expect("list").next().is_none());
     drop(writer);
 }
@@ -2678,6 +2685,7 @@ fn a_cancelled_ring_copy_leaves_no_partial_file() {
         pause: &Pause::default(),
         progress: &progress,
         io: &IoThreads::default(),
+        index: &NoIndex,
     };
     let copied = std::thread::scope(|scope| {
         let copy = scope.spawn(|| copy_with(std::slice::from_ref(&source), &out, &copying));

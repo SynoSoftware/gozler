@@ -18,6 +18,39 @@ pub(crate) trait Index: Send + Sync {
     /// `None` when gozlerd cannot answer exactly for one of them. Stops
     /// waiting for gozlerd once `cancel` is set.
     fn below(&self, folders: &[&Identity], cancel: &Arc<AtomicBool>) -> Option<Vec<Total>>;
+
+    /// Where the largest files are: for each of `folders`, in their order,
+    /// the paths of its files of at least `from` bytes, at most [`LARGEST`],
+    /// the biggest first, each relative to its folder. A folder that gozlerd
+    /// does not index has none. The copy reads them as a hint of which
+    /// folders to list first, so a path that is out of date costs only
+    /// order. Stops waiting for gozlerd once `cancel` is set. An index that
+    /// is not gozlerd names no file.
+    fn largest(&self, folders: &[&Identity], _from: u64, _cancel: &Arc<AtomicBool>) -> Largest {
+        Largest::none(folders.len(), false)
+    }
+}
+
+/// The most files that [`Index::largest`] names for a folder.
+pub(crate) const LARGEST: u32 = 256;
+
+/// What [`Index::largest`] found.
+pub(crate) struct Largest {
+    /// The paths for each folder.
+    pub(crate) paths: Vec<Vec<Vec<u16>>>,
+    /// Whether gozlerd gave no answer for some folder, which then has no
+    /// path.
+    pub(crate) failed: bool,
+}
+
+impl Largest {
+    /// No path for any of `folders` folders.
+    fn none(folders: usize, failed: bool) -> Largest {
+        Largest {
+            paths: vec![Vec::new(); folders],
+            failed,
+        }
+    }
 }
 
 /// The search scope that names `folder` to gozlerd, or `None` when the
@@ -48,13 +81,15 @@ mod gozlerd {
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    use gozler_client::{CancelToken, Client};
-    use gozler_core::proto::{PIPE_NAME, Returns, SearchRequest};
-    use gozler_core::query::ParsedQuery;
+    use gozler_client::{CancelToken, Client, ClientError};
+    use gozler_core::proto::{PIPE_NAME, Returns, Rows, SearchRequest};
+    use gozler_core::query::{Clause, Kind, ParsedQuery, SizeRange, Term, Test};
+    use gozler_core::types::{SortDir, SortKey, SortSpec};
 
-    use super::{Index, scope};
+    use super::{Index, LARGEST, Largest, scope};
     use crate::identity::Identity;
-    use crate::listing::is_folder;
+    use crate::listing::{BACKSLASH, is_folder};
+    use crate::names::fold;
     use crate::operation::Total;
     use crate::receive::Selected;
 
@@ -90,6 +125,91 @@ mod gozlerd {
                     })
                 })
                 .collect()
+        }
+
+        fn largest(&self, folders: &[&Identity], from: u64, cancel: &Arc<AtomicBool>) -> Largest {
+            let cancel = CancelToken::from(Arc::clone(cancel));
+            let mut client = match Client::connect(PIPE_NAME, true, cancel) {
+                Ok(client) => client,
+                // No service, or one that has no index yet, is a state that
+                // the window reports elsewhere; it names no file, and the
+                // copy has nothing to report about its lookup.
+                Err(ClientError::NotRunning(_) | ClientError::NotReady) => {
+                    return Largest::none(folders.len(), false);
+                }
+                Err(_) => return Largest::none(folders.len(), true),
+            };
+            let Ok(status) = client.status(None) else {
+                return Largest::none(folders.len(), true);
+            };
+            let test = |test| Clause {
+                terms: vec![Term {
+                    negated: false,
+                    test,
+                }],
+            };
+            let query = ParsedQuery {
+                clauses: vec![
+                    test(Test::Kind(Kind::File)),
+                    test(Test::Size(SizeRange {
+                        min: from,
+                        max: u64::MAX,
+                    })),
+                ],
+                match_case: false,
+            };
+            let rows = Rows {
+                sort: SortSpec {
+                    key: SortKey::Size,
+                    dir: SortDir::Desc,
+                },
+                offset: 0,
+                limit: Some(LARGEST),
+                wants: Vec::new(),
+            };
+            let mut failed = false;
+            let paths = (folders.iter())
+                .map(|folder| {
+                    let Some(scope) = scope(&status, folder) else {
+                        return Vec::new();
+                    };
+                    // Every path of the answer starts with the scope as gozlerd
+                    // spells it, compared as Windows compares names.
+                    let prefix = fold(&scope.encode_utf16().collect::<Vec<u16>>());
+                    let request = SearchRequest {
+                        query: query.clone(),
+                        scope: Some(scope),
+                        more_scopes: Vec::new(),
+                        returns: Returns::Rows(rows.clone()),
+                        my_permissions: false,
+                    };
+                    let mut found = Vec::new();
+                    let paged = client.query(request, |page| {
+                        for item in page.items {
+                            let path = item
+                                .path_u16
+                                .unwrap_or_else(|| item.path.encode_utf16().collect());
+                            if let Some(below) = path.get(prefix.len()..)
+                                && fold(&path[..prefix.len()]) == prefix
+                                && (prefix.last() == Some(&BACKSLASH)
+                                    || below.first() == Some(&BACKSLASH))
+                            {
+                                let below = below.strip_prefix(&[BACKSLASH]).unwrap_or(below);
+                                found.push(below.to_vec());
+                            }
+                        }
+                        Ok::<(), ClientError>(())
+                    });
+                    // A folder whose search failed names no file, and the others
+                    // still do.
+                    if paged.is_err() {
+                        failed = true;
+                        return Vec::new();
+                    }
+                    found
+                })
+                .collect();
+            Largest { paths, failed }
         }
     }
 

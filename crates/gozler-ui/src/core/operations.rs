@@ -542,7 +542,7 @@ mod tests {
     use super::*;
     use crate::core::text::tests::{English, english};
     use gozler_fileops::{
-        Destination, End, Listed, Outcome, Prepared, Reason, Refusal, RingCounts, Running,
+        Destination, End, Listed, Outcome, Prepared, Reason, Refusal, Running, Shortfalls,
         SourcesFolder, Wait,
     };
     use std::path::PathBuf;
@@ -625,7 +625,7 @@ mod tests {
             completed: items.saturating_sub(u64::from(failed)),
             bytes: 0,
             listed: if failed { vec![listed] } else { Vec::new() },
-            ring: RingCounts::default(),
+            shortfalls: Shortfalls::default(),
             renamed: Vec::new(),
         }))
     }
@@ -729,7 +729,7 @@ mod tests {
                 path: "operations.json".into(),
                 reason: Reason::RecoveryFailed(5),
             }],
-            RingCounts::default(),
+            Shortfalls::default(),
         );
         let complete = [op(3, move_to(), State::Ended(Arc::new(recovery_failed)))];
         assert_eq!(

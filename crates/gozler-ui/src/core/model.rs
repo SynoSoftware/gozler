@@ -2942,10 +2942,12 @@ impl Model {
             let transient = match job {
                 Job::Export => matches!(self.export, Export::Done { .. }),
                 Job::Fix => self.fix.succeeded(),
+                // The transfer summary keeps what failed, so the line about a
+                // transfer's lookup goes however the transfer ended.
                 Job::Operation => self
                     .operation
                     .as_ref()
-                    .is_some_and(StatusOperation::succeeded),
+                    .is_some_and(|operation| operation.succeeded() || operation.reports_lookup()),
             };
             let running = self.job_runs(job);
             self.job_notices[job.index()].update(running, transient, now);
@@ -5810,7 +5812,7 @@ pub(crate) mod tests {
                 1,
                 0,
                 Vec::new(),
-                gozler_fileops::RingCounts::default(),
+                gozler_fileops::Shortfalls::default(),
             ))),
         };
         let mut snapshot = vec![ended(first, r"C:\row1")];
@@ -6798,7 +6800,7 @@ pub(crate) mod tests {
                     1,
                     0,
                     Vec::new(),
-                    gozler_fileops::RingCounts::default(),
+                    gozler_fileops::Shortfalls::default(),
                 )),
                 numbered: false,
             })
@@ -6831,6 +6833,50 @@ pub(crate) mod tests {
                 .jobs
                 .is_empty()
         );
+    }
+
+    /// A copy without errors leaves no transfer summary, so a slow index
+    /// would show nowhere if its line stayed hidden as other transfers' do.
+    /// The line names the index however the copy ended, and then goes: the
+    /// person has no way to clear it.
+    #[test]
+    fn an_ended_copy_has_a_line_for_5_seconds_only_when_the_index_fell_short() {
+        use gozler_fileops::{Destination, End, Lookup, NoRoom, Outcome, Policy, Shortfalls};
+        let lines = |end, lookup| {
+            let mut model = model();
+            let shortfalls = Shortfalls {
+                lookup,
+                ..Shortfalls::default()
+            };
+            model.set_operation(Some(StatusOperation::Ended {
+                id: OperationId::for_tests(1),
+                request: Arc::new(Request::Copy {
+                    policy: Policy::default(),
+                    sources: vec![r"C:\a.txt".into()],
+                    destination: Destination::Folder(r"D:\b".into()),
+                }),
+                outcome: Arc::new(Outcome::new(end, 1, 0, Vec::new(), shortfalls)),
+                numbered: false,
+            }));
+            let start = Instant::now();
+            [0, 5].map(|seconds| {
+                model.refresh_job_notice(start + std::time::Duration::from_secs(seconds));
+                let jobs = captions::StatusCaptions::new(&model, &English).jobs;
+                jobs.into_iter().next().map(|(_, caption)| caption.text)
+            })
+        };
+        let slow = Lookup::Slow(std::time::Duration::from_millis(900));
+        let disk_full = End::DiskFull(NoRoom {
+            path: r"C:\a.txt".into(),
+            size: 2,
+            free: Some(1),
+        });
+        for end in [End::Complete, End::Cancelled, disk_full] {
+            let [ended, later] = lines(end, Some(slow));
+            assert!(ended.is_some_and(|text| text.contains("900 ms")));
+            assert_eq!(later, None);
+        }
+        assert_eq!(lines(End::Complete, None), [None, None]);
     }
 
     /// T9: the person must learn that the file was not written, and may

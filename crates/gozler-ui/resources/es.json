@@ -1035,7 +1035,9 @@
     "ended_new_folder": "Se creó {0}",
     "new_folder_failed": "No se pudo crear {0}",
     "ended_failed_one": "{0} falló o se omitió",
-    "ended_failed_other": "{0} fallaron o se omitieron"
+    "ended_failed_other": "{0} fallaron o se omitieron",
+    "lookup_slow": "El índice tardó {0} ms en encontrar los archivos más grandes, así que la copia siguió sin él",
+    "lookup_failed": "El índice no pudo encontrar los archivos más grandes, así que la copia siguió sin él"
   },
   "panel": {
     "items_one": "{0} elemento",

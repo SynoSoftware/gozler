@@ -96,7 +96,7 @@ impl Walk<'_> {
     }
 
     fn push(&self, work: Work) {
-        self.pool.push(work, Lane::Workers);
+        self.pool.push(work);
     }
 
     fn cancelled(&self) -> bool {

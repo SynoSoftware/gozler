@@ -13,12 +13,13 @@
 mod ring;
 mod streams;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gozler_core::layout::FolderEntry;
 use gozler_winfs::{
@@ -29,14 +30,18 @@ use gozler_winfs::{
 
 use crate::conflicts::{Decision, Rule, Run, Wanted, decide, interrupted_replace};
 use crate::delete::{Disposition, remove};
+use crate::identity::Identity;
 use crate::io_threads::IoThreads;
-use crate::listing::{FILES_PER_ITEM, LISTING_WORDS, is_folder, join, kind, list, read_names};
-use crate::names::{Kind, Names};
-use crate::operation::{Listed, NoRoom, Pause, Progress, Reason, RingCounts};
+use crate::listing::{
+    BACKSLASH, FILES_PER_ITEM, LISTING_WORDS, is_folder, join, kind, list, read_names,
+};
+use crate::names::{Kind, Names, fold_into};
+use crate::operation::{Listed, Lookup, NoRoom, Pause, Progress, Reason, Shortfalls};
 use crate::place::{Placed, Placing, Target, place, remove_replaced};
 use crate::pool::{Lane, Pool};
 use crate::receive::{Selected, listed};
 use crate::retry::{retry, retry_also};
+use crate::totals::Index;
 use crate::volumes::CopyPlan;
 use crate::win32::{
     COPY_FILE_22H2_BUILD, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL,
@@ -62,7 +67,15 @@ pub(crate) struct Copying<'a> {
     pub(crate) pause: &'a Pause,
     pub(crate) progress: &'a Progress,
     pub(crate) io: &'a IoThreads,
+    /// Where the copy asks for the largest files (see [`Walk::hint`]).
+    pub(crate) index: &'a dyn Index,
 }
+
+/// How long gozlerd may take to name the largest files below one selected
+/// folder, which is one search. Its index holds every size, so an answer
+/// takes milliseconds; a longer wait is a defect, which the result reports
+/// ([`Lookup::Slow`]).
+const LOOKUP_LIMIT: Duration = Duration::from_millis(250);
 
 /// What the destination volume can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +98,7 @@ pub(crate) struct Copied {
     pub(crate) listed: Vec<Listed>,
     /// The destination disk filled, which stopped the copy.
     pub(crate) disk_full: Option<NoRoom>,
-    pub(crate) ring: RingCounts,
+    pub(crate) shortfalls: Shortfalls,
 }
 
 /// A selected entry, the name it takes in the destination, and whether it
@@ -105,6 +118,18 @@ pub(crate) fn copy(
     destination: Arc<Target>,
     copying: &Copying<'_>,
 ) -> Copied {
+    let roots: Vec<Root> = (sources.iter())
+        .filter(|source| {
+            is_folder(
+                source.selected.tag.attributes,
+                source.selected.tag.reparse_tag,
+            )
+        })
+        .map(|source| Root {
+            identity: source.selected.identity.clone(),
+            verbatim: source.selected.verbatim.clone(),
+        })
+        .collect();
     let mut volumes: HashMap<Vec<u16>, Arc<Disposition>> = HashMap::new();
     let items = sources
         .into_iter()
@@ -138,23 +163,37 @@ pub(crate) fn copy(
         ring,
         to_windows: AtomicU64::new(0),
         clones_refused: AtomicU64::new(0),
+        hints: OnceLock::new(),
+        lookup: Mutex::new(None),
     };
+    // Only a plan with a lane for large files has a use for hints.
+    let hinting =
+        (copying.plan.large_from).filter(|_| copying.plan.lane_beside && !roots.is_empty());
+    let lookup_over = Arc::new(AtomicBool::new(false));
     std::thread::scope(|scope| {
         let walking: Vec<_> = (0..copying.plan.workers.max(1))
             .map(|_| scope.spawn(|| walk.work(Lane::Workers)))
             .chain((copying.plan.lane_beside).then(|| scope.spawn(|| walk.work(Lane::Large))))
             .collect();
+        if let Some(from) = hinting {
+            let (walk, roots, over) = (&walk, &roots, &lookup_over);
+            scope.spawn(move || walk.hint(roots, from, over));
+        }
         if let (Some(ring), Some(io)) = (&walk.ring, io) {
             scope.spawn(|| ring.run(&walk, io));
             for _ in 0..ring.plan.openers {
                 scope.spawn(|| ring.open_and_close(&walk));
             }
-            for walker in walking {
-                walker.join().expect("no worker panics");
-            }
+        }
+        for walker in walking {
+            walker.join().expect("no worker panics");
+        }
+        if let Some(ring) = &walk.ring {
             // The walk hands the ring nothing more.
             ring.close_input();
         }
+        // The copy needs no more hints.
+        lookup_over.store(true, Ordering::Relaxed);
     });
     let _active = copying.pause.enter(copying.cancel);
     Copied {
@@ -164,10 +203,65 @@ pub(crate) fn copy(
             free: free_space(&destination.verbatim).ok(),
             ..no_room.clone()
         }),
-        ring: RingCounts {
+        shortfalls: Shortfalls {
             to_windows: walk.to_windows.into_inner(),
             clones_refused: walk.clones_refused.into_inner(),
+            lookup: walk.lookup.into_inner().expect("no worker panics"),
         },
+    }
+}
+
+/// A selected folder, which gozlerd is asked about.
+struct Root {
+    identity: Identity,
+    /// With the `\\?\` or `\\?\UNC\` prefix, as its walk opens it.
+    verbatim: Vec<u16>,
+}
+
+/// The source folders on the way to the largest files, by the paths that the
+/// walk opens them with. The walk lists them before its other folders, so
+/// the large lane has a file to copy whenever one is left.
+struct Hints(HashSet<Vec<u16>>);
+
+impl Hints {
+    /// `largest` holds, for each of `roots`, the paths below it of its
+    /// largest files ([`Index::largest`]).
+    fn of(roots: &[Root], largest: &[Vec<Vec<u16>>]) -> Hints {
+        let mut folders = HashSet::new();
+        for (root, files) in roots.iter().zip(largest) {
+            for file in files {
+                let mut folder = root.verbatim.clone();
+                folders.insert(Hints::key(&folder));
+                let mut parts = file.split(|&unit| unit == BACKSLASH).peekable();
+                // The last part is the file's own name.
+                while let Some(part) = parts.next() {
+                    if parts.peek().is_none() {
+                        break;
+                    }
+                    folder = join(&folder, part);
+                    folders.insert(Hints::key(&folder));
+                }
+            }
+        }
+        Hints(folders)
+    }
+
+    fn key(verbatim: &[u16]) -> Vec<u16> {
+        let mut key = Vec::new();
+        Hints::key_into(verbatim, &mut key);
+        key
+    }
+
+    /// [`Hints::key`] into `key`, a buffer that the caller reuses for many
+    /// folders.
+    fn key_into(verbatim: &[u16], key: &mut Vec<u16>) {
+        let end = verbatim.iter().rposition(|&unit| unit != BACKSLASH);
+        fold_into(&verbatim[..end.map_or(0, |last| last + 1)], key);
+    }
+
+    fn contains(&self, verbatim: &[u16], key: &mut Vec<u16>) -> bool {
+        Hints::key_into(verbatim, key);
+        self.0.contains(key.as_slice())
     }
 }
 
@@ -261,12 +355,65 @@ struct Walk<'a> {
     io_desired_size: Option<u32>,
     /// `None` without the ring, or when its buffer could not be allocated.
     ring: Option<Ring>,
-    /// The result's [`RingCounts`].
+    /// The result's [`Shortfalls`].
     to_windows: AtomicU64,
     clones_refused: AtomicU64,
+    /// Set once, when gozlerd has named the largest files.
+    hints: OnceLock<Hints>,
+    /// How the lookup of the hints fell short, for the result.
+    lookup: Mutex<Option<Lookup>>,
 }
 
 impl Walk<'_> {
+    /// Asks gozlerd for the largest files below the selected folders, and
+    /// queues the folders on the way to them before all other folders, so
+    /// the large lane finds a file to copy early and not after every small
+    /// file above it. It runs beside the copy, which never waits for it, and
+    /// gozlerd's paths only order the walk: a path that is out of date or
+    /// missing costs order, never a file. `over` is set when the copy ends.
+    fn hint(&self, roots: &[Root], from: u64, over: &Arc<AtomicBool>) {
+        let started = Instant::now();
+        let identities: Vec<&Identity> = roots.iter().map(|root| &root.identity).collect();
+        let largest = self.copying.index.largest(&identities, from, over);
+        let waited = started.elapsed();
+        let limit = LOOKUP_LIMIT.saturating_mul(u32::try_from(roots.len()).unwrap_or(u32::MAX));
+        let fell_short = if waited > limit {
+            Some(Lookup::Slow(waited))
+        } else if largest.failed && !over.load(Ordering::Relaxed) {
+            Some(Lookup::Failed)
+        } else {
+            None
+        };
+        *self.lookup.lock().expect("no worker panics") = fell_short;
+        let _ = self.hints.set(Hints::of(roots, &largest.paths));
+        // The pool is locked for the scan, which one buffer keeps free of
+        // an allocation for each queued folder.
+        let mut key = Vec::new();
+        self.pool.promote(|work| self.hinted(work, &mut key));
+    }
+
+    /// Whether `work` lists a folder on the way to one of the largest files.
+    /// `key` is a buffer for the folder's name.
+    fn hinted(&self, work: &Work, key: &mut Vec<u16>) -> bool {
+        let Some(hints) = self.hints.get() else {
+            return false;
+        };
+        match work {
+            Work::Selected(source, ..) => hints.contains(&source.selected.verbatim, key),
+            Work::List(folder) => hints.contains(&folder.walk.verbatim, key),
+            Work::Files(..) | Work::Large(..) => false,
+        }
+    }
+
+    fn queue_list(&self, folder: Arc<Folder>) {
+        let work = Work::List(folder);
+        if self.hinted(&work, &mut Vec::new()) {
+            self.pool.push_first(work);
+        } else {
+            self.pool.push(work);
+        }
+    }
+
     fn work(&self, lane: Lane) {
         let _entered = self.copying.io.enter();
         let mut page = vec![0u64; LISTING_WORDS];
@@ -395,7 +542,8 @@ impl Walk<'_> {
                 return;
             };
             if self.is_large(file.size) && self.copying.plan.lane_beside {
-                self.pool.push(Work::Large(None, file), Lane::Large);
+                let size = file.size;
+                self.pool.push_large(Work::Large(None, file), size);
             } else {
                 self.copy_file(&file, None);
             }
@@ -444,7 +592,7 @@ impl Walk<'_> {
             disposition,
             walking,
         ) {
-            Ok(folder) => self.pool.push(Work::List(folder), Lane::Workers),
+            Ok(folder) => self.queue_list(folder),
             Err(error) => self.fail(path, error, None),
         }
     }
@@ -520,13 +668,13 @@ impl Walk<'_> {
             };
             if self.is_large(file.size) {
                 folder.hold();
-                let lane = if self.copying.plan.lane_beside {
-                    Lane::Large
+                let size = file.size;
+                let work = Work::Large(Some(Arc::clone(folder)), file);
+                if self.copying.plan.lane_beside {
+                    self.pool.push_large(work, size);
                 } else {
-                    Lane::Workers
-                };
-                self.pool
-                    .push(Work::Large(Some(Arc::clone(folder)), file), lane);
+                    self.pool.push(work);
+                }
             } else {
                 small.push(file);
                 if small.len() == FILES_PER_ITEM {
@@ -541,8 +689,7 @@ impl Walk<'_> {
 
     fn queue_files(&self, folder: &Arc<Folder>, files: Vec<File>) {
         folder.hold();
-        self.pool
-            .push(Work::Files(Arc::clone(folder), files), Lane::Workers);
+        self.pool.push(Work::Files(Arc::clone(folder), files));
     }
 
     /// Opens a listed subfolder relative to its parent, reads what it is now,
@@ -637,7 +784,7 @@ impl Walk<'_> {
             disposition,
             walking,
         ) {
-            Ok(folder) => self.pool.push(Work::List(folder), Lane::Workers),
+            Ok(folder) => self.queue_list(folder),
             Err(error) => self.fail(&path, error, Some(parent)),
         }
     }
@@ -1050,4 +1197,33 @@ pub(crate) fn is_folder_path(path: &[u16]) -> bool {
     path_attributes(path).is_ok_and(|attributes| {
         attributes.is_some_and(|attributes| attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// A hint names each folder on the way to a large file by the path that
+    /// the walk opens it with, whatever the case and a trailing separator, so
+    /// the walk lists those folders first. A spelling that missed would leave
+    /// the large lane idle with no error, and nothing else would show it.
+    #[test]
+    fn hints_name_the_folders_on_the_way_to_a_large_file() {
+        let root = Root {
+            identity: Identity::new(wide(r"\\?\Volume{c}\src")),
+            verbatim: wide(r"\\?\C:\src\"),
+        };
+        let hints = Hints::of(&[root], &[vec![wide(r"a\B\big.iso"), wide("top.iso")]]);
+        let mut key = Vec::new();
+        for on_the_way in [r"\\?\C:\SRC", r"\\?\C:\src\a", r"\\?\C:\src\A\b\"] {
+            assert!(hints.contains(&wide(on_the_way), &mut key), "{on_the_way}");
+        }
+        for beside in [r"\\?\C:\src\c", r"\\?\C:\src\a\b\big.iso", r"\\?\C:\other"] {
+            assert!(!hints.contains(&wide(beside), &mut key), "{beside}");
+        }
+    }
 }

@@ -302,12 +302,12 @@ mod measure {
                 },
                 settings,
             );
-            let ring = outcome.ring;
+            let shortfalls = outcome.shortfalls;
             let mut ran = Ran::default();
-            if ring.to_windows != 0 || ring.clones_refused != 0 {
+            if shortfalls.to_windows != 0 || shortfalls.clones_refused != 0 {
                 ran.note = format!(
                     "{} files to the Windows engine, {} clones refused",
-                    ring.to_windows, ring.clones_refused
+                    shortfalls.to_windows, shortfalls.clones_refused
                 );
             }
             ran
@@ -916,7 +916,7 @@ mod measure {
         assert!(
             outcome.end == End::Complete
                 && outcome.listed.is_empty()
-                && outcome.ring.to_windows == 0,
+                && outcome.shortfalls.to_windows == 0,
             "Continue did not resume the copy in the ring: {outcome:?}"
         );
     }

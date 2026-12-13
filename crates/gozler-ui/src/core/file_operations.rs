@@ -18,8 +18,8 @@ use super::layout::Px;
 use super::panel::same_folder;
 use super::text::{Numbers, Strings, bytes, name_of, without_access_key};
 use gozler_fileops::{
-    Destination, End, Listed, NoRoom, Operation, OperationId, Outcome, Reason, Refusal, Request,
-    RingCounts, Running, SourcesFolder, State, Total,
+    Destination, End, Listed, Lookup, NoRoom, Operation, OperationId, Outcome, Reason, Refusal,
+    Request, Running, Shortfalls, SourcesFolder, State, Total,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -1642,6 +1642,9 @@ pub(crate) struct Completion {
     /// The bytes of the files done, which a delete's line shows.
     bytes: u64,
     failed: u64,
+    /// How gozlerd's answer about the largest files fell short, so the
+    /// status says that the copy went on without it.
+    lookup: Option<Lookup>,
     pub(crate) numbered: bool,
 }
 
@@ -1680,6 +1683,7 @@ impl Completion {
             items: outcome.completed,
             bytes: outcome.bytes,
             failed: outcome.listed.len() as u64,
+            lookup: outcome.shortfalls.lookup,
             numbered,
         }
     }
@@ -1753,6 +1757,16 @@ impl StatusOperation {
                     ..
                 }
         )
+    }
+
+    /// Whether it ended and its line says how gozlerd's answer about the
+    /// largest files fell short.
+    pub(crate) fn reports_lookup(&self) -> bool {
+        match self {
+            Self::Summary { completion, .. } => completion.lookup.is_some(),
+            Self::Ended { outcome, .. } => outcome.shortfalls.lookup.is_some(),
+            Self::Pending { .. } | Self::Running { .. } => false,
+        }
     }
 
     pub(crate) fn is_transfer(&self) -> bool {
@@ -2032,7 +2046,7 @@ pub(crate) fn status_widest(
                 completed: total.saturating_sub(failed as u64),
                 bytes: 0,
                 listed: vec![skipped.clone(); failed],
-                ring: RingCounts::default(),
+                shortfalls: Shortfalls::default(),
                 renamed: Vec::new(),
             };
             ended_line(strings, numbers, request, &outcome, false)
@@ -2107,11 +2121,19 @@ fn ended_line(
 }
 
 fn completion_line(strings: &Strings, numbers: &dyn Numbers, completion: &Completion) -> String {
+    let lookup = completion.lookup.map(|lookup| match lookup {
+        Lookup::Slow(waited) => {
+            let millis = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+            strings.format("file_operations.lookup_slow", &[&numbers.integer(millis)])
+        }
+        Lookup::Failed => strings.text("file_operations.lookup_failed").to_owned(),
+    });
     let cancelled = match completion.end {
         End::Complete => false,
         End::Cancelled => true,
         End::DiskFull(_) | End::Refused(_) => {
-            return strings.text("file_operations.could_not_finish").to_owned();
+            let line = strings.text("file_operations.could_not_finish").to_owned();
+            return joined_parts(strings, std::iter::once(line).chain(lookup));
         }
     };
     let failed = completion.failed;
@@ -2167,7 +2189,7 @@ fn completion_line(strings: &Strings, numbers: &dyn Numbers, completion: &Comple
     };
     let failed =
         (failed > 0).then(|| strings.count("file_operations.ended_failed", failed, numbers, &[]));
-    joined_parts(strings, std::iter::once(line).chain(failed))
+    joined_parts(strings, std::iter::once(line).chain(failed).chain(lookup))
 }
 
 /// The parent folder of a Windows path, without its last `\`; a drive's
@@ -2520,7 +2542,7 @@ mod tests {
                     path: PathBuf::from(r"C:\f\a\x"),
                     reason: Reason::Failed(5),
                 }],
-                ring: RingCounts::default(),
+                shortfalls: Shortfalls::default(),
                 renamed: Vec::new(),
             }),
             numbered: false,
@@ -2552,7 +2574,7 @@ mod tests {
                 succeeded: false,
                 bytes: 0,
                 listed: Vec::new(),
-                ring: RingCounts::default(),
+                shortfalls: Shortfalls::default(),
                 renamed: Vec::new(),
             };
             let request = Request::Copy {
@@ -2599,7 +2621,7 @@ mod tests {
                 path: PathBuf::from(r"C:\Program Files\PostgreSQL\18\bin\psql.exe"),
                 reason: Reason::Failed(code),
             }],
-            ring: RingCounts::default(),
+            shortfalls: Shortfalls::default(),
             renamed: Vec::new(),
         };
         let delete = Request::Delete {
@@ -2661,7 +2683,7 @@ mod tests {
                 completed: 1,
                 bytes: 0,
                 listed: Vec::new(),
-                ring: RingCounts::default(),
+                shortfalls: Shortfalls::default(),
                 renamed: Vec::new(),
             }),
             numbered,
@@ -2698,7 +2720,7 @@ mod tests {
             succeeded: true,
             bytes: 0,
             listed: Vec::new(),
-            ring: RingCounts::default(),
+            shortfalls: Shortfalls::default(),
             renamed: Vec::new(),
         });
         let request = Arc::new(Request::Delete {
@@ -2744,7 +2766,7 @@ mod tests {
                 path: "operations.json".into(),
                 reason: Reason::RecoveryFailed(5),
             }],
-            RingCounts::default(),
+            Shortfalls::default(),
         );
         assert_eq!(
             completion_line(

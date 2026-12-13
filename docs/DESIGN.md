@@ -2435,6 +2435,26 @@ failure, never a copy that nothing waited for or counted.
    Copying starts while the walk still runs, and memory holds only the
    folders in flight. A name-surrogate entry is copied as a link and not
    entered (D21).
+
+   The large lane takes the biggest file that waits for it, not the latest
+   (`Pool::push_large`). A walk that took folders latest first copied the
+   small files above a folder before it listed the folder, so a large file
+   below them was found when the lane had long been idle, and the biggest
+   copied alone at the end. So beside the copy, a plan with the lane asks
+   gozlerd for the 256 largest files of at least the large-file limit below
+   each selected folder (`Index::largest`: one search for files by size,
+   biggest first, which gozlerd answers from its index without a walk), and
+   the folders on the way to them are listed before all others
+   (`Walk::hint`, `Pool::promote`). The paths only order the walk: one that
+   is out of date or missing costs order, never a file, and the walk still
+   lists and copies everything itself. The index holds every size, so the
+   answer is due within 250 ms for each selected folder (`LOOKUP_LIMIT`, one
+   search each). When it takes longer, or gozlerd fails to answer, the copy
+   goes on without it and the status line of the ended copy says so for 5
+   seconds, however the copy ended (`Shortfalls::lookup`), because a slow
+   answer is a defect of the index. A
+   machine without the service, or whose index is not ready, names no file
+   and reports nothing, because the window shows that state elsewhere.
 2. **Conflicts.** One listing of each destination folder that already
    exists gives the set of its names, folded as Windows compares them: each
    UTF-16 unit upper-cased one to one (`CharUpperW` on the unit, or a table

@@ -464,13 +464,19 @@ pub struct Outcome {
     pub bytes: u64,
     /// In the order they happened.
     pub listed: Vec<Listed>,
-    pub ring: RingCounts,
+    pub shortfalls: Shortfalls,
     /// What a batch rename renamed, in the order it happened.
     pub renamed: Vec<Renamed>,
 }
 
 impl Outcome {
-    pub fn new(end: End, items: u64, bytes: u64, listed: Vec<Listed>, ring: RingCounts) -> Outcome {
+    pub fn new(
+        end: End,
+        items: u64,
+        bytes: u64,
+        listed: Vec<Listed>,
+        shortfalls: Shortfalls,
+    ) -> Outcome {
         let failed = listed
             .iter()
             .filter(|entry| {
@@ -487,7 +493,7 @@ impl Outcome {
             completed: items.saturating_sub(failed),
             bytes,
             listed,
-            ring,
+            shortfalls,
             renamed: Vec::new(),
         }
     }
@@ -500,21 +506,37 @@ impl Outcome {
             succeeded: false,
             bytes: 0,
             listed: Vec::new(),
-            ring: RingCounts::default(),
+            shortfalls: Shortfalls::default(),
             renamed: Vec::new(),
         }
     }
 }
 
-/// What the ring did not do itself, so a ring or a clone that never runs
-/// shows in the result.
+/// What the copy engines did not do as planned, so a ring, a clone or a
+/// lookup that never works shows in the result.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RingCounts {
+pub struct Shortfalls {
     /// Files that the ring could not copy, which the Windows copy function
     /// copied again.
     pub to_windows: u64,
     /// Clones that the volume refused, which the ring copied instead.
     pub clones_refused: u64,
+    /// How gozlerd's answer about the largest files fell short, which the
+    /// copy did without. `None` when it came at once, or was not asked for.
+    pub lookup: Option<Lookup>,
+}
+
+/// How gozlerd's answer to the copy's question about the largest files fell
+/// short. Its index holds every size, so the answer is due within
+/// milliseconds, and a late or missing one is a defect that the person is
+/// told about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    /// It took this long, or the copy ended first and it had waited this
+    /// long.
+    Slow(std::time::Duration),
+    /// gozlerd gave no answer.
+    Failed,
 }
 
 /// A running operation's counters, which the window reads about twice a

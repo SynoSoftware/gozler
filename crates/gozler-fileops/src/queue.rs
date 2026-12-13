@@ -21,7 +21,7 @@ use crate::moves::{Moving, move_by_rename};
 use crate::names::Names;
 use crate::operation::{
     Current, CurrentFile, End, Listed, Operation, OperationId, OrderRefused, Outcome, Pause,
-    Progress, Refusal, Renamed, Request, RingCounts, Running, SourcesFolder, State, Total, Wait,
+    Progress, Refusal, Renamed, Request, Running, Shortfalls, SourcesFolder, State, Total, Wait,
 };
 use crate::place::Target;
 use crate::prepare::{Preparation, Ready, Transfer, Work, check_space, prepare};
@@ -188,7 +188,7 @@ struct Completion {
     remaining: usize,
     listed: Vec<Listed>,
     end: End,
-    ring: RingCounts,
+    shortfalls: Shortfalls,
     renamed: Vec<Renamed>,
 }
 
@@ -1113,7 +1113,7 @@ impl Shared {
             remaining: ready.work.len(),
             listed: Vec::new(),
             end: End::Complete,
-            ring: RingCounts::default(),
+            shortfalls: Shortfalls::default(),
             renamed: Vec::new(),
         }));
         let phase = if ready
@@ -1352,6 +1352,7 @@ impl Shared {
                                 pause: &pause,
                                 progress: &progress,
                                 io: &io,
+                                index: &*shared.index,
                             },
                         ),
                         Err(error) => Outcome::ended(End::Refused(Refusal::RecoveryUnavailable(
@@ -1461,8 +1462,10 @@ impl Shared {
             let mut completion = completion.lock().expect("no engine worker panics");
             completion.listed.extend(outcome.listed);
             completion.renamed.extend(outcome.renamed);
-            completion.ring.to_windows += outcome.ring.to_windows;
-            completion.ring.clones_refused += outcome.ring.clones_refused;
+            completion.shortfalls.to_windows += outcome.shortfalls.to_windows;
+            completion.shortfalls.clones_refused += outcome.shortfalls.clones_refused;
+            completion.shortfalls.lookup =
+                completion.shortfalls.lookup.or(outcome.shortfalls.lookup);
             if outcome.end != End::Complete
                 && (completion.end == End::Complete || completion.end == End::Cancelled)
             {
@@ -1475,7 +1478,7 @@ impl Shared {
                     progress.items(),
                     progress.bytes(),
                     std::mem::take(&mut completion.listed),
-                    completion.ring,
+                    completion.shortfalls,
                 );
                 outcome.renamed = std::mem::take(&mut completion.renamed);
                 outcome
@@ -1726,6 +1729,7 @@ struct Execution<'a> {
     pause: &'a Pause,
     progress: &'a Progress,
     io: &'a IoThreads,
+    index: &'a dyn Index,
 }
 
 /// Runs an operation on its own thread, with its workers.
@@ -1733,10 +1737,10 @@ fn run(start: Start, execution: &Execution<'_>) -> Outcome {
     let Execution {
         settings,
         cancel,
-        closing,
         pause,
         progress,
         io,
+        ..
     } = *execution;
     let Start {
         work,
@@ -1750,7 +1754,7 @@ fn run(start: Start, execution: &Execution<'_>) -> Outcome {
     progress.add_items(failures.len() as u64);
     let rule = Rule { choice, run };
     let mut disk_full = None;
-    let mut ring = RingCounts::default();
+    let mut shortfalls = Shortfalls::default();
     let mut renamed = Vec::new();
     match work {
         Work::Compare(_) => unreachable!("the queue handles comparison before execution"),
@@ -1763,18 +1767,22 @@ fn run(start: Start, execution: &Execution<'_>) -> Outcome {
             let workers = settings.delete_workers.get();
             failures.extend(walk::delete(entries, workers, cancel, pause, progress, io));
         }
-        Work::Transfer(transfer) => {
-            match run_transfer(*transfer, rule, cancel, closing, pause, progress, io) {
-                Ok(copied) => {
-                    failures.extend(copied.listed);
-                    disk_full = copied.disk_full;
-                    ring = copied.ring;
-                }
-                Err(end) => {
-                    return Outcome::new(end, progress.items(), progress.bytes(), failures, ring);
-                }
+        Work::Transfer(transfer) => match run_transfer(*transfer, rule, execution) {
+            Ok(copied) => {
+                failures.extend(copied.listed);
+                disk_full = copied.disk_full;
+                shortfalls = copied.shortfalls;
             }
-        }
+            Err(end) => {
+                return Outcome::new(
+                    end,
+                    progress.items(),
+                    progress.bytes(),
+                    failures,
+                    shortfalls,
+                );
+            }
+        },
         Work::Rename {
             path,
             from,
@@ -1814,7 +1822,13 @@ fn run(start: Start, execution: &Execution<'_>) -> Outcome {
     } else {
         End::Complete
     };
-    let mut outcome = Outcome::new(end, progress.items(), progress.bytes(), failures, ring);
+    let mut outcome = Outcome::new(
+        end,
+        progress.items(),
+        progress.bytes(),
+        failures,
+        shortfalls,
+    );
     outcome.renamed = renamed;
     outcome
 }
@@ -1827,13 +1841,12 @@ fn run_synchronization(
     let Execution {
         settings,
         cancel,
-        closing,
         pause,
         progress,
-        io,
+        ..
     } = *execution;
     let mut listed = Vec::new();
-    let mut ring = RingCounts::default();
+    let mut shortfalls = Shortfalls::default();
     let copied = || {
         let _active = pause.enter(cancel);
         if cancel.load(Ordering::Relaxed) {
@@ -1862,7 +1875,9 @@ fn run_synchronization(
     };
     let ready = match copied() {
         Ok(ready) => ready,
-        Err(end) => return Outcome::new(end, progress.items(), progress.bytes(), listed, ring),
+        Err(end) => {
+            return Outcome::new(end, progress.items(), progress.bytes(), listed, shortfalls);
+        }
     };
     progress.add_items(ready.failures.len() as u64);
     listed.extend(ready.failures);
@@ -1873,7 +1888,7 @@ fn run_synchronization(
         let Work::Transfer(transfer) = work else {
             unreachable!("a copy prepares only transfer work");
         };
-        match run_transfer(*transfer, rule, cancel, closing, pause, progress, io) {
+        match run_transfer(*transfer, rule, execution) {
             Ok(copied) => {
                 listed.extend(
                     copied
@@ -1881,19 +1896,22 @@ fn run_synchronization(
                         .into_iter()
                         .filter(|entry| entry.reason != crate::Reason::Skipped),
                 );
-                ring.to_windows += copied.ring.to_windows;
-                ring.clones_refused += copied.ring.clones_refused;
+                shortfalls.to_windows += copied.shortfalls.to_windows;
+                shortfalls.clones_refused += copied.shortfalls.clones_refused;
+                shortfalls.lookup = shortfalls.lookup.or(copied.shortfalls.lookup);
                 if let Some(no_room) = copied.disk_full {
                     return Outcome::new(
                         End::DiskFull(no_room),
                         progress.items(),
                         progress.bytes(),
                         listed,
-                        ring,
+                        shortfalls,
                     );
                 }
             }
-            Err(end) => return Outcome::new(end, progress.items(), progress.bytes(), listed, ring),
+            Err(end) => {
+                return Outcome::new(end, progress.items(), progress.bytes(), listed, shortfalls);
+            }
         }
     }
     let failed = !listed.is_empty();
@@ -1912,20 +1930,21 @@ fn run_synchronization(
     } else {
         End::Complete
     };
-    Outcome::new(end, progress.items(), progress.bytes(), listed, ring)
+    Outcome::new(end, progress.items(), progress.bytes(), listed, shortfalls)
 }
 
 /// Runs a copy or a move. Returns what it did, or how it ended before it
 /// changed anything.
-fn run_transfer(
-    transfer: Transfer,
-    rule: Rule,
-    cancel: &AtomicBool,
-    closing: &AtomicBool,
-    pause: &Pause,
-    progress: &Progress,
-    io: &IoThreads,
-) -> Result<Copied, End> {
+fn run_transfer(transfer: Transfer, rule: Rule, execution: &Execution<'_>) -> Result<Copied, End> {
+    let Execution {
+        cancel,
+        closing,
+        pause,
+        progress,
+        io,
+        index,
+        ..
+    } = *execution;
     let Transfer {
         destination,
         name: new_name,
@@ -2015,7 +2034,7 @@ fn run_transfer(
     let mut done = Copied {
         listed,
         disk_full: None,
-        ring: RingCounts::default(),
+        shortfalls: Shortfalls::default(),
     };
     if !copied.is_empty() && !cancel.load(Ordering::Relaxed) {
         let copying = Copying {
@@ -2028,11 +2047,12 @@ fn run_transfer(
             pause,
             progress,
             io,
+            index,
         };
         let copied = copy(copied, target, &copying);
         done.listed.extend(copied.listed);
         done.disk_full = copied.disk_full;
-        done.ring = copied.ring;
+        done.shortfalls = copied.shortfalls;
     }
     Ok(done)
 }
@@ -2153,7 +2173,7 @@ mod tests {
                     remaining: 1,
                     listed: Vec::new(),
                     end: End::Complete,
-                    ring: RingCounts::default(),
+                    shortfalls: Shortfalls::default(),
                     renamed: Vec::new(),
                 })),
             }),

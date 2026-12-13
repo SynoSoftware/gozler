@@ -1035,7 +1035,9 @@
     "ended_new_folder": "{0} gemaakt",
     "new_folder_failed": "Kan {0} niet maken",
     "ended_failed_one": "{0} mislukt of overgeslagen",
-    "ended_failed_other": "{0} mislukt of overgeslagen"
+    "ended_failed_other": "{0} mislukt of overgeslagen",
+    "lookup_slow": "De index had {0} ms nodig om de grootste bestanden te vinden, dus het kopiëren ging zonder verder",
+    "lookup_failed": "De index kon de grootste bestanden niet vinden, dus het kopiëren ging zonder verder"
   },
   "panel": {
     "items_one": "{0} item",
