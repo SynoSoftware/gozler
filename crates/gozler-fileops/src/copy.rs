@@ -22,10 +22,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use gozler_core::layout::FolderEntry;
+use gozler_core::links::{ReparseTarget, parse_reparse_data};
 use gozler_winfs::{
     Access, CopyAction, CopyOptions, CopySource, CopyState, Entry, EntryStat, Existing,
-    FileIdentity, Reparse, copy_file, create_folder, free_space, open_entry, path_attributes,
-    windows_build,
+    FileIdentity, Reparse, copy_file, create_folder, create_symlink, free_space, open_entry,
+    path_attributes, windows_build,
 };
 
 use crate::conflicts::{Decision, Rule, Run, Wanted, decide, interrupted_replace};
@@ -48,7 +49,7 @@ use crate::win32::{
     ERROR_HANDLE_DISK_FULL, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND,
     ERROR_REQUEST_ABORTED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, IO_DESIRED_SIZE,
-    IO_REPARSE_TAG_SYMLINK, is_gone, is_name_surrogate,
+    IO_REPARSE_TAG_SYMLINK, MAX_PATH, is_gone, is_name_surrogate,
 };
 use ring::Ring;
 
@@ -1035,6 +1036,10 @@ impl Walk<'_> {
             if existing == Existing::Replace {
                 remove_replaced(self.copying.cancel, &self.destination, to)?;
             }
+            // Only where the name is free can a failed folder link leave a
+            // plain folder that is this copy's own to remove.
+            let name_was_free =
+                folder_link && path_attributes(to).is_ok_and(|attributes| attributes.is_none());
             let mut options = CopyOptions {
                 source,
                 unbuffered,
@@ -1044,10 +1049,22 @@ impl Walk<'_> {
                 resume: false,
             };
             let current = progress.start_file(&file.path, Some(to.to_vec()), file.size);
-            retry(self.copying.cancel, || {
+            let mut attempts = 0;
+            let copied = retry(self.copying.cancel, || {
+                attempts += 1;
                 if self.copying.moving && !options.resume {
                     let source = open_entry(&file.from, Access::Inspect, Reparse::Open);
                     before = Some(Snapshot::of(&source.map_err(|error| error.code)?)?);
+                }
+                if let CopySource::SymbolicLink { folder } = source
+                    && let Some(made) = remake_symlink(&file.from, to, folder)
+                {
+                    if made.is_ok() {
+                        progress.add_bytes(file.size.saturating_sub(reported));
+                        reported = file.size;
+                        current.set_done(file.size);
+                    }
+                    return made;
                 }
                 loop {
                     let mut on_chunk = |copied: u64| {
@@ -1097,7 +1114,14 @@ impl Walk<'_> {
                         Err(error) => return Err(error.code),
                     }
                 }
-            })
+            });
+            // A name that exists at the first attempt was taken since the
+            // check above, so what stands there is not this copy's.
+            let taken = attempts == 1 && copied == Err(ERROR_ALREADY_EXISTS);
+            if copied.is_err() && name_was_free && !taken {
+                self.remove_residue(to);
+            }
+            copied
         };
         let mut placing = file.placing();
         // A link put at a resumed file's name since the listing is not this
@@ -1130,6 +1154,25 @@ impl Walk<'_> {
             // A file the walk listed that is gone since.
             error if is_gone(error) && folder.is_some() => progress.pass(file.size),
             error => self.list_entry(&file.path, Reason::Failed(error), file.size, folder_ref),
+        }
+    }
+
+    /// A copy of a folder link that failed can leave the plain folder that
+    /// `CopyFile2` made first, which a later run refuses as a folder at a
+    /// link's name. Removes it; the caller calls this only where the name
+    /// was free before the copy.
+    fn remove_residue(&self, to: &[u16]) {
+        let plain = path_attributes(to).is_ok_and(|attributes| {
+            attributes.is_some_and(|attributes| {
+                attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+                    && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            })
+        });
+        if plain && let Err(error) = remove_replaced(self.copying.cancel, &self.destination, to) {
+            self.listed.lock().expect("no worker panics").push(Listed {
+                path: crate::receive::plain(to),
+                reason: Reason::CleanupFailed(error),
+            });
         }
     }
 
@@ -1219,6 +1262,45 @@ impl Snapshot {
             stat: entry.stat().map_err(|error| error.code)?,
         })
     }
+}
+
+/// Makes the symbolic link at `to` from the target of the one at `from`.
+/// `CopyFile2` always asks for the right to create symbolic links, which
+/// Developer Mode makes needless for [`create_symlink`]. `None` when the
+/// link is not remade from its reparse data, as with a share's target or one
+/// of [`MAX_PATH`] units and more, which [`create_symlink`] refuses, so the
+/// caller falls back to `CopyFile2`. The target is the one that
+/// [`parse_reparse_data`] resolves, so its spelling can differ from the
+/// source's (a trailing backslash, a slash in a relative target), and it
+/// leads to the same place. The new link gets the source link's attributes
+/// and times, by which a later copy tells that it has not changed.
+fn remake_symlink(from: &[u16], to: &[u16], folder: bool) -> Option<Result<(), u32>> {
+    let (data, basic) = match open_entry(from, Access::Inspect, Reparse::Open)
+        .and_then(|entry| Ok((entry.reparse_point()?, entry.basic_info()?)))
+    {
+        Ok((Some(data), basic)) => (data, basic),
+        Ok((None, _)) => return None,
+        Err(error) => return Some(Err(error.code)),
+    };
+    let Ok(Some(ReparseTarget::Relative(target) | ReparseTarget::Absolute(target))) =
+        parse_reparse_data(&data)
+    else {
+        return None;
+    };
+    let verbatim = target.starts_with(r"\\?\");
+    let target: Vec<u16> = target.encode_utf16().collect();
+    if !verbatim && target.len() >= MAX_PATH {
+        return None;
+    }
+    if let Err(error) = create_symlink(to, &target, folder) {
+        return Some(Err(error.code));
+    }
+    // The link is whole without them, and a failure here would make the
+    // caller try again at a name that now exists.
+    let _ = open_entry(to, Access::SetAttributes, Reparse::Open)
+        .map_err(|error| error.code)
+        .and_then(|link| streams::set_basic(&link, basic));
+    Some(Ok(()))
 }
 
 pub(crate) fn is_folder_path(path: &[u16]) -> bool {

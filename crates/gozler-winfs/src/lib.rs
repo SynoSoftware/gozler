@@ -129,7 +129,7 @@ pub use journal::{
 #[cfg(windows)]
 pub use copy::{
     CopyAction, CopyOptions, CopySource, CopyState, Existing, allocated_size, copy_file,
-    create_folder, free_space, path_attributes, rename, set_path_attributes,
+    create_folder, create_symlink, free_space, path_attributes, rename, set_path_attributes,
 };
 
 #[cfg(windows)]

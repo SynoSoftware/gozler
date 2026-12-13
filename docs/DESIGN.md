@@ -2559,9 +2559,24 @@ class involved.
 
 A link, an entry whose reparse tag is a name surrogate, is copied as a link
 (D21), with `COPY_FILE_DIRECTORY` added for a folder. A symbolic link is
-copied with `COPY_FILE_COPY_SYMLINK`, which needs the right to create
-symbolic links and otherwise fails with `ERROR_PRIVILEGE_NOT_HELD`, a listed
-failure. Every other link, a junction or a mount point, is copied with
+remade from the target in its reparse data (`create_symlink`:
+`CreateSymbolicLinkW` with `SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE`,
+a relative target staying relative), which needs no right to create
+symbolic links when Developer Mode is on. The new link gets the source
+link's attributes and times, so the next copy finds it unchanged.
+`CopyFile2` with `COPY_FILE_COPY_SYMLINK` always needs that right, which a
+person who is not an administrator lacks, and fails with
+`ERROR_PRIVILEGE_NOT_HELD`. Without Developer Mode and the right, `create_symlink` fails the same way, a listed
+failure. A symbolic link whose target is not a drive or volume path, such
+as a share's, or is longer than `CreateSymbolicLinkW` takes without the
+`\\?\` prefix (`MAX_PATH`), goes to `CopyFile2` with
+`COPY_FILE_COPY_SYMLINK`. A copy of a
+folder link that fails leaves the plain folder that `CopyFile2` made first,
+which a later run refuses as a folder where a link belongs, so the copy
+removes it when it has no reparse tag and is empty, and only where the name
+was free before the copy (`Walk::remove_residue`), so a folder that another
+program made is never removed. Every other link, a
+junction or a mount point, is copied with
 `COPY_FILE_OPEN_AND_COPY_REPARSE_POINT` (Windows 10 build 19041 and later),
 which does not need that right. A symbolic link never gets
 `COPY_FILE_OPEN_AND_COPY_REPARSE_POINT`: without the right, `CopyFile2`
@@ -3146,6 +3161,16 @@ in the engine's checks of [After install](plans/ui-after-install.md).
   Developer Mode does not let `CopyFile2` create a symbolic link without the
   right. Not run: a symbolic link copied by an elevated Gozler, which holds
   the right, and Developer Mode off. After install.
+- A share refused every link (2026-12-04, Developer Mode on, not elevated):
+  PowerShell's `New-Item` made no file symbolic link ("Access is denied"), no
+  folder symbolic link and no junction on a mapped share, where all three
+  work on `C:`. Copying a tree of source folders to the share listed 1,067 links:
+  `ERROR_PRIVILEGE_NOT_HELD` for the symbolic links, `ERROR_UNTRUSTED_MOUNT_POINT`
+  (448) for a junction, and, on a second run, `ERROR_ALREADY_EXISTS` for each
+  folder link, because the failed copy had left an empty folder at its name.
+  Not run: `create_symlink` on `C:`, the removal of that folder, and a copy
+  of a link to a share that refuses it, which lists each link with Windows'
+  reason. After install.
 - `GetDiskFreeSpaceExW` takes a folder path with the `\\?\` prefix and a
   trailing backslash, locally and as `\\?\UNC\localhost\C$\...` (stage B,
   run once on 2026-10-19), so the free-space check reads the destination

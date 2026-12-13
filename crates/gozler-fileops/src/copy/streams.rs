@@ -35,6 +35,11 @@ pub(super) fn finish_streams(
     let to = destination.reopen_for_streams(true).map_err(code)?;
     to.set_end_of_file(size).map_err(code)?;
     copy_streams(&from, &to)?;
+    set_basic(&to, basic)
+}
+
+/// Gives `to` the attributes of `basic` that can be set, and its times.
+pub(super) fn set_basic(to: &Entry, basic: BasicInfo) -> Result<(), u32> {
     let attributes = match basic.attributes & SETTABLE {
         // Zero would leave the new file's attributes as they are.
         0 => FILE_ATTRIBUTE_NORMAL,
@@ -44,7 +49,7 @@ pub(super) fn finish_streams(
         attributes,
         ..basic
     })
-    .map_err(code)
+    .map_err(|error| error.code)
 }
 
 /// Whether `file`, one of the ring's handles, has an alternate data stream

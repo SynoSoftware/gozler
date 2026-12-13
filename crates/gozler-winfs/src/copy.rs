@@ -10,7 +10,8 @@ use core::mem::{ManuallyDrop, size_of, zeroed};
 use core::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_REQUEST_PAUSED, GetLastError, NO_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_REQUEST_PAUSED,
+    GetLastError, NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     COPY_FILE_COPY_SYMLINK, COPY_FILE_DIRECTORY, COPY_FILE_ENABLE_SPARSE_COPY,
@@ -18,9 +19,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     COPY_FILE_RESUME_FROM_PAUSE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS,
     COPYFILE2_EXTENDED_PARAMETERS_V2, COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION,
     COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, COPYFILE2_PROGRESS_PAUSE, CopyFile2,
-    CreateDirectoryExW, CreateDirectoryW, GetCompressedFileSizeW, GetDiskFreeSpaceExW,
-    GetFileAttributesExW, GetFileExInfoStandard, INVALID_FILE_SIZE, MOVEFILE_REPLACE_EXISTING,
-    MoveFileExW, SetFileAttributesW, WIN32_FILE_ATTRIBUTE_DATA,
+    CreateDirectoryExW, CreateDirectoryW, CreateSymbolicLinkW, GetCompressedFileSizeW,
+    GetDiskFreeSpaceExW, GetFileAttributesExW, GetFileExInfoStandard, INVALID_FILE_SIZE,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
+    SYMBOLIC_LINK_FLAG_DIRECTORY, SetFileAttributesW, WIN32_FILE_ATTRIBUTE_DATA,
 };
 
 use crate::entry::{Access, Entry};
@@ -257,6 +259,33 @@ pub fn create_folder(path: &[u16], template: Option<&[u16]>) -> Result<(), WinEr
         return Err(last_error("CreateDirectoryExW"));
     }
     Ok(())
+}
+
+/// Creates the symbolic link `path` to `target`, a folder link when `folder`.
+/// A relative `target` makes a relative link. With Developer Mode on, the
+/// person needs no right to create symbolic links, which `CopyFile2` always
+/// asks for. An existing name fails with `ERROR_ALREADY_EXISTS`.
+pub fn create_symlink(path: &[u16], target: &[u16], folder: bool) -> Result<(), WinError> {
+    let (path, target) = (nul(path), nul(target));
+    let mut flags = SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if folder {
+        flags |= SYMBOLIC_LINK_FLAG_DIRECTORY;
+    }
+    loop {
+        // SAFETY: both paths are NUL-terminated and outlive the call.
+        if unsafe { CreateSymbolicLinkW(path.as_ptr(), target.as_ptr(), flags) } {
+            return Ok(());
+        }
+        let error = last_error("CreateSymbolicLinkW");
+        // A Windows before 10 build 14972 does not know the unprivileged flag.
+        if error.code == ERROR_INVALID_PARAMETER
+            && flags & SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE != 0
+        {
+            flags &= !SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+            continue;
+        }
+        return Err(error);
+    }
 }
 
 /// The attributes of what is at `path`, or `None` when nothing is.

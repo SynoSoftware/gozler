@@ -57,6 +57,8 @@ pub enum Access {
     /// Also delete it and clear its read-only attribute, which the classic
     /// delete of a read-only entry needs.
     DeleteReadOnly,
+    /// Also set its attributes and times with [`Entry::set_basic_info`].
+    SetAttributes,
     /// Also read its content with [`Entry::read_at`], as the window's Viewer
     /// does.
     Read,
@@ -86,6 +88,7 @@ impl Access {
             Access::List => FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | SYNCHRONIZE,
             Access::Delete => FILE_READ_ATTRIBUTES | DELETE,
             Access::DeleteReadOnly => FILE_READ_ATTRIBUTES | DELETE | FILE_WRITE_ATTRIBUTES,
+            Access::SetAttributes => FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
             Access::Read => FILE_READ_ATTRIBUTES | FILE_READ_DATA,
         }
     }

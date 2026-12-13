@@ -27,6 +27,10 @@ pub(crate) fn is_gone(code: u32) -> bool {
     matches!(code, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
 }
 
+/// The units of a path without the `\\?\` prefix, its NUL included, that
+/// Windows takes.
+pub(crate) const MAX_PATH: usize = 260;
+
 pub(crate) const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 pub(crate) const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 pub(crate) const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
