@@ -357,6 +357,11 @@ of [DESIGN.md](../DESIGN.md), "The copy, move and delete engine".
   operation shows Cancelling until the share times out. Exit closes the UI
   immediately; essential recovery can finish in the invisible process, leaving
   the copy Interrupted for the next start.
+- A copy to a FAT32 USB drive of a folder with a file over 4 GiB and a
+  symbolic link: the file and the link are listed as failed at once, with
+  Windows' reasons ("The file size exceeds the limit allowed" and "The request
+  is not supported"), after the other files copy, and no empty folder stays
+  where the link was. Repeat on an exFAT drive, which takes the large file.
 - A delete of a tree with read-only files on a FAT32 USB drive, which takes
   D1's classic fallback.
 - A copy of a folder symbolic link and of a file symbolic link by an

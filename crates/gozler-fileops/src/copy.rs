@@ -44,10 +44,11 @@ use crate::retry::{retry, retry_also};
 use crate::totals::Index;
 use crate::volumes::CopyPlan;
 use crate::win32::{
-    COPY_FILE_22H2_BUILD, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL,
-    ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_REQUEST_ABORTED, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
-    IO_DESIRED_SIZE, IO_REPARSE_TAG_SYMLINK, is_gone, is_name_surrogate,
+    COPY_FILE_22H2_BUILD, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE,
+    ERROR_HANDLE_DISK_FULL, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND,
+    ERROR_REQUEST_ABORTED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, IO_DESIRED_SIZE,
+    IO_REPARSE_TAG_SYMLINK, is_gone, is_name_surrogate,
 };
 use ring::Ring;
 
@@ -88,9 +89,26 @@ pub(crate) struct TargetVolume {
     pub(crate) sparse_files: bool,
     /// A FAT or exFAT file system.
     pub(crate) fat: bool,
+    /// The most bytes a file holds there ([`crate::volumes::max_file_size`]).
+    pub(crate) max_file: Option<u64>,
+    /// The volume holds reparse points, so a copied link can exist there.
+    pub(crate) links: bool,
     /// The volume's cluster size, within one volume that can clone blocks,
     /// where the ring clones (D20).
     pub(crate) clone_cluster: Option<u32>,
+}
+
+impl TargetVolume {
+    /// The Windows error that the volume gives an entry it cannot hold, so
+    /// the copy lists the entry at once instead of writing most of a file
+    /// that then fails, or a folder that stays empty. `None` when it can.
+    fn refuses(&self, size: u64, reparse_tag: u32) -> Option<u32> {
+        if is_name_surrogate(reparse_tag) {
+            (!self.links).then_some(ERROR_NOT_SUPPORTED)
+        } else {
+            (self.max_file.is_some_and(|limit| size > limit)).then_some(ERROR_FILE_TOO_LARGE)
+        }
+    }
 }
 
 pub(crate) struct Copied {
@@ -840,6 +858,16 @@ impl Walk<'_> {
                 return None;
             }
         };
+        // Only now, so an entry that the person's choice skips is not listed
+        // as failed.
+        if let Some(error) = self
+            .copying
+            .target
+            .refuses(entry.size, entry.reparse_tag.unwrap_or(0))
+        {
+            self.list_entry(path, Reason::Failed(error), entry.size, folder);
+            return None;
+        }
         Some(File {
             path: path.to_vec(),
             from: from.to_vec(),
@@ -1205,6 +1233,30 @@ mod tests {
 
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
+    }
+
+    /// A volume that cannot hold an entry refuses it before the copy writes
+    /// anything: a 5 GB file would otherwise write 4 GB to a FAT32 drive and
+    /// fail at the end, and a link would leave an empty folder.
+    #[test]
+    fn a_volume_refuses_what_it_cannot_hold_before_the_copy_starts() {
+        let volume = TargetVolume {
+            sparse_copy: false,
+            sparse_files: false,
+            fat: true,
+            max_file: Some(u64::from(u32::MAX)),
+            links: false,
+            clone_cluster: None,
+        };
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(volume.refuses(5 * gib, 0), Some(ERROR_FILE_TOO_LARGE));
+        assert_eq!(volume.refuses(u64::from(u32::MAX), 0), None);
+        assert_eq!(
+            volume.refuses(0, IO_REPARSE_TAG_SYMLINK),
+            Some(ERROR_NOT_SUPPORTED)
+        );
+        // A cloud placeholder's tag is no link: its data is copied.
+        assert_eq!(volume.refuses(1, 0x9000_001A), None);
     }
 
     /// A hint names each folder on the way to a large file by the path that

@@ -633,6 +633,8 @@ const NTFS: TargetVolume = TargetVolume {
     sparse_copy: false,
     sparse_files: true,
     fat: false,
+    max_file: None,
+    links: true,
     clone_cluster: None,
 };
 

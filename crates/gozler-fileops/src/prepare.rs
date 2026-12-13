@@ -26,11 +26,12 @@ use crate::ring_plan::Layout;
 use crate::settings::SpeedSettings;
 use crate::survey::{Surveying, survey};
 use crate::totals::Index;
-use crate::volumes::{CopyPlan, read_volume};
+use crate::volumes::{CopyPlan, max_file_size, read_volume};
 use crate::waits::Plan;
 use crate::win32::FILE_ATTRIBUTE_DIRECTORY;
 use crate::win32::{
-    COPY_FILE_22H2_BUILD, FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_SPARSE_FILES,
+    COPY_FILE_22H2_BUILD, FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_REPARSE_POINTS,
+    FILE_SUPPORTS_SPARSE_FILES,
 };
 
 /// A prepared operation.
@@ -378,7 +379,8 @@ fn transfer(
     }
     let target_volume = destination.identity.volume();
     let target_storage = &volumes[target_volume];
-    let flags = destination.entry.volume_flags().unwrap_or(0);
+    let volume_flags = destination.entry.volume_flags().ok();
+    let flags = volume_flags.unwrap_or(0);
     let one_volume =
         (copied.iter()).all(|source| source.selected.identity.volume() == target_volume);
     let clones = one_volume && flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0;
@@ -394,6 +396,9 @@ fn transfer(
         sparse_copy: sparse,
         sparse_files,
         fat: file_system.to_ascii_uppercase().contains("FAT"),
+        max_file: max_file_size(&file_system),
+        // Flags that cannot be read refuse no link.
+        links: volume_flags.is_none_or(|flags| flags & FILE_SUPPORTS_REPARSE_POINTS != 0),
         // A cluster size that cannot be read leaves the ring's copy.
         clone_cluster: (flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0)
             .then(|| cluster_size(&root).ok())

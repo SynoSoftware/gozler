@@ -2530,6 +2530,15 @@ failure, never a copy that nothing waited for or counted.
 9. **Failures.** A file that fails is recorded with Windows' error, and the
    copy goes on. A full destination disk stops the copy, because every later
    file would fail too.
+10. **What the destination cannot hold is refused before it is written**
+    (`TargetVolume::refuses`, read from the destination's file system at
+    prepare, and applied once the walk has decided that the entry is
+    written, so an entry that the choice skips is listed as skipped): a file
+    over 4 GiB less one byte on FAT or FAT32 (`ERROR_FILE_TOO_LARGE`), and a
+    link on a volume without reparse points (`ERROR_NOT_SUPPORTED`). Without
+    it, a 5 GB file writes 4 GB and then fails, and a folder link leaves an
+    empty folder. exFAT has no such limit. A volume whose flags cannot be read
+    refuses no link.
 
 Hard links in a copied tree become separate files, as with File Explorer and
 robocopy.

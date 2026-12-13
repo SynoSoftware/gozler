@@ -31,6 +31,15 @@ impl VolumeClass {
     }
 }
 
+/// The most bytes that a file holds on the file system `name`, as Windows
+/// names it: FAT and FAT32 keep a file's size in 32 bits, so a larger file
+/// cannot exist there, and exFAT and the others have no limit that a copy
+/// meets.
+pub(crate) fn max_file_size(file_system: &str) -> Option<u64> {
+    matches!(file_system.to_ascii_uppercase().as_str(), "FAT" | "FAT32")
+        .then_some(u64::from(u32::MAX))
+}
+
 /// A physical device counted once in a transfer's admission.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Disk {
@@ -154,6 +163,19 @@ mod read {
 mod tests {
     use super::*;
     use crate::settings::Preset;
+
+    /// Only the file systems with 32-bit sizes limit a file. exFAT must not
+    /// be mistaken for FAT, or a 5 GB file would be refused on a drive that
+    /// holds it.
+    #[test]
+    fn only_fat_and_fat32_limit_a_file_to_4_gib() {
+        let limit = Some(4 * 1024 * 1024 * 1024 - 1);
+        assert_eq!(max_file_size("FAT32"), limit);
+        assert_eq!(max_file_size("fat"), limit);
+        for unlimited in ["exFAT", "NTFS", "ReFS", ""] {
+            assert_eq!(max_file_size(unlimited), None, "{unlimited}");
+        }
+    }
 
     /// The plan for each class: a share buffered on its workers, a hard
     /// disk one file at a time, and USB and SSD with large files beside

@@ -17,6 +17,7 @@ pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
 pub(crate) const ERROR_DISK_FULL: u32 = 112;
 pub(crate) const ERROR_DIR_NOT_EMPTY: u32 = 145;
 pub(crate) const ERROR_ALREADY_EXISTS: u32 = 183;
+pub(crate) const ERROR_FILE_TOO_LARGE: u32 = 223;
 pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
 pub(crate) const ERROR_REQUEST_ABORTED: u32 = 1235;
 pub(crate) const ERROR_REPARSE_POINT_ENCOUNTERED: u32 = 4395;
@@ -38,6 +39,7 @@ pub(crate) const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
 pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 pub(crate) const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x40;
+pub(crate) const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x80;
 pub(crate) const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 
 /// The first Windows build whose `CopyFile2` takes
