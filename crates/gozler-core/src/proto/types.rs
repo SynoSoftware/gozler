@@ -255,8 +255,13 @@ pub enum Alarmed {
     FolderWritten { path: Option<String> },
     /// [`WearLimits::program_written`]: the program's full path, or only
     /// its file name for a client that does not see every file, because the
-    /// service sees every user's programs.
-    ProgramWritten { path: String },
+    /// service sees every user's programs. Redacted replies identify the
+    /// program across crossings within this service run.
+    ProgramWritten {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<u64>,
+    },
     /// [`WearLimits::disk_week`]: the disk's model and mount points, and
     /// since when `value` counts, a FILETIME at most 7 days back.
     DiskWeek {

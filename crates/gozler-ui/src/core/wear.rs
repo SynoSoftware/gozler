@@ -25,6 +25,12 @@ pub(crate) enum Row {
     Alarm(Alarm),
 }
 
+enum Target<'a> {
+    Reveal(&'a str),
+    Open(&'a str),
+    Drives(&'a [String]),
+}
+
 impl Row {
     /// What the row warns about, as the service names it; a file or folder
     /// that is gone has no name, so its crossing's number stands in.
@@ -37,7 +43,13 @@ impl Row {
             Alarmed::FileWrites { path } => ("file writes", path.clone()),
             Alarmed::FileWritten { path } => ("file written", path.clone()),
             Alarmed::FolderWritten { path } => ("folder written", path.clone()),
-            Alarmed::ProgramWritten { path } => ("program written", Some(path.clone())),
+            Alarmed::ProgramWritten {
+                subject: Some(subject),
+                ..
+            } => return format!("program written|subject:{subject}"),
+            Alarmed::ProgramWritten { path, .. } => {
+                ("program written", path.contains('\\').then(|| path.clone()))
+            }
             Alarmed::DiskWeek { model, mounts, .. } => {
                 let model = model.as_deref().unwrap_or("");
                 ("disk week", Some(format!("{model}|{}", mounts.join("|"))))
@@ -57,42 +69,48 @@ impl Row {
     /// and Written columns for it. `None` for a file or folder that is
     /// gone, for a program the service named only by its file name, and for
     /// the driver's memory, which has nothing to open.
-    pub(crate) fn show(&self) -> Option<Request> {
+    fn target(&self) -> Option<Target<'_>> {
         let alarm = match self {
-            Row::Copies { top, .. } => return Some(Request::Reveal(top.clone())),
+            Row::Copies { top, .. } => return Some(Target::Reveal(top)),
             Row::Alarm(alarm) => alarm,
         };
         match &alarm.what {
             Alarmed::FileWrites { path } | Alarmed::FileWritten { path } => {
-                path.clone().map(Request::Reveal)
+                path.as_deref().map(Target::Reveal)
             }
             // A volume's root, which the service names by its mount point,
             // has no folder to show it in, so it opens itself.
-            Alarmed::FolderWritten { path } => path.clone().map(|path| {
+            Alarmed::FolderWritten { path } => path.as_deref().map(|path| {
                 if path.ends_with('\\') {
-                    Request::Open(path)
+                    Target::Open(path)
                 } else {
-                    Request::Reveal(path)
+                    Target::Reveal(path)
                 }
             }),
-            Alarmed::ProgramWritten { path } => {
-                path.contains('\\').then(|| Request::Reveal(path.clone()))
-            }
-            Alarmed::DiskWeek { mounts, .. } => {
-                let drives: Vec<String> = (mounts.iter())
-                    .map(|mount| format!("startwith:\"{mount}\""))
-                    .collect();
-                (!drives.is_empty()).then(|| {
-                    Request::Search(Search {
-                        text: drives.join(" | "),
-                        sort: Some(SortKey::Written),
-                        direction: Some(SortDir::Desc),
-                        ..Search::default()
-                    })
-                })
-            }
-            Alarmed::NtfsMemory => None,
+            Alarmed::ProgramWritten {
+                path,
+                subject: None,
+            } if path.contains('\\') => Some(Target::Reveal(path)),
+            Alarmed::DiskWeek { mounts, .. } if !mounts.is_empty() => Some(Target::Drives(mounts)),
+            _ => None,
         }
+    }
+
+    pub(crate) fn show(&self) -> Option<Request> {
+        Some(match self.target()? {
+            Target::Reveal(path) => Request::Reveal(path.to_owned()),
+            Target::Open(path) => Request::Open(path.to_owned()),
+            Target::Drives(mounts) => Request::Search(Search {
+                text: mounts
+                    .iter()
+                    .map(|mount| format!("startwith:\"{mount}\""))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                sort: Some(SortKey::Written),
+                direction: Some(SortDir::Desc),
+                ..Search::default()
+            }),
+        })
     }
 
     /// The row's cells: what warns, its kind, how much it wrote, and the
@@ -125,7 +143,7 @@ impl Row {
                 bytes(alarm.value),
                 per_hour(bytes(alarm.limit)),
             ),
-            Alarmed::ProgramWritten { path } => (
+            Alarmed::ProgramWritten { path, .. } => (
                 path.clone(),
                 "wear.kind_program",
                 bytes(alarm.value),
@@ -169,11 +187,10 @@ impl Row {
 }
 
 /// Why the rows of the window warn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Reasons {
-    /// Some file, folder, program, disk or copy writes too much.
     writes: bool,
-    /// The driver holds a lot of memory.
+    program: bool,
     memory: bool,
 }
 
@@ -225,13 +242,19 @@ impl Warnings {
         &self.rows
     }
 
-    /// Why the rows warn: some write or copy, and the driver's memory.
     fn reasons(&self) -> Reasons {
-        let memory = |row: &Row| matches!(row, Row::Alarm(a) if a.what == Alarmed::NtfsMemory);
-        Reasons {
-            writes: self.rows.iter().any(|row| !memory(row)),
-            memory: self.rows.iter().any(memory),
+        let mut reasons = Reasons::default();
+        for row in &self.rows {
+            match row {
+                Row::Alarm(alarm) => match alarm.what {
+                    Alarmed::ProgramWritten { .. } => reasons.program = true,
+                    Alarmed::NtfsMemory => reasons.memory = true,
+                    _ => reasons.writes = true,
+                },
+                Row::Copies { .. } => reasons.writes = true,
+            }
         }
+        reasons
     }
 
     /// The window's lead text: why the rows warn, then how to see one. It
@@ -241,8 +264,12 @@ impl Warnings {
         let reasons = self.reasons();
         [
             reasons.writes.then_some("wear.text_writes"),
+            reasons.program.then_some("wear.text_program"),
             reasons.memory.then_some("wear.text_memory"),
-            reasons.writes.then_some("wear.text_show"),
+            self.rows
+                .iter()
+                .any(|row| row.target().is_some())
+                .then_some("wear.text_show"),
         ]
         .into_iter()
         .flatten()
@@ -308,10 +335,37 @@ mod tests {
         };
         let memory = alarm(Alarmed::NtfsMemory);
         let writes = alarm(Alarmed::FileWrites { path: None });
-        let only = |writes, memory| Reasons { writes, memory };
+        let only = |writes, memory| Reasons {
+            writes,
+            memory,
+            ..Reasons::default()
+        };
         assert_eq!(reasons(&[]), only(false, false));
         assert_eq!(reasons(std::slice::from_ref(&memory)), only(false, true));
         assert_eq!(reasons(std::slice::from_ref(&writes)), only(true, false));
         assert_eq!(reasons(&[writes, memory]), only(true, true));
+    }
+
+    #[test]
+    fn redacted_programs_with_the_same_name_keep_separate_rows_without_show() {
+        let now = Instant::now();
+        let mut warnings = Warnings::default();
+        let program = |subject| {
+            alarm(Alarmed::ProgramWritten {
+                path: "writer.exe".into(),
+                subject: Some(subject),
+            })
+        };
+        assert!(warnings.take(&[], &[program(1), program(2)], now));
+        let mut update = program(1);
+        update.value = 2;
+        assert!(warnings.take(&[], &[update], now));
+        let [Row::Alarm(first), Row::Alarm(second)] = warnings.rows() else {
+            panic!("each program should have its own row");
+        };
+        assert_eq!((first.value, second.value), (2, 1));
+        assert!(warnings.rows().iter().all(|row| row.show().is_none()));
+        let strings = crate::core::text::tests::english();
+        assert_eq!(warnings.lead(&strings), strings.text("wear.text_program"));
     }
 }

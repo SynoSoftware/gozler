@@ -16,6 +16,7 @@
 //! user can plant a file for the service to write through.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
@@ -38,6 +39,8 @@ const EVERY: Duration = Duration::from_secs(5 * 60);
 /// The value of [`SETTINGS_KEY`] that holds the disks' daily samples as
 /// JSON ([`DiskWeeks`]).
 const SAMPLES_VALUE: &str = "DiskWrites";
+
+static PROGRAM_IDS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 /// What the samples found, shared by the task that takes them and the held
 /// wear requests that report them.
@@ -296,8 +299,8 @@ fn read_weeks() -> DiskWeeks {
 /// memory is a state, not an event, so `current` also keeps a crossing that
 /// is still over and that a window starting now has not seen: a window
 /// started after the crossing still hears of it. A client that does not see
-/// every file gets only a program's file name, because the service sees
-/// every user's programs.
+/// every file gets a program's file name and an opaque identifier, because
+/// the service sees every user's programs.
 pub(crate) fn reported(
     limits: &WearLimits,
     wanted: impl Fn(u64) -> bool,
@@ -309,13 +312,15 @@ pub(crate) fn reported(
     if let Some(limit) = limits.program_written {
         let reaches = |w: &&Warning<String>| wanted(w.number) && w.reading.value >= limit;
         for warning in state.program_warnings.iter().filter(reaches) {
-            let path = if sees_everything {
-                warning.subject.clone()
+            let (path, subject) = if sees_everything {
+                (warning.subject.clone(), None)
             } else {
                 let name = Path::new(&warning.subject).file_name();
-                name.map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+                let path =
+                    name.map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+                (path, Some(PROGRAM_IDS.hash_one(&warning.subject)))
             };
-            alarms.push(warning.alarm(Alarmed::ProgramWritten { path }));
+            alarms.push(warning.alarm(Alarmed::ProgramWritten { path, subject }));
         }
     }
     if let Some(factor) = limits.disk_week {

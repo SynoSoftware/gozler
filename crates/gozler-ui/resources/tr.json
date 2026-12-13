@@ -496,7 +496,8 @@
   },
   "wear": {
     "title": "Uyarılar",
-    "text_writes": "Bunlar normalden çok daha fazla yazıyor; bu, diski doldurur ve SSD'yi yıpratır.",
+    "text_writes": "Diske çok veri yazmak diski doldurabilir ve SSD'yi yıpratabilir.",
+    "text_program": "Bir programın yazdığı toplam veriye dosyalara, veri kanallarına ve aygıtlara yazdıkları da dahildir.",
     "text_memory": "Bir Windows sürücüsü geri vermediği belleği tutuyor ve bilgisayar yavaşlıyor. Windows'u yeniden başlatmak belleği serbest bırakır.",
     "text_show": "Birini seçin ve görmek için Göster'i seçin.",
     "name": "Ad",

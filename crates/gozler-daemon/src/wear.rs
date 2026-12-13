@@ -289,7 +289,7 @@ fn path_bytes(alarm: &Alarm) -> usize {
         Alarmed::FileWrites { path }
         | Alarmed::FileWritten { path }
         | Alarmed::FolderWritten { path } => path.as_deref().map_or(0, str::len),
-        Alarmed::ProgramWritten { path } => path.len(),
+        Alarmed::ProgramWritten { path, .. } => path.len(),
         Alarmed::DiskWeek { model, mounts, .. } => {
             model.as_deref().map_or(0, str::len) + mounts.iter().map(String::len).sum::<usize>()
         }

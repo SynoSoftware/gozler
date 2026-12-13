@@ -62,8 +62,9 @@ pub(crate) struct Choices {
     #[serde(default = "on", deserialize_with = "on_or_default")]
     pub(crate) one_window: bool,
     /// The first window warns when the service sees a folder copied into
-    /// itself.
-    #[serde(default, deserialize_with = "or_default")]
+    /// itself. A file without the key is from a version that had the warning
+    /// off by default and saved only changed keys, so it stays off.
+    #[serde(default, deserialize_with = "on_or_default")]
     pub(crate) warn_repeats: bool,
     /// The wear alarm's limits, which the first window watches too
     /// (DESIGN.md: The SSD wear page).
@@ -171,6 +172,22 @@ impl Choices {
         self.wear_warnings().any(|on| on)
     }
 
+    pub(crate) fn reset_wear(&mut self) {
+        let defaults = Self::default();
+        self.warn_repeats = defaults.warn_repeats;
+        self.wear_alarm = defaults.wear_alarm;
+    }
+
+    /// Applies Setup's alerts choice and keeps the saved thresholds.
+    pub(crate) fn set_alerts(&mut self, enabled: bool) {
+        let defaults = Self::default();
+        self.warn_repeats = enabled && defaults.warn_repeats;
+        self.wear_alarm.ntfs_memory = enabled && defaults.wear_alarm.ntfs_memory;
+        for line in WearLine::ALL {
+            self.wear_alarm.line_mut(line).on = enabled && defaults.wear_alarm.line(line).on;
+        }
+    }
+
     /// Whether a warning of the SSD wear page is on here and off in
     /// `before`, which asks to keep Gozler running.
     pub(crate) fn turns_on_wear(&self, before: &Choices) -> bool {
@@ -245,9 +262,6 @@ pub(crate) struct WearAlarm {
 const NTFS_MEMORY_KEY: &str = "ntfs_memory";
 
 impl Default for WearAlarm {
-    /// The weekly disk limit, the count of writes to one file and the
-    /// driver's memory start on. Hourly byte limits are available for
-    /// investigation (DESIGN.md: Wear alarm).
     fn default() -> WearAlarm {
         let limit = |on, value| WearLimit { on, value };
         WearAlarm {
@@ -255,7 +269,7 @@ impl Default for WearAlarm {
                 WearLine::FileWrites => limit(true, 3_600),
                 WearLine::FileWritten => limit(false, 2),
                 WearLine::FolderWritten => limit(false, 10),
-                WearLine::ProgramWritten => limit(false, 8),
+                WearLine::ProgramWritten => limit(true, 8),
                 WearLine::DiskWeek => limit(true, 10),
             }),
             ntfs_memory: true,
@@ -285,8 +299,7 @@ impl<'de> Deserialize<'de> for WearAlarm {
             }
         }
         // A file from before the warning follows the weekly disk line, which
-        // the installer's alerts choice set, so an upgrade keeps a choice to
-        // have no alerts.
+        // earlier installers used for the alerts choice.
         alarm.ntfs_memory = (saved.get(NTFS_MEMORY_KEY))
             .and_then(Value::as_bool)
             .unwrap_or(alarm.line(WearLine::DiskWeek).on);
@@ -323,19 +336,6 @@ impl WearAlarm {
             ntfs_memory: self.ntfs_memory,
         }
     }
-
-    /// Whether the warnings that the installer's alerts choice sets are on:
-    /// either of them.
-    pub(crate) fn alerts(&self) -> bool {
-        self.line(WearLine::DiskWeek).on || self.ntfs_memory
-    }
-
-    /// Sets the warnings that the installer's alerts choice sets: the weekly
-    /// disk limit and the driver's memory.
-    pub(crate) fn set_alerts(&mut self, on: bool) {
-        self.line_mut(WearLine::DiskWeek).on = on;
-        self.ntfs_memory = on;
-    }
 }
 
 impl Default for Choices {
@@ -345,7 +345,7 @@ impl Default for Choices {
             check_for_updates: false,
             keep_running: on(),
             one_window: on(),
-            warn_repeats: false,
+            warn_repeats: on(),
             wear_alarm: WearAlarm::default(),
             show_icons: on(),
             theme: Theme::Windows,
@@ -619,10 +619,7 @@ impl SettingsValues {
             SettingsPage::Performance => {
                 choices.speed = defaults.speed;
             }
-            SettingsPage::SsdWear => {
-                choices.warn_repeats = defaults.warn_repeats;
-                choices.wear_alarm = defaults.wear_alarm;
-            }
+            SettingsPage::SsdWear => choices.reset_wear(),
             SettingsPage::Index | SettingsPage::Visibility => {}
             SettingsPage::Include => {
                 if let Some(include) = &mut self.include {
@@ -1439,16 +1436,27 @@ mod tests {
     use gozler_fileops::Count;
 
     #[test]
-    fn new_settings_watch_file_writes_weekly_disk_writes_and_the_drivers_memory() {
+    fn resetting_ssd_wear_restores_the_defaults_for_a_new_install() {
+        let mut settings = values();
+        settings.choices.set_alerts(false);
+        let alarm = &mut settings.choices.wear_alarm;
+        *alarm.line_mut(WearLine::FileWritten) = WearLimit { on: true, value: 5 };
+        settings.restore_defaults(SettingsPage::SsdWear);
+
+        assert!(settings.choices.warn_repeats);
+        let alarm = &settings.choices.wear_alarm;
         assert_eq!(
-            Choices::default().wear_alarm.limits(),
+            alarm.limits(),
             WearLimits {
                 file_writes: Some(3_600),
+                program_written: Some(8 << 30),
                 disk_week: Some(10),
                 ntfs_memory: true,
                 ..WearLimits::default()
             }
         );
+        assert_eq!(alarm.line(WearLine::FileWritten).value, 2);
+        assert_eq!(alarm.line(WearLine::FolderWritten).value, 10);
     }
 
     /// A `ui.json` from before the driver's memory warning follows the
@@ -1472,6 +1480,15 @@ mod tests {
                 .unwrap()
                 .ntfs_memory
         );
+    }
+
+    /// A `ui.json` that lacks the copy warning showed it off, so reading it
+    /// as on would turn a warning on for a person who wanted none.
+    #[test]
+    fn the_copy_warning_starts_on_and_stays_off_in_a_file_without_it() {
+        let warns = |text| Settings::parse(text).choices.warn_repeats;
+        assert!(warns(""));
+        assert!(!warns(r#"{ "settings": { "language": "de" } }"#));
     }
 
     fn values() -> SettingsValues {
@@ -1529,7 +1546,7 @@ mod tests {
     /// A number box's text out of its range enables Apply, which refuses
     /// it, until the box is turned off: delete workers' while one per
     /// logical processor is on, and a wear line's while its check box is
-    /// off, as the program line is by default.
+    /// off, as the written-file line is by default.
     #[test]
     fn a_turned_off_box_is_not_checked() {
         let mut draft = SettingsDraft::new(values());
@@ -1548,13 +1565,13 @@ mod tests {
         });
         assert_eq!(draft.refused(), None);
 
-        draft.type_limit(WearLine::ProgramWritten, "0");
+        draft.type_limit(WearLine::FileWritten, "0");
         assert_eq!(draft.refused(), None);
-        let program = WearLine::ProgramWritten;
-        draft.edited.choices.wear_alarm.line_mut(program).on = true;
+        let written = WearLine::FileWritten;
+        draft.edited.choices.wear_alarm.line_mut(written).on = true;
         assert_eq!(
             draft.refused().map(|(number, _)| number),
-            Some(NumberBox::Wear(program))
+            Some(NumberBox::Wear(written))
         );
     }
 
@@ -1578,6 +1595,7 @@ mod tests {
     fn a_damaged_settings_file_opens_with_the_defaults() {
         let text = r#"{ "settings": {
             "keep_running": "yes",
+            "warn_repeats": "yes",
             "search_as_you_type": false,
             "show_shortcut": "Win+L",
             "shortcuts": { "copy": ["Ctrl+E"] }
@@ -1790,6 +1808,7 @@ mod tests {
             choices: Choices {
                 language: LanguageChoice::Tag("qps-ploc".into()),
                 keep_running: false,
+                warn_repeats: false,
                 open_files: r#""C:\Windows\notepad.exe" "%1""#.into(),
                 show_shortcut: Some(
                     ShowShortcut::new(true, Keystroke::plain(Key::Letter(b'S')))

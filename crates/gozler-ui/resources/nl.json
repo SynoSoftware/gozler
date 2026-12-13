@@ -496,7 +496,8 @@
   },
   "wear": {
     "title": "Waarschuwingen",
-    "text_writes": "Deze schrijven veel meer dan normaal. Dat vult de schijf en slijt een SSD.",
+    "text_writes": "Veel schrijven naar de schijf kan die vullen en een SSD doen slijten.",
+    "text_program": "Het schrijftotaal van een programma telt ook gegevens naar bestanden, pipes en apparaten mee.",
     "text_memory": "Een Windows-stuurprogramma houdt geheugen vast dat het niet teruggeeft, waardoor de pc trager wordt. Windows opnieuw opstarten maakt het vrij.",
     "text_show": "Selecteer er een en kies Tonen om het te zien.",
     "name": "Naam",

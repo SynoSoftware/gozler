@@ -496,7 +496,8 @@
   },
   "wear": {
     "title": "Advertencias",
-    "text_writes": "Estos escriben mucho más de lo normal, lo que llena el disco y desgasta un SSD.",
+    "text_writes": "Escribir muchos datos en el disco puede llenarlo y desgastar un SSD.",
+    "text_program": "El total de escritura de un programa incluye datos enviados a archivos, canalizaciones y dispositivos.",
     "text_memory": "Un controlador de Windows retiene memoria que no devuelve, por lo que el PC se ralentiza. Reiniciar Windows la libera.",
     "text_show": "Selecciona uno y elige Mostrar para verlo.",
     "name": "Nombre",

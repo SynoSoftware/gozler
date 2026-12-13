@@ -18,7 +18,7 @@ pub(crate) mod work;
 
 use crate::core::ids::IconId;
 use crate::core::model::{Instance, Model};
-use crate::core::startup::{self, Arguments, Request, SetupChoices};
+use crate::core::startup::{self, Arguments, Request, SetupAlerts, SetupChoices};
 use crate::core::text::{LANGUAGES, Language, Strings};
 use crate::win;
 use main_window::MainWindow;
@@ -401,8 +401,9 @@ fn save_setup_choices(
 ) -> std::io::Result<()> {
     // `keep` leaves ui.json untouched: writing rewrites a file it cannot read
     // with the defaults.
-    let edits_file =
-        choices.keep_running.is_some() || choices.alerts.is_some() || choices.shortcut.is_some();
+    let edits_file = choices.keep_running.is_some()
+        || choices.alerts != SetupAlerts::Keep
+        || choices.shortcut.is_some();
     let written = if edits_file {
         let path = data_dir.join("ui.json");
         let saved = work::load_settings(&path);
@@ -413,8 +414,11 @@ fn save_setup_choices(
         if let Some(shortcut) = choices.shortcut {
             settings.choices.show_shortcut = shortcut;
         }
-        if let Some(alerts) = choices.alerts {
-            settings.choices.wear_alarm.set_alerts(alerts);
+        match choices.alerts {
+            SetupAlerts::Keep => {}
+            SetupAlerts::Off => settings.choices.set_alerts(false),
+            SetupAlerts::On => settings.choices.set_alerts(true),
+            SetupAlerts::Defaults => settings.choices.reset_wear(),
         }
         work::write_settings(&path, settings.changes(&saved), worker)
     } else {

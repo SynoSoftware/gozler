@@ -8,8 +8,6 @@
 #define AppName "Gozler"
 #define AppId "gozler"
 #define DefaultShortcut "Win+S"
-; The first version whose gozler-ui.exe accepts --read-setup-settings.
-#define SettingsReader "0.6.2"
 
 ; The service name, gozler_core::proto::SERVICE_NAME. It stays "gozler" across
 ; versions, and it is not "goz", the upstream service installed beside it.
@@ -82,7 +80,8 @@ WhatsNew=What's new
 CloseNotes=Close
 StandardInstall=Standard install (recommended)
 AdvancedInstall=Advanced install
-StandardSummary=Standard turns on:%n-  SSD wear and file system warnings%n-  Start at sign-in, and keep running%n-  {#DefaultShortcut} for Search, not Windows Search%nSelect Advanced to change these.
+StandardSummary=Standard turns on:%n-  SSD wear and file system warnings at their default limits%n-  Start at sign-in, and keep running%n-  {#DefaultShortcut} for Search, not Windows Search%nSelect Advanced to change these.
+SavedSettingsUnavailable=Setup couldn't read your settings. Advanced keeps them. Select Standard to apply the defaults.
 StartAtSignIn=Start when I sign in
 SearchShortcut=Show Search with %1%nReplaces Windows Search. Win+Shift+S stops working.
 KeepShortcut=Your other shortcut stays unless you select this.
@@ -122,9 +121,9 @@ Name: "visibility"; Description: "{code:VisibilityCaption}"; Flags: disablenouni
 #ifdef WhatsNewFile
 Source: "{#WhatsNewFile}"; Flags: dontcopy noencryption
 #endif
+Source: "..\target\release\gozler-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\gozlerd.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\gozler.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\target\release\gozler-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
@@ -248,22 +247,25 @@ end;
 function ReadSetupChoices: Boolean;
 var
   Code: Integer;
-  Executable, Version: String;
-  Installed, Minimum: Int64;
 begin
   Result := False;
-  // {app} is set only once the folder page is passed, so this reads the
-  // folder that page shows.
-  Executable := AddBackslash(WizardDirValue) + 'gozler-ui.exe';
-  if not GetVersionNumbersString(Executable, Version) or not StrToVersion(Version, Installed) or
-    not StrToVersion('{#SettingsReader}', Minimum) then exit;
-  if ComparePackedVersion(Installed, Minimum) < 0 then exit;
-  // The app answers in its exit code: 256 plus one bit for each saved choice
-  // (setup_answer in gozler-ui's startup module). Any other code is a
-  // failure. It writes no file, so no folder permission can block it.
+  // The bundled reader uses the same settings and bits as this Setup, even
+  // on an upgrade from a version that counted different warnings.
   try
-    if not ExecAsOriginalUser(Executable, '--read-setup-settings ' + DefaultShortcut, '',
-      SW_HIDE, ewWaitUntilTerminated, Code) then exit;
+    ExtractTemporaryFile('gozler-ui.exe');
+    // {tmp} admits only the account that elevated, which is not the original
+    // user's when an administrator's password elevated Setup. So Users may
+    // read and run this copy, and it does not start in {tmp}.
+    Exec(ExpandConstant('{sys}\icacls.exe'),
+      ExpandConstant('"{tmp}\gozler-ui.exe" /grant *S-1-5-32-545:(RX)'), '', SW_HIDE,
+      ewWaitUntilTerminated, Code);
+    if not ExecAsOriginalUser(ExpandConstant('{tmp}\gozler-ui.exe'),
+      '--read-setup-settings ' + DefaultShortcut, ExpandConstant('{sys}'), SW_HIDE,
+      ewWaitUntilTerminated, Code) then
+    begin
+      Log(Format('Starting the setup settings reader failed: error=%d', [Code]));
+      exit;
+    end;
   except
     Log(GetExceptionMessage);
     exit;
@@ -282,10 +284,6 @@ begin
   if SavedSignIn then WizardSelectComponents('signin');
   if SavedRunning then WizardSelectComponents('running');
   if SavedShortcut then WizardSelectComponents('shortcut');
-  WizardForm.TypesCombo.ItemIndex := 1;
-  // Setting ItemIndex skips Inno's TypesComboChange, which shows the list for
-  // Advanced, and an update always shows the saved choices.
-  WizardForm.ComponentsList.Visible := True;
   // Another shortcut is saved.
   if (Code and 16) <> 0 then
   begin
@@ -298,12 +296,12 @@ begin
   Result := True;
 end;
 
-function SetupValue(const Component: String; const Saved: Boolean): String;
+function SetupValue(const Component: String; const Saved, Standard: Boolean): String;
 var
   Selected: Boolean;
 begin
   Selected := WizardIsComponentSelected(Component);
-  if Upgrade and (Selected = Saved) then
+  if Upgrade and not Standard and (Selected = Saved) then
     Result := 'keep'
   else
     Result := IntToStr(Ord(Selected));
@@ -312,17 +310,25 @@ end;
 function SaveSetupChoices: Boolean;
 var
   Code: Integer;
-  Shortcut, Parameters: String;
+  Shortcut, Alerts, Parameters: String;
+  Standard: Boolean;
 begin
   Result := True;
-  if WizardSilent or (Upgrade and not SettingsLoaded) then exit;
-  Shortcut := SetupValue('shortcut', SavedShortcut);
+  Standard := WizardSetupType(False) = 'standard';
+  if WizardSilent or (Upgrade and not SettingsLoaded and not Standard) then exit;
+  Shortcut := SetupValue('shortcut', SavedShortcut, Standard);
   if Shortcut = '1' then
     Shortcut := DefaultShortcut
   else if Shortcut = '0' then
     Shortcut := '-';
-  Parameters := Format('--setup-settings %s %s %s %s', [SetupValue('signin', SavedSignIn),
-    SetupValue('running', SavedRunning), SetupValue('alerts', SavedAlerts), Shortcut]);
+  if Standard then
+    Alerts := 'default'
+  else
+    Alerts := SetupValue('alerts', SavedAlerts, Standard);
+  // Inno reads a line that starts with a bracket as a section.
+  Parameters := Format('--setup-settings %s %s %s %s', [
+    SetupValue('signin', SavedSignIn, Standard), SetupValue('running', SavedRunning, Standard),
+    Alerts, Shortcut]);
   try
     Result := ExecAsOriginalUser(ExpandConstant('{app}\gozler-ui.exe'), Parameters, '', SW_HIDE,
       ewWaitUntilTerminated, Code) and (Code = 0);
@@ -647,15 +653,18 @@ begin
   end;
 end;
 
-// The summary takes the place of the checkboxes whenever Inno hides them.
-// Inno shows its disk space line with the checkboxes; the folder page
-// already shows it.
 procedure UpdateSettingsPage;
 var
   I: Integer;
+  Standard, Unavailable: Boolean;
 begin
+  Standard := WizardSetupType(False) = 'standard';
+  Unavailable := Upgrade and not SettingsLoaded;
+  WizardForm.ComponentsList.Visible := not Standard and not Unavailable;
   for I := 0 to GetArrayLength(StandardSummary) - 1 do
-    StandardSummary[I].Visible := not WizardForm.ComponentsList.Visible;
+    StandardSummary[I].Visible := Standard;
+  WizardForm.SelectComponentsLabel.Visible := Unavailable and not Standard;
+  // The folder page already shows the required disk space.
   WizardForm.ComponentsDiskSpaceLabel.Visible := False;
   SpaceSettingsRows;
 end;
@@ -739,16 +748,23 @@ begin
   if GetArrayLength(Found) > 0 then
     CreateCleanupPage(wpWelcome);
   if not WizardSilent and Upgrade then
+  begin
     SettingsLoaded := ReadSetupChoices;
+    WizardForm.TypesCombo.ItemIndex := 1;
+    TypesComboChangeInno(WizardForm.TypesCombo);
+    if not SettingsLoaded then
+    begin
+      WizardForm.SelectComponentsLabel.AutoSize := False;
+      WizardForm.SelectComponentsLabel.WordWrap := True;
+      WizardForm.SelectComponentsLabel.SetBounds(WizardForm.ComponentsList.Left, ListTop,
+        WizardForm.ComponentsList.Width, ScaleY(48));
+      WizardForm.SelectComponentsLabel.Caption := CustomMessage('SavedSettingsUnavailable');
+    end;
+  end;
   // Inno shows the wizard only after InitializeWizard and the first
   // CurPageChanged, so the window comes to the front from a timer.
   if not WizardSilent then
     SetTimer(0, 0, 100, CreateCallback(@BringWizardToFront));
-end;
-
-function ShouldSkipPage(PageID: Integer): Boolean;
-begin
-  Result := (PageID = wpSelectComponents) and Upgrade and not SettingsLoaded;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);

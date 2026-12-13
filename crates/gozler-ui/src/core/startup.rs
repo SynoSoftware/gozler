@@ -117,13 +117,18 @@ pub(crate) enum Cleanup {
 }
 
 #[derive(Debug, PartialEq)]
+pub(crate) enum SetupAlerts {
+    Keep,
+    Off,
+    On,
+    Defaults,
+}
+
+#[derive(Debug, PartialEq)]
 pub(crate) struct SetupChoices {
     pub(crate) sign_in: Option<bool>,
     pub(crate) keep_running: Option<bool>,
-    /// Setup's alerts component ([`WearAlarm::set_alerts`]).
-    ///
-    /// [`WearAlarm::set_alerts`]: super::settings::WearAlarm::set_alerts
-    pub(crate) alerts: Option<bool>,
+    pub(crate) alerts: SetupAlerts,
     /// The outer `None` keeps the saved shortcut; `Some(None)` clears it.
     pub(crate) shortcut: Option<Option<ShowShortcut>>,
 }
@@ -138,7 +143,13 @@ impl SetupChoices {
         };
         let sign_in = toggle()?;
         let keep_running = toggle()?;
-        let alerts = toggle()?;
+        let alerts = match value(&mut args, SETUP_ARGUMENT)?.as_str() {
+            "keep" => SetupAlerts::Keep,
+            "0" => SetupAlerts::Off,
+            "1" => SetupAlerts::On,
+            "default" => SetupAlerts::Defaults,
+            _ => return Err(Error::Value(SETUP_ARGUMENT.into())),
+        };
         let shortcut = match value(&mut args, SETUP_ARGUMENT)?.as_str() {
             "keep" => None,
             "-" => Some(None),
@@ -166,7 +177,7 @@ pub(crate) fn setup_answer(choices: &Choices, sign_in: bool, offered: ShowShortc
     let saved = choices.show_shortcut;
     256 | i32::from(sign_in)
         | i32::from(choices.keep_running) << 1
-        | i32::from(choices.wear_alarm.alerts()) << 2
+        | i32::from(choices.watches_wear()) << 2
         | i32::from(saved == Some(offered)) << 3
         | i32::from(saved.is_some_and(|key| key != offered)) << 4
 }
@@ -392,7 +403,7 @@ mod tests {
         let choices = arguments.setup.unwrap();
         assert_eq!(choices.sign_in, Some(true));
         assert_eq!(choices.keep_running, Some(true));
-        assert_eq!(choices.alerts, Some(true));
+        assert_eq!(choices.alerts, SetupAlerts::On);
         assert_eq!(
             serde_json::to_string(&choices.shortcut).unwrap(),
             "\"Ctrl+Alt+G\""
@@ -404,7 +415,7 @@ mod tests {
             Some(SetupChoices {
                 sign_in: None,
                 keep_running: None,
-                alerts: None,
+                alerts: SetupAlerts::Keep,
                 shortcut: None,
             })
         );
@@ -414,8 +425,13 @@ mod tests {
             .unwrap();
         assert_eq!(independent.sign_in, Some(false));
         assert_eq!(independent.keep_running, Some(false));
-        assert_eq!(independent.alerts, Some(true));
+        assert_eq!(independent.alerts, SetupAlerts::On);
         assert_eq!(independent.shortcut.flatten().unwrap().name(), "Win+S");
+        let standard = parse(&[SETUP_ARGUMENT, "1", "1", "default", "Win+S"])
+            .unwrap()
+            .setup
+            .unwrap();
+        assert_eq!(standard.alerts, SetupAlerts::Defaults);
         assert!(matches!(
             parse(&[SETUP_ARGUMENT, "1", "1", "1", "-", "--sign-in"]),
             Err(Error::Conflict)
@@ -472,18 +488,20 @@ mod tests {
             show_shortcut: None,
             ..Choices::default()
         };
-        choices.wear_alarm.set_alerts(false);
+        choices.set_alerts(false);
+        assert!(!choices.watches_wear());
         assert_eq!(setup_answer(&choices, false, win_s), 256);
         choices.show_shortcut = Some(win_s);
         assert_eq!(setup_answer(&choices, true, win_s), 256 + 1 + 8);
         choices.keep_running = true;
-        choices.wear_alarm.set_alerts(true);
+        choices.set_alerts(true);
+        let defaults = Choices::default();
+        assert_eq!(choices.wear_alarm, defaults.wear_alarm);
+        assert_eq!(choices.warn_repeats, defaults.warn_repeats);
         choices.show_shortcut = ShowShortcut::from_name("Ctrl+Alt+G");
         assert_eq!(setup_answer(&choices, false, win_s), 256 + 2 + 4 + 16);
-        // Either warning that alerts controls reads as alerts on, so Setup
-        // never shows the box cleared while one of them warns.
-        choices.wear_alarm.set_alerts(false);
-        choices.wear_alarm.ntfs_memory = true;
+        choices.set_alerts(false);
+        choices.warn_repeats = true;
         assert_eq!(setup_answer(&choices, false, win_s), 256 + 2 + 4 + 16);
     }
 

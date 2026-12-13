@@ -496,7 +496,8 @@
   },
   "wear": {
     "title": "Warnings",
-    "text_writes": "These write far more than usual, which fills the disk and wears out an SSD.",
+    "text_writes": "Heavy disk writes can fill the disk and wear out an SSD.",
+    "text_program": "A program's write total includes writes to files, pipes, and devices.",
     "text_memory": "A Windows driver holds memory that it does not give back, so the PC slows down. Restarting Windows frees it.",
     "text_show": "Select one and choose Show to see it.",
     "name": "Name",

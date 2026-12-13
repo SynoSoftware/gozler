@@ -58,10 +58,19 @@ owner has run it, and file an issue for each item that fails.
   names what the figure is.
 - At a narrow window the three figures keep their places and the totals give
   up width first.
-- The setup's alerts choice, cleared and selected on an upgrade, clears and
-  selects both the weekly disk limit and the warning box; leaving it
-  unchanged keeps a box you set by hand. The memory figures are not touched
-  by it.
+- Standard and the SSD wear page's Reset apply the same warning states and
+  thresholds (see "Wear alarm" in DESIGN.md). On upgrade, try a profile with
+  custom thresholds and only the file-write-count warning on. Advanced starts
+  with alerts checked and keeps the custom profile when left untouched.
+  Clearing alerts turns off every warning. Checking alerts when they were all
+  off enables the default warnings with the saved thresholds. Selecting
+  Standard restores the default thresholds too. The memory figures are
+  independent of the warnings.
+- When warnings list two programs from different folders that share a file
+  name, a user without full visibility sees two rows with that name.
+  Program-only warnings explain what the write total measures. When none of
+  the listed programs has a visible path, Show is disabled and its
+  instruction is hidden.
 - With the warning box on, the warning window is titled "Warnings". On a PC
   whose ntfs.sys memory passes 256 MB, the row appears with the amount and
   level, updates in place at the next doubling, and appears again after
