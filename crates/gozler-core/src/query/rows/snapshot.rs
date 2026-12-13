@@ -413,10 +413,10 @@ impl ResultSnapshot {
     ///
     /// `None` when only a new search can tell: the search lacked a volume's
     /// entries, sizes or dates, or does now; the rows are sorted by writes,
-    /// which change with no note, or by size and hold a folder, whose size
-    /// changes with the files below it; the changed entries cannot tell, as
-    /// for [`SnapshotRows::check_matches`]; a folder was renamed or moved
-    /// under a path sort; or a volume's index was replaced.
+    /// which change with no note, or by size or counts and hold a folder,
+    /// whose totals change with the entries below it; the changed entries
+    /// cannot tell, as for [`SnapshotRows::check_matches`]; a folder was
+    /// renamed or moved under a path sort; or a volume's index was replaced.
     ///
     /// # Errors
     ///
@@ -500,10 +500,11 @@ impl ResultSnapshot {
                 Some(sums) if entries.is_empty() => sums,
                 _ => sums_of(index, slots.iter(), |folder| slots.contains(folder)),
             };
-            // A folder's size changes with the files below it, which the
-            // change note holds instead of the folder, so its place in a
-            // sort by size is not known.
-            if sort.key == SortKey::Size && sums.folders > 0 {
+            // The change note can name a descendant without naming the folder
+            // whose total it changes.
+            if matches!(sort.key, SortKey::Size | SortKey::Files | SortKey::Folders)
+                && sums.folders > 0
+            {
                 return Ok(None);
             }
             firsts.push(FirstRead {
@@ -1036,6 +1037,9 @@ impl OrderFields for Copied<'_> {
     }
     fn created(&self) -> Option<i64> {
         self.created
+    }
+    fn count(&self, _: SortKey) -> Option<u32> {
+        None
     }
     fn writes(&self) -> Option<u64> {
         unreachable!("an update refuses a sort by writes")

@@ -4124,8 +4124,7 @@ impl Column {
                 right_aligned: true,
                 can_shrink: false,
                 can_grow: false,
-                // The counts have no sort key.
-                sort_key: None,
+                sort_key: Some(SortKey::Files),
                 export_column: Some(EsColumn::Files),
             },
             Column::Folders => ColumnRow {
@@ -4137,7 +4136,7 @@ impl Column {
                 right_aligned: true,
                 can_shrink: false,
                 can_grow: false,
-                sort_key: None,
+                sort_key: Some(SortKey::Folders),
                 export_column: Some(EsColumn::Folders),
             },
         }

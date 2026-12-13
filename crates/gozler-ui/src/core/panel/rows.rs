@@ -10,6 +10,7 @@ use super::{
 use crate::core::selection::push_rows;
 use gozler_core::fold::fold_into;
 use gozler_core::index::writes::Written;
+use gozler_core::query::order::unknown_last;
 use gozler_core::types::{SortDir, SortKey, SortSpec};
 use gozler_core::wtf8;
 use gozler_fileops::{OperationId, Taken};
@@ -288,7 +289,7 @@ impl FolderRows {
         }
         if matches!(
             self.order.key,
-            SortKey::Size | SortKey::Writes | SortKey::Written
+            SortKey::Size | SortKey::Writes | SortKey::Written | SortKey::Files | SortKey::Folders
         ) {
             sort_listing(&mut self.entries, self.order);
         }
@@ -838,6 +839,12 @@ fn compare(sort: SortSpec, a: &Entry, a_key: &[u8], b: &Entry, b_key: &[u8]) -> 
             SortKey::Size => directed(a.counted_size().cmp(&b.counted_size())).then_with(by_name),
             SortKey::DateModified => directed(a.modified.cmp(&b.modified)).then_with(by_name),
             SortKey::DateCreated => directed(a.created.cmp(&b.created)).then_with(by_name),
+            SortKey::Files | SortKey::Folders => unknown_last(
+                sort.dir,
+                a.counts().and_then(|counts| counts.for_sort(sort.key)),
+                b.counts().and_then(|counts| counts.for_sort(sort.key)),
+            )
+            .then_with(by_name),
             // An entry without writes from gozlerd sorts below every count.
             SortKey::Writes => {
                 let writes = |entry: &Entry| entry.writes().map(|w| w.writes);

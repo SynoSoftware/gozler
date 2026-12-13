@@ -686,7 +686,7 @@ pub(crate) const ATTRIBUTES: [(char, &str); 6] = [
 ];
 
 /// The sort keys in View > Sort by's order.
-pub(crate) const SORT_KEYS: [SortKey; 8] = [
+pub(crate) const SORT_KEYS: [SortKey; 10] = [
     SortKey::Name,
     SortKey::Path,
     SortKey::Size,
@@ -695,6 +695,8 @@ pub(crate) const SORT_KEYS: [SortKey; 8] = [
     SortKey::Extension,
     SortKey::Writes,
     SortKey::Written,
+    SortKey::Files,
+    SortKey::Folders,
 ];
 
 pub(crate) const SORT_DIRECTIONS: [SortDir; 2] = [SortDir::Asc, SortDir::Desc];
@@ -709,6 +711,8 @@ pub(crate) fn sort_key_label(key: SortKey) -> &'static str {
         SortKey::Extension => "sort.extension",
         SortKey::Writes => "sort.writes",
         SortKey::Written => "sort.written",
+        SortKey::Files => "column.files",
+        SortKey::Folders => "column.folders",
     }
 }
 

@@ -107,6 +107,8 @@ pub enum SortKey {
     Writes,
     /// The bytes those writes put on the disk, as for [`SortKey::Writes`].
     Written,
+    Files,
+    Folders,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +134,9 @@ impl SortSpec {
             | SortKey::DateModified
             | SortKey::DateCreated
             | SortKey::Writes
-            | SortKey::Written => SortDir::Desc,
+            | SortKey::Written
+            | SortKey::Files
+            | SortKey::Folders => SortDir::Desc,
         };
         Self { key, dir }
     }

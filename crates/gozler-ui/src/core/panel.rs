@@ -181,7 +181,7 @@ impl Entry {
         Entry { created, ..self }
     }
 
-    /// A folder's counts from gozlerd, while a column asks for them.
+    /// A folder's counts from gozlerd, while a column or the sort needs them.
     pub(crate) fn counts(&self) -> Option<gozler_core::index::Counts> {
         self.indexed.as_ref()?.counts
     }
@@ -1097,12 +1097,14 @@ impl Panel {
     }
 
     /// The values the rows carry besides their sizes: those a chosen column
-    /// shows, and the writes a folder panel sorts by itself
+    /// shows, and the index values a folder panel sorts by itself
     /// ([`sort_listing`]), which a search panel leaves to gozlerd.
     pub(crate) fn needs(&self) -> Needs {
         let mut needs = Needs::of(self.chosen.iter().map(|c| c.search_column()));
-        needs.writes |= !matches!(self.view, View::Search(_))
-            && matches!(self.sort.key, SortKey::Writes | SortKey::Written);
+        if !matches!(self.view, View::Search(_)) {
+            needs.writes |= matches!(self.sort.key, SortKey::Writes | SortKey::Written);
+            needs.counts |= matches!(self.sort.key, SortKey::Files | SortKey::Folders);
+        }
         needs
     }
 
@@ -4657,6 +4659,37 @@ pub(crate) mod tests {
 
         panels.apply_changes(Side::Left, vec![FolderChange::Added(folder("c"))], None);
         assert_eq!(names(&panels, Side::Left), ["..", "b", "a", "c", "f"]);
+    }
+
+    #[test]
+    fn sorting_by_hidden_counts_requests_them_and_reorders_on_reply() {
+        let entries = || vec![folder("a"), folder("b"), folder("c"), file("f", 1, 0)];
+        for (column, expected) in [
+            (PanelColumn::Files, ["..", "c", "b", "a", "f"]),
+            (PanelColumn::Folders, ["..", "b", "c", "a", "f"]),
+        ] {
+            let mut panels = showing(r"C:\d", entries());
+            assert!(!panels.panel(Side::Left).shows(column));
+            let key = column.sort_key().expect("the header sorts by its count");
+            let sort = SortSpec::default_for(key);
+            let ask = panels.sort(Side::Left, sort).unwrap();
+            complete(&mut panels, &ask, r"C:\d", entries());
+            let generation = Generation(7);
+            let ask = panels.ask_sizes(Side::Left, generation);
+            assert!(matches!(ask, Some(Ask::FolderSizes(Side::Left, ask)) if ask.needs.counts));
+
+            let mut answer = crate::core::results::tests::chunk(0, 2, 2);
+            let rows = Arc::make_mut(&mut answer.rows);
+            for (row, (path, files, folders)) in
+                rows.iter_mut().zip([(r"C:\d\b", 0, 3), (r"C:\d\c", 2, 0)])
+            {
+                row.path = path.into();
+                row.is_dir = true;
+                row.counts = Some(gozler_core::index::Counts { files, folders });
+            }
+            assert!(panels.accept_sizes(Side::Left, generation, Outcome::Rows(answer)));
+            assert_eq!(names(&panels, Side::Left), expected);
+        }
     }
 
     /// Going up in a panel sorted by Size shows the listing before gozlerd

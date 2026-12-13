@@ -1037,6 +1037,9 @@ impl OrderFields for Live<'_> {
     fn created(&self) -> Option<i64> {
         self.index.entry(self.idx).created()
     }
+    fn count(&self, key: SortKey) -> Option<u32> {
+        self.index.entry(self.idx).counts()?.for_sort(key)
+    }
     fn writes(&self) -> Option<u64> {
         Live::writes(self).map(|values| values.writes.into())
     }
@@ -2681,6 +2684,69 @@ mod tests {
         PlainVolume {
             index,
             mounts: VolumeMounts { mounts, guid: "" },
+        }
+    }
+
+    #[test]
+    fn count_sorts_order_known_folders_before_blank_rows() {
+        let mut known = volume(&[(0, "child.txt".into(), None), (4, "entry.txt".into(), None)]);
+        known.insert_enum(&ParsedUsnRecord {
+            frn: Frn::ntfs(500, 1),
+            parent_frn: Frn::ntfs(101, 1),
+            reason: USN_REASON_FILE_CREATE,
+            attributes: FILE_ATTRIBUTE_DIRECTORY,
+            name: b"child".to_vec(),
+            time: 0,
+        });
+        known.compute_folder_sizes();
+        known.rank_names();
+        let unknown = volume(&[]);
+        let c = [r"C:\".to_owned()];
+        let d = [r"D:\".to_owned()];
+        let volumes = vec![plain(&known, &c), plain(&unknown, &d)];
+        let query = compiled("wfn:Data | wfn:Data2 | wfn:entry.txt", false);
+        let stop = AtomicBool::new(false);
+        let viewer = Viewer::Everything;
+        let spec = RowsSpec {
+            sort: SortSpec::default(),
+            offset: 0,
+            limit: None,
+            sums: false,
+        };
+        let (snapshot, _) = ResultRows::search(volumes.clone(), &query, &[], spec, viewer, &stop)
+            .unwrap()
+            .into_snapshot(&stop)
+            .unwrap();
+        let paths = |mut rows: ResultRows<PlainVolume<'_>>| {
+            let mut paths = Vec::new();
+            while rows.page(100, |row, names| {
+                let mut path = Vec::new();
+                names.full_path_into(row.folder, row.name, &mut path);
+                paths.push(String::from_utf8(path).unwrap());
+                true
+            }) {}
+            paths
+        };
+        for (key, dir, first, second) in [
+            (SortKey::Files, SortDir::Desc, r"C:\Data", r"C:\Data2"),
+            (SortKey::Files, SortDir::Asc, r"C:\Data2", r"C:\Data"),
+            (SortKey::Folders, SortDir::Desc, r"C:\Data2", r"C:\Data"),
+            (SortKey::Folders, SortDir::Asc, r"C:\Data", r"C:\Data2"),
+        ] {
+            let sort = SortSpec { key, dir };
+            let expected = [first, second, r"D:\Data", r"D:\Data2", r"C:\entry.txt"];
+            let limited = RowsSpec {
+                sort,
+                limit: Some(3),
+                ..spec
+            };
+            let rows =
+                ResultRows::search(volumes.clone(), &query, &[], limited, viewer, &stop).unwrap();
+            assert_eq!(paths(rows), expected[..3]);
+            let sorted = snapshot
+                .sort_again(volumes.clone(), sort, viewer, &stop)
+                .unwrap();
+            assert_eq!(paths(sorted), expected);
         }
     }
 

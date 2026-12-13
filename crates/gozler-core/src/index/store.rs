@@ -17,7 +17,7 @@ use super::descriptors::DescriptorId;
 use crate::attributes::PackedAttributes;
 use crate::links::ReparseTarget;
 use crate::output::FILETIME_UNIX_EPOCH;
-use crate::types::{EntryIdx, Frn, NIL};
+use crate::types::{EntryIdx, Frn, NIL, SortKey};
 use allocator_api2::alloc::{Allocator, Global};
 use core::num::NonZeroU32;
 use rustc_hash::FxHashMap;
@@ -1129,6 +1129,17 @@ fn narrow(frn: Frn) -> u64 {
 pub struct Counts {
     pub files: u32,
     pub folders: u32,
+}
+
+impl Counts {
+    #[inline]
+    pub fn for_sort(self, key: SortKey) -> Option<u32> {
+        match key {
+            SortKey::Files => Some(self.files),
+            SortKey::Folders => Some(self.folders),
+            _ => None,
+        }
+    }
 }
 
 /// The bytes that Dates created adds to the index for each entry: the size

@@ -86,6 +86,7 @@ pub(crate) enum KeyValue {
     /// while unknown or while no byte of them is known
     /// ([`Written::known`](crate::index::writes::Written::known)).
     Written(Option<u64>),
+    Count(Option<u32>),
 }
 
 /// The primary key of a match from the value its sort key reads. A
@@ -115,6 +116,7 @@ pub(crate) fn primary_key(dir: SortDir, value: KeyValue) -> u64 {
         KeyValue::Size(size) | KeyValue::Writes(size) | KeyValue::Written(size) => {
             unknown_last(size)
         }
+        KeyValue::Count(count) => unknown_last(count.map(u64::from)),
         // Flipping the sign bit orders an `i64` as a `u64`. The index stores
         // an unknown date as i64::MIN, so a known one maps to 1 or more.
         KeyValue::DateModified(date) | KeyValue::DateCreated(date) => {
@@ -124,8 +126,8 @@ pub(crate) fn primary_key(dir: SortDir, value: KeyValue) -> u64 {
     }
 }
 
-/// The value that [`primary_key`] packed into the primary key of a sort by
-/// writes or Written in direction `dir`; `None` for an unknown one.
+/// The value that [`primary_key`] packed for a sort by counts, Writes or
+/// Written in direction `dir`; `None` for an unknown one.
 pub(crate) fn known_value(dir: SortDir, primary: u64) -> Option<u64> {
     match (primary, dir) {
         (u64::MAX, _) => None,
@@ -155,6 +157,7 @@ pub(crate) trait OrderFields {
     fn size(&self) -> Option<u64>;
     fn mtime(&self) -> Option<i64>;
     fn created(&self) -> Option<i64>;
+    fn count(&self, key: SortKey) -> Option<u32>;
     /// The writes of the last hour as the request may read them. Read only
     /// by [`SortKey::Writes`].
     fn writes(&self) -> Option<u64>;
@@ -183,6 +186,9 @@ pub(crate) fn compare<A: OrderFields, B: OrderFields>(sort: SortSpec, a: &A, b: 
         SortKey::Size => unknown_last(sort.dir, a.size(), b.size()),
         SortKey::DateModified => unknown_last(sort.dir, a.mtime(), b.mtime()),
         SortKey::DateCreated => unknown_last(sort.dir, a.created(), b.created()),
+        SortKey::Files | SortKey::Folders => {
+            unknown_last(sort.dir, a.count(sort.key), b.count(sort.key))
+        }
         SortKey::Writes => unknown_last(sort.dir, a.writes(), b.writes()),
         SortKey::Written => unknown_last(sort.dir, a.written(), b.written()),
         // Folding keeps every `.` where it is, so the extension of the folded
@@ -232,7 +238,8 @@ fn directed(dir: SortDir, ord: Ordering) -> Ordering {
     }
 }
 
-fn unknown_last<T: Ord>(dir: SortDir, a: Option<T>, b: Option<T>) -> Ordering {
+/// Compares known values in `dir`, keeping missing values last in either direction.
+pub fn unknown_last<T: Ord>(dir: SortDir, a: Option<T>, b: Option<T>) -> Ordering {
     match (a, b) {
         (Some(a), Some(b)) => directed(dir, a.cmp(&b)),
         (Some(_), None) => Ordering::Less,

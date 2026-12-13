@@ -4817,6 +4817,11 @@ impl<'s> Kept<'s> {
             SortKey::Size => KeyValue::Size(entry.size()),
             SortKey::DateModified => KeyValue::DateModified(entry.mtime()),
             SortKey::DateCreated => KeyValue::DateCreated(entry.created()),
+            SortKey::Files | SortKey::Folders => KeyValue::Count(
+                entry
+                    .counts()
+                    .and_then(|counts| counts.for_sort(self.sort.key)),
+            ),
             SortKey::Writes => KeyValue::Writes(writes().map(|values| values.writes.into())),
             SortKey::Written => KeyValue::Written(
                 writes().and_then(|values| Written::of(values.written, values.marks).known()),
@@ -4971,6 +4976,9 @@ impl OrderFields for Ranked<'_> {
     }
     fn created(&self) -> Option<i64> {
         self.entry().created()
+    }
+    fn count(&self, _: SortKey) -> Option<u32> {
+        known_value(self.sort.dir, self.record.primary()).map(|count| count as u32)
     }
     // A record of a sort by writes holds the value its request may read in
     // its primary key, and the other sorts read neither.
