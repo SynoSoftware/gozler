@@ -230,19 +230,6 @@ impl VolumePhase {
     }
 }
 
-impl std::fmt::Display for VolumePhase {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            VolumePhase::Bootstrapping => write!(f, "bootstrapping"),
-            VolumePhase::Live => write!(f, "live"),
-            VolumePhase::Rescanning => write!(f, "rescanning"),
-            VolumePhase::Snapshot => write!(f, "snapshot (no journal; cannot track changes)"),
-            VolumePhase::Offline => write!(f, "offline"),
-            VolumePhase::Failed { reason } => write!(f, "failed ({reason})"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

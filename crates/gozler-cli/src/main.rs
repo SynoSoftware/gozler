@@ -429,7 +429,7 @@ mod win {
         let every_volume = Coverage::of(&status.volumes, None, true);
         let mut warnings = Vec::new();
         if every_volume.incomplete().is_some() {
-            warnings.push("some volumes are not ready; the phase above shows why");
+            warnings.push("some volumes are not ready; the report above shows which");
         }
         if every_volume.sizes_or_dates_unknown().is_some() {
             warnings.push("some volumes have unknown sizes and dates");

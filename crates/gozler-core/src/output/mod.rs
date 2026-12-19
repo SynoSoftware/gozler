@@ -7,8 +7,10 @@
 //! formats the dates that results and exports print.
 //! [`results`] writes a whole result set, page by page, in any format.
 //! [`status`] writes the `--status` report.
+//! [`columns`] lays out the tables of the reports.
 //! [`style`] colors the help and the overview.
 
+pub mod columns;
 pub mod filetime;
 pub mod results;
 pub mod status;

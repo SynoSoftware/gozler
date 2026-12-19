@@ -1941,7 +1941,7 @@ impl<'a> SettingsDialog<'a> {
                 if let Some(list) = self.include_folders() {
                     list.set_columns(&[
                         (text("settings_include.folder_column"), 30, false),
-                        (text("settings_include.left_out_column"), 18, false),
+                        (text("settings_include.left_out_column"), 18, true),
                         (text("settings_include.folders_column"), 52, false),
                     ]);
                     list.show_info_tips();

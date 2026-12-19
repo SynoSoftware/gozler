@@ -74,7 +74,7 @@ gozlerd counts, for each volume, how often each file name and each folder was wr
 - **The hour is 12 steps of 5 minutes,** moved forward by each record's time stamp and, while the journal is quiet, by the tail's clock. A record or a clock more than an hour behind the table's step means that the clock was set back, and the table empties.
 - **The table has a fixed size:** one row for each 16 entries of the volume, 4,096 to 65,536 rows of about 112 bytes, allocated when a build ends, outside the write lock, so no batch grows it. A full table drops the eighth of its rows with the least Written and adds what it drops to "may be low by". A rebuild keeps the rows and counts from the time it took its journal cursor, "counted since". Nothing is saved, and a volume without a journal has no table.
 - **The results show them.** `writes:` and `written:` test them, `-sort writes` and `-sort written` sort by them, most first, and `--writes` adds the Writes and Written columns and, with `--json`, the item fields `writes`, `written` and `written_at_least` (`Want::Writes`, behind item flag bit 7). The page sends the known bytes and the marks byte, whose "at least" bit (16) an older client also reads as "at least"; bit 8, which an older service set for an upper bound, is no longer sent. A Written with every byte known prints its bytes; one with some known prints them after `>=` in plain text, as its digits with `1` in a `Written At Least` column after Written in CSV and TSV, so a spreadsheet still sums the column, and with `"written_at_least": true` in JSON; one with none known prints a blank cell in plain text, an empty field in CSV and TSV, and `"written": null` in JSON. The window has the two columns and an inspector line such as "412, 1.9 GB in the last hour", and it asks for the values only while a Writes or Written column or the inspector shows them; showing one searches again. A sort by Written orders by the known bytes and puts a value with none known last in either direction. A value is known to lie between what was counted and that plus "may be low by", or to have no upper end when the table counted only part of the hour, some of its bytes are unknown or a step's bytes hit their cap; a test matches only when it holds over that whole span, as `size:` does for a folder whose size is a lower bound. So `written:>1gb` matches a value whose known bytes pass 1 GB, and `written:<1mb` never matches one with unknown bytes. The client is not warned when a test leaves out such a value (see "Exit codes"). A folder the caller may not list has no value, because its writes would tell what happens inside it.
-- **`--status`** shows each volume's table: `Writes        counted since 2026-11-22 10:42, 1,204 of 65,536 rows`, followed by `, values may be up to 3 writes and 40.0 MB low` while that is not 0.
+- **`--status`** shows in each volume's row since when its writes are counted, and the note `Writes        values may be up to 3 writes and 40.0 MB low` while that is not 0. `--json` also holds how full the table is.
 - **What counting costs.** It runs for every journal record on every PC, under the volume's write lock, so it is measured. The bench `journal_batch_2.1M` applies 5,000 records (a create, a write, a rename and a delete of each of 1,250 files, each with `CLOSE`) to an index of 2.1 million entries, first with no table and then with the table a build installs, in one run. Each rename replaces the file that held its name, as a save through a temporary file does, so the rename and the delete pair. So that the hold stays short, `Batch::of` folds and hashes each name before the write lock, `count` only pairs and lists the writes, one pass at the end of the batch adds them to the rows, so the reads of the rows' memory overlap, and a row's counts share one cache line. One run before that change gave medians of 5.82 million CPU cycles without the table and 7.78 million with it (1.34 times), and one after gave 6.03 and 6.48 million (1.075 times): counting adds about 90 cycles to each record, beside about 1,200 cycles that applying a record costs without it. The batch names the same 1,250 files in every iteration, so these numbers are for rows that exist already; making a row and the drop pass are not measured, and neither is the size step. No volume with a journal runs without a table.
 
 ## Disk health
@@ -141,8 +141,18 @@ lists need checking.
 - **`--server-version` identifies the connected service**, using the server
   string received during Hello. Text output is that string and a newline;
   `--json` writes it as a JSON string. It does not request status or search.
-  `--version` stays the client version and works without the service;
-  `--status` keeps its existing text and JSON contracts.
+  `--version` stays the client version and works without the service.
+- **`--status` is laid out to be scanned** (`output::status`): how many
+  volumes are ready, then one row for each volume, then the service's memory
+  with its parts. Figures above each other are right-aligned, so a person
+  compares them by their length. A volume in its first build (phase
+  `bootstrapping`) reads `indexing 54%` with the entries found so far, then
+  `preparing`, because the index it answers from is still empty. What a row
+  cannot show, such as why a volume failed or that some sizes are unknown, is
+  a note under the rows, and only a volume that has one gets any. The text is
+  for people and may change; a script reads `--json`, which also holds what
+  the text leaves out, such as the service's working set and the parts of
+  each index's memory.
 - **`--file-id` names each result's file** in `--json` output: `volume`, the
   GUID path that `--status` reports as the volume's `guid`, and `file_id`,
   the file ID as 32 hex digits, also for a 64-bit NTFS ID, so equal IDs are
@@ -1304,6 +1314,7 @@ The page has two parts: the separate shortcuts that show Search and Commander fr
 - **After the window closes,** the shortcut works only while Gozler keeps running in the notification area. The boxes' tooltip says so, because it concerns a setting on the General page and is help, not a warning.
 - **The line under the boxes** shows the Windows key warning, which a person must see before they apply, and is empty otherwise. Keys that the other box holds move to the box being edited, because one shortcut cannot show both modes, and a balloon on the other box says where they went, as Total Commander's key editor clears the command that had the key. It keeps a fixed two lines, so the Commands section never moves while the person types, as Windows' guidelines ask of a stable layout; each catalogue's longest warning fits them.
 - **The command list** shows every command that is one item of the menu bar, of a submenu of commands or of the context menu, as its menu and its name, such as "Edit > Find" or "Edit > Files or folders only > Select only folders…", with its shortcuts. The keys of a panel's list, such as `Num +`, are not shortcuts and are not listed; a command can still have a shortcut of its own. A submenu of choices, such as Columns, Sort by or Language, the match controls and Clear filters take no command shortcut. The first rows are "Notification area > Show Search" and "Notification area > Show Commander", each with its registered shortcut, so the list shows what works in the system: it changes when Apply registers the box's shortcut, and it is empty while Windows refuses the saved one or another Gozler window holds it. The two boxes above set those shortcuts, so Add…, Edit… and Remove are disabled on those rows. "Containing" keeps the commands whose name or shortcut contains the text, so `ctrl+e` finds the command that has it. Add… and Edit… open a small dialog, titled "Add shortcut" or "Edit shortcut", with one hotkey control labelled with the command, such as "Shortcut for Edit > Find:", and a command can have several shortcuts, as Find has `Ctrl+F` and `Ctrl+E`.
+- **The command list starts in the menus' order.** A click on Command or Shortcuts sorts by it, and a second click reverses the order. Sorted by Shortcuts, the commands without one come last in both directions, so the keys in use stand together.
 - **A command shortcut needs `Ctrl`, `Alt` or a function key.** `Alt` with a letter or a digit is refused, because those keys open the menus and reach the window's controls ("Words"), and a key with neither `Ctrl` nor `Alt` is refused unless it is a function key, because the search box needs it for typing. A shortcut that another command has moves to the command being edited, and a balloon on its shortcut list names the command it came from, so two commands never share one and the person never has to remove it there first. Keys that belong to a control keep their meaning and are refused: `Tab`, `Enter`, `Esc`, `Shift+F10`, `Alt+F4`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, and `Ctrl` with an arrow, `Home`, `End`, `Page Up`, `Page Down`, `Backspace` or `Delete`.
 - **The mode keys are fixed:** `Alt+F7` selects Search and `Alt+F12` selects Commander. The shortcut dialog refuses these keys and names their mode. Saved command bindings on these keys are removed when loaded; the other bindings remain.
 - **Commander mode keeps some keys** (see "Keys"): `F3` to `F9`, `Alt+F1`, `Alt+F2`, `Alt+Left`, `Ctrl+F`, `Ctrl+L` and `Ctrl+R`, and `Alt` with a letter, a digit, a comma or a period. Its accelerator table leaves out a person's shortcut on one of these keys, so such a shortcut works in Search only. The shortcut dialog says so in a balloon when the person picks one of these keys, and OK still accepts it; the page shows no standing note, because the limit matters only to a person who picks such a key.
@@ -1314,7 +1325,6 @@ The page has two parts: the separate shortcuts that show Search and Commander fr
 This page sets the saved copy policy and the 1–3 transfers-per-device limit.
 The Copy/Move dialogs share that policy. Committing remembers it; Cancel
 leaves it unchanged. Paste and Drop capture it on acceptance and display it
-- **The command list starts in the menus' order.** A click on Command or Shortcuts sorts by it, and a second click reverses the order. Sorted by Shortcuts, the commands without one come last in both directions, so the keys in use stand together.
 with their progress. Later Settings changes affect future requests.
 
 ### The Performance page
@@ -2170,6 +2180,10 @@ files (Mirror) starts unchecked. Browse uses the standard Windows folder picker.
 Compare reads both complete trees on the engine's workers under device
 admission. Its virtual Action/Path list shows additions, replacements,
 unchanged entries, conflicts, and destination-only entries to keep or delete.
+It starts sorted by path. A click on Action groups the rows by action, each
+group by path, so every Delete stands together, and a second click on a header
+reverses the order. The engine works both orders out with the comparison, so a
+click never waits.
 Comparison releases its devices while the person reviews it. Synchronize
 stays disabled until comparison is complete and has no file/folder conflicts.
 Editing either root or Mirror invalidates the preview; Cancel closes it and
@@ -2180,10 +2194,6 @@ the new rows arrive, and the summary says "Comparing…" only once the
 comparison has run 0.3 seconds (`core::work::BUSY`), so a quick one shows
 only its result. Compare again while a comparison runs keeps that
 comparison's start, so "Comparing…" and a disabled OK that show stay. While
-It starts sorted by path. A click on Action groups the rows by action, each
-group by path, so every Delete stands together, and a second click on a header
-reverses the order. The engine works both orders out with the comparison, so a
-click never waits.
 a comparison or a commit runs, Synchronize does nothing, and while a commit
 runs the roots, Mirror, Browse… and Compare do nothing and keep showing what
 it commits: a path box puts a typed change back before it draws it

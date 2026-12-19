@@ -520,7 +520,7 @@ impl DialogProc for IndexedFolders<'_> {
                 (
                     self.strings.text("settings_include.left_out_column"),
                     18,
-                    false,
+                    true,
                 ),
                 (
                     self.strings.text("settings_include.folders_column"),

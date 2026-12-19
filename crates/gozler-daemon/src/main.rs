@@ -290,6 +290,7 @@ fn change_list(change: &ListChange) -> anyhow::Result<()> {
 
 #[cfg(windows)]
 fn run_scan(query: Option<String>) -> anyhow::Result<()> {
+    use gozler_core::output::{columns::write_columns, table::grouped};
     use std::time::Instant;
 
     if !gozler_winfs::is_elevated() {
@@ -304,30 +305,47 @@ fn run_scan(query: Option<String>) -> anyhow::Result<()> {
         .map(bootstrap::BootstrappedVolume::entries)
         .sum();
 
-    for s in &scans {
-        println!("volume {}", s.mounted().display_prefix());
-        println!("  guid          {}", s.guid_path);
-        println!("  entries       {}", s.entries());
-        println!("  {:<13} {:.2}s", s.filesystem.first_pass(), s.read_secs);
-        if let Some(enum_secs) = s.enum_secs {
-            println!("  enum          {enum_secs:.2}s (the file-layout pass stopped)");
-        }
-        match &s.journal {
-            bootstrap::JournalSetup::Active(c) => println!(
-                "  journal       id={:#x} next_usn={}",
-                c.journal_id, c.next_usn
-            ),
-            bootstrap::JournalSetup::Refused | bootstrap::JournalSetup::Unavailable => {
-                println!("  journal       (none: live updates unavailable)")
-            }
-        }
-    }
     println!(
-        "\nindexed {} entries across {} volume(s) in {:.2}s",
-        total_entries,
+        "{} {}, {} entries, read in {:.1} s\n",
         scans.len(),
+        if scans.len() == 1 {
+            "volume"
+        } else {
+            "volumes"
+        },
+        grouped(total_entries as u64),
         started.elapsed().as_secs_f64()
     );
+    let header = ["Volume", "Entries", "Read time", "Journal"].map(str::to_owned);
+    let rows: Vec<[String; 4]> = std::iter::once(header)
+        .chain(scans.iter().map(|s| {
+            [
+                s.mounted().display_prefix().to_owned(),
+                grouped(s.entries() as u64),
+                format!("{:.1} s", s.read_secs),
+                match &s.journal {
+                    bootstrap::JournalSetup::Active(_) => "active",
+                    bootstrap::JournalSetup::Refused | bootstrap::JournalSetup::Unavailable => {
+                        "none: live updates unavailable"
+                    }
+                }
+                .to_owned(),
+            ]
+        }))
+        .collect();
+    write_columns(
+        &rows,
+        [false, true, true, false],
+        &mut std::io::stdout().lock(),
+    )?;
+    for s in &scans {
+        if let Some(enum_secs) = s.enum_secs {
+            println!(
+                "\n{}\n  The file-layout pass stopped; the MFT enumeration took {enum_secs:.1} s more",
+                s.mounted().display_prefix()
+            );
+        }
+    }
 
     if let Some(q) = query {
         run_demo_query(&scans, &q)?;
@@ -339,6 +357,7 @@ fn run_scan(query: Option<String>) -> anyhow::Result<()> {
 /// results: the end-to-end smoke test (bootstrap → search).
 #[cfg(windows)]
 fn run_demo_query(scans: &[bootstrap::BootstrappedVolume], query: &str) -> anyhow::Result<()> {
+    use gozler_core::output::{format_date_local, table::grouped};
     use gozler_core::query::{CompiledQuery, parse_query, run_query};
     use gozler_core::types::SortSpec;
     use std::time::Instant;
@@ -346,7 +365,8 @@ fn run_demo_query(scans: &[bootstrap::BootstrappedVolume], query: &str) -> anyho
     let parsed = parse_query(query)
         .and_then(|parsed| CompiledQuery::new(&parsed))
         .map_err(|e| anyhow::anyhow!("bad query: {e}"))?;
-    println!("\nquery: {query:?}");
+    let time_zone = gozler_winfs::local_time_zone();
+    println!("\nQuery {query:?}");
     for s in scans {
         let mount = s.mounted().display_prefix();
         let t = Instant::now();
@@ -359,24 +379,24 @@ fn run_demo_query(scans: &[bootstrap::BootstrappedVolume], query: &str) -> anyho
             Some(20),
         );
         let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let matches = if out.total == 1 { "match" } else { "matches" };
+        let first = if out.total > out.rows.len() as u64 {
+            format!(", first {}:", out.rows.len())
+        } else {
+            String::new()
+        };
         println!(
-            "  {mount}: {} match(es) in {:.1} ms (showing up to 20)",
-            out.total, ms
+            "{mount}   {} {matches} in {ms:.1} ms{first}",
+            grouped(out.total)
         );
+        // The widths of gozler's own result rows.
         for row in &out.rows {
             let path = gozler_core::wtf8::to_string_lossy(&row.path);
-            let size = match row.size {
-                Some(b) => format!("{b} B"),
-                None => "?".to_string(),
-            };
-            let date = match row.mtime {
-                Some(ft) => {
-                    let ms = gozler_core::output::filetime_to_unix_ms(ft);
-                    format!("{ms} ms")
-                }
-                None => "?".to_string(),
-            };
-            println!("    [{size:>12}] [{date:>15}] {path}");
+            let size = row.size.map(grouped).unwrap_or_default();
+            let date = (row.mtime)
+                .map(|ft| format_date_local(ft, &time_zone))
+                .unwrap_or_default();
+            println!("{size:>14} {date:<19} {path}");
         }
     }
     Ok(())

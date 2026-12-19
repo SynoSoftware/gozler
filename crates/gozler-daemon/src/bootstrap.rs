@@ -70,14 +70,6 @@ impl Filesystem {
         }
     }
 
-    /// The build's first pass, as `gozlerd scan` names it.
-    pub(crate) fn first_pass(self) -> &'static str {
-        match self {
-            Self::Ntfs => "file_layout",
-            Self::Refs => "folder_walk",
-        }
-    }
-
     /// The journal records that hold this filesystem's file IDs whole.
     pub(crate) fn journal_records(self) -> JournalRecords {
         match self {
@@ -91,7 +83,6 @@ impl Filesystem {
 pub(crate) struct BootstrappedVolume {
     pub guid_path: String,
     pub mounts: Vec<String>,
-    pub filesystem: Filesystem,
     pub read_secs: f64,
     pub enum_secs: Option<f64>,
     pub journal: JournalSetup,
@@ -249,7 +240,6 @@ fn bootstrap_volume(
     Ok(BootstrappedVolume {
         guid_path: vol.guid_path.clone(),
         mounts: vol.mounts.clone(),
-        filesystem,
         read_secs: built.read_secs,
         enum_secs: built.enum_secs,
         journal,
