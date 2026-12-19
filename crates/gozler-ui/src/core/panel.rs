@@ -332,6 +332,10 @@ pub(crate) enum View {
 pub(crate) struct PanelSearch {
     pub(crate) list: SearchList,
     pub(crate) look_in: LookIn,
+    /// The results' direction by Folder; `None` while they follow the
+    /// panel's sort. The search holds it, because a folder has no Folder
+    /// column to sort by once the search ends.
+    by_folder: Option<SortDir>,
     /// The name of the row that was focused before the search, which
     /// `Esc` and `Backspace` focus again.
     back: Option<Box<[u16]>>,
@@ -531,14 +535,9 @@ impl PanelColumn {
         self.search_column().row().can_hide && !PanelColumn::CHOSEN.contains(&self)
     }
 
-    /// What a click on its header sorts by: Search's column's key, and
-    /// `None` for Folder, whose header does not sort (DESIGN.md: Search in
-    /// a panel).
+    /// What a click on its header sorts by: Search's column's key.
     pub(crate) fn sort_key(self) -> Option<SortKey> {
-        match self {
-            PanelColumn::Folder => None,
-            _ => self.search_column().row().sort_key,
-        }
+        self.search_column().row().sort_key
     }
 
     pub(crate) fn right_aligned(self) -> bool {
@@ -1068,8 +1067,14 @@ impl Panel {
         }
     }
 
+    /// The sort the list shows: a search's order by Folder, or the panel's
+    /// own.
     pub(crate) fn sort(&self) -> SortSpec {
-        self.sort
+        let by_folder = self.search().and_then(|search| search.by_folder);
+        by_folder.map_or(self.sort, |dir| SortSpec {
+            key: SortKey::Path,
+            dir,
+        })
     }
 
     /// The list's columns, in their order.
@@ -2103,10 +2108,17 @@ impl Panels {
     /// that order, as it lists every folder, so a large folder is never
     /// sorted on the window's thread. The rows keep their order until the
     /// listing comes. `None` while the panel shows no folder, also for a
-    /// search panel, whose search the window runs again in the new sort.
+    /// search panel, whose search the window runs again in the new sort. A
+    /// sort by path orders only a search ([`PanelSearch::by_folder`]).
     pub(crate) fn sort(&mut self, side: Side, sort: SortSpec) -> Option<ReadAsk> {
         let panel = self.panel_mut(side);
-        panel.sort = sort;
+        let by_folder = (sort.key == SortKey::Path).then_some(sort.dir);
+        if let Some(search) = panel.search_mut() {
+            search.by_folder = by_folder;
+        }
+        if by_folder.is_none() {
+            panel.sort = sort;
+        }
         if panel.read.is_none() && !matches!(panel.view, View::Folder) {
             return None;
         }
@@ -2265,6 +2277,7 @@ impl Panels {
         panel.set_view(View::Search(Box::new(PanelSearch {
             list: SearchList::new(),
             look_in: LookIn::ThisFolder,
+            by_folder: None,
             back,
         })));
         true
@@ -4873,6 +4886,23 @@ pub(crate) mod tests {
         let place = complete(&mut panels, &ask, r"C:\a", entries());
         assert!(matches!(panels.panel(Side::Left).view(), View::Folder));
         assert_eq!(place.focused, Some(2));
+    }
+
+    /// A search sorted by Folder must not leave the folder, or `ui.json`,
+    /// with an order that no header of a folder panel shows.
+    #[test]
+    fn a_sort_by_folder_ends_with_the_search() {
+        let mut panels = Panels::new(&SavedPanels::default());
+        list(&mut panels, r"C:\a", Vec::new());
+        let by_size = SortSpec::default_for(SortKey::Size);
+        panels.sort(Side::Left, by_size);
+        panels.enter_search(Side::Left);
+        let by_folder = SortSpec::default_for(SortKey::Path);
+        assert_eq!(panels.sort(Side::Left, by_folder), None);
+        assert_eq!(panels.panel(Side::Left).sort(), by_folder);
+        assert_eq!(panels.saved().left.sort, by_size);
+        let ask = panels.leave_search(Side::Left).expect("the panel searches");
+        assert_eq!(ask.sort, by_size);
     }
 
     /// T3: the first `Esc` must never drop a search whose results are
