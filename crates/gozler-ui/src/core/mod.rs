@@ -19,6 +19,7 @@ pub(crate) mod fetch;
 pub(crate) mod file_operations;
 pub(crate) mod fixer;
 pub(crate) mod glyph;
+pub(crate) mod header_sort;
 pub(crate) mod ids;
 pub(crate) mod include;
 mod inspector;

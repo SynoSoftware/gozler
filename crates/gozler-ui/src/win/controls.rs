@@ -19,6 +19,7 @@ use super::{Hwnd, wide};
 use crate::core::captions::ButtonIcon;
 use crate::core::commands::Keystroke;
 use crate::core::glyph::Glyph;
+use crate::core::header_sort::HeaderSort;
 use crate::core::layout::column_sizing;
 use crate::core::layout::{self, Dpi, Px, Size, glyph_gap, icon_glyph_height};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -1827,6 +1828,11 @@ impl ReportList {
         // SAFETY: `column` and its header outlive the call, which copies
         // them.
         unsafe { send_pointer(self.0, LVM_SETCOLUMNW, index, &raw const column) };
+    }
+
+    /// Shows the arrow of `sort` on one of `columns` headers.
+    pub(crate) fn show_sort(self, columns: usize, sort: HeaderSort) {
+        ListView(self.0).show_sort(columns, Some((sort.column, !sort.descending)));
     }
 
     /// Replaces the rows with `rows`, each its cells in the columns' order,

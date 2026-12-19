@@ -9,7 +9,7 @@ use crate::core::ids::{ControlId as C, DialogId};
 use crate::core::layout::{Dpi, Px, Rect, Size};
 use crate::core::panel::Side;
 use crate::core::settings::Mode;
-use crate::core::synchronize::{self, Preview};
+use crate::core::synchronize::{self, Listing, Preview};
 use crate::core::text::Strings;
 use crate::core::work;
 use crate::win::controls::{CheckBox, Edit, ListColumn, ListView};
@@ -21,6 +21,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const POLL: usize = 1;
+
+/// Action and Path.
+const COLUMNS: usize = 2;
 
 impl MainWindow {
     pub(super) fn synchronize_folders(&self, hwnd: Hwnd, continuing: Option<OperationId>) {
@@ -70,6 +73,7 @@ impl MainWindow {
         let state = Synchronize {
             main: self,
             operations,
+            listing: Cell::new(Listing::new(&strings)),
             strings,
             source,
             destination,
@@ -97,6 +101,7 @@ struct Synchronize<'a> {
     preview: RefCell<Preview>,
     /// When the comparison or the commit that runs started.
     started: Cell<Option<Instant>>,
+    listing: Cell<Listing>,
     list: OnceCell<ListView>,
     layout: OnceCell<Layout>,
     dpi: Cell<Dpi>,
@@ -202,6 +207,22 @@ impl Synchronize<'_> {
             preview => preview.can_commit(),
         };
         dialog::set_ok_enabled(dialog, ready);
+    }
+
+    fn sort(&self, column: usize) {
+        let Some(list) = self.list.get() else {
+            return;
+        };
+        let shown = self.listing.get();
+        let listing = shown.clicked(column);
+        let focused = {
+            let preview = self.preview.borrow();
+            (preview.comparison().zip(list.focused())).and_then(|(comparison, row)| {
+                listing.row(comparison, shown.entry(comparison, row as usize)?)
+            })
+        };
+        self.listing.set(listing);
+        list.show_sorted(COLUMNS, listing.sort, focused);
     }
 
     fn compare(&self, dialog: Hwnd) {
@@ -385,6 +406,7 @@ impl DialogProc for Synchronize<'_> {
                     right_aligned: false,
                 },
             );
+            list.show_sorted(COLUMNS, self.listing.get().sort, None);
             let _ = self.list.set(list);
         }
         self.enable(dialog);
@@ -505,6 +527,10 @@ impl DialogProc for Synchronize<'_> {
                 }
                 true
             }
+            DialogMessage::ColumnClicked { id, column } if id == C::SyncList.id() => {
+                self.sort(column);
+                true
+            }
             DialogMessage::Timer { id: POLL } => {
                 self.poll(dialog);
                 true
@@ -518,7 +544,9 @@ impl DialogProc for Synchronize<'_> {
             return None;
         }
         let preview = self.preview.borrow();
-        let entry = preview.comparison()?.entry(usize::try_from(row).ok()?)?;
+        let comparison = preview.comparison()?;
+        let index = (self.listing.get()).entry(comparison, usize::try_from(row).ok()?)?;
+        let entry = comparison.entry(index)?;
         match column {
             0 => Some(synchronize::action(&self.strings, entry.action)),
             1 => Some(entry.path.clone()),

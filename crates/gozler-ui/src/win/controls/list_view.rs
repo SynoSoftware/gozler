@@ -1,4 +1,5 @@
 use super::{child, scroll_bar_width, send, send_pointer};
+use crate::core::header_sort::HeaderSort;
 use crate::core::layout::{Px, column_sizing::cell_width};
 use crate::core::text::Text;
 use crate::win::gdi::ImageList;
@@ -42,7 +43,7 @@ mod accessibility;
 /// The results list: a list view in report and virtual mode, drawn as File
 /// Explorer draws its virtual list (DESIGN.md: Look).
 #[derive(Clone, Copy)]
-pub(crate) struct ListView(Hwnd);
+pub(crate) struct ListView(pub(super) Hwnd);
 
 /// The edge of the results list that it scrolls toward during a drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -287,6 +288,18 @@ impl ListView {
                     unsafe { send_pointer(header, HDM_SETITEMW, index, &raw const item) }
                 });
             }
+        }
+    }
+
+    /// Shows the rows, which the window has put in the order `sort`, and its
+    /// arrow on one of `columns` headers. `focused` is the new row of the
+    /// entry that had the focus, which keeps it and is selected alone.
+    pub(crate) fn show_sorted(self, columns: usize, sort: HeaderSort, focused: Option<usize>) {
+        self.show_sort(columns, Some((sort.column, !sort.descending)));
+        self.redraw_visible();
+        if let Some(row) = focused {
+            self.select_only(Some(row as u64));
+            self.ensure_visible(row as u64);
         }
     }
 

@@ -432,7 +432,7 @@ pub struct Listed {
     pub reason: Reason,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Reason {
     SynchronizationChanged,
     /// With Windows' error code.

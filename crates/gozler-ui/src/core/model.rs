@@ -5771,7 +5771,7 @@ pub(crate) mod tests {
         );
         model.set_taken(taken, [None; 2]);
         let pending = model.take_following().expect("the receipt needs following");
-        model.accept_followed(pending.run(&English));
+        model.accept_followed(pending.run(&English, &|_| String::new()));
         assert_eq!(model.search_list().selection().asked(), None);
         let filter = model
             .take_selection_filter(List::Search)
@@ -5823,14 +5823,14 @@ pub(crate) mod tests {
                 .results
                 .adopt_snapshot(ResultSnapshotId(1))
         );
-        let steps = model.accept_followed(pending.run(&English));
+        let steps = model.accept_followed(pending.run(&English, &|_| String::new()));
         assert!(!steps.queue.contains(&QueueStep::Remove(first)));
         assert!(model.taken_rows(List::Search, &[1..2]).is_empty());
         let first_pass = model.take_keep(List::Search).unwrap();
         snapshot.push(ended(second, r"D:\elsewhere"));
         model.observe_operations(snapshot.into(), Arc::default(), Instant::now());
         let pending = model.take_following().unwrap();
-        let steps = model.accept_followed(pending.run(&English));
+        let steps = model.accept_followed(pending.run(&English, &|_| String::new()));
         assert!(
             steps.queue.is_empty(),
             "no operation leaves before every list settles"
@@ -5847,7 +5847,9 @@ pub(crate) mod tests {
         assert!(model.release_operations().is_empty());
         let release = model.take_following().unwrap();
         assert_eq!(
-            model.accept_followed(release.run(&English)).queue,
+            model
+                .accept_followed(release.run(&English, &|_| String::new()))
+                .queue,
             [QueueStep::Remove(second)]
         );
     }

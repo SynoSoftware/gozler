@@ -7,6 +7,7 @@
 use super::commands::{
     CommandId, Entry, Key, Keystroke, MenuItem, menu_bar, mode_for_key, row_menu,
 };
+use super::header_sort::HeaderSort;
 use super::settings::Mode;
 use super::text::{Strings, without_access_key};
 use serde::de::Error as _;
@@ -63,6 +64,10 @@ pub(crate) fn command_place(strings: &Strings, command: CommandId) -> String {
             .find(|(c, _)| *c == command)
             .map_or_else(Vec::new, |(_, menus)| menus)
     };
+    place_in(strings, menus, command)
+}
+
+fn place_in(strings: &Strings, menus: Vec<&str>, command: CommandId) -> String {
     (menus.into_iter().chain([command.row().label]))
         .map(|key| without_access_key(strings.text(key)))
         .collect::<Vec<_>>()
@@ -102,9 +107,9 @@ pub(crate) fn command_rows(
         });
     let listed = listed_commands()
         .into_iter()
-        .map(|(command, _)| CommandRow {
+        .map(|(command, menus)| CommandRow {
             command,
-            place: command_place(strings, command),
+            place: place_in(strings, menus, command),
             keys: shortcuts
                 .of(command)
                 .iter()
@@ -117,6 +122,23 @@ pub(crate) fn command_rows(
             row.place.to_lowercase().contains(&filter) || row.keys.to_lowercase().contains(&filter)
         })
         .collect()
+}
+
+/// Puts `rows` in the order `sort` of the list's columns, Command and
+/// Shortcuts. The commands without a shortcut come last in either
+/// direction, because the person sorts by Shortcuts to see the keys in use.
+pub(crate) fn sort_rows(rows: &mut [CommandRow], sort: HeaderSort) {
+    let by_keys = sort.column == 1;
+    rows.sort_by_cached_key(|row| {
+        let keys = by_keys.then(|| row.keys.to_lowercase());
+        (keys, row.place.to_lowercase())
+    });
+    if sort.descending {
+        rows.reverse();
+    }
+    if by_keys {
+        rows.sort_by_key(|row| row.keys.is_empty());
+    }
 }
 
 /// Why a command cannot have a shortcut (DESIGN.md: The Keyboard page).

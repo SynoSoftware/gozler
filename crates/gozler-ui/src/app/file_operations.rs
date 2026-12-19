@@ -6,10 +6,11 @@
 use super::work::{CheckPurpose, DeleteAgain, QueueAccepted, QueueClient};
 use crate::core::captions::{ButtonIcon, DialogCaptions, DialogItem};
 use crate::core::file_operations::{
-    self, Bar, CARD_ICON, Detail, Failure, Layout, Metrics, QueueAction, ROW_GLYPHS, ROW_ICON, Row,
-    RowButtons, RowLine, RowPhase, Rows, Taskbar, View, icon_index,
+    self, Bar, CARD_ICON, Detail, Failure, Layout, Metrics, QueueAction, ROW_GLYPHS, ROW_ICON,
+    Report, Row, RowButtons, RowLine, RowPhase, Rows, Taskbar, View, icon_index,
 };
 use crate::core::glyph::Glyph;
+use crate::core::header_sort::HeaderSort;
 use crate::core::ids::{ControlId, DialogId};
 use crate::core::layout::{Px, Rect, button_content, button_room};
 use crate::core::operations::{QueueStep, Source, SourceStep};
@@ -40,6 +41,9 @@ use windows::Win32::Foundation::LRESULT;
 const WINDOW_CLASS: &str = "gozler.ui.file_operations";
 
 const TILES: usize = 1;
+
+/// Item and Reason, in the report and in the failure dialog.
+const REPORT_COLUMNS: usize = 2;
 
 /// The timer that scrolls the queue list while a dragged row is held above
 /// or below it.
@@ -196,6 +200,9 @@ struct Pane {
     metrics: Cell<Option<Metrics>>,
     /// What the window shows now.
     view: RefCell<Option<Arc<View>>>,
+    /// How every report's list is sorted; `None` until the person clicks a
+    /// header.
+    report_sort: Cell<Option<HeaderSort>>,
     retired: RefCell<Retirement>,
     tiles: RefCell<Option<TileApply>>,
     tile_revision: Cell<u64>,
@@ -687,6 +694,7 @@ pub(super) fn show_failure(
     captions.title.clone_from(&failure.title);
     let dialog = FailureDialog {
         failure,
+        sort: Cell::new(None),
         list: OnceCell::new(),
         columns: [
             strings.text("file_operations.column_item").to_owned(),
@@ -744,6 +752,7 @@ impl Pane {
             layout: Cell::new(Layout::default()),
             metrics: Cell::new(None),
             view: RefCell::new(None),
+            report_sort: Cell::new(None),
             retired: RefCell::default(),
             tiles: RefCell::new(None),
             tile_revision: Cell::new(0),
@@ -837,7 +846,7 @@ impl Pane {
         };
         let _ = self.controls.set(c);
         self.controls().report.show_info_tips();
-        for i in 0..2 {
+        for i in 0..REPORT_COLUMNS {
             self.controls().report.insert_column(
                 i,
                 &ListColumn {
@@ -1293,7 +1302,9 @@ impl Pane {
             .as_ref()
             .map_or(0, |r| r.outcome.listed.len() as u64);
         let report_changed = view.report.as_ref().is_some_and(|report| {
-            old_report.is_none_or(|old| !Arc::ptr_eq(&old.outcome, &report.outcome))
+            // Another outcome and another language both bring new orders.
+            let orders = |report: &Report| report.orders.as_ref().map(Arc::as_ptr);
+            old_report.map(orders) != Some(orders(report))
         });
         if let Some(report) = &view.report {
             show_text(c.title.hwnd(), &report.title);
@@ -1345,6 +1356,28 @@ impl Pane {
         }
         self.layout(hwnd);
         self.show_tiles(apply_selection, false);
+    }
+
+    /// The text of `column` in the report list's row `row`.
+    fn report_cell(&self, row: usize, column: usize) -> Option<String> {
+        let view = self.view.borrow();
+        let report = view.as_ref()?.report.as_ref()?;
+        let entry = (report.orders.as_ref()?).entry(self.report_sort.get(), row)?;
+        let text = |code| crate::win::error_text(&std::io::Error::from_raw_os_error(code as i32));
+        Some(report.cell(&self.strings.borrow(), entry, column, &text))
+    }
+
+    fn sort_report(&self, column: usize) {
+        let list = self.controls().report;
+        let shown = self.report_sort.get();
+        let sort = HeaderSort::clicked(shown, column);
+        let focused = list.focused().and_then(|row| {
+            let view = self.view.borrow();
+            let orders = view.as_ref()?.report.as_ref()?.orders.as_ref()?;
+            orders.row(sort, orders.entry(shown, row as usize)?)
+        });
+        self.report_sort.set(Some(sort));
+        list.show_sorted(REPORT_COLUMNS, sort, focused);
     }
 
     /// Shows the view's rows in the list, with the selected row selected.
@@ -1739,11 +1772,34 @@ impl Pane {
 /// items were done, and each entry that failed or was skipped with its reason.
 struct FailureDialog {
     failure: Failure,
-    columns: [String; 2],
+    columns: [String; REPORT_COLUMNS],
+    /// `None` until the person clicks a header.
+    sort: Cell<Option<HeaderSort>>,
     list: OnceCell<ListView>,
     /// After Retry: whether the person keeps Gozler running as
     /// administrator.
     retry: Cell<Option<bool>>,
+}
+
+impl FailureDialog {
+    /// The path and the reason that the list's row `row` shows.
+    fn row(&self, row: usize) -> Option<&[String; 2]> {
+        let entry = self.failure.orders.entry(self.sort.get(), row)?;
+        self.failure.rows.get(entry)
+    }
+
+    fn sort(&self, column: usize) {
+        let Some(list) = self.list.get() else {
+            return;
+        };
+        let orders = &self.failure.orders;
+        let shown = self.sort.get();
+        let sort = HeaderSort::clicked(shown, column);
+        let focused =
+            (list.focused()).and_then(|row| orders.row(sort, orders.entry(shown, row as usize)?));
+        self.sort.set(Some(sort));
+        list.show_sorted(REPORT_COLUMNS, sort, focused);
+    }
 }
 
 impl DialogProc for FailureDialog {
@@ -1807,6 +1863,10 @@ impl DialogProc for FailureDialog {
                 dialog::end(dialog, dialog::DialogEnd::Ok);
                 true
             }
+            DialogMessage::ColumnClicked { id, column } if id == ControlId::FailedList.id() => {
+                self.sort(column);
+                true
+            }
             _ => false,
         }
     }
@@ -1815,11 +1875,7 @@ impl DialogProc for FailureDialog {
         if id != ControlId::FailedList.id() {
             return None;
         }
-        let text = self
-            .failure
-            .rows
-            .get(usize::try_from(row).ok()?)?
-            .get(column)?;
+        let text = self.row(usize::try_from(row).ok()?)?.get(column)?;
         if column == 0
             && let Some(list) = self.list.get()
             && let Ok(font) = Font::of(list.hwnd())
@@ -1838,11 +1894,7 @@ impl DialogProc for FailureDialog {
 
     /// The entry's whole path and reason, which the row can show cut off.
     fn info_tip(&self, id: u16, row: usize) -> Option<String> {
-        let [path, reason] = self
-            .failure
-            .rows
-            .get(row)
-            .filter(|_| id == ControlId::FailedList.id())?;
+        let [path, reason] = self.row(row).filter(|_| id == ControlId::FailedList.id())?;
         Some(format!(
             "{path}
 {reason}"
@@ -1890,38 +1942,25 @@ impl WindowProc for Pane {
                 let c = self.controls.get()?;
                 if let Some(tip) = c.report.info_tip(&mut notification) {
                     let row = tip.row()?;
-                    let view = self.view.borrow();
-                    let report = view.as_ref()?.report.as_ref()?;
-                    let strings = self.strings.borrow();
-                    let text = |code| {
-                        crate::win::error_text(&std::io::Error::from_raw_os_error(code as i32))
-                    };
-                    return Some(tip.set(&format!(
-                        "{}\n{}",
-                        report.cell(&strings, row, 0, &text),
-                        report.cell(&strings, row, 1, &text)
-                    )));
+                    let (path, reason) = (self.report_cell(row, 0)?, self.report_cell(row, 1)?);
+                    return Some(tip.set(&format!("{path}\n{reason}")));
                 }
                 if notification.sender() == c.report.hwnd() {
                     let notify = c.report.notification(notification)?;
-                    if let ListNotify::GetDispInfo(mut info) = notify {
-                        let view = self.view.borrow();
-                        if let Some(report) = view.as_ref().and_then(|v| v.report.as_ref()) {
-                            let text = report.cell(
-                                &self.strings.borrow(),
-                                info.row() as usize,
-                                info.column(),
-                                &|code| {
-                                    crate::win::error_text(&std::io::Error::from_raw_os_error(
-                                        code as i32,
-                                    ))
-                                },
-                            );
-                            info.set_text(&text);
+                    return match notify {
+                        ListNotify::GetDispInfo(mut info) => {
+                            if let Some(text) = self.report_cell(info.row() as usize, info.column())
+                            {
+                                info.set_text(&text);
+                            }
+                            Some(LRESULT(0))
                         }
-                        return Some(LRESULT(0));
-                    }
-                    return None;
+                        ListNotify::ColumnClick(column) => {
+                            self.sort_report(column);
+                            Some(LRESULT(0))
+                        }
+                        _ => None,
+                    };
                 }
                 let notification = c.list.notification(notification)?;
                 let blocked = self.tiles_blocked.get() || self.applying_tiles.get();

@@ -180,7 +180,7 @@ pub(crate) trait Numbers {
     fn decimal_separator(&self) -> &str;
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Message {
     One(String),
     Counted { one: String, other: String },
@@ -202,7 +202,7 @@ impl Message {
 
 /// One loaded language, with its fallback to the parent language already
 /// applied. It does not change; a language switch loads a new one.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Strings {
     messages: Arc<HashMap<String, Message>>,
 }

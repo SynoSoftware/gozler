@@ -133,6 +133,10 @@ pub(in crate::app) struct Work {
     retired: Retirement,
 }
 
+fn windows_text(code: u32) -> String {
+    crate::win::error_text(&io::Error::from_raw_os_error(code as i32))
+}
+
 impl Work {
     pub(super) fn new(waker: OpenWaker) -> Self {
         Self {
@@ -140,17 +144,13 @@ impl Work {
                 waker.clone(),
                 Replacement::Finish,
                 |follow: &Follow| follow.input.items(),
-                |follow, _| follow.input.run(&follow.numbers),
+                |follow, _| follow.input.run(&follow.numbers, &windows_text),
             ),
             reporting: Task::pass(
                 waker.clone(),
                 Replacement::Finish,
                 |report: &Report| report.input.items(),
-                |report, _| {
-                    report.input.run(&report.numbers, &|code| {
-                        crate::win::error_text(&io::Error::from_raw_os_error(code as i32))
-                    })
-                },
+                |report, _| report.input.run(&report.numbers, &windows_text),
             ),
             paths: List::ALL
                 .into_iter()

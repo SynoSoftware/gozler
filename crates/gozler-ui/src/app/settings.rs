@@ -18,6 +18,7 @@ use crate::core::commands::{CommandId, Key, Keystroke, kept_by_commander};
 use crate::core::dates::DateFormat;
 use crate::core::fetch::Purpose;
 use crate::core::glyph::Glyph;
+use crate::core::header_sort::HeaderSort;
 use crate::core::ids::{ControlId, DialogId};
 use crate::core::include::{AfterOk, SummaryRow};
 use crate::core::layout::{Px, Rect, StatusLayout, StatusWidths};
@@ -29,7 +30,7 @@ use crate::core::settings::{
     SettingsValues, WearAlarm, WearLine,
 };
 use crate::core::shortcuts::{
-    CommandRow, CommandShortcuts, ShowShortcut, command_place, command_rows,
+    CommandRow, CommandShortcuts, ShowShortcut, command_place, command_rows, sort_rows,
 };
 use crate::core::speed::{self, ENGINES, Speed, SpeedNumber, SpeedPreset, ring_blocks};
 use crate::core::text::{LANGUAGES, LanguageChoice, SizeFormat, Strings, without_access_key};
@@ -387,6 +388,8 @@ pub(super) struct SettingsDialog<'a> {
     shown: Cell<Option<SettingsPage>>,
     /// The commands the Keyboard page lists, after its filter.
     commands: RefCell<Vec<CommandRow>>,
+    /// `None` while the commands show in the menus' order.
+    command_sort: Cell<Option<HeaderSort>>,
     /// What the Index page shows, so a refresh sets only what changed.
     index: RefCell<Option<IndexCaptions>>,
     /// The rows that Folders Gozler indexes shows, whose tooltips list the
@@ -447,6 +450,7 @@ impl<'a> SettingsDialog<'a> {
             listed: RefCell::new(SettingsPage::ALL.to_vec()),
             shown: Cell::new(None),
             commands: RefCell::new(Vec::new()),
+            command_sort: Cell::new(None),
             index: RefCell::new(None),
             include_rows: RefCell::new(Vec::new()),
             seen: RefCell::new(String::new()),
@@ -1312,7 +1316,7 @@ impl<'a> SettingsDialog<'a> {
             .control(SettingsPage::Keyboard, ControlId::KeyboardFilter)
             .map(Hwnd::text)
             .unwrap_or_default();
-        let rows = {
+        let mut rows = {
             let draft = self.draft.borrow();
             command_rows(
                 &self.strings,
@@ -1321,6 +1325,9 @@ impl<'a> SettingsDialog<'a> {
                 &filter,
             )
         };
+        if let Some(sort) = self.command_sort.get() {
+            sort_rows(&mut rows, sort);
+        }
         let index = selected
             .and_then(|command| rows.iter().position(|row| row.command == command))
             .or((!rows.is_empty()).then_some(0));
@@ -1349,6 +1356,15 @@ impl<'a> SettingsDialog<'a> {
             }
         }
         self.fill_keys(0);
+    }
+
+    fn sort_commands(&self, column: usize) {
+        let sort = HeaderSort::clicked(self.command_sort.get(), column);
+        self.command_sort.set(Some(sort));
+        if let Some(list) = self.command_list() {
+            list.show_sort(2, sort);
+        }
+        self.fill_commands(self.selected_command());
     }
 
     /// Lists the selected command's shortcuts, with the one at `selected`
@@ -3067,6 +3083,10 @@ impl DialogProc for SettingsDialog<'_> {
                     self.modify_folders(dialog);
                 }
                 on_row
+            }
+            DialogMessage::ColumnClicked { id, column } if is(id, ControlId::KeyboardCommands) => {
+                self.sort_commands(column);
+                true
             }
             DialogMessage::Timer { id: INDEX_TIMER } => {
                 self.main.settings.refresh_volume_labels(self.main);

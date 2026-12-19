@@ -14,9 +14,11 @@ pub(crate) use layout::{CARD_ICON, Layout, Metrics, ROW_ICON};
 use super::captions::{Guard, Question, QuestionBody};
 use super::commands::{Mark, MenuNode};
 use super::glyph::Glyph;
+use super::header_sort::HeaderSort;
 use super::layout::Px;
 use super::panel::same_folder;
 use super::text::{Numbers, Strings, bytes, name_of, without_access_key};
+use gozler_fileops::names::fold;
 use gozler_fileops::{
     Destination, End, Listed, Lookup, NoRoom, Operation, OperationId, Outcome, Reason, Refusal,
     Request, Running, Shortfalls, SourcesFolder, State, Total,
@@ -202,6 +204,72 @@ pub(crate) struct Report {
     pub(crate) title: String,
     pub(crate) summary: String,
     pub(crate) outcome: Arc<Outcome>,
+    /// The language of the reasons that `orders` sorts by.
+    strings: Strings,
+    /// `None` until [`Report::sort_rows`], which the pass that builds the
+    /// view runs.
+    pub(crate) orders: Option<Arc<Orders>>,
+}
+
+/// The listed entries in the ascending order of each column of their list,
+/// Item and Reason, worked out off the window's thread, so a click on a
+/// header only picks one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Orders([Order; 2]);
+
+/// One column's order: the entry at each place, and each entry's place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Order {
+    entries: Vec<usize>,
+    places: Vec<usize>,
+}
+
+impl Orders {
+    /// `texts` are the [`reason_texts`] of `listed`.
+    fn of(listed: &[Listed], texts: &HashMap<Reason, String>) -> Orders {
+        let folded = |text: &str| fold(&text.encode_utf16().collect::<Vec<u16>>());
+        let paths: Vec<Vec<u16>> = (listed.iter())
+            .map(|entry| folded(&entry.path.to_string_lossy()))
+            .collect();
+        let mut by_item: Vec<usize> = (0..listed.len()).collect();
+        by_item.sort_by(|&a, &b| paths[a].cmp(&paths[b]));
+        let mut words: Vec<Vec<u16>> = texts.values().map(|text| folded(text)).collect();
+        words.sort_unstable();
+        // Two reasons with the same text get one rank, so they make one group.
+        let ranks: HashMap<Reason, usize> = (texts.iter())
+            .map(|(&reason, text)| {
+                let text = folded(text);
+                (reason, words.partition_point(|word| *word < text))
+            })
+            .collect();
+        // The stable sort keeps each reason's entries in the order of their
+        // paths without comparing a path again.
+        let mut by_reason = by_item.clone();
+        by_reason.sort_by_key(|&entry| ranks[&listed[entry].reason]);
+        Orders([by_item, by_reason].map(|entries| {
+            let mut places = vec![0; entries.len()];
+            for (place, &entry) in entries.iter().enumerate() {
+                places[entry] = place;
+            }
+            Order { entries, places }
+        }))
+    }
+
+    /// The entry that `row` shows; unsorted, the entries show in the order
+    /// the operation listed them.
+    pub(crate) fn entry(&self, sort: Option<HeaderSort>, row: usize) -> Option<usize> {
+        let Some(sort) = sort else {
+            return Some(row);
+        };
+        let entries = &self.0.get(sort.column)?.entries;
+        Some(entries[sort.place(row, entries.len())?])
+    }
+
+    /// The row that shows `entry`.
+    pub(crate) fn row(&self, sort: HeaderSort, entry: usize) -> Option<usize> {
+        let places = &self.0.get(sort.column)?.places;
+        sort.place(*places.get(entry)?, places.len())
+    }
 }
 
 pub(crate) fn is_transfer(request: &Request) -> bool {
@@ -906,6 +974,8 @@ pub(crate) fn view(
                 }
             },
             outcome: Arc::clone(outcome),
+            strings: strings.clone(),
+            orders: None,
         })
     });
     let preparing =
@@ -2318,6 +2388,7 @@ pub(crate) struct Failure {
     pub(crate) body: String,
     /// Each entry's path and reason.
     pub(crate) rows: Vec<[String; 2]>,
+    pub(crate) orders: Orders,
     /// The sources of a delete that Windows denied some items, which Retry
     /// deletes again in a copy that runs as administrator; `None` when the
     /// dialog offers no Retry.
@@ -2343,15 +2414,9 @@ pub(crate) fn failure(
     if !reports(outcome) {
         return None;
     }
-    let rows: Vec<[String; 2]> = outcome
-        .listed
-        .iter()
-        .map(|listed| {
-            [
-                text_of(&listed.path),
-                reason_text(strings, listed.reason, windows_text),
-            ]
-        })
+    let texts = reason_texts(strings, &outcome.listed, windows_text);
+    let rows: Vec<[String; 2]> = (outcome.listed.iter())
+        .map(|listed| [text_of(&listed.path), texts[&listed.reason].clone()])
         .collect();
     let count = rows.len() as u64;
     let done = strings.count("file_operations.done", outcome.items, numbers, &[]);
@@ -2395,12 +2460,49 @@ pub(crate) fn failure(
         title: strings.text(kind_of(request).name).to_owned(),
         instruction,
         body,
+        orders: Orders::of(&outcome.listed, &texts),
         rows,
         retry_sources,
     })
 }
 
+/// The text of each reason in `listed`, asked for once, because a long list
+/// holds few reasons and Windows formats each text anew.
+fn reason_texts(
+    strings: &Strings,
+    listed: &[Listed],
+    windows_text: &dyn Fn(u32) -> String,
+) -> HashMap<Reason, String> {
+    let mut texts = HashMap::new();
+    for entry in listed {
+        texts
+            .entry(entry.reason)
+            .or_insert_with_key(|&reason| reason_text(strings, reason, windows_text));
+    }
+    texts
+}
+
 impl Report {
+    /// Fills in the orders: those of `prior`, the report shown before, when
+    /// it lists the same outcome in the same language, because the view is
+    /// built again for each step of a running transfer.
+    pub(crate) fn sort_rows(
+        &mut self,
+        prior: Option<&Report>,
+        windows_text: &dyn Fn(u32) -> String,
+    ) {
+        self.orders = prior
+            .filter(|prior| {
+                Arc::ptr_eq(&prior.outcome, &self.outcome) && prior.strings == self.strings
+            })
+            .and_then(|prior| prior.orders.clone())
+            .or_else(|| {
+                let listed = &self.outcome.listed;
+                let texts = reason_texts(&self.strings, listed, windows_text);
+                Some(Arc::new(Orders::of(listed, &texts)))
+            });
+    }
+
     pub(crate) fn summary(
         &self,
         strings: &Strings,
@@ -2555,6 +2657,40 @@ mod tests {
                 None
             )
         );
+    }
+
+    /// A reason beside another entry's path sends the person to the wrong
+    /// file, and the focus must stay on the entry that had it.
+    #[test]
+    fn a_sort_by_reason_groups_each_reason_and_keeps_its_paths() {
+        let (in_use, denied) = (Reason::Failed(32), Reason::Failed(5));
+        let entry = |path, reason| Listed {
+            path: PathBuf::from(path),
+            reason,
+        };
+        let listed = [
+            entry(r"C:\c", in_use),
+            entry(r"C:\B", denied),
+            entry(r"C:\a", in_use),
+        ];
+        let texts = HashMap::from([
+            (in_use, "The file is in use".to_owned()),
+            (denied, "Access is denied".to_owned()),
+        ]);
+        let orders = Orders::of(&listed, &texts);
+        let by_reason = HeaderSort::clicked(None, 1);
+        let shown = |sort| -> Vec<usize> {
+            (0..listed.len())
+                .map(|row| {
+                    let entry = orders.entry(Some(sort), row).expect("a shown row");
+                    assert_eq!(orders.row(sort, entry), Some(row));
+                    entry
+                })
+                .collect()
+        };
+        assert_eq!(shown(by_reason), [1, 2, 0]);
+        assert_eq!(shown(HeaderSort::clicked(Some(by_reason), 1)), [0, 2, 1]);
+        assert_eq!(orders.entry(Some(by_reason), 3), None);
     }
 
     /// A full disk names the file that did not fit, so a copy that stops

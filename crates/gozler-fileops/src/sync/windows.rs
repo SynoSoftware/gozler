@@ -328,49 +328,57 @@ impl Roots {
         let compare = || {
             self.current()?;
             let source = enumerate(&self.source, cancel, pause)?;
-            let mut destination = enumerate(&self.destination, cancel, pause)?;
+            let destination = enumerate(&self.destination, cancel, pause)?;
             let mut entries = Vec::with_capacity(source.len() + destination.len());
             let mut summary = ComparisonSummary::default();
             let mut required = Vec::with_capacity(source.len());
-            for (key, node) in source {
-                stopped(cancel, pause)?;
-                let action = match destination.remove(&key) {
-                    None => {
-                        summary.additions += 1;
-                        SyncAction::Add
-                    }
-                    Some(other) if node.folder != other.folder => {
-                        summary.conflicts += 1;
-                        SyncAction::Conflict
-                    }
-                    Some(other) if node.matches(&other) => {
-                        summary.unchanged += 1;
-                        SyncAction::Unchanged
-                    }
-                    Some(_) => {
-                        summary.replacements += 1;
-                        SyncAction::Replace
-                    }
-                };
-                entries.push(ComparisonEntry {
-                    path: String::from_utf16_lossy(&node.path),
-                    action,
-                });
-                required.push(node);
-            }
             let mut extras = Vec::new();
-            for node in destination.into_values() {
+            let mut source = source.into_iter().peekable();
+            let mut destination = destination.into_iter().peekable();
+            loop {
                 stopped(cancel, pause)?;
+                // Both trees come in the order of their folded paths, so the
+                // lower of two paths is in its own tree only.
+                let order = match (source.peek(), destination.peek()) {
+                    (None, None) => break,
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (Some((wanted, _)), Some((present, _))) => wanted.cmp(present),
+                };
+                if let Some((_, node)) = source.next_if(|_| order.is_le()) {
+                    let action = match destination.next_if(|_| order.is_eq()) {
+                        None => {
+                            summary.additions += 1;
+                            SyncAction::Add
+                        }
+                        Some((_, other)) if node.folder != other.folder => {
+                            summary.conflicts += 1;
+                            SyncAction::Conflict
+                        }
+                        Some((_, other)) if node.matches(&other) => {
+                            summary.unchanged += 1;
+                            SyncAction::Unchanged
+                        }
+                        Some(_) => {
+                            summary.replacements += 1;
+                            SyncAction::Replace
+                        }
+                    };
+                    let path = String::from_utf16_lossy(&node.path);
+                    entries.push(ComparisonEntry { path, action });
+                    required.push(node);
+                    continue;
+                }
+                let (_, node) = (destination.next())
+                    .expect("the lower path is the destination's when it is not the source's");
                 summary.extras += 1;
                 let action = if self.mirror {
                     SyncAction::Delete
                 } else {
                     SyncAction::Keep
                 };
-                entries.push(ComparisonEntry {
-                    path: String::from_utf16_lossy(&node.path),
-                    action,
-                });
+                let path = String::from_utf16_lossy(&node.path);
+                entries.push(ComparisonEntry { path, action });
                 if self.mirror {
                     let entry = self
                         .destination
@@ -418,7 +426,7 @@ impl Roots {
                 .sum(),
         };
         Ok(Review {
-            comparison: Arc::new(Comparison { entries, summary }),
+            comparison: Arc::new(Comparison::new(entries, summary)),
             roots: self,
             source,
             extras,

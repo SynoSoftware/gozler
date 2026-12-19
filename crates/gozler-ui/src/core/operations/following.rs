@@ -202,7 +202,11 @@ impl Following {
         items
     }
 
-    pub(crate) fn run(mut self, numbers: &dyn Numbers) -> Followed {
+    pub(crate) fn run(
+        mut self,
+        numbers: &dyn Numbers,
+        windows_text: &dyn Fn(u32) -> String,
+    ) -> Followed {
         let prior_speed = self
             .prior
             .as_ref()
@@ -287,6 +291,10 @@ impl Following {
         );
         if let Some(prior) = &self.prior_view {
             view.rows.reuse_order(&prior.rows);
+        }
+        if let Some(report) = &mut view.report {
+            let prior = self.prior_view.as_ref();
+            report.sort_rows(prior.and_then(|view| view.report.as_ref()), windows_text);
         }
         let view = Arc::new(view);
         let caption = self.operations.transfer_caption(&self.strings, numbers);
