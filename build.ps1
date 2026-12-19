@@ -25,6 +25,10 @@ param(
     # Builds the release executables, which the probe measures, because the
     # memory budget is measured on what ships.
     [switch] $Release,
+    # With -Release, builds only this program, because most of a full release
+    # build is the window, which a change to the command line can leave out.
+    [ValidateSet('gozler', 'gozlerd', 'gozler-ui')]
+    [string] $Only,
     # With -Release, adds the window's pseudo-language qps-ploc, which the
     # probe's screenshots use to show where a longer translation clips.
     [switch] $Pseudo
@@ -34,6 +38,7 @@ $ErrorActionPreference = 'Stop'
 if ($Against -and -not $Bench) {
     throw '-Against needs -Bench, the filter of the benches to compare'
 }
+if ($Only -and -not $Release) { throw '-Only needs -Release' }
 
 function Invoke-Cargo {
     Write-Host "cargo $args"
@@ -123,7 +128,8 @@ try {
         # RUSTFLAGS would replace the static CRT flag in .cargo/config.toml, and
         # the installed service would then need vcruntime140.dll.
         $env:RUSTFLAGS = $null
-        Invoke-Cargo build --release --workspace @features
+        $program = if ($Only) { @('--bin', $Only) } else { @() }
+        Invoke-Cargo build --release --workspace @program @features
     }
     elseif ($Against) {
         # One source measures up to twice as slow in one run as in another,

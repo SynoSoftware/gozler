@@ -11,6 +11,9 @@ pwsh ./build.ps1
 pwsh ./build.ps1 -Release
 ```
 
+Most of the release build is the window. To build one program alone, name it,
+such as `pwsh ./build.ps1 -Release -Only gozler`.
+
 The programs are written to `target\release`:
 
 | Program | Purpose |
