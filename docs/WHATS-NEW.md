@@ -1,5 +1,44 @@
 # What's new
 
+## Gozler 0.6.4
+
+Copy big folders without waiting for one last file, find out when a program writes far too much to your disk, and see which folders hold the most files.
+
+### Copy with fewer surprises
+
+- **Don't wait for one last big file.** On SSDs and USB flash drives, your largest files go first, so you're not left watching the biggest one at the end.
+- **Know right away when a file won't fit.** FAT32 drives can't hold files of 4 GB or more. You now find out before the file starts to copy, not 4 GB later.
+
+### Protect your SSD
+
+- **Catch a runaway program or copy.** You can get a warning when a program writes 8 GB in an hour, or when a folder keeps being copied into itself. Both are on in a new install. If you're updating, turn them on in **File > Settings > SSD wear**.
+- **Update without losing your choices.** Setup now shows the settings you already chose, whichever version you're coming from.
+
+### Get to the answer faster
+
+- **See which folders hold the most files.** Click the **Files** or **Folders** header to put the highest counts first, subfolders included.
+- **Synchronize with confidence.** In **Synchronize folders**, click **Action** to see everything that will be deleted in one place before you start.
+- **Fix failures one cause at a time.** In the list of failed items, click **Reason** to group the ones that share a problem.
+- **See search results folder by folder.** In Commander, search in a panel and click the **Folder** header.
+- **Pick a free shortcut.** In **File > Settings > Keyboard**, click **Shortcuts** to see the ones in use together.
+
+### Stay on top of your transfers
+
+- **See the details in one click.** Click the transfer in the status bar to open File transfers, or double-click to see it full screen. To close it, use **View > File transfers**.
+- **Pause or cancel from where you are.** Right-click the transfer in the status bar. If something failed, you'll find the report there too.
+
+### Know when your drives are ready
+
+- **Check every drive at a glance.** `gozler --status` now shows a table with one row for each drive. While a drive is being indexed, you can see how far along it is, as in `indexing 54%`.
+- **Using `--status` in a script?** Switch to `gozler --status --json`, because the text has a new layout.
+
+### Fixed
+
+- In the Viewer, **Copy** and **Find** could give you the wrong text after another program changed the file. You're now told that it changed, and F2 reads it again.
+- When a folder link failed to copy, trying again failed too. You can now try again.
+
+[Full changelog](https://github.com/SynoSoftware/gozler/compare/v0.6.3...v0.6.4)
+
 ## Gozler 0.6.3
 
 ### Dark mode

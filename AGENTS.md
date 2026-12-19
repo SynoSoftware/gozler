@@ -18,8 +18,9 @@ the crate.
   issue. When a plan is done, its rules move into `docs/DESIGN.md` and the
   help, and the plan is deleted, because a finished plan read as current
   misleads.
-- `docs/WRITING.md` says how the help, the messages, the exit-code meanings
-  and the window's text read. Read it before you change any of them.
+- `docs/WRITING.md` says how the help, the messages, the exit-code meanings,
+  the window's text and the release notes in `docs/WHATS-NEW.md` read. Read it
+  before you change any of them.
 - `docs/COMMENTS.md` says when code earns a comment and what a doc comment
   holds. Read it before you add, change or review a comment, and check every
   comment your diff adds against it before you finish.
