@@ -5953,10 +5953,6 @@ impl WindowProc for MainWindow {
                     .panels
                     .on_panel_char(self, target, character, alt),
             ))),
-            Message::CtlColorEdit { colors, control } => self
-                .controls()
-                .panels
-                .path_box_colors(self, colors, control),
             Message::DeviceRemoval {
                 removal,
                 notification,

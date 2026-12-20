@@ -14,14 +14,13 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, LRESULT, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLOR_3DLIGHT, COLOR_BTNTEXT,
-    COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-    CreateBitmap, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DEFAULT_CHARSET,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE,
-    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_SEMIBOLD,
-    GGI_MARK_NONEXISTING_GLYPHS, GdiFlush, GetDC, GetGlyphIndicesW, GetObjectW, GetSysColor,
-    GetSysColorBrush, GetTextFaceW, GetTextMetricsW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-    LOGFONTW, ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode, SetTextColor,
-    TEXTMETRICW, TRANSPARENT,
+    COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreateFontIndirectW, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
+    DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
+    DeleteObject, DrawTextW, FW_BOLD, FW_SEMIBOLD, GGI_MARK_NONEXISTING_GLYPHS, GdiFlush, GetDC,
+    GetGlyphIndicesW, GetObjectW, GetSysColor, GetSysColorBrush, GetTextFaceW, GetTextMetricsW,
+    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, ReleaseDC, SYS_COLOR_INDEX, SelectObject,
+    SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -947,12 +946,6 @@ impl StaticColors {
         self.on_window(muted_text())
     }
 
-    /// The system highlight colours, as the active panel's path box shows
-    /// them while it does not have the focus (DESIGN.md: A panel).
-    pub(crate) fn highlight(self) -> LRESULT {
-        self.on(COLOR_HIGHLIGHTTEXT, COLOR_HIGHLIGHT)
-    }
-
     /// The brush of a divider between the main window's panes or a
     /// dialog's groups, which fills the whole control.
     pub(crate) fn divider(self) -> LRESULT {
@@ -960,16 +953,12 @@ impl StaticColors {
     }
 
     fn on_window(self, text: SYS_COLOR_INDEX) -> LRESULT {
-        self.on(text, COLOR_WINDOW)
-    }
-
-    fn on(self, text: SYS_COLOR_INDEX, ground: SYS_COLOR_INDEX) -> LRESULT {
         // SAFETY: a stale DC makes the calls fail.
         unsafe {
             SetTextColor(self.0, system_color(text));
-            SetBkColor(self.0, system_color(ground));
+            SetBkColor(self.0, system_color(COLOR_WINDOW));
         }
-        LRESULT(system_brush(ground).0 as isize)
+        LRESULT(system_brush(COLOR_WINDOW).0 as isize)
     }
 }
 

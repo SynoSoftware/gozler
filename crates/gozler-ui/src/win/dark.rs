@@ -248,9 +248,9 @@ struct Palette {
     window_text: COLORREF,
     /// `COLOR_GRAYTEXT`.
     gray: COLORREF,
-    /// `COLOR_HIGHLIGHT`, the active path box's, and the selected rows' in
-    /// the list that has the focus. As in light mode, the selection is
-    /// blue and the focused row gray, so the two never look alike.
+    /// `COLOR_HIGHLIGHT`, and the selected rows' in the list that has the
+    /// focus. As in light mode, the selection is blue and the focused row
+    /// gray, so the two never look alike.
     selection: COLORREF,
     rows: RowColours,
     menu_bar: MenuBar,

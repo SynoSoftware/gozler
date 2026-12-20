@@ -29,7 +29,6 @@ use crate::core::work::Waiting;
 use crate::win::controls::{Button, DropDownList, Edit, Label, ListColumn, ListView};
 use crate::win::dialog::DialogEnd;
 use crate::win::folder::{self, PanelEvent, Removal};
-use crate::win::gdi::StaticColors;
 use crate::win::notify::{CustomDraw, DispInfo, DrawAnswer, DrawStage, ListNotify};
 use crate::win::{self, Hwnd, shell};
 use gozler_core::types::{SortDir, SortKey, SortSpec};
@@ -333,14 +332,11 @@ impl Panels {
                 self.on_look_in(window, hwnd, side);
             }
         } else if let Some(side) = self.panel_path(event.sender()) {
-            // The active path box shows the highlight colors only while it
-            // does not have the focus; a path left without Enter goes back.
             let path = self.panel(side).path;
             if path.focused(event) {
                 self.activate_panel(window, side, false);
-                path.hwnd().invalidate();
             } else if path.unfocused(event) {
-                path.hwnd().invalidate();
+                // A path left without Enter goes back.
                 self.show_panel(window, side);
             }
         } else if let Some(side) = Side::BOTH
@@ -1514,7 +1510,7 @@ impl Panels {
     }
 
     /// Makes `side` the active panel, and with `focus` gives its list the
-    /// focus. The path boxes show which is active.
+    /// focus.
     pub(super) fn activate_panel(&self, window: &MainWindow, side: Side, focus: bool) {
         let changed = window.model.borrow_mut().panels_mut().activate(side);
         // A click in the other panel closes this one's quick search box.
@@ -1523,9 +1519,6 @@ impl Panels {
             self.panel(side).list.hwnd().focus();
         }
         if changed {
-            for side in Side::BOTH {
-                self.panel(side).path.hwnd().invalidate();
-            }
             window.update_status();
             window.note_saved_state(self.panel(side).list.hwnd().parent());
         }
@@ -2699,20 +2692,6 @@ impl Panels {
         } else {
             DrawAnswer::Default
         }
-    }
-
-    /// The colors of a path box: the system highlight for the active
-    /// panel's while it does not have the focus, as Total Commander shows
-    /// its active path (DESIGN.md: A panel).
-    pub(super) fn path_box_colors(
-        &self,
-        window: &MainWindow,
-        colors: StaticColors,
-        control: Hwnd,
-    ) -> Option<LRESULT> {
-        let side = self.panel_path(control)?;
-        let active = window.model.borrow().panels().active() == side;
-        (active && Hwnd::focused() != Some(control)).then(|| colors.highlight())
     }
 
     /// Windows asks to remove, or removed, the drive whose watch it names
