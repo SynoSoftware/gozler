@@ -1,9 +1,14 @@
 use super::{child, send, send_pointer};
 use crate::core::glyph::Glyph;
-use crate::core::layout::{self, Px, icon_glyph_height};
-use crate::win::gdi::{Font, TextMeter, glyph_icon, icons_shown};
+use crate::core::layout::{self, Px, glyph_gap, icon_glyph_height};
+use crate::win::dark::{StatusColours, brush, status_colours};
+use crate::win::gdi::{Font, TextMeter, draw_text, glyph_icon, icons_shown, paint_buffered};
 use crate::win::{Hwnd, wide};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FillRect, HDC,
+    HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+};
 use windows::Win32::UI::Controls::{
     NMHDR, SB_GETICON, SB_GETPARTS, SB_GETRECT, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_GETTIPTEXTW,
     SB_SETICON, SB_SETMINHEIGHT, SB_SETPARTS, SB_SETTEXTW, SB_SETTIPTEXTW, SBARS_TOOLTIPS,
@@ -11,9 +16,10 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetParent, GetWindowLongPtrW, GetWindowRect, IsChild, SendMessageW,
-    SetWindowLongPtrW, WM_COMMAND, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_NCDESTROY, WM_NOTIFY,
-    WM_SIZE, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_THICKFRAME,
+    DI_NORMAL, DrawIconEx, GWL_STYLE, GetParent, GetWindowLongPtrW, GetWindowRect, HICON, IsChild,
+    SendMessageW, SetWindowLongPtrW, WM_COMMAND, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WS_CLIPCHILDREN,
+    WS_EX_CONTROLPARENT, WS_THICKFRAME,
 };
 
 /// The status bar, which sizes itself to its font at the window's bottom.
@@ -203,6 +209,79 @@ impl StatusBar {
         crate::win::from_rect(self.native_part_rect(part))
     }
 
+    /// Paints the bar as Windows' dark one looks, on a Windows that has
+    /// none: its ground, a line above it, and each part's icon, text and
+    /// divider. The parts stay Windows', with their texts, tooltips and
+    /// accessibility.
+    fn paint(self, dc: HDC, colours: StatusColours) {
+        let size = self.0.client_size();
+        let dpi = self.0.dpi();
+        let gap = glyph_gap(dpi).0;
+        let side = icon_glyph_height(dpi).0;
+        let fill = |left, top, right, bottom, colour| {
+            let rect = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            // SAFETY: the caller's DC, a local, and a brush that lives as
+            // long as the thread.
+            unsafe { FillRect(dc, &rect, brush(colour)) };
+        };
+        fill(0, 0, size.width.0, size.height.0, colours.ground);
+        fill(0, 0, size.width.0, 1, colours.divider);
+        let font = Font::of(self.0).ok();
+        // SAFETY: plain values on the caller's DC; the font is selected back
+        // out before it is dropped.
+        let previous = unsafe {
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, colours.text);
+            font.as_ref()
+                .map(|font| SelectObject(dc, HGDIOBJ(font.handle().0)))
+        };
+        let parts = usize::try_from(send(self.0, SB_GETPARTS, 0, 0)).unwrap_or(0);
+        for part in 0..parts {
+            let rect = self.native_part_rect(part);
+            if part + 1 < parts {
+                fill(
+                    rect.right - 1,
+                    rect.top,
+                    rect.right,
+                    rect.bottom,
+                    colours.divider,
+                );
+            }
+            let mut room = RECT {
+                left: rect.left + gap,
+                right: rect.right - 1,
+                ..rect
+            };
+            let icon = send(self.0, SB_GETICON, part, 0);
+            if icon != 0 {
+                let top = (rect.top + rect.bottom - side) / 2;
+                let icon = HICON(icon as *mut _);
+                // SAFETY: the caller's DC, and an icon that `glyph_icon`
+                // keeps alive.
+                let _ =
+                    unsafe { DrawIconEx(dc, room.left, top, icon, side, side, 0, None, DI_NORMAL) };
+                room.left += side + gap;
+            }
+            let text = self.text(part);
+            // A leading tab centres a part's text, as Windows' bar reads it.
+            let (text, place) = match text.strip_prefix('\t') {
+                Some(text) => (text, DT_CENTER),
+                None => (text.as_str(), DT_LEFT),
+            };
+            let flags = place | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+            draw_text(dc, text, &mut room, flags);
+        }
+        if let Some(previous) = previous {
+            // SAFETY: as above.
+            unsafe { SelectObject(dc, previous) };
+        }
+    }
+
     fn native_part_rect(self, part: usize) -> RECT {
         let mut rect = RECT::default();
         // SAFETY: `rect` is a local the message fills in.
@@ -236,7 +315,8 @@ impl StatusBar {
 
 /// The procedure of the status bar, before its own: it passes the
 /// notifications of the controls in its parts to its parent, which handles
-/// them as its own controls', and answers their colour requests while dark.
+/// them as its own controls', answers their colour requests while dark, and
+/// paints the bar where Windows has no dark one.
 unsafe extern "system" fn status_bar_procedure(
     hwnd: HWND,
     msg: u32,
@@ -253,11 +333,27 @@ unsafe extern "system" fn status_bar_procedure(
         WM_NOTIFY => unsafe { IsChild(hwnd, (*(lparam.0 as *const NMHDR)).hwndFrom) }.as_bool(),
         _ => false,
     };
+    if let Some(colours) = status_colours() {
+        let bar = StatusBar(Hwnd(hwnd));
+        match msg {
+            WM_PAINT => {
+                paint_buffered(bar.0, |dc| bar.paint(dc, colours));
+                return LRESULT(0);
+            }
+            WM_ERASEBKGND => return LRESULT(1),
+            // A control in a part asks for the ground behind it.
+            WM_PRINTCLIENT => {
+                bar.paint(HDC(wparam.0 as *mut _), colours);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
+    }
     match msg {
         // The labels in its parts, on its ground.
         WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC => {
             if let Some(answer) =
-                crate::win::dark::answer(msg, wparam, crate::win::dark::Ground::Status)
+                crate::win::dark::answer(msg, wparam, lparam, crate::win::dark::Ground::Status)
             {
                 return answer;
             }

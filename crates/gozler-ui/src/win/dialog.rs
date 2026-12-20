@@ -438,6 +438,8 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                 unsafe { SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, answer) };
                 return 1;
             }
+            // SAFETY: as above.
+            unsafe { super::dark::column_lines(lparam) };
             // SAFETY: WM_NOTIFY's lparam points to an NMHDR.
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             let id = header.idFrom as u16;
@@ -969,7 +971,8 @@ fn control_colors(message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
     if control_id(Hwnd(HWND(lparam.0 as *mut _))) == ControlId::Divider.id() {
         return StaticColors::from_wparam(wparam).divider().0;
     }
-    super::dark::answer(message, wparam, super::dark::Ground::Dialog).map_or(0, |answer| answer.0)
+    super::dark::answer(message, wparam, lparam, super::dark::Ground::Window)
+        .map_or(0, |answer| answer.0)
 }
 
 /// The control ID of `control`, a dialog's or a page's.

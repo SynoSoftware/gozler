@@ -236,7 +236,7 @@ and status bar.
 | D1 | Reverse "No dark mode" in `docs/DESIGN.md` | Approved. `docs/DESIGN.md` now says "Dark mode is full and flips at once" |
 | D2 | May gozler paint the menu bar? | Approved: option 1, paint only while dark. Windows' bar stays, and gozler answers two paint messages for it while dark; in light mode and high contrast Windows draws the bar. Options 2 (paint in light and in dark) and 3 (a bar that gozler writes whole) were not chosen. See "Permission request 1" |
 | D3 | May gozler paint the status bar's part texts, only if Windows' dark status bar shows dark text? | Approved: the owner wants true light and dark mode. Still used only if a build shows dark text. See "Permission request 2" |
-| D4 | What does a Windows build without the `DarkMode_DarkTheme` visual style show? | Approved: light, with the button unavailable, only where dark mode cannot work. See "Older Windows builds" |
+| D4 | What does a Windows build without the `DarkMode_DarkTheme` visual style show? | Replaced on 2026-12-19: dark, with the gaps painted. See "Older Windows builds" |
 | D5 | May the two date pickers and the hot key control become edit boxes, in light and in dark? | Left to the design: yes, as "Controls that have no dark form" says |
 
 ### Evidence on the owner's machine
@@ -405,14 +405,13 @@ only when a read fails.
 
 | Palette colour | Read from `DarkMode_DarkTheme` | Fallback |
 | --- | --- | --- |
-| `COLOR_WINDOW` (the main window, the Viewer, a list's ground) | `ListView` | RGB(32, 32, 32) |
-| `COLOR_BTNFACE` (dialogs, pages, the File operations pane) | `Static` | RGB(44, 44, 44) |
+| `COLOR_WINDOW`, `COLOR_BTNFACE` (every window, dialog and page, a list's ground) | `ListView`, not `Static`'s RGB(44, 44, 44), on which a text box hardly shows; WinUI's dark dialogs have it too | RGB(32, 32, 32) |
 | The status bar's ground, for the labels in it | none: `Status` draws from an image and holds no fill colour, so `GetThemeColor` fails for it | a constant between the probe's two drawn values, RGB(59, 59, 59) for the bar and RGB(44, 44, 44) for a part; the first dark screenshot settles which one lies behind the labels |
 | An edit box's ground | `Edit` | RGB(45, 45, 45) |
 | A list box's and a tree's ground | `Listbox`, `TreeView` | RGB(38, 38, 38) |
 | `COLOR_WINDOWTEXT`, `COLOR_BTNTEXT`, `COLOR_MENUTEXT` | `Button` text | RGB(255, 255, 255) |
 | `COLOR_GRAYTEXT` | none | RGB(150, 150, 150) |
-| `COLOR_3DLIGHT` (dividers) | none | RGB(56, 56, 56) |
+| `COLOR_3DLIGHT` (dividers) | none | Fluent's divider on the ground, white at 0x15 of 0xFF: RGB(50, 50, 50) |
 | `COLOR_HIGHLIGHT`, `COLOR_HIGHLIGHTTEXT` | the system's, which read well on a dark ground | |
 
 The fallbacks are the probe's values. The two colours with no theme source
@@ -783,17 +782,27 @@ parts, their widths, their tooltips and the size grip.
 
 ### Older Windows builds
 
-The design needs the `DarkMode_DarkTheme` family. On a build without it, a
-status bar, a toolbar and check boxes stay light unless gozler paints them.
-That is the painting this design avoids, for a machine that no person uses:
-the owner is gozler's only user, on build 26300.
+D4 first kept the window light on a build without the `DarkMode_DarkTheme`
+family, because the owner was gozler's only user, on build 26300. A second
+person on an older Windows then found dark mode unavailable, and on
+2026-12-19 the owner approved painting the gaps. "Look" in
+`docs/DESIGN.md` says what Windows draws there and what gozler paints.
 
-**Recommended (D4):** on such a build the window is light, the Dark mode
-button and menu item are unavailable, and the tooltip says that this Windows
-version has no dark controls. `ui.json` keeps the choice.
+**Evidence.** The theme file of Windows 11 24H2 as released (26100.1), rebuilt
+from the reverse update of a later one, was read for its classes and its
+stored text colours. It was not run.
 
-**The alternative:** show a partly dark window there. It breaks requirement 1
-on those builds.
+| Class | In the 24H2 release |
+| --- | --- |
+| `DarkMode_DarkTheme` | absent |
+| `DarkMode_Explorer::Button` | push button text `#ffffff`; a text colour for a check box and an option button only when disabled; none for a group box |
+| `DarkMode::Toolbar` | text `#ffffff`, disabled `#6d6d6d` |
+| `DarkMode_ItemsView::Header` | text `#dedede` |
+| `DarkMode_CFD` | `Combobox` and `Edit`, text `#ffffff` |
+| `Status`, `Progress` | no dark class |
+
+Windows 10's theme file was not read. On the second person's Windows 11 the
+main window ran dark on 2026-12-19; no build has run on Windows 10.
 
 ### What gozler takes from Everything, and what it changes
 

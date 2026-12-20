@@ -1006,6 +1006,8 @@ unsafe extern "system" fn procedure<W: WindowProc>(
         if let Some(answer) = typed_row {
             return LRESULT(answer);
         }
+        // SAFETY: as above.
+        unsafe { super::dark::column_lines(lparam) };
     }
     // SAFETY: each pointer is decoded only for the message that carries it.
     let message = unsafe { decode(msg, wparam, lparam) };
@@ -1022,7 +1024,7 @@ unsafe extern "system" fn procedure<W: WindowProc>(
     let answer = answer.or_else(|| {
         (WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC)
             .contains(&msg)
-            .then(|| super::dark::answer(msg, wparam, super::dark::ground_of(Hwnd(hwnd))))
+            .then(|| super::dark::answer(msg, wparam, lparam, super::dark::Ground::Window))
             .flatten()
     });
     match answer {

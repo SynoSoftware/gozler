@@ -3,21 +3,18 @@
 
 use super::Hwnd;
 use super::clipboard::CopyFailure;
-use super::gdi::{Font, muted_text, system_brush, system_color};
+use super::gdi::{Font, muted_text, paint_buffered, system_brush, system_color};
 use super::window::offer_key;
 use crate::core::layout::{Dpi, Px};
 use crate::core::viewer::{Encoding, char_offset};
 use crate::core::viewer_window::{Found, ScrollBar, ShownRow};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, ETO_CLIPPED,
-    ETO_OPAQUE, EndPaint, ExtTextOutW, FillRect, HDC, HGDIOBJ, PAINTSTRUCT, SelectObject,
-    SetBkColor, SetTextColor,
+    COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, ETO_CLIPPED, ETO_OPAQUE,
+    ExtTextOutW, FillRect, HGDIOBJ, SelectObject, SetBkColor, SetTextColor,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{
-    BPBF_COMPATIBLEBITMAP, BeginBufferedPaint, BufferedPaintInit, EndBufferedPaint, SetScrollInfo,
-};
+use windows::Win32::UI::Controls::{BufferedPaintInit, SetScrollInfo};
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -51,9 +48,9 @@ pub(crate) const AREA_CLICKED: u32 = super::wake::WAKE + 10;
 /// double-click.
 pub(crate) const AREA_DOUBLE_CLICKED: u32 = super::wake::WAKE + 12;
 
-/// Starts buffered painting on the window's thread, which [`paint_area`]
-/// uses; it ends with the process, as COM does. When it fails, the area
-/// draws without the buffer.
+/// Starts buffered painting on the window's thread, which
+/// [`paint_buffered`] uses; it ends with the process, as COM does. When it
+/// fails, the windows draw without the buffer.
 pub(crate) fn initialize_buffered_paint() {
     // SAFETY: called once, on the window's thread.
     let _ = unsafe { BufferedPaintInit() };
@@ -180,25 +177,12 @@ pub(crate) fn paint_area(area: Hwnd, text: &AreaText) {
     let size = area.client_size();
     let (x, y) = (text.inset.0.0, text.inset.1.0);
     let height = text.line_height.0;
-    let mut paint = PAINTSTRUCT::default();
-    // SAFETY: BeginPaint and EndPaint pair on the same window and
-    // structure, and so do BeginBufferedPaint and EndBufferedPaint inside
-    // them; the font is selected back out before the buffer ends; each
-    // string outlives its call, and system brushes are never freed.
-    unsafe {
-        let screen = BeginPaint(area.0, &mut paint);
-        // The rows draw into a buffer that is copied to the screen in one
-        // step, so a scroll never shows them change one by one; without
-        // the buffer, they draw on the screen.
-        let mut buffered = HDC::default();
-        let buffer = BeginBufferedPaint(
-            screen,
-            &raw const paint.rcPaint,
-            BPBF_COMPATIBLEBITMAP,
-            None,
-            &raw mut buffered,
-        );
-        let dc = if buffer == 0 { screen } else { buffered };
+    // Buffered, so a scroll never shows the rows change one by one.
+    //
+    // SAFETY: the DC lives for the closure, and the font is selected back
+    // out before it ends; each string outlives its call, and system brushes
+    // are never freed.
+    paint_buffered(area, |dc| unsafe {
         let previous = SelectObject(dc, HGDIOBJ(text.font.handle().0));
         let window = system_brush(COLOR_WINDOW);
         SetBkColor(dc, system_color(COLOR_WINDOW));
@@ -287,11 +271,7 @@ pub(crate) fn paint_area(area: Hwnd, text: &AreaText) {
         }
         fill(top, size.height.0);
         SelectObject(dc, previous);
-        if buffer != 0 {
-            let _ = EndBufferedPaint(buffer, true);
-        }
-        let _ = EndPaint(area.0, &paint);
-    }
+    });
 }
 
 /// Shows Windows' caret in `area` with its top left corner at `at`, in the

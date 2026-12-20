@@ -34,8 +34,8 @@ impl Theme {
 /// changes on its own: the visual style, high contrast and the app mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SystemTheme {
-    /// Windows has the dark controls: `uxtheme.dll`'s dark mode functions
-    /// and the `DarkMode_DarkTheme` visual style.
+    /// Windows has dark controls: `uxtheme.dll`'s dark mode functions and a
+    /// dark visual style, whole or with gaps that `win::dark` fills.
     pub(crate) dark_controls: bool,
     pub(crate) high_contrast: bool,
     /// Windows' app mode is dark.

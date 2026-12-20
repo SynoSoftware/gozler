@@ -4,14 +4,17 @@
 //! palette, and gives each window and control its look. Windows draws the
 //! dark controls through its `DarkMode_DarkTheme` and `DarkMode_Explorer`
 //! visual styles, which `uxtheme.dll`'s undocumented dark mode functions
-//! unlock. Light mode and high contrast keep Windows' own look and the
-//! system colours.
+//! unlock. An older Windows lacks the first, and [`Styles::Partial`] says
+//! what takes its place there. Light mode and high contrast keep Windows'
+//! own look and the system colours.
 //!
 //! Each control is themed once, by one owner: `controls::child` for a
 //! control made in code, the dialog's walk ([`descendants`]) for a
 //! template's, and [`show`] for every window at a flip. A record on each window says what it was given, so a
 //! second call costs one test instead of a `SetWindowTheme`, which sends
 //! `WM_THEMECHANGED` and opens the theme data again.
+
+mod button;
 
 use super::Hwnd;
 use super::gdi::{draw_text, glyph_icon};
@@ -24,7 +27,9 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     COLOR_3DLIGHT, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT,
     COLOR_HIGHLIGHTTEXT, COLOR_MENUTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateSolidBrush,
@@ -39,14 +44,16 @@ use windows::Win32::System::Registry::RRF_RT_REG_DWORD;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::RichEdit::EM_SETBKGNDCOLOR;
 use windows::Win32::UI::Controls::{
-    BP_CHECKBOX, CBS_UNCHECKEDNORMAL, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDRF_NOTIFYITEMDRAW,
-    COMBOBOXINFO, CloseThemeData, DRAWITEMSTRUCT, EP_EDITTEXT, ETS_NORMAL, GetComboBoxInfo,
-    GetThemeColor, GetThemePartSize, LIF_ITEMINDEX, LIF_STATE, LIS_DEFAULTCOLORS, LISS_NORMAL,
-    LITEM, LM_SETITEM, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
-    LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVP_COLUMNDETAIL, LVP_LISTITEM, NM_CUSTOMDRAW,
-    NMCUSTOMDRAW, NMHDR, ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL,
-    ODS_SELECTED, ODT_MENU, OpenThemeData, PBS_MARQUEE, SetWindowTheme, THEME_PROPERTY_SYMBOL_ID,
-    TMT_FILLCOLOR, TMT_TEXTCOLOR, TS_TRUE, TVM_SETBKCOLOR, TVM_SETLINECOLOR, TVM_SETTEXTCOLOR,
+    BP_CHECKBOX, BP_PUSHBUTTON, CBS_UNCHECKEDNORMAL, CDDS_ITEMPREPAINT, CDDS_PREPAINT,
+    CDRF_NOTIFYITEMDRAW, COMBOBOXINFO, CloseThemeData, DRAWITEMSTRUCT, EP_EDITTEXT, ETS_NORMAL,
+    GetComboBoxInfo, GetThemeColor, GetThemePartSize, HDM_GETITEMRECT, LIF_ITEMINDEX, LIF_STATE,
+    LIS_DEFAULTCOLORS, LISS_NORMAL, LITEM, LM_SETITEM, LV_VIEW_DETAILS, LVM_GETCOLUMNWIDTH,
+    LVM_GETHEADER, LVM_GETVIEW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVP_COLUMNDETAIL, LVP_LISTITEM, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR,
+    ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED, ODT_MENU,
+    OpenThemeData, PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBS_MARQUEE, PBS_NORMAL, SetWindowTheme,
+    THEME_PROPERTY_SYMBOL_ID, TMT_FILLCOLOR, TMT_TEXTCOLOR, TS_TRUE, TVM_SETBKCOLOR,
+    TVM_SETLINECOLOR, TVM_SETTEXTCOLOR,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -59,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetClassLongPtrW, SetPropW, SetWindowLongPtrW, SetWindowPos, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
     WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORMSGBOX, WM_CTLCOLORSCROLLBAR,
     WM_CTLCOLORSTATIC, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SYSCOLORCHANGE,
-    WNDCLASSEXW, WS_BORDER, WS_EX_CLIENTEDGE,
+    WNDCLASSEXW, WS_BORDER, WS_EX_CLIENTEDGE, WS_VSCROLL,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, w};
 
@@ -73,14 +80,20 @@ struct Uxtheme {
     flush_menu_themes: unsafe extern "system" fn(),
 }
 
-/// The functions, loaded once; `None` when one is missing, and the window
-/// then stays light.
+/// The functions, loaded once; `None` on a Windows without them, where the
+/// window stays light.
 fn uxtheme() -> Option<&'static Uxtheme> {
     static UXTHEME: OnceLock<Option<Uxtheme>> = OnceLock::new();
     UXTHEME.get_or_init(load_uxtheme).as_ref()
 }
 
 fn load_uxtheme() -> Option<Uxtheme> {
+    /// Windows 10 1903, the first where ordinal 135 takes a mode; before
+    /// it, 135 takes a BOOL, which cannot force light.
+    const FIRST_BUILD: u32 = 18362;
+    if gozler_winfs::windows_build() < FIRST_BUILD {
+        return None;
+    }
     // SAFETY: loads a system library from System32; it stays loaded while
     // the process runs, so the function pointers below stay valid.
     let module =
@@ -91,10 +104,8 @@ fn load_uxtheme() -> Option<Uxtheme> {
         unsafe { GetProcAddress(module, PCSTR(number as *const u8)) }
     };
     let (allow, mode, flush) = (ordinal(133)?, ordinal(135)?, ordinal(136)?);
-    // SAFETY: Windows 10 1903 and later export these signatures at these
-    // ordinals. On 1809, 135 takes a BOOL instead, which an i32 passes the
-    // same way, and the support test fails there, because its visual style
-    // has no DarkMode_DarkTheme, so the window never asks for dark.
+    // SAFETY: Windows 10 1903 and later, which the build test above asks
+    // for, export these signatures at these ordinals.
     unsafe {
         Some(Uxtheme {
             allow_for_window: std::mem::transmute::<
@@ -117,25 +128,48 @@ fn load_uxtheme() -> Option<Uxtheme> {
 /// `apps_dark` as the caller read it.
 pub(crate) fn system_theme(apps_dark: bool) -> SystemTheme {
     SystemTheme {
-        dark_controls: has_dark_controls(),
+        dark_controls: styles().is_some(),
         high_contrast: super::gdi::high_contrast(),
         apps_dark,
     }
 }
 
-/// Whether Windows has the dark controls: the functions, and the visual
-/// style's `DarkMode_DarkTheme` family, whose check box text is light. A
-/// plain `OpenThemeData` test is not enough, because Windows answers a
-/// family it lacks with the light class. High contrast has no visual style,
-/// so the test fails there and runs again when the visual style changes.
-fn has_dark_controls() -> bool {
-    uxtheme().is_some()
-        && theme_color(
-            w!("DarkMode_DarkTheme::Button"),
-            (BP_CHECKBOX.0, CBS_UNCHECKEDNORMAL.0),
-            TMT_TEXTCOLOR,
-        )
-        .is_some_and(is_light)
+/// The dark visual styles that Windows has for its controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Styles {
+    /// `DarkMode_DarkTheme`, which draws every control that Gozler uses
+    /// except the ones DESIGN.md (Look) names.
+    Complete,
+    /// Windows before it, with only the styles that File Explorer's windows
+    /// use. They have no status bar and no progress bar, and black text for
+    /// check boxes, option buttons and group boxes, so Gozler paints the
+    /// status bar ([`status_colours`]) and those texts ([`button`]), and
+    /// Windows' plain progress bar takes colours.
+    Partial,
+}
+
+/// The dark styles of Windows now, or `None` where it has none or the
+/// functions are missing. The text colour tells, which is light only in a
+/// dark style: a plain `OpenThemeData` test is not enough, because Windows
+/// answers a family it lacks with the light class. High contrast has no
+/// visual style, so the test fails there and runs again when the visual
+/// style changes.
+fn styles() -> Option<Styles> {
+    uxtheme()?;
+    let light_text = |class, part| theme_color(class, part, TMT_TEXTCOLOR).is_some_and(is_light);
+    if light_text(
+        w!("DarkMode_DarkTheme::Button"),
+        (BP_CHECKBOX.0, CBS_UNCHECKEDNORMAL.0),
+    ) {
+        Some(Styles::Complete)
+    } else if light_text(
+        w!("DarkMode_Explorer::Button"),
+        (BP_PUSHBUTTON.0, PBS_NORMAL.0),
+    ) {
+        Some(Styles::Partial)
+    } else {
+        None
+    }
 }
 
 fn is_light(color: COLORREF) -> bool {
@@ -226,10 +260,12 @@ fn read_apps_dark() -> bool {
 /// fails or the style holds none.
 #[derive(Clone, Copy)]
 struct Palette {
-    /// `COLOR_WINDOW`: the main window, the Viewer, a list's ground.
+    styles: Styles,
+    /// `COLOR_WINDOW` and `COLOR_BTNFACE`: every window, dialog and page, and
+    /// a list's ground. WinUI's dark dialogs have it too
+    /// (`ContentDialogBackground`). The visual style's own dialog ground is
+    /// lighter, and its text and combo boxes hardly show on it.
     window: COLORREF,
-    /// `COLOR_BTNFACE`: dialogs, pages, the File operations window.
-    face: COLORREF,
     /// Behind the status bar's labels. The visual style draws the bar from
     /// an image and holds no colour for it.
     status: COLORREF,
@@ -302,9 +338,12 @@ fn divider_on(ground: COLORREF) -> COLORREF {
 }
 
 impl Palette {
-    fn read() -> Palette {
-        let read = |class, part, property, fallback| {
-            theme_color(class, part, property).unwrap_or(fallback)
+    fn read(styles: Styles) -> Palette {
+        // Without the complete family, Windows would answer with the light
+        // class's colours.
+        let read = |class, part, property, fallback| match styles {
+            Styles::Complete => theme_color(class, part, property).unwrap_or(fallback),
+            Styles::Partial => fallback,
         };
         // A normal list item, because the class itself holds black.
         let window = read(
@@ -322,15 +361,9 @@ impl Palette {
         let gray = rgb(150, 150, 150);
         // VS Code's dark list selection.
         let selection = rgb(4, 57, 94);
-        let face = read(
-            w!("DarkMode_DarkTheme::Static"),
-            (0, 0),
-            TMT_FILLCOLOR,
-            rgb(44, 44, 44),
-        );
         Palette {
+            styles,
             window,
-            face,
             status: rgb(44, 44, 44),
             edit: read(
                 w!("DarkMode_DarkTheme::Edit"),
@@ -344,7 +377,7 @@ impl Palette {
                 TMT_FILLCOLOR,
                 rgb(38, 38, 38),
             ),
-            divider: divider_on(face),
+            divider: divider_on(window),
             text,
             // Visual Studio's dark text.
             window_text: rgb(220, 220, 220),
@@ -396,6 +429,29 @@ fn palette() -> Option<Palette> {
     PALETTE.get().filter(|_| is_dark())
 }
 
+/// The palette while Gozler draws what [`Styles::Partial`] lacks.
+fn partial_palette() -> Option<Palette> {
+    palette().filter(|palette| palette.styles == Styles::Partial)
+}
+
+/// The colours of a status bar that Gozler paints.
+#[derive(Clone, Copy)]
+pub(super) struct StatusColours {
+    pub(super) ground: COLORREF,
+    pub(super) text: COLORREF,
+    pub(super) divider: COLORREF,
+}
+
+/// The status bar's colours while dark on a Windows that has no dark status
+/// bar; `None` while Windows draws the bar.
+pub(super) fn status_colours() -> Option<StatusColours> {
+    partial_palette().map(|palette| StatusColours {
+        ground: palette.status,
+        text: palette.text,
+        divider: divider_on(palette.status),
+    })
+}
+
 /// Dark mode's colour for the system colour `index`, which
 /// `gdi::system_color` gives in its place; `None` while light, and for an
 /// index that dark mode keeps. The highlight is the selection's dark blue,
@@ -403,8 +459,7 @@ fn palette() -> Option<Palette> {
 pub(super) fn color(index: SYS_COLOR_INDEX) -> Option<COLORREF> {
     let palette = palette()?;
     Some(match index {
-        COLOR_WINDOW => palette.window,
-        COLOR_BTNFACE => palette.face,
+        COLOR_WINDOW | COLOR_BTNFACE => palette.window,
         COLOR_3DLIGHT => palette.divider,
         COLOR_WINDOWTEXT | COLOR_HIGHLIGHTTEXT => palette.window_text,
         COLOR_BTNTEXT | COLOR_MENUTEXT => palette.text,
@@ -433,34 +488,31 @@ pub(super) fn brush(color: COLORREF) -> HBRUSH {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ground {
     Window,
-    Dialog,
     /// The status bar's, for the labels in it.
     Status,
-}
-
-/// The ground of a window of a class that Gozler registered, or a
-/// dialog's.
-pub(crate) fn ground_of(window: Hwnd) -> Ground {
-    match registered(window) {
-        Some(Background::Window) => Ground::Window,
-        Some(Background::Dialog) | None => Ground::Dialog,
-    }
 }
 
 /// The answer to a `WM_CTLCOLOR*` message that the window's own code left
 /// alone: the palette's text and the ground's colour and brush, a list
 /// box's and an edit box's own ground and text. It sets colours and paints
 /// nothing. `None` while light, so Windows' default stays.
-pub(crate) fn answer(message: u32, wparam: WPARAM, ground: Ground) -> Option<LRESULT> {
+pub(crate) fn answer(
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    ground: Ground,
+) -> Option<LRESULT> {
     let palette = palette()?;
     let (fill, text) = match message {
         WM_CTLCOLORLISTBOX => (palette.list, palette.window_text),
         WM_CTLCOLOREDIT => (palette.edit, palette.window_text),
-        WM_CTLCOLORDLG => (palette.face, palette.text),
+        WM_CTLCOLORDLG => (palette.window, palette.text),
+        WM_CTLCOLORSTATIC if framed_edit(Hwnd(HWND(lparam.0 as *mut _))) => {
+            (palette.edit, palette.text)
+        }
         WM_CTLCOLORMSGBOX | WM_CTLCOLORBTN | WM_CTLCOLORSCROLLBAR | WM_CTLCOLORSTATIC => {
             let fill = match ground {
                 Ground::Window => palette.window,
-                Ground::Dialog => palette.face,
                 Ground::Status => palette.status,
             };
             (fill, palette.text)
@@ -474,6 +526,14 @@ pub(crate) fn answer(message: u32, wparam: WPARAM, ground: Ground) -> Option<LRE
         SetBkColor(dc, fill);
     }
     Some(LRESULT(brush(fill).0 as isize))
+}
+
+/// Whether `control` is an edit box with a frame. A disabled or read-only
+/// one asks for its colours as a label does, but its frame is drawn for an
+/// edit box's ground. One without a frame is a label to select text in.
+fn framed_edit(control: Hwnd) -> bool {
+    let (style, extended) = control.styles();
+    (style.contains(WS_BORDER) || extended.contains(WS_EX_CLIENTEDGE)) && control.is_class("Edit")
 }
 
 /// Registers `class` with the ground `background`, in the palette's colour
@@ -576,25 +636,21 @@ pub(crate) fn control(control: Hwnd) {
         return;
     }
     let class = class_name(control);
-    let family = if dark && class == "msctls_progress32" {
-        Some(progress_family(control))
-    } else if dark {
-        dark_family(&class, record, registered(control).is_some())
-    } else if record & EXPLORER != 0 {
-        Some(w!("Explorer"))
+    let (family, classes) = if dark && class == "msctls_progress32" {
+        progress_style(control)
     } else {
-        None
-    };
-    // A progress bar asks the dark styles by names that they lack, and draws
-    // the classic look, which stays light, unless its class is named here.
-    let classes = if dark && class == "msctls_progress32" {
-        w!("Progress")
-    } else {
-        PCWSTR::null()
+        let family = if dark {
+            dark_family(control, &class, record)
+        } else if record & EXPLORER != 0 {
+            Some(w!("Explorer"))
+        } else {
+            None
+        };
+        (family.unwrap_or(PCWSTR::null()), PCWSTR::null())
     };
     // SAFETY: plain values; a missing visual style leaves the classic look,
     // and a null name gives the control its own style back.
-    let _ = unsafe { SetWindowTheme(control.0, family.unwrap_or(PCWSTR::null()), classes) };
+    let _ = unsafe { SetWindowTheme(control.0, family, classes) };
     let mut record = record ^ DARK_LOOK;
     match class.as_str() {
         "syslistview32" => {
@@ -608,6 +664,12 @@ pub(crate) fn control(control: Hwnd) {
             }
         }
         "systreeview32" => tree_colours(control),
+        "msctls_progress32" => progress_colours(control),
+        "button" if partial_palette().is_some() => button::paint_text(control),
+        // `DarkMode_Explorer` draws a light edge around a text box.
+        "edit" if scrolls(control) && (partial_palette().is_some() || record & THIN_EDGE != 0) => {
+            record = edge(control, record);
+        }
         "syslink" => link_colours(control, dark),
         "richedit50w" => {
             let (system, color) = palette().map_or((1, 0), |palette| (0, palette.window.0));
@@ -630,14 +692,28 @@ pub(crate) fn control(control: Hwnd) {
     set_record(control, record);
 }
 
-/// The dark visual style of a control of `class`, or `None` for a class
+/// The dark visual style of `control`, of `class`, or `None` for a class
 /// that has none and keeps its own look. A window of Gozler's own class
 /// gets `DarkMode_Explorer` for its scroll bars. A list view gets it too,
 /// because `DarkMode_DarkTheme` draws a light line inside each column's
 /// right edge, which also cuts the cell's text short.
-fn dark_family(class: &str, record: usize, own: bool) -> Option<PCWSTR> {
-    if record & EXPLORER != 0 || own {
+fn dark_family(control: Hwnd, class: &str, record: usize) -> Option<PCWSTR> {
+    if record & EXPLORER != 0 || registered(control).is_some() {
         return Some(w!("DarkMode_Explorer"));
+    }
+    if partial_palette().is_some() {
+        return match class {
+            "combobox" => Some(w!("DarkMode_CFD")),
+            // It draws the dark edge, but no dark scroll bar.
+            "edit" if !scrolls(control) => Some(w!("DarkMode_CFD")),
+            "sysheader32" => Some(w!("DarkMode_ItemsView")),
+            "toolbarwindow32" => Some(w!("DarkMode")),
+            "button" | "edit" | "listbox" | "combolbox" | "msctls_updown32"
+            | "tooltips_class32" | "systreeview32" | "syslistview32" | "richedit50w" => {
+                Some(w!("DarkMode_Explorer"))
+            }
+            _ => None,
+        };
     }
     match class {
         "button" | "edit" | "combobox" | "listbox" | "static" | "msctls_statusbar32"
@@ -650,17 +726,42 @@ fn dark_family(class: &str, record: usize, own: bool) -> Option<PCWSTR> {
     }
 }
 
-/// The dark visual style of the progress bar `bar`. Windows keeps one for a
-/// bar that measures and another for a bar that only moves; with the first, a
-/// moving bar looks full.
-fn progress_family(bar: Hwnd) -> PCWSTR {
+/// Whether `control` has a vertical scroll bar by its style.
+fn scrolls(control: Hwnd) -> bool {
+    // SAFETY: plain values; a stale handle gives 0.
+    let style = unsafe { GetWindowLongPtrW(control.0, GWL_STYLE) };
+    style & WS_VSCROLL.0 as isize != 0
+}
+
+/// The dark visual style of the progress bar `bar` and the class to take
+/// from it, because a bar asks the dark styles by names that they lack, and
+/// then draws the classic look, which stays light. Windows keeps one style
+/// for a bar that measures and another for a bar that only moves; with the
+/// first, a moving bar looks full. Empty names turn the visual style off,
+/// and only a bar without one takes [`progress_colours`].
+fn progress_style(bar: Hwnd) -> (PCWSTR, PCWSTR) {
+    if partial_palette().is_some() {
+        return (w!(""), w!(""));
+    }
     // SAFETY: plain values; a stale handle gives 0.
     let style = unsafe { GetWindowLongPtrW(bar.0, GWL_STYLE) };
-    if style & PBS_MARQUEE as isize != 0 {
+    let family = if style & PBS_MARQUEE as isize != 0 {
         w!("DarkMode_DarkTheme_Indeterminate")
     } else {
         w!("DarkMode_DarkTheme")
-    }
+    };
+    (family, w!("Progress"))
+}
+
+/// A progress bar's fill and track where Windows draws it without a visual
+/// style; elsewhere Windows ignores them, and they go back to its own.
+fn progress_colours(bar: Hwnd) {
+    let (fill, track) = match partial_palette() {
+        Some(_) => (rgb(60, 129, 160).0 as isize, rgb(61, 61, 61).0 as isize),
+        None => (CLR_DEFAULT, CLR_DEFAULT),
+    };
+    super::controls::send(bar, PBM_SETBARCOLOR, 0, fill);
+    super::controls::send(bar, PBM_SETBKCOLOR, 0, track);
 }
 
 /// Themes `control` again after its owner changed a window style that its
@@ -682,11 +783,11 @@ fn class_name(window: Hwnd) -> String {
     String::from_utf16_lossy(&name[..length]).to_ascii_lowercase()
 }
 
-/// Gives the list view `list` a thin border for its sunken edge while dark,
-/// and the edge back while light. Windows draws the edge in light mode's
+/// Gives `list`, a list view or a text box with a scroll bar, a thin border
+/// for its sunken edge while dark, and the edge back while light. Windows draws the edge in light mode's
 /// colour under the dark styles too, and the thin border in a darker grey.
-/// The first column takes the change of the width inside, so columns that
-/// fill the list still do. Returns the record with that noted.
+/// A list's first column takes the change of the width inside, so columns
+/// that fill the list still do. Returns the record with that noted.
 fn edge(list: Hwnd, record: usize) -> usize {
     let dark = is_dark();
     let before = list.client_size().width;
@@ -720,7 +821,8 @@ fn edge(list: Hwnd, record: usize) -> usize {
             SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
-    // A list that has no column yet answers 0, and its owner fits it later.
+    // A list that has no column yet answers 0, and its owner fits it later;
+    // a text box answers 0 too.
     let column = super::controls::send(list, LVM_GETCOLUMNWIDTH, 0, 0);
     let change = (list.client_size().width - before).0 as isize;
     if column > 0 && change != 0 {
@@ -762,12 +864,14 @@ fn list_colours(list: Hwnd, record: usize) -> usize {
     record
 }
 
+/// Windows' own colour, for the controls that take a colour by message.
+const CLR_DEFAULT: isize = 0xFF00_0000;
+
 /// A tree's ground, text and lines: the palette's while dark; while light,
 /// -1 and `CLR_DEFAULT` give the tree the system colours back, as
 /// documented.
 fn tree_colours(tree: Hwnd) {
     const SYSTEM: isize = -1;
-    const CLR_DEFAULT: isize = 0xFF00_0000;
     let (ground, text, lines) = palette().map_or((SYSTEM, SYSTEM, CLR_DEFAULT), |palette| {
         (
             palette.list.0 as isize,
@@ -862,6 +966,75 @@ unsafe extern "system" fn header_procedure(
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
 }
 
+/// Paints Fluent's divider over the column lines of a dark list whose custom
+/// draw `lparam` starts: the visual style draws them much lighter and has no
+/// colour to set. The list has drawn its ground and the lines by then, and no
+/// row yet, so a row's fill still covers its part of the line.
+///
+/// # Safety
+/// `lparam` is a `WM_NOTIFY`'s, whose structure is valid for the message.
+pub(super) unsafe fn column_lines(lparam: LPARAM) {
+    // SAFETY: the caller's promise.
+    let code = unsafe { (*(lparam.0 as *const NMHDR)).code };
+    if code != NM_CUSTOMDRAW {
+        return;
+    }
+    // SAFETY: every control's custom draw starts with an NMCUSTOMDRAW.
+    let draw = unsafe { &*(lparam.0 as *const NMCUSTOMDRAW) };
+    if draw.dwDrawStage != CDDS_PREPAINT {
+        return;
+    }
+    let Some(palette) = palette() else {
+        return;
+    };
+    let list = Hwnd(draw.hdr.hwndFrom);
+    if !list.is_class("SysListView32")
+        || super::controls::send(list, LVM_GETVIEW, 0, 0) != LV_VIEW_DETAILS as isize
+    {
+        return;
+    }
+    let Some(header) = header(list) else {
+        return;
+    };
+    // The header moves left as the list scrolls sideways.
+    let scrolled = header.rect_in(list).x.0;
+    let width = column_line_of(list).0;
+    let bottom = list.client_size().height.0;
+    let (ground, divider) = (brush(palette.window), brush(palette.divider));
+    for index in 0.. {
+        let mut column = RECT::default();
+        // SAFETY: `column` is a local that the header fills in.
+        let found = unsafe {
+            super::controls::send_pointer(header, HDM_GETITEMRECT, index, &raw mut column)
+        };
+        if found == 0 {
+            break;
+        }
+        // In a column narrower than its line, Windows starts the line at the
+        // column's left edge.
+        let left = scrolled + column.left.max(column.right - width);
+        let line = RECT {
+            left,
+            top: 0,
+            right: left + width,
+            bottom,
+        };
+        // SAFETY: the list's DC for the length of its paint.
+        unsafe {
+            FillRect(draw.hdc, &line, ground);
+            // One pixel, under the header's own divider.
+            FillRect(
+                draw.hdc,
+                &RECT {
+                    left: line.right - 1,
+                    ..line
+                },
+                divider,
+            );
+        }
+    }
+}
+
 /// Gives a control the "Explorer" visual style, which a list or a tree
 /// asks for, or its dark form while dark, and records the wish, so a flip
 /// finds it.
@@ -906,19 +1079,26 @@ pub(crate) fn theme(window: Hwnd) {
     let dark = is_dark();
     if (record & DARK_FRAME != 0) != dark {
         set_record(window, record ^ DARK_FRAME);
-        let attribute = BOOL::from(dark);
+        /// The attribute's number before Windows 10 2004, which rejects
+        /// today's.
+        const DARK_TITLE_BEFORE_2004: DWMWINDOWATTRIBUTE = DWMWINDOWATTRIBUTE(19);
+        let value = BOOL::from(dark);
         // SAFETY: plain values, and the attribute's value, which the call
-        // reads; an older Windows rejects the attribute.
+        // reads; a Windows that does not know the attribute rejects it.
         unsafe {
             if let Some(uxtheme) = uxtheme() {
-                let _ = (uxtheme.allow_for_window)(window.0, attribute);
+                let _ = (uxtheme.allow_for_window)(window.0, value);
             }
-            let _ = DwmSetWindowAttribute(
-                window.0,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const attribute).cast(),
-                size_of::<BOOL>() as u32,
-            );
+            let set_title = |attribute| {
+                DwmSetWindowAttribute(
+                    window.0,
+                    attribute,
+                    (&raw const value).cast(),
+                    size_of::<BOOL>() as u32,
+                )
+            };
+            let _ = set_title(DWMWA_USE_IMMERSIVE_DARK_MODE)
+                .or_else(|_| set_title(DARK_TITLE_BEFORE_2004));
             // The title bar keeps its colour until the frame is drawn again,
             // which [`show`] leaves to the presenter's pass, so the frame
             // and the client switch together.
@@ -996,7 +1176,10 @@ pub(crate) fn show(dark: bool) {
         return;
     }
     if dark {
-        PALETTE.set(Some(Palette::read()));
+        // The model asks for dark only where `styles` found some. If they
+        // went since, the constants of `Partial` still give a whole palette.
+        let styles = styles().unwrap_or(Styles::Partial);
+        PALETTE.set(Some(Palette::read(styles)));
     }
     if let Some(uxtheme) = uxtheme() {
         // SAFETY: plain values; 2 forces dark and 3 light, so the menus

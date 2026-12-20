@@ -277,6 +277,25 @@ environment checks passed.
   look the same, and the list's rows, header and selection look like File
   Explorer's.
 
+## Dark mode on an older Windows
+
+On Windows 10 1903 or later, or Windows 11 without the `DarkMode_DarkTheme`
+visual style, with Windows' app mode dark:
+
+- Gozler starts dark. The moon and View > Dark mode flip it to light and back,
+  in an open Settings dialog too, with no light part left and no dark one. The
+  title bar flips at the same moment.
+- The status bar shows light text and icons, its dividers, a working Cancel
+  and a moving and a measuring progress bar. Text too long for its part ends
+  in an ellipsis, and its tooltip still shows.
+- Settings > General: the check boxes, option buttons and the Selection box
+  have light text. They change under the pointer, on a click and with
+  `Space`; `Tab` shows the focus rectangle and `Alt` the underlines.
+  A disabled one is gray.
+- The scroll bars are dark in the results list, the Folders tree and Help >
+  Search syntax, and so are the column headers, the drop-down lists, Match
+  case and Match path, and the tooltips.
+
 ## The transfer summary in the status bar
 
 - Copy a large tree. The summary shows the Copy icon (two pages with an arrow,

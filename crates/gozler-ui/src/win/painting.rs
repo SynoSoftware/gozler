@@ -180,11 +180,18 @@ const PAINTING: &[&str] = &[
 fn allowed(file: &str, function: &str) -> bool {
     match file {
         // Measuring text and turning a glyph into the bitmap of a native
-        // button's or menu's icon paint nothing on screen; `draw_text` and
-        // `draw` are the helpers the surfaces below paint through.
+        // button's or menu's icon paint nothing on screen; `draw_text`,
+        // `draw` and `paint_buffered` are the helpers the surfaces below
+        // paint through.
         "win/gdi.rs" => matches!(
             function,
-            "draw_text" | "width" | "wrapped_height" | "plain_width" | "glyph_coverage" | "draw"
+            "draw_text"
+                | "width"
+                | "wrapped_height"
+                | "plain_width"
+                | "glyph_coverage"
+                | "draw"
+                | "paint_buffered"
         ),
         // The owner approved two surfaces in the lists. Search's Name and
         // Path cells are drawn with the matched parts in bold as Everything
@@ -223,11 +230,22 @@ fn allowed(file: &str, function: &str) -> bool {
         // menu bar only light. The owner approved it on 2026-12-01 (dark
         // mode, decision 2, option 1), and the icon of Dark mode's item on
         // 2026-12-02; in light mode and in high contrast Windows draws the
-        // bar.
+        // bar. Also a dark list's column lines in Fluent's divider colour,
+        // because the visual style draws them lighter and no setting changes
+        // it. The owner approved it on 2026-12-19.
         "win/dark.rs" => matches!(
             function,
-            "draw_menu_bar" | "draw_menu_item" | "draw_bar_line"
+            "draw_menu_bar" | "draw_menu_item" | "draw_bar_line" | "column_lines"
         ),
+        // While dark on a Windows before the `DarkMode_DarkTheme` visual
+        // style, which has no dark status bar and only black text for check
+        // boxes, option buttons and group boxes. The owner approved the
+        // status bar and those texts on 2026-12-19; the visual style still
+        // draws the boxes, the circles and the outlines.
+        "win/dark/button.rs" => {
+            matches!(function, "procedure" | "paint" | "choice" | "group")
+        }
+        "win/controls/status_bar.rs" => matches!(function, "status_bar_procedure" | "paint"),
         _ => false,
     }
 }

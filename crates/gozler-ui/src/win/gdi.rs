@@ -13,21 +13,22 @@ use std::collections::hash_map::Entry;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, LRESULT, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, COLOR_3DLIGHT, COLOR_BTNTEXT,
-    COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateBitmap, CreateCompatibleDC,
-    CreateDIBSection, CreateFontIndirectW, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT,
-    DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
-    DeleteObject, DrawTextW, FW_BOLD, FW_SEMIBOLD, GGI_MARK_NONEXISTING_GLYPHS, GdiFlush, GetDC,
-    GetGlyphIndicesW, GetObjectW, GetSysColor, GetSysColorBrush, GetTextFaceW, GetTextMetricsW,
-    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, ReleaseDC, SYS_COLOR_INDEX, SelectObject,
-    SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLOR_3DLIGHT,
+    COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateBitmap,
+    CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DEFAULT_CHARSET, DIB_RGB_COLORS,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_BOLD, FW_SEMIBOLD, GGI_MARK_NONEXISTING_GLYPHS,
+    GdiFlush, GetDC, GetGlyphIndicesW, GetObjectW, GetSysColor, GetSysColorBrush, GetTextFaceW,
+    GetTextMetricsW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, PAINTSTRUCT, ReleaseDC,
+    SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, HIMAGELIST_QueryInterface, IImageList, ILC_COLOR32, ILD_TRANSPARENT,
-    IMAGE_LIST_DRAW_STYLE, ImageList_Create, ImageList_Draw, ImageList_GetIcon,
-    ImageList_GetIconSize, ImageList_ReplaceIcon,
+    BPBF_COMPATIBLEBITMAP, BeginBufferedPaint, EndBufferedPaint, HIMAGELIST,
+    HIMAGELIST_QueryInterface, IImageList, ILC_COLOR32, ILD_TRANSPARENT, IMAGE_LIST_DRAW_STYLE,
+    ImageList_Create, ImageList_Draw, ImageList_GetIcon, ImageList_GetIconSize,
+    ImageList_ReplaceIcon,
 };
 use windows::Win32::UI::Shell::{
     PathCompactPathW, SHFILEINFOW, SHGFI_FLAGS, SHGFI_LARGEICON, SHGFI_SMALLICON,
@@ -905,6 +906,32 @@ pub(super) fn draw_text(dc: HDC, text: &str, rect: &mut RECT, flags: DRAW_TEXT_F
     // SAFETY: the slice and `rect` outlive the call; DT_MODIFYSTRING is
     // never passed, so the call writes no text.
     unsafe { DrawTextW(dc, &mut buffer[..length], rect, flags) };
+}
+
+/// Paints `window` for its `WM_PAINT`: `draw` covers the whole client on a
+/// buffer, which Windows copies to the screen in one step, or on the screen
+/// when there is no buffer.
+pub(super) fn paint_buffered(window: Hwnd, draw: impl FnOnce(HDC)) {
+    let mut paint = PAINTSTRUCT::default();
+    // SAFETY: BeginPaint and EndPaint pair on the same window and
+    // structure, and so do BeginBufferedPaint and EndBufferedPaint inside
+    // them; the DC is valid until the buffer ends.
+    unsafe {
+        let screen = BeginPaint(window.0, &mut paint);
+        let mut buffered = HDC::default();
+        let buffer = BeginBufferedPaint(
+            screen,
+            &raw const paint.rcPaint,
+            BPBF_COMPATIBLEBITMAP,
+            None,
+            &raw mut buffered,
+        );
+        draw(if buffer == 0 { screen } else { buffered });
+        if buffer != 0 {
+            let _ = EndBufferedPaint(buffer, true);
+        }
+        let _ = EndPaint(window.0, &paint);
+    }
 }
 
 impl Drop for TextMeter {
