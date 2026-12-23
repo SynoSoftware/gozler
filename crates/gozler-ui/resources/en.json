@@ -633,11 +633,13 @@
     "open_files": "F&iles:",
     "open_file_location": "File loca&tion:",
     "external_viewer": "E&xternal viewer:",
+    "editor": "&Editor:",
     "compare_tool": "Com&parison tool:",
     "browse": "Browse…",
     "cue_explorer": "File Explorer",
     "cue_commander": "Commander mode",
     "cue_default": "Default program",
+    "cue_editor": "Notepad",
     "cue_compare": "Built-in compare window",
     "command_hint": "%1 is the full path. Only Search runs the open commands.",
     "total_commander": "<a>Use Total Commander</a>",
@@ -1085,7 +1087,6 @@
     "move": "Move",
     "new_folder": "New folder",
     "delete": "Delete",
-    "edit_tooltip": "Editing isn't available yet.",
     "move_tooltip": "Move to the other panel, or rename."
   },
   "viewer": {

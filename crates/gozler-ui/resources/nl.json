@@ -633,11 +633,13 @@
     "open_files": "&Bestanden:",
     "open_file_location": "Bestandslo&catie:",
     "external_viewer": "E&xterne viewer:",
+    "editor": "E&ditor:",
     "compare_tool": "&Vergelijkingstool:",
     "browse": "Bladeren…",
     "cue_explorer": "Verkenner",
     "cue_commander": "Commandermodus",
     "cue_default": "Standaardprogramma",
+    "cue_editor": "Kladblok",
     "cue_compare": "Ingebouwd vergelijkvenster",
     "command_hint": "%1 is het volledige pad. Alleen Zoeken voert de openopdrachten uit.",
     "total_commander": "<a>Total Commander gebruiken</a>",
@@ -1085,7 +1087,6 @@
     "move": "Verplaatsen",
     "new_folder": "Nieuwe map",
     "delete": "Verwijderen",
-    "edit_tooltip": "Bewerken is nog niet beschikbaar.",
     "move_tooltip": "Verplaatsen naar het andere paneel, of de naam wijzigen."
   },
   "viewer": {

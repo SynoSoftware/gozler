@@ -162,9 +162,9 @@ const CHECK_BOXES: [(SettingsPage, ControlId, Field<bool>); 13] = [
 ];
 
 /// Each command of the Open with group's box, its Browse… button, its cue
-/// and the command it shows: the open commands, the External viewer and
-/// the Comparison tool.
-const OPEN_COMMANDS: [(ControlId, ControlId, &str, Field<String>); 5] = [
+/// and the command it shows: the open commands, the External viewer, the
+/// Editor and the Comparison tool.
+const OPEN_COMMANDS: [(ControlId, ControlId, &str, Field<String>); 6] = [
     (
         ControlId::ContextMenuOpenFolders,
         ControlId::ContextMenuOpenFoldersBrowse,
@@ -188,6 +188,12 @@ const OPEN_COMMANDS: [(ControlId, ControlId, &str, Field<String>); 5] = [
         ControlId::ContextMenuExternalViewerBrowse,
         "settings_context_menu.cue_default",
         |v| &mut v.choices.external_viewer,
+    ),
+    (
+        ControlId::ContextMenuEditor,
+        ControlId::ContextMenuEditorBrowse,
+        "settings_context_menu.cue_editor",
+        |v| &mut v.choices.editor,
     ),
     (
         ControlId::ContextMenuCompareTool,

@@ -633,11 +633,13 @@
     "open_files": "Arc&hivos:",
     "open_file_location": "&Ubicación del archivo:",
     "external_viewer": "&Visor externo:",
+    "editor": "E&ditor:",
     "compare_tool": "Com&parador:",
     "browse": "Examinar…",
     "cue_explorer": "Explorador de archivos",
     "cue_commander": "Modo Commander",
     "cue_default": "Programa predeterminado",
+    "cue_editor": "Bloc de notas",
     "cue_compare": "Ventana de comparación integrada",
     "command_hint": "%1 es la ruta completa. Solo Búsqueda ejecuta los comandos de apertura.",
     "total_commander": "<a>Usar Total Commander</a>",
@@ -1085,7 +1087,6 @@
     "move": "Mover",
     "new_folder": "Nueva carpeta",
     "delete": "Eliminar",
-    "edit_tooltip": "La edición aún no está disponible.",
     "move_tooltip": "Mover al otro panel o cambiar el nombre."
   },
   "viewer": {

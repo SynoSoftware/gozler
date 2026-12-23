@@ -14,9 +14,9 @@ pub(super) const KEY_BAR: [ControlId; 6] = [
     ControlId::KeyF8,
 ];
 
-/// The key bar buttons that have a tip, `F4 Edit` and `F6 Move`, by their
-/// tooltip area, which the key bar's tooltip numbers from 0.
-pub(super) const KEY_TIPS: [usize; 2] = [1, 3];
+/// The key bar buttons that have a tip, `F6 Move` alone, by their tooltip
+/// area, which the key bar's tooltip numbers from 0.
+pub(super) const KEY_TIPS: [usize; 1] = [3];
 
 pub(super) struct KeyBar {
     pub(super) buttons: [Button; 6],

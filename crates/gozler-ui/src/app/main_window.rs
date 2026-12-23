@@ -62,7 +62,7 @@ use crate::core::model::{
     Accepted, Areas, Column, Effect, ExportError, ExportFormat, Instance, Job, Model, Navigation,
     SaveScope, ScopeCheck, SearchBoxEnter,
 };
-use crate::core::open::{Commands, Entries, EntryAction, OpenRoute, Selected};
+use crate::core::open::{Commands, Entries, EntryAction, OpenRoute, Selected, notepad_command};
 use crate::core::operations::{
     OperationDialog, OperationProgress, OperationSteps, PreparedFailure, QueueStep, Reporting,
     SourceStep,
@@ -2302,9 +2302,7 @@ impl MainWindow {
                 }
                 CommandId::View => return self.view(hwnd, list, false),
                 CommandId::Compare => return self.compare(hwnd, list),
-                // Not available in this version (DESIGN.md: Commands in Two
-                // panels).
-                CommandId::Edit => return,
+                CommandId::Edit => return self.edit(list),
                 CommandId::Cut => return self.copy(hwnd, list, ClipboardFormat::CutFiles),
                 CommandId::Paste => return self.paste(list),
                 CommandId::FileOperations => return self.show_operations(None),
@@ -4240,16 +4238,34 @@ impl MainWindow {
     /// file that `Shift+F3` views, or Windows' default program when none
     /// is set (DESIGN.md: The Viewer).
     fn view_externally(&self, list: List) {
-        let (path, viewer) = {
-            let model = self.model.borrow();
-            let Some(path) = model.file_to_view(list) else {
-                return;
-            };
-            (path, model.choices().external_viewer.clone())
+        let viewer = self.model.borrow().choices().external_viewer.clone();
+        self.open_file_with(list, viewer);
+    }
+
+    /// `F4`: the Editor of Settings > Context menu opens the panel's focused
+    /// file, or Notepad when none is set.
+    fn edit(&self, list: List) {
+        let editor = self.model.borrow().choices().editor.clone();
+        self.open_file_with(
+            list,
+            if editor.trim().is_empty() {
+                let windows = std::env::var("SystemRoot");
+                notepad_command(windows.as_deref().unwrap_or(r"C:\Windows"))
+            } else {
+                editor
+            },
+        );
+    }
+
+    /// Opens the file that View shows alone with `command`, or with Windows'
+    /// default program when it is empty.
+    fn open_file_with(&self, list: List, command: String) {
+        let Some(path) = self.model.borrow().file_to_view(list) else {
+            return;
         };
         let commands = Commands {
             folders: String::new(),
-            files: viewer,
+            files: command,
             location: String::new(),
         };
         let file = Entries::Ready(vec![Selected {

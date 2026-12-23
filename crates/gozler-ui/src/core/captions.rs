@@ -576,6 +576,10 @@ impl CaptionTable {
                         "settings_context_menu.external_viewer",
                     ),
                     (
+                        Control(C::ContextMenuEditorLabel),
+                        "settings_context_menu.editor",
+                    ),
+                    (
                         Control(C::ContextMenuCompareToolLabel),
                         "settings_context_menu.compare_tool",
                     ),
@@ -587,7 +591,7 @@ impl CaptionTable {
                         Control(C::ContextMenuOpenGroup),
                         "settings_context_menu.open_with",
                     ),
-                    // One letter cannot name five buttons (DESIGN.md: The
+                    // One letter cannot name six buttons (DESIGN.md: The
                     // Context menu page).
                     (
                         Control(C::ContextMenuOpenFoldersBrowse),
@@ -603,6 +607,10 @@ impl CaptionTable {
                     ),
                     (
                         Control(C::ContextMenuExternalViewerBrowse),
+                        "settings_context_menu.browse",
+                    ),
+                    (
+                        Control(C::ContextMenuEditorBrowse),
                         "settings_context_menu.browse",
                     ),
                     (

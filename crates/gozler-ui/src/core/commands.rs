@@ -507,7 +507,14 @@ impl CommandId {
                 Some(G::View),
                 Both,
             ),
-            C::Edit => ("command.edit", &[], never, None, Some(G::Edit), COMMANDER),
+            C::Edit => (
+                "command.edit",
+                &[],
+                |s| s.model.file_to_view(s.list).is_some(),
+                None,
+                Some(G::Edit),
+                COMMANDER,
+            ),
             C::NewFolder => (
                 "command.new_folder",
                 &[],
@@ -908,10 +915,6 @@ pub(crate) enum Focus {
 
 fn always(_: &State) -> bool {
     true
-}
-
-fn never(_: &State) -> bool {
-    false
 }
 
 fn panel_of(state: &State) -> Option<Side> {
@@ -1916,6 +1919,7 @@ impl MenuItem {
                 | C::Paste
                 | C::SearchInThisFolder
                 | C::View
+                | C::Edit
                 | C::SaveSelection
                 | C::SaveSelectionToFile,
             ) => true,
@@ -2466,7 +2470,11 @@ pub(crate) fn panel_row_menu(folder: bool) -> Vec<Vec<MenuItem>> {
         commands.iter().map(|c| MenuItem::Run(*c)).collect()
     };
     let mut open = run(&[C::Open]);
-    open.extend(run(&[C::View]));
+    open.extend(run(if folder {
+        &[C::View]
+    } else {
+        &[C::View, C::Edit]
+    }));
     let mut files = run(&[C::Cut, C::Copy, C::CopyAsPath, C::CopyName]);
     files.extend(folder.then_some(MenuItem::PasteInto));
     files.extend(run(&[C::CopyToFolder, C::MoveToFolder, C::Delete]));

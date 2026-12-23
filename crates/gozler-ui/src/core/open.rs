@@ -210,6 +210,13 @@ pub(crate) struct CommandLine {
     pub(crate) parameters: String,
 }
 
+/// The command that edits a file while Settings > Context menu names no
+/// editor: Notepad by its full path, so that a `notepad.exe` beside the file
+/// never runs.
+pub(crate) fn notepad_command(windows: &str) -> String {
+    browse_command(&format!(r"{windows}\System32\notepad.exe"))
+}
+
 /// The command that Browse… writes for the chosen comparison tool, as
 /// [`browse_command`] does, with both files.
 pub(crate) fn browse_compare_command(program: &str) -> String {

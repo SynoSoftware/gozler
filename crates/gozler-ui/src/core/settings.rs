@@ -99,6 +99,10 @@ pub(crate) struct Choices {
     /// default program (DESIGN.md: The Viewer).
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) external_viewer: String,
+    /// The program that `F4` edits a file with; empty for Notepad
+    /// (DESIGN.md: Commands in Commander mode).
+    #[serde(default, deserialize_with = "or_default")]
+    pub(crate) editor: String,
     /// The program that Compare by content runs on two files; empty for
     /// the built-in compare window (DESIGN.md: Compare by content).
     #[serde(default, deserialize_with = "or_default")]
@@ -358,6 +362,7 @@ impl Default for Choices {
             open_files: String::new(),
             open_file_location: String::new(),
             external_viewer: String::new(),
+            editor: String::new(),
             compare_tool: String::new(),
             context_menu: ContextMenu::default(),
             search_as_you_type: on(),
@@ -604,6 +609,7 @@ impl SettingsValues {
                 choices.open_files = defaults.open_files;
                 choices.open_file_location = defaults.open_file_location;
                 choices.external_viewer = defaults.external_viewer;
+                choices.editor = defaults.editor;
                 choices.compare_tool = defaults.compare_tool;
                 choices.context_menu = defaults.context_menu;
             }

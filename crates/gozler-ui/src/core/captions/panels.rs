@@ -317,11 +317,7 @@ pub(crate) fn key_bar(strings: &Strings, alt: bool) -> [(String, String, Option<
     let word = |key: &str| strings.text(key).to_owned();
     [
         ("F3".to_owned(), word("key_bar.view"), None),
-        (
-            "F4".to_owned(),
-            word("key_bar.edit"),
-            tip("key_bar.edit_tooltip"),
-        ),
+        ("F4".to_owned(), word("key_bar.edit"), None),
         ("F5".to_owned(), word("key_bar.copy"), None),
         (
             "F6".to_owned(),
