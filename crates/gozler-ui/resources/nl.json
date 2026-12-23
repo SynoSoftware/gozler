@@ -70,6 +70,8 @@
     "clear_selection": "Selectie &wissen",
     "view": "&Weergeven",
     "edit": "&Bewerken",
+    "back": "&Terug",
+    "forward": "V&ooruit",
     "new_folder": "&Nieuwe map…",
     "select_files": "Bestanden se&lecteren…",
     "unselect_files": "&Bestanden deselecteren…",

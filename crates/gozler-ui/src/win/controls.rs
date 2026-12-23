@@ -22,7 +22,7 @@ use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::layout::column_sizing;
 use crate::core::layout::{self, Dpi, Px, Size};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{E_UNEXPECTED, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT;
 use windows::Win32::UI::Controls::{
     BCM_GETIDEALSIZE, BCM_GETIMAGELIST, BCM_SETIMAGELIST, BCM_SETSHIELD, BCM_SETSPLITINFO,
@@ -52,9 +52,10 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_ICON, BS_LEFT, BS_PUSHBUTTON,
     CB_ADDSTRING, CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETLBTEXT,
-    CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CB_SHOWDROPDOWN, CBN_CLOSEUP,
-    CBN_SELCHANGE, CBN_SELENDCANCEL, CBN_SELENDOK, CBS_DROPDOWNLIST, CreateWindowExW, EN_CHANGE,
-    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GWL_STYLE,
+    CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CB_SETEXTENDEDUI,
+    CB_SHOWDROPDOWN, CBN_CLOSEUP, CBN_DROPDOWN, CBN_KILLFOCUS, CBN_SELCHANGE, CBN_SELENDCANCEL,
+    CBN_SELENDOK, CBN_SETFOCUS, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CreateWindowExW,
+    EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GWL_STYLE,
     GetWindowLongPtrW, HICON, HMENU, IMAGE_ICON, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
     LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, SM_CXVSCROLL, STM_GETIMAGE,
     STM_SETIMAGE, SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXTLENGTH,
@@ -965,6 +966,58 @@ impl ComboBox {
         self.0
     }
 
+    /// A combo box with its text box, which takes the typing and the focus.
+    /// The arrow keys and the wheel leave the closed box as it is.
+    pub(crate) fn create(parent: Hwnd, id: u16) -> windows::core::Result<(ComboBox, Edit)> {
+        let combo = child(
+            parent,
+            w!("COMBOBOX"),
+            WS_TABSTOP.0 | WS_VSCROLL.0 | (CBS_DROPDOWN | CBS_AUTOHSCROLL) as u32,
+            WINDOW_EX_STYLE(0),
+            id,
+        )
+        .map(ComboBox)?;
+        send(combo.0, CB_SETEXTENDEDUI, 1, 0);
+        let edit = combo
+            .edit()
+            .ok_or_else(|| windows::core::Error::from(E_UNEXPECTED))?;
+        // SAFETY: the procedure uses no data, and removes itself on
+        // WM_NCDESTROY, the edit's last message.
+        let _ = unsafe { SetWindowSubclass(edit.0.0, Some(select_when_focused), 0, 0) };
+        Ok((combo, edit))
+    }
+
+    /// Whether `event` says that the text box got the focus.
+    pub(crate) fn focused(self, event: ControlEvent) -> bool {
+        event.is(self.0, CBN_SETFOCUS)
+    }
+
+    /// Whether `event` says that the text box lost the focus.
+    pub(crate) fn unfocused(self, event: ControlEvent) -> bool {
+        event.is(self.0, CBN_KILLFOCUS)
+    }
+
+    /// Whether `event` says that the list is about to open.
+    pub(crate) fn opening(self, event: ControlEvent) -> bool {
+        event.is(self.0, CBN_DROPDOWN)
+    }
+
+    /// Whether `event` says that the person picked an item of the open list,
+    /// which [`Self::picked`] reads; [`Self::closed`] follows.
+    pub(crate) fn chosen(self, event: ControlEvent) -> bool {
+        event.is(self.0, CBN_SELENDOK)
+    }
+
+    /// Whether `event` says that the open list closed.
+    pub(crate) fn closed(self, event: ControlEvent) -> bool {
+        event.is(self.0, CBN_CLOSEUP)
+    }
+
+    /// Opens or closes the list.
+    pub(crate) fn show_list(self, open: bool) {
+        send(self.0, CB_SHOWDROPDOWN, usize::from(open), 0);
+    }
+
     /// The combo box `id` of a dialog whose template declares one.
     pub(crate) fn of_dialog(dialog: Hwnd, id: u16) -> Option<ComboBox> {
         super::dialog::item(dialog, id).map(ComboBox)
@@ -1028,6 +1081,22 @@ impl ComboBox {
         self.0.set_text(&text);
     }
 
+    /// Gives the opening list `items` and marks `selected`, whose text the
+    /// box then shows. The box empties while its items change, so it draws
+    /// only afterwards.
+    pub(crate) fn show_items(self, items: &[String], selected: Option<usize>) {
+        let change = || {
+            self.set_items(items);
+            if let Some(index) = selected {
+                send(self.0, CB_SETCURSEL, index, 0);
+            }
+        };
+        match self.edit() {
+            Some(edit) => super::present::mark_after(edit.0, change),
+            None => change(),
+        }
+    }
+
     /// Shows `text` in the box, selected, so that typing replaces it.
     pub(crate) fn set_text_selected(self, text: &str) {
         self.0.set_text(text);
@@ -1088,6 +1157,32 @@ unsafe extern "system" fn keep_caret(
             let _ = unsafe { RemoveWindowSubclass(hwnd, Some(keep_caret), 0) };
         }
         _ => {}
+    }
+    result
+}
+
+/// [`ComboBox::create`]'s procedure on the box's edit control: a combo box
+/// also selects its text while another control has the focus, as after a
+/// resize, and the text then shows selected.
+unsafe extern "system" fn select_when_focused(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let (wparam, lparam) = if msg == EM_SETSEL && Hwnd::focused() != Some(Hwnd(hwnd)) {
+        (WPARAM(0), LPARAM(0))
+    } else {
+        (wparam, lparam)
+    };
+    // SAFETY: the parameters are the ones Windows passed, or a selection's
+    // two positions.
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    if msg == WM_NCDESTROY {
+        // SAFETY: the edit gets no message after this one.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(select_when_focused), 0) };
     }
     result
 }

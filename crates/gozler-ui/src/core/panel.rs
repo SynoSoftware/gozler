@@ -43,6 +43,7 @@ mod counting;
 mod quick;
 mod rows;
 mod selecting;
+mod trail;
 pub(crate) use calculation::{Calculated, Calculation, PanelUpdate, UpdatedKind};
 use calculation::{Change as RowChange, End, Input, Interaction};
 pub(crate) use counting::{Counted, Counting};
@@ -51,6 +52,8 @@ pub(crate) use quick::{Finding, Found, QuickAction};
 use rows::{FolderRows, Name, name_hash, name_key, same_name};
 pub(crate) use rows::{Given, give_sizes, sort_listing};
 pub(crate) use selecting::{Matcher, Paths, Selected, Selecting, decoded, listed_paths, listing};
+use trail::Trail;
+pub(crate) use trail::Way;
 
 const PENDING_ROWS: usize = 32;
 
@@ -732,10 +735,23 @@ enum ReadKind {
     Go {
         focus: Option<Box<[u16]>>,
         typed: bool,
+        route: Route,
     },
     /// The shown folder again, whose rows stay until the listing applies
     /// by name.
     Again,
+}
+
+/// What a Go changes in the panel's trail, once its folder shows:
+/// a folder that does not open leaves it as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// A folder after the shown one.
+    On,
+    /// A place in the trail, by Back or Forward.
+    Stop(usize),
+    /// The folder that the trail names already.
+    Stay,
 }
 
 #[derive(Clone, Debug)]
@@ -852,6 +868,7 @@ pub(crate) struct Panel {
     chosen: Vec<PanelColumn>,
     hidden: Vec<PanelColumn>,
     history: Vec<String>,
+    trail: Trail,
     /// The folder the panel last showed on each drive in this session, by
     /// the drive's folded root.
     drive_folders: HashMap<Vec<u8>, String>,
@@ -978,6 +995,7 @@ impl Panel {
             chosen: saved.columns.clone(),
             hidden: saved.hidden.clone(),
             history: saved.history.clone(),
+            trail: Trail::default(),
             drive_folders: HashMap::new(),
             read: None,
             sizes_asked: None,
@@ -1145,6 +1163,32 @@ impl Panel {
         self.quick.text.as_deref()
     }
 
+    /// The place in the trail that the panel shows, or that Back or Forward
+    /// is going to, so pressing a key twice goes two folders.
+    fn trail_at(&self) -> usize {
+        match self.route() {
+            Some(Route::Stop(at)) => at,
+            _ => self.trail.at(),
+        }
+    }
+
+    /// The folders that the shown tab showed, each once, the latest first,
+    /// then those the panel remembers from before.
+    pub(crate) fn visited(&self) -> Vec<&str> {
+        let mut folders = self.trail.folders();
+        for folder in &self.history {
+            if !folders.iter().any(|kept| same_folder(kept, folder)) {
+                folders.push(folder);
+            }
+        }
+        folders
+    }
+
+    pub(crate) fn can_go(&self, way: Way) -> bool {
+        way == Way::Back && self.search().is_some()
+            || !self.trail.beyond(self.trail_at(), way).is_empty()
+    }
+
     /// The folders the drive menu offers: the last ones the panel showed,
     /// newest first, without the shown one.
     pub(crate) fn recent_folders(&self) -> Vec<&str> {
@@ -1155,6 +1199,36 @@ impl Panel {
             .map(String::as_str)
             .take(HISTORY)
             .collect()
+    }
+
+    /// The route of the Go that reads.
+    fn route(&self) -> Option<Route> {
+        match self.read.as_ref()?.kind {
+            ReadKind::Go { route, .. } => Some(route),
+            ReadKind::Again => None,
+        }
+    }
+
+    /// The name that Back focuses when it returns to the shown folder.
+    fn left_name(&self) -> Option<Box<[u16]>> {
+        match self.search() {
+            Some(search) => search.back.clone(),
+            None => Some(self.entry(self.focused?)?.name.clone()),
+        }
+    }
+
+    /// The panel shows `folder`, which it reached by `route`. Its rows are
+    /// still those of the folder it leaves.
+    fn arrive(&mut self, route: Route, folder: &str) {
+        if route != Route::Stay {
+            let left = self.left_name();
+            self.trail.leave(left);
+        }
+        match route {
+            Route::On => self.trail.arrive(folder),
+            Route::Stop(at) => self.trail.go(at, folder),
+            Route::Stay => self.trail.settle(folder),
+        }
     }
 
     /// The panel's search, while it is a search panel.
@@ -1532,6 +1606,9 @@ impl Panel {
             focused: self.focused,
             selected: Arc::clone(&self.selected),
         };
+        if let Some(route) = answer.route() {
+            self.arrive(route, &answer.folder);
+        }
         let old = std::mem::replace(&mut self.rows, Arc::new(rows));
         let items = old.items();
         self.retired.push(old, items);
@@ -2068,6 +2145,7 @@ impl Panels {
         let kind = ReadKind::Go {
             focus: None,
             typed: false,
+            route: Route::Stay,
         };
         Some(self.start(side, path, kind, true))
     }
@@ -2088,6 +2166,7 @@ impl Panels {
             View::Reading | View::Cancelled | View::NotReady { .. } => ReadKind::Go {
                 focus: None,
                 typed: false,
+                route: Route::Stay,
             },
             View::Search(_) => return None,
         };
@@ -2131,8 +2210,46 @@ impl Panels {
         let kind = ReadKind::Go {
             focus,
             typed: false,
+            route: Route::On,
         };
         self.start(side, path, kind, false)
+    }
+
+    /// Back or Forward of `side`; `None` with nowhere to go. Back leaves a
+    /// search first, as in File Explorer.
+    pub(crate) fn go_way(&mut self, side: Side, way: Way) -> Option<ReadAsk> {
+        let panel = self.panel(side);
+        if way == Way::Back && panel.search().is_some() && panel.going_to().is_none() {
+            return self.leave_search(side);
+        }
+        let at = *panel.trail.beyond(panel.trail_at(), way).first()?;
+        self.go_stop(side, at)
+    }
+
+    /// Goes to `folder`, one of `side`'s visited folders; `None` when the
+    /// panel shows it.
+    pub(crate) fn go_visited(&mut self, side: Side, folder: &str) -> Option<ReadAsk> {
+        let panel = self.panel(side);
+        let current = panel.trail.stop(panel.trail_at());
+        if current.is_some_and(|stop| same_folder(&stop.folder, folder)) {
+            return None;
+        }
+        match panel.trail.find(folder) {
+            Some(at) => self.go_stop(side, at),
+            None => Some(self.go(side, folder.to_owned(), None)),
+        }
+    }
+
+    /// Shows the folder at the place `at` of `side`'s trail, with the entry
+    /// focused that was focused when the panel left it.
+    fn go_stop(&mut self, side: Side, at: usize) -> Option<ReadAsk> {
+        let stop = self.panel(side).trail.stop(at)?.clone();
+        let kind = ReadKind::Go {
+            focus: stop.focus,
+            typed: false,
+            route: Route::Stop(at),
+        };
+        Some(self.start(side, stop.folder, kind, false))
     }
 
     /// The path the person typed in `side`'s path box; `None` for an empty
@@ -2147,6 +2264,7 @@ impl Panels {
         let kind = ReadKind::Go {
             focus: None,
             typed: true,
+            route: Route::On,
         };
         Some(self.start(side, path, kind, false))
     }
@@ -2318,6 +2436,7 @@ impl Panels {
         let kind = ReadKind::Go {
             focus: search.back.clone(),
             typed: false,
+            route: Route::Stay,
         };
         let folder = panel.folder.clone();
         Some(self.start(side, folder, kind, true))
@@ -2375,6 +2494,14 @@ impl Panels {
             else {
                 return ReadChange::Stale;
             };
+            if let Some(Read {
+                kind: ReadKind::Go { route, .. },
+                ..
+            }) = &mut panel.read
+            {
+                let route = std::mem::replace(route, Route::Stay);
+                panel.arrive(route, &folder);
+            }
             panel.folder = folder;
             panel.set_view(View::Reading);
             panel.clear();
@@ -2512,11 +2639,12 @@ impl Panels {
         let panel = self.panel_mut(side);
         let searched = panel.search().is_some();
         if let Some(Read {
-            kind: ReadKind::Go { .. },
+            kind: ReadKind::Go { route, .. },
             path,
             ..
         }) = panel.read.take()
         {
+            panel.arrive(route, &path);
             panel.folder = path;
         }
         panel.set_view(View::NotReady {
@@ -4435,6 +4563,77 @@ pub(crate) mod tests {
             ReadChange::Refused { .. }
         ));
         assert!(matches!(panels.panel(Side::Left).view(), View::Reading));
+    }
+
+    fn refuse(panels: &mut Panels, ask: &ReadAsk) {
+        let event = ReadEvent::Failed {
+            generation: ask.generation,
+            path: ask.path.clone(),
+            failure: ReadFailure::Missing,
+            reason: String::new(),
+        };
+        panels.accept_read(Side::Left, event, None);
+    }
+
+    /// A trail that moved before the folder opened would go on from a folder
+    /// that the panel never showed.
+    #[test]
+    fn back_returns_to_the_entry_left_and_a_refused_folder_keeps_the_trail() {
+        let entries = || vec![file("a", 1, 0), file("b", 1, 0)];
+        let mut panels = showing(r"C:\f", entries());
+        let ask = panels.go(Side::Left, r"C:\g".to_owned(), None);
+        let event = ReadEvent::Listed {
+            generation: ask.generation,
+            folder: ask.path,
+            entries: vec![],
+            focus: None,
+        };
+        // `..`, a, b: the list has b focused when the listing comes.
+        panels.accept_read(Side::Left, event, Some(2));
+
+        let ask = panels.go_way(Side::Left, Way::Back).expect("a folder left");
+        assert_eq!(ask.path, r"C:\f");
+        refuse(&mut panels, &ask);
+        assert!(!panels.panel(Side::Left).can_go(Way::Forward));
+
+        let ask = panels.go_way(Side::Left, Way::Back).expect("still there");
+        let place = complete(&mut panels, &ask, r"C:\f", entries());
+        assert_eq!(place.focused, Some(2));
+        assert!(!panels.panel(Side::Left).can_go(Way::Back));
+        let ask = panels.go_way(Side::Left, Way::Forward).expect("left it");
+        assert_eq!(ask.path, r"C:\g");
+    }
+
+    /// A folder shown twice would list twice, and choosing the shown folder
+    /// would read it again and move the trail.
+    #[test]
+    fn a_visited_folder_lists_once_and_choosing_the_shown_one_goes_nowhere() {
+        let mut panels = showing(r"C:\f", vec![]);
+        list(&mut panels, r"C:\g", vec![]);
+        list(&mut panels, r"C:\f", vec![]);
+        assert_eq!(panels.panel(Side::Left).visited(), [r"C:\f", r"C:\g"]);
+        assert!(panels.go_visited(Side::Left, r"C:\f").is_none());
+
+        let ask = panels.go_visited(Side::Left, r"C:\g").expect("left it");
+        complete(&mut panels, &ask, r"C:\g", vec![]);
+        assert_eq!(panels.panel(Side::Left).visited(), [r"C:\f", r"C:\g"]);
+        assert!(panels.panel(Side::Left).can_go(Way::Forward));
+    }
+
+    #[test]
+    fn the_visited_folders_of_the_last_session_can_be_chosen() {
+        let mut panels = Panels::new(&SavedPanels {
+            left: SavedPanel {
+                folder: Some(r"C:\f".into()),
+                history: vec![r"C:\f".into(), r"C:\g".into()],
+                ..SavedPanel::default()
+            },
+            ..SavedPanels::default()
+        });
+        list(&mut panels, r"C:\f", vec![]);
+        assert_eq!(panels.panel(Side::Left).visited(), [r"C:\f", r"C:\g"]);
+        let ask = panels.go_visited(Side::Left, r"C:\g");
+        assert_eq!(ask.expect("another folder").path, r"C:\g");
     }
 
     /// A Go keeps the folder it leaves on screen until the listing replaces

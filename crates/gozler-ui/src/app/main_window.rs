@@ -67,7 +67,7 @@ use crate::core::operations::{
     OperationDialog, OperationProgress, OperationSteps, PreparedFailure, QueueStep, Reporting,
     SourceStep,
 };
-use crate::core::panel::{self, Paths, Side};
+use crate::core::panel::{self, Paths, Side, Way};
 use crate::core::query::{
     AttributeChoice, DateModified, Filters, Kind, MatchMode, Matching, RangeItem, SizeFilter,
     date_items, size_items,
@@ -132,6 +132,7 @@ mod selection;
 mod settings;
 mod shortcuts;
 mod synchronize;
+mod tabs;
 mod tray;
 mod wear;
 
@@ -1694,12 +1695,7 @@ impl MainWindow {
                 placed.search,
                 placed.search_tools,
                 placed.match_label,
-                // A drop-down list's height includes its open list: ten
-                // times the box's height fits Match's five modes.
-                Rect {
-                    height: Px(placed.match_mode.height.0 * 10),
-                    ..placed.match_mode
-                },
+                panels::with_open_list(placed.match_mode),
                 placed.list,
             ])),
             Body::Commander { key_bar, .. } => {
@@ -1940,7 +1936,11 @@ impl MainWindow {
                 text_selected: value.has_selected_text(),
             };
         }
-        if let Some(side) = control.and_then(|c| controls.panels.panel_path(c)) {
+        // An open list takes Enter and Esc itself, to close.
+        if let Some(side) = control
+            .and_then(|c| controls.panels.panel_path(c))
+            .filter(|side| !self.panel(*side).visited.is_open())
+        {
             return Focus::PathBox {
                 text_selected: self.panel(side).path.has_selected_text(),
             };
@@ -2303,6 +2303,8 @@ impl MainWindow {
                 CommandId::View => return self.view(hwnd, list, false),
                 CommandId::Compare => return self.compare(hwnd, list),
                 CommandId::Edit => return self.edit(list),
+                CommandId::Back => return controls.panels.go_way(self, active, Way::Back),
+                CommandId::Forward => return controls.panels.go_way(self, active, Way::Forward),
                 CommandId::Cut => return self.copy(hwnd, list, ClipboardFormat::CutFiles),
                 CommandId::Paste => return self.paste(list),
                 CommandId::FileOperations => return self.show_operations(None),
@@ -6037,6 +6039,9 @@ impl WindowProc for MainWindow {
                 } else {
                     BROADCAST_QUERY_DENY as isize
                 }))
+            }
+            Message::Navigate { from, way } => {
+                (self.controls().panels.navigate(self, from, way)).then_some(LRESULT(1))
             }
             Message::InitMenuPopup => {
                 self.update_menu(hwnd);

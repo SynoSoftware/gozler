@@ -308,6 +308,10 @@ fn presents(call: &str, file: &str, function: &str) -> bool {
         {
             true
         }
+        // The procedure of a combo box's text box, which receives the message.
+        "EM_SETSEL" if matches!((file, function), ("win/controls.rs", "select_when_focused")) => {
+            true
+        }
         // The `win` wrappers that run the setter inside `mark_after`, and the
         // Viewer's area, which takes the focus on a click and draws no focus
         // cue.
@@ -330,6 +334,7 @@ fn presents(call: &str, file: &str, function: &str) -> bool {
                         | "set_moving"
                         | "set_measured"
                         | "set_rows"
+                        | "show_items"
                 )
                 | (
                     "win/controls/status_bar.rs",

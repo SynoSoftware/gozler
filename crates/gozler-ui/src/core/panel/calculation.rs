@@ -383,6 +383,14 @@ impl Calculated {
         self.mapping.read.as_ref().map(|read| read.generation)
     }
 
+    /// How a listing's folder changes the trail; `None` without a listing.
+    pub(super) fn route(&self) -> Option<Route> {
+        Some(match self.mapping.read.as_ref()?.kind {
+            ReadKind::Go { route, .. } => route,
+            ReadKind::Again => Route::Stay,
+        })
+    }
+
     pub(crate) fn items(&self) -> usize {
         self.before
             .items()

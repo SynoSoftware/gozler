@@ -7,7 +7,7 @@ use super::fetch::List;
 use super::glyph::Glyph;
 use super::ids::ControlId;
 use super::model::{Column, Model};
-use super::panel::{PanelColumn, Side, View};
+use super::panel::{PanelColumn, Side, View, Way};
 use super::query::{SORT_DIRECTIONS, SORT_KEYS, sort_direction_label, sort_key_label};
 use super::selection::{Change, Kinds, KindsChoice, Matches, Movement, Rule};
 use super::selection::{OPEN_LIMIT, Selection};
@@ -73,6 +73,8 @@ pub(crate) enum CommandId {
     /// Compare by content (DESIGN.md: Compare by content).
     Compare,
     MultiRename,
+    Back,
+    Forward,
     // The selection commands of a panel (DESIGN.md: Selecting entries).
     RestoreSelection,
     InvertSelection,
@@ -108,7 +110,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    pub(crate) const ALL: [CommandId; 77] = [
+    pub(crate) const ALL: [CommandId; 79] = [
         CommandId::Open,
         CommandId::OpenFileLocation,
         CommandId::ShowInCommander,
@@ -155,6 +157,8 @@ impl CommandId {
         CommandId::Update,
         CommandId::Compare,
         CommandId::MultiRename,
+        CommandId::Back,
+        CommandId::Forward,
         CommandId::RestoreSelection,
         CommandId::InvertSelection,
         CommandId::SelectSameExtension,
@@ -513,6 +517,22 @@ impl CommandId {
                 |s| s.model.file_to_view(s.list).is_some(),
                 None,
                 Some(G::Edit),
+                COMMANDER,
+            ),
+            C::Back => (
+                "command.back",
+                &[],
+                |s| can_go(s, Way::Back),
+                None,
+                Some(G::Back),
+                COMMANDER,
+            ),
+            C::Forward => (
+                "command.forward",
+                &[],
+                |s| can_go(s, Way::Forward),
+                None,
+                Some(G::Forward),
                 COMMANDER,
             ),
             C::NewFolder => (
@@ -951,6 +971,10 @@ fn files(state: &State) -> bool {
         List::Search => state.model.search_list().selection().files().is_some(),
         List::Panel(_) => chosen(state) > 0,
     }
+}
+
+fn can_go(state: &State, way: Way) -> bool {
+    panel_of(state).is_some_and(|side| state.model.panels().panel(side).can_go(way))
 }
 
 fn chosen(state: &State) -> usize {
@@ -1718,6 +1742,8 @@ pub(crate) enum PanelAction {
     /// `Ctrl+L`: the active panel's path box, or a search panel's search
     /// box, takes the focus.
     PathBox,
+    /// `Alt+Down`: the active panel's list of visited folders.
+    Visited,
     /// `Alt+F1`, `Alt+F2`: a panel's drive menu.
     Drives(Side),
     /// `F9`: the menu bar, because `Alt` with a letter is quick search.
@@ -1725,8 +1751,9 @@ pub(crate) enum PanelAction {
 }
 
 impl PanelAction {
-    const ALL: [PanelAction; 4] = [
+    const ALL: [PanelAction; 5] = [
         PanelAction::PathBox,
+        PanelAction::Visited,
         PanelAction::Drives(Side::Left),
         PanelAction::Drives(Side::Right),
         PanelAction::MenuBar,
@@ -1754,11 +1781,14 @@ pub(crate) fn mode_for_key(key: Keystroke) -> Option<Mode> {
 /// Commander mode's fixed keys, which win over the person's shortcuts on the
 /// same keys.
 const COMMANDER_KEYS: &[(Keystroke, MenuItem)] = &[
-    // With two modes, Back returns to Search. If a navigator is added,
-    // Alt+Left must follow its navigation history instead.
+    (Keystroke::alt(Key::Left), MenuItem::Run(CommandId::Back)),
     (
-        Keystroke::alt(Key::Left),
-        MenuItem::Run(CommandId::ShowSearch),
+        Keystroke::alt(Key::Right),
+        MenuItem::Run(CommandId::Forward),
+    ),
+    (
+        Keystroke::alt(Key::Down),
+        MenuItem::Panel(PanelAction::Visited),
     ),
     (
         Keystroke::ctrl(Key::Letter(b'F')),
@@ -2322,6 +2352,7 @@ fn every_menu() -> Vec<Menu> {
                     .into_iter()
                     .map(|mode| Entry::Item(MenuItem::Mode(mode)))
                     .collect(),
+                run(&[C::Back, C::Forward]),
                 vec![
                     Entry::Item(MenuItem::Run(C::Filters)),
                     Entry::Item(MenuItem::Run(C::Inspector)),
@@ -2783,7 +2814,7 @@ mod tests {
         let back = Keystroke::alt(Key::Left);
         assert_eq!(
             takes(Mode::Commander, back),
-            Some(MenuItem::Run(CommandId::ShowSearch))
+            Some(MenuItem::Run(CommandId::Back))
         );
         assert_eq!(takes(Mode::Search, back), None);
         assert_eq!(key_bar_item(4, true), Some(MenuItem::Mode(Mode::Search)));

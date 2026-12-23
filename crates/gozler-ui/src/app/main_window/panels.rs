@@ -26,7 +26,7 @@ use crate::core::panel::{
 use crate::core::selection::{Change, Kinds, Matches, Rule, SELECTION_LIMIT};
 use crate::core::settings::Mode;
 use crate::core::work::Waiting;
-use crate::win::controls::{Button, DropDownList, Edit, Label, ListColumn, ListView};
+use crate::win::controls::{Button, ComboBox, DropDownList, Edit, Label, ListColumn, ListView};
 use crate::win::dialog::DialogEnd;
 use crate::win::folder::{self, PanelEvent, Removal};
 use crate::win::notify::{CustomDraw, DispInfo, DrawAnswer, DrawStage, ListNotify};
@@ -68,7 +68,13 @@ pub(super) struct PanelControls {
     pub(super) changed: Cell<ListChanged>,
     pub(super) typed: std::cell::RefCell<Option<String>>,
     pub(super) drive: Button,
+    /// The path box, whose list holds the folders the panel showed
+    /// (DESIGN.md: Back and Forward).
+    pub(super) visited: ComboBox,
+    /// The text box of `visited`, which has the focus.
     pub(super) path: Edit,
+    /// The folder picked from the list of `visited`, until it closes.
+    pub(super) picked: RefCell<Option<String>>,
     pub(super) search: Edit,
     /// Right before its list, so its access key focuses the list.
     pub(super) look_in_label: Label,
@@ -146,11 +152,15 @@ impl PanelControls {
             free,
             folder,
         ] = ids.map(ControlId::id);
+        let drive = Button::create_drop_down(parent, drive)?;
+        let (visited, path) = ComboBox::create(parent, path)?;
         let controls = PanelControls {
             changed: Cell::new(ListChanged::Nothing),
             typed: std::cell::RefCell::new(None),
-            drive: Button::create_drop_down(parent, drive)?,
-            path: Edit::create(parent, path)?,
+            drive,
+            visited,
+            path,
+            picked: RefCell::new(None),
             search: Edit::create(parent, search)?,
             look_in_label: Label::create(parent, look_in_label)?,
             look_in: DropDownList::create(parent, look_in)?,
@@ -177,7 +187,7 @@ impl PanelControls {
     pub(super) fn hwnds(&self) -> [Hwnd; 13] {
         [
             self.drive.hwnd(),
-            self.path.hwnd(),
+            self.visited.hwnd(),
             self.search.hwnd(),
             self.look_in_label.hwnd(),
             self.look_in.hwnd(),
@@ -207,17 +217,10 @@ impl PanelControls {
         };
         [
             (self.drive.hwnd(), layout.drive),
-            (self.path.hwnd(), layout.path),
+            (self.visited.hwnd(), with_open_list(layout.path)),
             (self.search.hwnd(), layout.search),
             (self.look_in_label.hwnd(), layout.look_in_label),
-            // A drop-down list's height includes its open list.
-            (
-                self.look_in.hwnd(),
-                Rect {
-                    height: Px(layout.look_in.height.0 * 10),
-                    ..layout.look_in
-                },
-            ),
+            (self.look_in.hwnd(), with_open_list(layout.look_in)),
             (self.list.hwnd(), layout.list),
             (self.counts.hwnd(), counts),
             (self.quick.hwnd(), line),
@@ -258,6 +261,16 @@ pub(super) struct Refused {
     reason: String,
     /// The path the person typed, which the path box shows again.
     typed: Option<String>,
+}
+
+/// Where a control with a drop-down list goes, whose height includes its open
+/// list: ten times the box's height fits Match's five modes, and longer lists
+/// scroll.
+pub(super) fn with_open_list(closed: Rect) -> Rect {
+    Rect {
+        height: Px(closed.height.0 * 10),
+        ..closed
+    }
 }
 
 /// Sets `control`'s text when it differs, so an update that changes
@@ -332,12 +345,18 @@ impl Panels {
                 self.on_look_in(window, hwnd, side);
             }
         } else if let Some(side) = self.panel_path(event.sender()) {
-            let path = self.panel(side).path;
-            if path.focused(event) {
+            let c = self.panel(side);
+            if c.visited.focused(event) {
                 self.activate_panel(window, side, false);
-            } else if path.unfocused(event) {
+            } else if c.visited.unfocused(event) {
                 // A path left without Enter goes back.
                 self.show_panel(window, side);
+            } else if c.visited.opening(event) {
+                self.list_visited(window, side);
+            } else if c.visited.chosen(event) {
+                c.picked.replace(c.visited.picked());
+            } else if c.visited.closed(event) {
+                self.visited_closed(window, side);
             }
         } else if let Some(side) = Side::BOTH
             .into_iter()
@@ -404,11 +423,12 @@ impl Panels {
         })
     }
 
-    /// The panel whose path box is `control`.
+    /// The panel whose path box is `control`, or holds it.
     pub(super) fn panel_path(&self, control: Hwnd) -> Option<Side> {
-        Side::BOTH
-            .into_iter()
-            .find(|side| self.panel(*side).path.hwnd() == control)
+        Side::BOTH.into_iter().find(|side| {
+            let c = self.panel(*side);
+            c.path.hwnd() == control || c.visited.hwnd() == control
+        })
     }
 
     /// The panel whose search box is `control`.
@@ -517,7 +537,7 @@ impl Panels {
         shown.extend([
             (c.drive.hwnd(), visible),
             (c.list.hwnd(), visible),
-            (c.path.hwnd(), visible && kind.is_none()),
+            (c.visited.hwnd(), visible && kind.is_none()),
             (c.quick.hwnd(), visible && captions.quick),
             (c.counts.hwnd(), visible && !captions.quick),
             (c.free.hwnd(), visible && !captions.quick && !all_drives),
@@ -1817,6 +1837,16 @@ impl Panels {
                 };
                 path.hwnd().focus();
                 path.select_all();
+            }
+            PanelAction::Visited => {
+                let side = window.model.borrow().panels().active();
+                let c = self.panel(side);
+                // A search panel shows no path box.
+                if c.kind.get().is_none() {
+                    let open = !c.visited.is_open();
+                    c.path.hwnd().focus();
+                    c.visited.show_list(open);
+                }
             }
             PanelAction::Drives(side) => self.drive_menu(window, hwnd, side),
             PanelAction::MenuBar => win::window::open_menu_bar(hwnd),

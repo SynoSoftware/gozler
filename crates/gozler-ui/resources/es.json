@@ -70,6 +70,8 @@
     "clear_selection": "&Quitar selección",
     "view": "&Ver",
     "edit": "&Editar",
+    "back": "A&trás",
+    "forward": "A&delante",
     "new_folder": "&Nueva carpeta…",
     "select_files": "Seleccionar arc&hivos…",
     "unselect_files": "&Deseleccionar archivos…",

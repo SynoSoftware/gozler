@@ -1320,7 +1320,7 @@ The page has two parts: the separate shortcuts that show Search and Commander fr
 - **The command list starts in the menus' order.** A click on Command or Shortcuts sorts by it, and a second click reverses the order. Sorted by Shortcuts, the commands without one come last in both directions, so the keys in use stand together.
 - **A command shortcut needs `Ctrl`, `Alt` or a function key.** `Alt` with a letter or a digit is refused, because those keys open the menus and reach the window's controls ("Words"), and a key with neither `Ctrl` nor `Alt` is refused unless it is a function key, because the search box needs it for typing. A shortcut that another command has moves to the command being edited, and a balloon on its shortcut list names the command it came from, so two commands never share one and the person never has to remove it there first. Keys that belong to a control keep their meaning and are refused: `Tab`, `Enter`, `Esc`, `Shift+F10`, `Alt+F4`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, and `Ctrl` with an arrow, `Home`, `End`, `Page Up`, `Page Down`, `Backspace` or `Delete`.
 - **The mode keys are fixed:** `Alt+F7` selects Search and `Alt+F12` selects Commander. The shortcut dialog refuses these keys and names their mode. Saved command bindings on these keys are removed when loaded; the other bindings remain.
-- **Commander mode keeps some keys** (see "Keys"): `F3` to `F9`, `Alt+F1`, `Alt+F2`, `Alt+Left`, `Ctrl+F`, `Ctrl+L` and `Ctrl+R`, and `Alt` with a letter, a digit, a comma or a period. Its accelerator table leaves out a person's shortcut on one of these keys, so such a shortcut works in Search only. The shortcut dialog says so in a balloon when the person picks one of these keys, and OK still accepts it; the page shows no standing note, because the limit matters only to a person who picks such a key.
+- **Commander mode keeps some keys** (see "Keys"): `F3` to `F9`, `Alt+F1`, `Alt+F2`, `Alt+Left`, `Alt+Right`, `Alt+Down`, `Ctrl+F`, `Ctrl+L` and `Ctrl+R`, and `Alt` with a letter, a digit, a comma or a period. Its accelerator table leaves out a person's shortcut on one of these keys, so such a shortcut works in Search only. The shortcut dialog says so in a balloon when the person picks one of these keys, and OK still accepts it; the page shows no standing note, because the limit matters only to a person who picks such a key.
 - **The menus show the person's shortcuts,** so what a menu says is always what the key does. Reset gives every command its default keys again.
 
 ### The File operations page
@@ -1497,13 +1497,13 @@ Commander mode is the window's second mode: a file manager that works like Norto
   | `F6` | move to the other panel, or rename |
   | `F7` | new folder |
   | `F8` | delete |
-  | `Alt+F7`, `Alt+Left` | show Search, the window's search with gozlerd; `Ctrl+F` searches in the panel |
+  | `Alt+F7` | show Search, the window's search with gozlerd; `Ctrl+F` searches in the panel |
   | `Alt`+a letter | quick search: go to the first name that starts with the letters |
   | `Alt+F1`, `Alt+F2` | change the left or the right panel's drive or folder |
 
 - **gozlerd finds the files and gives the folder sizes.** Each folder in a panel shows its size, which gozlerd already knows, without a key press.
 - **Copy, move and delete are as fast as possible,** with the engine's methods: parallel deletion and the copy engine that measures faster.
-- **Only the asked features:** the keys above, with what makes them usable, such as selecting several entries for `F5`, and the features the owner approved since: drops on a panel. "Not planned" lists what this left out.
+- **Only the asked features:** the keys above, with what makes them usable, such as selecting several entries for `F5`, and the features the owner approved since: Back and Forward, and drops on a panel. "Not planned" lists what this left out.
 - **No Recycle Bin.** Every delete is permanent and fast. A person who wants the Recycle Bin uses File Explorer.
 - **Operations run in the background,** with a queue (see "Waits").
 - **The window never waits for disk work:** a command replies when the person's choice is recorded, the disk work runs on a worker, and its progress shows on the operation.
@@ -1526,7 +1526,7 @@ Commander mode is the window's second mode: a file manager that works like Norto
 ### A panel
 
 - **The drive button** shows the drive letter, such as `C:`, and opens the drive menu (see "The drive menu"), so the mouse reaches it too. A folder on a share shows `\\`.
-- **The path box** is an edit box with the full path of the panel's folder. `Ctrl+L` or a click focuses it, with its text selected. The person types a path and presses `Enter` to go there. `%USERPROFILE%` and the other environment variables are expanded, as File Explorer does. A relative path, such as `..\Other`, is joined to the panel's folder. A file's path shows its folder with the file focused. `Esc` puts the folder's path back and returns the focus to the list. When the path box loses the focus without `Enter`, such as from a click in the list, it also puts the folder's path back. The path box decides nothing from the disk: the panel's reading thread opens the typed path, and the list keeps the old folder's rows until it has. A typed path that cannot be opened then leaves the panel in its folder, and a message box says why, such as "D:\Old doesn't exist." or "Windows couldn't open D:\Private: Access is denied." A junction or symbolic link whose target is gone names that target, as in "C:\Skills\review is a link to C:\Tools\review, which doesn't exist.", because the link itself exists and shows in Search (`win::folder::link_target`). When it closes, the path box has the focus with the typed text selected, so the person corrects it.
+- **The path box** shows the full path of the panel's folder, and its arrow lists the visited folders (see "Back and Forward"). `Ctrl+L` or a click focuses it, with its text selected. The person types a path and presses `Enter` to go there. `%USERPROFILE%` and the other environment variables are expanded, as File Explorer does. A relative path, such as `..\Other`, is joined to the panel's folder. A file's path shows its folder with the file focused. `Esc` puts the folder's path back and returns the focus to the list. When the path box loses the focus without `Enter`, such as from a click in the list, it also puts the folder's path back. The path box decides nothing from the disk: the panel's reading thread opens the typed path, and the list keeps the old folder's rows until it has. A typed path that cannot be opened then leaves the panel in its folder, and a message box says why, such as "D:\Old doesn't exist." or "Windows couldn't open D:\Private: Access is denied." A junction or symbolic link whose target is gone names that target, as in "C:\Skills\review is a link to C:\Tools\review, which doesn't exist.", because the link itself exists and shows in Search (`win::folder::link_target`). When it closes, the path box has the focus with the typed text selected, so the person corrects it.
 - **A folder that Windows refuses for lack of permission,** such as `C:\Windows\Prefetch`, can open as administrator, as File Explorer offers Continue for a folder that it may not open. When the window runs with an administrator's filtered token, which is how Windows runs an administrator's programs (`win::instance::may_run_as_administrator`), a question says "You don't have permission to open C:\Windows\Prefetch.", with Continue, which shows the administrator shield, and Cancel. Continue starts `gozler-ui.exe --open <path>` with the `runas` verb, on the shell worker's thread, because the call waits for Windows' permission prompt. That copy replaces this window (see "Running windows") and shows the folder in Commander, and Gozler then runs as administrator until the person exits it, so a later protected folder opens without a question. A refused prompt leaves the panel where it was, with nothing more to say. A window that already runs as administrator, or runs for a standard user, shows the message box instead, because elevating gains it nothing, or asks for another account, whose Gozler has other settings. So does a folder on a share or a mapped network drive (`win::folder::on_this_pc`), because the file server decides who opens it, and a program that runs as administrator does not see drives mapped without it. A folder that administrators may not open either, such as `C:\System Volume Information`, still offers Continue, as File Explorer does, because this window cannot read that folder's permissions; the window that runs as administrator then shows the message box.
 - **The list** is a virtual list view in report mode, as Search's is, so a folder of a million entries shows at once. It shows four columns until the person hides them, and after them the columns the person chooses:
 
@@ -1598,6 +1598,8 @@ Choose drive opens the same menu as the drive selector above the list, with its 
 | `Up`, `Down`, `PgUp`, `PgDn`, `Home`, `End` | move the focus and keep the selection, as Total Commander's cursor does (see "Selecting entries") |
 | `Enter`, a double-click | On the focused row alone, as in Total Commander: on `..`, show the parent folder; on a folder, show it; on a file, open it as Windows does (see Searching) |
 | `Backspace` | show the parent folder, with the folder the person came from focused |
+| `Alt+Left`, `Alt+Right` | Back and Forward (see "Back and Forward") |
+| `Alt+Down` | open the path box's list of visited folders (see "Back and Forward") |
 | `Ctrl+Left`, `Ctrl+Right` | show in the left or the right panel, as in Total Commander: on a folder, that folder; on `..`, the parent folder, with the folder the panel came from focused; on a file, the folder that holds it, with the file focused. The active panel stays active. A panel that already shows that folder reads nothing, so `Ctrl+Left` on a file of the left panel keeps its selection |
 | `Tab`, `Shift+Tab` | make the other panel active, from the list, the path box, the search box and Look in; from any other control, such as a drive button, return to the active panel. Search's controls are hidden, so `Tab` never reaches them |
 | `Alt+F1`, `Alt+F2` | open the left or the right panel's drive menu |
@@ -1607,6 +1609,17 @@ Choose drive opens the same menu as the drive selector above the list, with its 
 | `Alt` pressed and released alone, `F9`, `F10` | open the menu bar, because `Alt`+a letter is quick search |
 
 Going to a parent folder focuses the folder that the panel came from, as Norton Commander and File Explorer do, so `Backspace` then `Enter` returns.
+
+### Back and Forward
+
+Each tab remembers the folders it showed, up to 100, until Gozler closes, and goes through them as File Explorer does (`core::panel::trail`).
+
+- **Three ways:** `Alt+Left` and `Alt+Right` with View > Back and View > Forward, on the active panel; the mouse's side buttons, on the panel under the pointer; and the visited folders below. A keyboard's Back and Forward keys work too, because Windows sends both as `WM_APPCOMMAND`. A panel shows no Back and Forward buttons (**Owner decision**), as Total Commander's panels show none.
+- **The visited folders:** the arrow at the right end of the path box, or `Alt+Down`, opens a list of the folders that the tab showed, as Total Commander's does: each folder once, the latest first, the shown one marked. The panel's last 10 folders from before follow, which `ui.json` saves, so the list also works after a restart. A click or `Enter` goes to a folder as Back and Forward do, and `Esc` closes the list. The path box is Windows' combo box, so Windows draws the arrow and the list.
+- **The entry that was focused** when the panel left the folder is focused again.
+- **Another folder after Back** drops the folders that Forward went to, as in a browser.
+- **In a panel's search,** Back shows the searched folder again, as `Backspace` does.
+- **A folder that cannot be opened** leaves the panel, and its place among the folders, as they were, and a message box says why (see "A panel"). The list changes only once the folder opened (`Route`), so a refused or cancelled reading changes nothing.
 
 ### Selecting entries
 
@@ -1736,6 +1749,7 @@ A row of push buttons under the panels: `F3 View`, `F4 Edit`, `F5 Copy`, `F6 Mov
 | Paste | `Ctrl+V` | the list is focused, the panel shows a folder, and the clipboard holds files | the clipboard's files, into the panel's folder (see "Copy") |
 | Copy path, Copy name | none | an entry is selected or focused | the selected entries' full paths or names, or the focused row's, as text on the clipboard |
 | Explore | none | as in Search | the entries, in File Explorer |
+| Back, Forward | `Alt+Left`, `Alt+Right` | there is a folder to go to | the active panel (see "Back and Forward") |
 | Find | `Ctrl+F` | always | the active panel (see "Search in a panel") |
 | Open, Properties | `Enter` on a file in a folder panel; none | as in Search | the focused row, or the selected entries |
 | Select all | `Ctrl+A` | always | the panel's entries, or the focused box's text |
@@ -1776,7 +1790,8 @@ Copy to folder… and Move to folder… are commands of both modes (window rule 
 | `Alt+F1`, `Alt+F2` | the left or the right drive menu | fixed | — |
 | `Alt+F7` | show Search, with its search box focused and its text selected, as Total Commander's `Alt+F7` opens its search | fixed | no action |
 | `Alt+F12` | no action | fixed | show Commander, with the active panel focused |
-| `Alt+Left` | return to Search, as `Alt+F7` does; Search keeps its query, results and selection | fixed | no action |
+| `Alt+Left`, `Alt+Right` | Back, Forward | fixed | no action |
+| `Alt+Down` | the list of visited folders | fixed | no action |
 | `Ctrl+F` | Find | fixed | `Ctrl+F` and `Ctrl+E` are Find |
 | `Ctrl+R` | Refresh | fixed | — |
 | `Ctrl+L` | focus the path box | fixed | — |
@@ -1843,7 +1858,7 @@ The menus follow Search's (see "Menus"): File acts on the selected entries and t
 
 - **File:** Open, View, Edit, Properties | Copy to folder…, Move to folder…, Multi-Rename…, New folder…, Delete | Synchronize folders…, Compare by content… | Cancel | Settings… | Exit. Cancel stops the job that the status bar shows, as its Cancel does.
 - **Edit:** Cut, Copy, Paste, Copy path, Copy name | Select all, Select files…, Unselect files…, Invert selection, Select same extension, Unselect same extension, Restore selection, Save selection, Clear selection, Files or folders only ▸, By focused entry ▸, Selection list ▸ | Find. The submenus hold the selection commands without a key of their own, so the menu stays short (see "Selecting entries").
-- **View:** Search (`Alt+F7`) | Columns ▸ (the active panel's columns, see "A panel") | Sort by ▸ | Refresh | File operations. Search's View menu instead offers Commander (`Alt+F12`).
+- **View:** Search (`Alt+F7`) | Back, Forward | Columns ▸ (the active panel's columns, see "A panel") | Sort by ▸ | Refresh | File operations. Search's View menu instead offers Commander (`Alt+F12`).
 - **Help** and **Language** as in Search.
 - **The context menu on a row:** Open, View, and Edit on a file | Cut, Copy, Copy path, Copy name, Paste, Copy to folder…, Move to folder…, Delete | Explore, Properties. Paste is there only on a folder, and shows no key, because `Ctrl+V` pastes into the folder that the panel shows. The context menu on the empty area of a list: Paste | New folder… | Refresh.
 

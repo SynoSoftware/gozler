@@ -70,6 +70,8 @@
     "clear_selection": "Cl&ear selection",
     "view": "&View",
     "edit": "&Edit",
+    "back": "Bac&k",
+    "forward": "&Forward",
     "new_folder": "&New folder…",
     "select_files": "Se&lect files…",
     "unselect_files": "U&nselect files…",

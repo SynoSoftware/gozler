@@ -10,6 +10,7 @@ use super::notify::{Command, Notification};
 use super::{Hwnd, from_rect, to_rect, wide};
 use crate::core::commands::{Key, Keystroke};
 use crate::core::layout::{Dpi, Px, Rect, ScrollRequest, Size};
+use crate::core::panel::Way;
 use crate::core::settings::Placement;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -24,6 +25,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
+use windows::Win32::System::SystemServices::{
+    APPCOMMAND_BROWSER_BACKWARD, APPCOMMAND_BROWSER_FORWARD,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -44,11 +48,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SCROLLINFO, SIF_TRACKPOS, SM_CXICON, SM_CXSMICON, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
     SW_SHOWNORMAL, SYSTEM_METRICS_INDEX, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
-    WH_MSGFILTER, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_CTLCOLORMSGBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENABLE,
-    WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
-    WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WH_MSGFILTER, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_ACTIVATE, WM_APPCOMMAND,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE,
+    WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_DROPFILES,
+    WM_ENABLE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_HOTKEY, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR,
     WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSCOMMAND,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED,
@@ -159,6 +163,12 @@ pub(crate) enum Message<'a> {
     /// window's.
     CaptureChanged,
     InitMenuPopup,
+    /// Back or Forward, from a side button of the mouse over `from` or from
+    /// a key of the keyboard; a handler that goes there answers 1.
+    Navigate {
+        from: Hwnd,
+        way: Way,
+    },
     /// A label or check box asks for its colors.
     CtlColorStatic {
         colors: super::gdi::StaticColors,
@@ -1140,6 +1150,25 @@ unsafe fn decode<'a>(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Message<'a> {
         WM_LBUTTONUP => Message::LeftButtonUp,
         WM_CAPTURECHANGED => Message::CaptureChanged,
         WM_INITMENUPOPUP => Message::InitMenuPopup,
+        // `DefWindowProcW` of the control under the pointer makes it of the
+        // side button and passes it up to the window. The high 4 bits say
+        // which device sent it.
+        WM_APPCOMMAND => {
+            let command = u32::from(high(lparam.0 as usize) & 0x0fff);
+            let way = [
+                (APPCOMMAND_BROWSER_BACKWARD, Way::Back),
+                (APPCOMMAND_BROWSER_FORWARD, Way::Forward),
+            ]
+            .into_iter()
+            .find(|(sent, _)| sent.0 == command);
+            match way {
+                Some((_, way)) => Message::Navigate {
+                    from: Hwnd(HWND(wparam.0 as *mut _)),
+                    way,
+                },
+                None => Message::Other(msg),
+            }
+        }
         WM_CTLCOLORSTATIC => Message::CtlColorStatic {
             colors: super::gdi::StaticColors::from_wparam(wparam),
             control: Hwnd(HWND(lparam.0 as *mut _)),

@@ -14,6 +14,8 @@ pub(crate) enum Glyph {
     Accept,
     /// A plus: Add….
     Add,
+    /// An arrow pointing left: the Back command.
+    Back,
     /// A window coming back to the front: Show window, and the Keyboard
     /// page's group of the shortcut that shows Gozler.
     BackToWindow,
@@ -67,6 +69,8 @@ pub(crate) enum Glyph {
     Folder,
     /// An open folder: Open file location.
     FolderOpen,
+    /// An arrow pointing right: the Forward command.
+    Forward,
     /// A globe: the General page's Language and display group.
     Globe,
     /// A hard drive: the Drives and service page and its drive group, and
@@ -153,9 +157,10 @@ pub(crate) enum Glyph {
 }
 
 impl Glyph {
-    pub(crate) const ALL: [Glyph; 65] = [
+    pub(crate) const ALL: [Glyph; 67] = [
         Glyph::Accept,
         Glyph::Add,
+        Glyph::Back,
         Glyph::BackToWindow,
         Glyph::BulletedList,
         Glyph::Cancel,
@@ -181,6 +186,7 @@ impl Glyph {
         Glyph::FileExplorer,
         Glyph::Folder,
         Glyph::FolderOpen,
+        Glyph::Forward,
         Glyph::Globe,
         Glyph::HardDrive,
         Glyph::Help,
@@ -226,6 +232,7 @@ impl Glyph {
         match self {
             Glyph::Accept => '\u{E8FB}',
             Glyph::Add => '\u{E710}',
+            Glyph::Back => '\u{E72B}',
             Glyph::BackToWindow => '\u{E73F}',
             Glyph::BulletedList => '\u{E8FD}',
             Glyph::Cancel => '\u{E711}',
@@ -252,6 +259,7 @@ impl Glyph {
             Glyph::FileExplorer => '\u{EC50}',
             Glyph::Folder => '\u{E8B7}',
             Glyph::FolderOpen => '\u{E838}',
+            Glyph::Forward => '\u{E72A}',
             Glyph::Globe => '\u{E774}',
             Glyph::HardDrive => '\u{EDA2}',
             Glyph::Help => '\u{E897}',
