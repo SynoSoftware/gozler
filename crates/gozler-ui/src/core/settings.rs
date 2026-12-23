@@ -5,6 +5,7 @@
 
 use super::commands::{CommandId, MenuItem, row_menu};
 use super::dates::DateFormat;
+use super::favorites::Favorites;
 use super::glyph::Glyph;
 use super::ids::DialogId;
 use super::layout::{Dip, Panes};
@@ -1052,6 +1053,12 @@ pub(crate) struct WindowState {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub(crate) masks: Vec<String>,
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Favorites::is_empty"
+    )]
+    pub(crate) favorites: Favorites,
     /// Each panel's folder, sort and recent folders, and which panel is
     /// active (DESIGN.md: A panel).
     #[serde(default, deserialize_with = "or_default")]
@@ -1084,6 +1091,7 @@ impl Default for WindowState {
             last_update_check: None,
             destination_folder: None,
             masks: Vec::new(),
+            favorites: Favorites::default(),
             panels: SavedPanels::default(),
             viewer: ViewerState::default(),
             compare: CompareState::default(),
@@ -1865,6 +1873,11 @@ mod tests {
                 last_update_check: Some(1_790_000_000),
                 destination_folder: Some(r"E:\Backup".into()),
                 masks: vec!["*.jpg *.png".into(), "*.*|*.bak".into()],
+                favorites: {
+                    let mut favorites = Favorites::default();
+                    favorites.toggle(r"\\nas\media");
+                    favorites
+                },
                 panels: SavedPanels {
                     left: SavedPanel {
                         folder: Some(r"D:\work".into()),

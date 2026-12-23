@@ -837,6 +837,18 @@
     "unreadable": "No se pudo leer la lista. {0}",
     "picker_failed": "No se pudo abrir Seleccionar Usuarios o Grupos. {0}"
   },
+  "favorites": {
+    "title": "Favoritos",
+    "name": "Nombre",
+    "folder": "Carpeta",
+    "rename": "Cambiar &nombre",
+    "remove": "&Quitar",
+    "up": "&Subir",
+    "down": "&Bajar",
+    "add_folder": "&Agregar esta carpeta",
+    "remove_folder": "&Quitar esta carpeta",
+    "edit": "&Editar lista…"
+  },
   "indexed_folders": {
     "title": "Carpetas indexadas",
     "tree": "Cambiar las &carpetas seleccionadas:",

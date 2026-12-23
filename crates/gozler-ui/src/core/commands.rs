@@ -1744,6 +1744,8 @@ pub(crate) enum PanelAction {
     PathBox,
     /// `Alt+Down`: the active panel's list of visited folders.
     Visited,
+    /// `Ctrl+D`: the favorites menu of the active panel.
+    Favorites,
     /// `Alt+F1`, `Alt+F2`: a panel's drive menu.
     Drives(Side),
     /// `F9`: the menu bar, because `Alt` with a letter is quick search.
@@ -1751,9 +1753,10 @@ pub(crate) enum PanelAction {
 }
 
 impl PanelAction {
-    const ALL: [PanelAction; 5] = [
+    const ALL: [PanelAction; 6] = [
         PanelAction::PathBox,
         PanelAction::Visited,
+        PanelAction::Favorites,
         PanelAction::Drives(Side::Left),
         PanelAction::Drives(Side::Right),
         PanelAction::MenuBar,
@@ -1789,6 +1792,10 @@ const COMMANDER_KEYS: &[(Keystroke, MenuItem)] = &[
     (
         Keystroke::alt(Key::Down),
         MenuItem::Panel(PanelAction::Visited),
+    ),
+    (
+        Keystroke::ctrl(Key::Letter(b'D')),
+        MenuItem::Panel(PanelAction::Favorites),
     ),
     (
         Keystroke::ctrl(Key::Letter(b'F')),

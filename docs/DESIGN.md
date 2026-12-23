@@ -1320,7 +1320,7 @@ The page has two parts: the separate shortcuts that show Search and Commander fr
 - **The command list starts in the menus' order.** A click on Command or Shortcuts sorts by it, and a second click reverses the order. Sorted by Shortcuts, the commands without one come last in both directions, so the keys in use stand together.
 - **A command shortcut needs `Ctrl`, `Alt` or a function key.** `Alt` with a letter or a digit is refused, because those keys open the menus and reach the window's controls ("Words"), and a key with neither `Ctrl` nor `Alt` is refused unless it is a function key, because the search box needs it for typing. A shortcut that another command has moves to the command being edited, and a balloon on its shortcut list names the command it came from, so two commands never share one and the person never has to remove it there first. Keys that belong to a control keep their meaning and are refused: `Tab`, `Enter`, `Esc`, `Shift+F10`, `Alt+F4`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, and `Ctrl` with an arrow, `Home`, `End`, `Page Up`, `Page Down`, `Backspace` or `Delete`.
 - **The mode keys are fixed:** `Alt+F7` selects Search and `Alt+F12` selects Commander. The shortcut dialog refuses these keys and names their mode. Saved command bindings on these keys are removed when loaded; the other bindings remain.
-- **Commander mode keeps some keys** (see "Keys"): `F3` to `F9`, `Alt+F1`, `Alt+F2`, `Alt+Left`, `Alt+Right`, `Alt+Down`, `Ctrl+F`, `Ctrl+L` and `Ctrl+R`, and `Alt` with a letter, a digit, a comma or a period. Its accelerator table leaves out a person's shortcut on one of these keys, so such a shortcut works in Search only. The shortcut dialog says so in a balloon when the person picks one of these keys, and OK still accepts it; the page shows no standing note, because the limit matters only to a person who picks such a key.
+- **Commander mode keeps some keys** (see "Keys"): `F3` to `F9`, `Alt+F1`, `Alt+F2`, `Alt+Left`, `Alt+Right`, `Alt+Down`, `Ctrl+D`, `Ctrl+F`, `Ctrl+L` and `Ctrl+R`, and `Alt` with a letter, a digit, a comma or a period. Its accelerator table leaves out a person's shortcut on one of these keys, so such a shortcut works in Search only. The shortcut dialog says so in a balloon when the person picks one of these keys, and OK still accepts it; the page shows no standing note, because the limit matters only to a person who picks such a key.
 - **The menus show the person's shortcuts,** so what a menu says is always what the key does. Reset gives every command its default keys again.
 
 ### The File operations page
@@ -1589,7 +1589,7 @@ What the list area shows:
 
 A folder that cannot be opened, from the path box, a navigation key or the drive menu, is not a state: the panel stays in its folder, and a message box says why, as File Explorer and Total Commander do (see "Feedback", a failed action that the person started). After a navigation key or the drive menu, the path box shows the panel's folder again; after a typed path, it keeps the typed text, as above.
 
-Choose drive opens the same menu as the drive selector above the list, with its volume names and recent folders. The failed path stays until another folder opens. The recovery buttons fit the panel at its minimum size, wrapping when needed; the window reserves no room for a list of drive letters.
+Choose drive opens the same menu as the drive selector above the list, with its volume names and favorites. The failed path stays until another folder opens. The recovery buttons fit the panel at its minimum size, wrapping when needed; the window reserves no room for a list of drive letters.
 
 ### Moving around
 
@@ -1600,6 +1600,7 @@ Choose drive opens the same menu as the drive selector above the list, with its 
 | `Backspace` | show the parent folder, with the folder the person came from focused |
 | `Alt+Left`, `Alt+Right` | Back and Forward (see "Back and Forward") |
 | `Alt+Down` | open the path box's list of visited folders (see "Back and Forward") |
+| `Ctrl+D` | open the favorites menu (see "Favorites") |
 | `Ctrl+Left`, `Ctrl+Right` | show in the left or the right panel, as in Total Commander: on a folder, that folder; on `..`, the parent folder, with the folder the panel came from focused; on a file, the folder that holds it, with the file focused. The active panel stays active. A panel that already shows that folder reads nothing, so `Ctrl+Left` on a file of the left panel keeps its selection |
 | `Tab`, `Shift+Tab` | make the other panel active, from the list, the path box, the search box and Look in; from any other control, such as a drive button, return to the active panel. Search's controls are hidden, so `Tab` never reaches them |
 | `Alt+F1`, `Alt+F2` | open the left or the right panel's drive menu |
@@ -1620,6 +1621,16 @@ Each tab remembers the folders it showed, up to 100, until Gozler closes, and go
 - **Another folder after Back** drops the folders that Forward went to, as in a browser.
 - **In a panel's search,** Back shows the searched folder again, as `Backspace` does.
 - **A folder that cannot be opened** leaves the panel, and its place among the folders, as they were, and a message box says why (see "A panel"). The list changes only once the folder opened (`Route`), so a refused or cancelled reading changes nothing.
+
+### Favorites
+
+A favorite is a folder that the person marked to return to, as in Total Commander's directory hotlist. Both panels share one list, which `ui.json` saves (`core::favorites`).
+
+- **`Ctrl+D`** opens the favorites menu under the active panel's path box. `1` to `9` and `0` choose the first ten.
+- **Add this folder** adds the panel's folder at the end, under its own name. For a folder that is already a favorite, the item is Remove this folder. In a search panel it is disabled, because the panel shows no folder.
+- **Edit list…** opens the Favorites dialog, where Rename edits the name in its row, Remove takes the favorite off the list, and Up and Down order the list. OK saves the changes.
+- **The drive menu** lists the favorites below the drives.
+- **No menu waits for a favorite.** The menus and the dialog show only the saved names and paths, and never ask a drive or a server whether a folder exists. Choosing a favorite opens it as the path box does: the panel reads it in the background and says why when it does not open.
 
 ### Selecting entries
 
@@ -1680,7 +1691,7 @@ Search's list and a panel's keep the focused row, the cursor, apart from the sel
 
 `Alt+F1` opens the drive menu of the left panel and `Alt+F2` that of the right panel, as in Norton Commander, whichever panel is active. The drive button opens it too. The panel becomes active.
 
-- **The menu** opens under the panel's drive button. It lists every drive, "&C:  Windows", with the drive letter as its access key, so `Alt+F1` then `D` goes to drive D, as in Norton Commander. A separator follows, then the last 10 folders that this panel showed, newest first, with the access keys `1` to `9` and `0`, without the folder the panel shows, because choosing it would do nothing. The folder list is saved in `ui.json`. The panel's own drive has the radio mark, and the menu opens with it highlighted, as Norton Commander's drive menu opens on the current drive.
+- **The menu** opens under the panel's drive button. It lists every drive, "&C:  Windows", with the drive letter as its access key, so `Alt+F1` then `D` goes to drive D, as in Norton Commander. A separator follows, then the favorites, with the access keys `1` to `9` and `0` (see "Favorites"). The folders that the panel showed are in the path box's list. The panel's own drive has the radio mark, and the menu opens with it highlighted, as Norton Commander's drive menu opens on the current drive.
 - **A drive** shows the folder that the panel last showed on that drive in this session, as Norton Commander remembers a folder for each drive, or the drive's root. The drive that the panel already shows goes to its root, because otherwise the choice would do nothing. In a search panel, a choice also leaves the search.
 - **The drives** are read when the menu opens (`GetLogicalDrives`, which touches no drive). **The labels** are read on a thread and kept, so a sleeping network or optical drive never delays the menu. A label not read yet is left out.
 - **A drive that is not ready,** such as a card reader with no card or a disconnected network drive, is listed. Choosing it leaves the panel in its folder, and a message box says "Drive E:\ isn't ready." with Windows' reason.
@@ -1792,6 +1803,7 @@ Copy to folder… and Move to folder… are commands of both modes (window rule 
 | `Alt+F12` | no action | fixed | show Commander, with the active panel focused |
 | `Alt+Left`, `Alt+Right` | Back, Forward | fixed | no action |
 | `Alt+Down` | the list of visited folders | fixed | no action |
+| `Ctrl+D` | the favorites menu | fixed | — |
 | `Ctrl+F` | Find | fixed | `Ctrl+F` and `Ctrl+E` are Find |
 | `Ctrl+R` | Refresh | fixed | — |
 | `Ctrl+L` | focus the path box | fixed | — |

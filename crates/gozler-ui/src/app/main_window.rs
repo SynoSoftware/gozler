@@ -122,6 +122,7 @@ use windows::Win32::Foundation::LRESULT;
 use windows::Win32::UI::WindowsAndMessaging::{BROADCAST_QUERY_DENY, WM_COPYDATA};
 
 mod drops;
+mod favorites;
 mod filters;
 mod inspector;
 mod key_bar;

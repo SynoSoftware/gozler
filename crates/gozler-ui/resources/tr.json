@@ -837,6 +837,18 @@
     "unreadable": "Liste okunamadı. {0}",
     "picker_failed": "Kullanıcıları veya Grupları Seç açılamadı. {0}"
   },
+  "favorites": {
+    "title": "Sık kullanılanlar",
+    "name": "Ad",
+    "folder": "Klasör",
+    "rename": "&Yeniden adlandır",
+    "remove": "&Kaldır",
+    "up": "Y&ukarı",
+    "down": "&Aşağı",
+    "add_folder": "Bu klasörü &ekle",
+    "remove_folder": "Bu klasörü &kaldır",
+    "edit": "&Listeyi düzenle…"
+  },
   "indexed_folders": {
     "title": "Dizinlenen klasörler",
     "tree": "Seçili &klasörleri değiştir:",

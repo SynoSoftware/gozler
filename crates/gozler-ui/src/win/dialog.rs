@@ -28,10 +28,10 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    EMF_CENTERED, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW, LVN_GETEMPTYMARKUP,
-    LVN_GETINFOTIPW, LVN_ITEMCHANGED, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMLISTVIEW,
-    NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVGETINFOTIPW, NMTREEVIEWW, NMTVITEMCHANGE, TVE_EXPAND,
-    TVIS_STATEIMAGEMASK, TVN_ITEMCHANGEDW, TVN_ITEMEXPANDINGW,
+    EMF_CENTERED, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW,
+    LVN_GETEMPTYMARKUP, LVN_GETINFOTIPW, LVN_ITEMCHANGED, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR,
+    NMLISTVIEW, NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVGETINFOTIPW, NMTREEVIEWW, NMTVITEMCHANGE,
+    TVE_EXPAND, TVIS_STATEIMAGEMASK, TVN_ITEMCHANGEDW, TVN_ITEMEXPANDINGW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, CBN_EDITCHANGE, CBN_SELCHANGE,
@@ -188,6 +188,11 @@ pub(crate) trait DialogProc {
     /// shows info tips (`ListView::show_info_tips`); `None` for none.
     fn info_tip(&self, _id: u16, _row: usize) -> Option<String> {
         None
+    }
+    /// The person typed `name` for row `row` of the list view `id`. Whether
+    /// the row takes it.
+    fn name_edited(&self, _id: u16, _row: usize, _name: String) -> bool {
+        false
     }
     /// The captions a push button can show after the dialog opens, also
     /// those of a page made later, each with whether an icon or the
@@ -492,6 +497,23 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                         buffer[length - 1] = 0;
                     }
                     return 0;
+                }
+                LVN_ENDLABELEDITW => {
+                    // SAFETY: LVN_ENDLABELEDITW's lparam points to an
+                    // NMLVDISPINFOW.
+                    let edited = unsafe { &(*(lparam.0 as *const NMLVDISPINFOW)).item };
+                    let taken = match usize::try_from(edited.iItem) {
+                        Ok(row) if !edited.pszText.is_null() => {
+                            // SAFETY: a text that is not null ends with a zero.
+                            let name =
+                                String::from_utf16_lossy(unsafe { edited.pszText.as_wide() });
+                            running.state.name_edited(id, row, name)
+                        }
+                        _ => false,
+                    };
+                    // SAFETY: plain values; true keeps the typed name.
+                    unsafe { SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, isize::from(taken)) };
+                    return 1;
                 }
                 LVN_COLUMNCLICK => {
                     // SAFETY: LVN_COLUMNCLICK's lparam points to an

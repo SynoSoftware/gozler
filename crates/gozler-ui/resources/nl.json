@@ -837,6 +837,18 @@
     "unreadable": "Kan de lijst niet lezen. {0}",
     "picker_failed": "Kan Gebruikers of groepen selecteren niet openen. {0}"
   },
+  "favorites": {
+    "title": "Favorieten",
+    "name": "Naam",
+    "folder": "Map",
+    "rename": "Naam &wijzigen",
+    "remove": "&Verwijderen",
+    "up": "Om&hoog",
+    "down": "Om&laag",
+    "add_folder": "Deze map &toevoegen",
+    "remove_folder": "Deze map &verwijderen",
+    "edit": "&Lijst bewerken…"
+  },
   "indexed_folders": {
     "title": "Geïndexeerde mappen",
     "tree": "De geselecteerde &mappen wijzigen:",

@@ -7,6 +7,7 @@
 use super::super::dialogs::{NewFolder, SelectFiles, TransferMode, TransferStart};
 use super::super::icons::Changed;
 use super::super::work::{Load, Loaded, Save, Source};
+use super::favorites::{self, FAVORITE_IDS};
 use super::selection::{Origin, Scroll};
 use super::{MainWindow, MeasuredColumn, ModalStep, Selected, Timer, command_title, measure_fits};
 use crate::core::captions::{self, DialogCaptions, PanelCaptions};
@@ -55,10 +56,9 @@ const READING_MS: u32 = crate::core::work::BUSY.as_millis() as u32;
 /// operation in it ends.
 const AGAIN_MS: u32 = 2_000;
 
-/// The drive menu's item IDs: a drive's is this plus its letter's index,
-/// a folder's [`FOLDER_IDS`] plus its place in the menu.
+/// A drive's item ID in the drive menu is this plus its letter's index, below
+/// the favorites' IDs ([`FAVORITE_IDS`]).
 const DRIVE_IDS: u16 = 0x900;
-const FOLDER_IDS: u16 = 0x940;
 
 /// One panel's controls, created in Tab order. The message and its buttons come
 /// before the list, so they lie above it (`ListView::create`). A search
@@ -1848,6 +1848,7 @@ impl Panels {
                     c.visited.show_list(open);
                 }
             }
+            PanelAction::Favorites => self.favorites_menu(window, hwnd),
             PanelAction::Drives(side) => self.drive_menu(window, hwnd, side),
             PanelAction::MenuBar => win::window::open_menu_bar(hwnd),
         }
@@ -1859,16 +1860,12 @@ impl Panels {
         self.activate_panel(window, side, false);
         let c = self.panel(side);
         let drives = folder::drives();
-        let (nodes, states, folders) = {
+        let (nodes, states, favorites) = {
             let model = window.model.borrow();
             let panels = model.panels();
             let panel = panels.panel(side);
             let own = panel.drive();
-            let folders: Vec<String> = panel
-                .recent_folders()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let favorites = model.favorites().clone();
             let mut nodes: Vec<MenuNode> = drives
                 .iter()
                 .map(|letter| MenuNode::Item {
@@ -1878,25 +1875,15 @@ impl Panels {
                     glyph: None,
                 })
                 .collect();
-            if !folders.is_empty() {
+            if !favorites.is_empty() {
                 nodes.push(MenuNode::Separator);
+                nodes.extend(favorites::items(&favorites));
             }
-            nodes.extend(
-                folders
-                    .iter()
-                    .enumerate()
-                    .map(|(index, folder)| MenuNode::Item {
-                        id: FOLDER_IDS + index as u16,
-                        text: format!("&{}  {}", (index + 1) % 10, folder.replace('&', "&&")),
-                        mark: Mark::None,
-                        glyph: None,
-                    }),
-            );
             let states: Vec<(u16, bool, bool)> = drives
                 .iter()
                 .map(|letter| (drive_id(*letter), true, format!("{letter}:") == own))
                 .collect();
-            (nodes, states, folders)
+            (nodes, states, favorites)
         };
         // The menu opens on the panel's own drive, so the arrow keys start
         // from it (DESIGN.md: The drive menu).
@@ -1911,14 +1898,8 @@ impl Panels {
         );
         c.list.hwnd().focus();
         let ask = match chosen {
-            Some(id) if id >= FOLDER_IDS => {
-                folders.get(usize::from(id - FOLDER_IDS)).map(|folder| {
-                    window
-                        .model
-                        .borrow_mut()
-                        .panels_mut()
-                        .go(side, folder.clone(), None)
-                })
+            Some(id) if id >= FAVORITE_IDS => {
+                return self.open_favorite(window, side, &favorites, id);
             }
             Some(id) => drives
                 .iter()

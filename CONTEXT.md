@@ -361,7 +361,12 @@ _Avoid_: selection file
 Going to a name in a panel by typing its start, with or without `Alt`.
 
 **Drive menu**:
-The menu of drives and recent folders that `Alt+F1` and `Alt+F2` open.
+The menu of drives and favorites that `Alt+F1` and `Alt+F2` open.
+
+**Favorite**:
+A folder that the person marked with `Ctrl+D` to return to, under a name they
+can change. Both panels share one list.
+_Avoid_: hotlist, bookmark, marked folder
 
 **Location**:
 The drive or the server that a path reaches, which answers or hangs as a

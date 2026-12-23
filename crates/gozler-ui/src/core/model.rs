@@ -9,6 +9,7 @@
 //! Native structure precedes those values; tasks, focus and modal intents
 //! follow them. The app delivers effects without holding a model borrow.
 
+use super::favorites::Favorites;
 use super::fetch::{
     Ask, CachedRows, ChunkAsk, DaemonFailure, ExportAsk, Fetch, Fetched, FromSnapshot, Generation,
     List, Local, Needs, Outcome, Programs, Purpose, WriteFailure,
@@ -490,6 +491,18 @@ impl Model {
             } else {
                 Vec::new()
             },
+        }
+    }
+
+    pub(crate) fn favorites(&self) -> &Favorites {
+        &self.settings.window.favorites
+    }
+
+    pub(crate) fn save_favorites(&mut self, favorites: Favorites) -> Accepted {
+        self.settings.window.favorites = favorites;
+        Accepted {
+            touched: Areas::NONE,
+            effects: vec![Effect::NoteSavedState],
         }
     }
 

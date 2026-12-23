@@ -207,6 +207,10 @@ const BUTTON_GLYPHS: &[(&str, Glyph)] = &[
     ("filter.clear", Glyph::EraseTool),
     ("filter.choose_folder", Glyph::FolderOpen),
     ("command.clear_filters", Glyph::EraseTool),
+    ("favorites.rename", Glyph::Rename),
+    ("favorites.remove", Glyph::Remove),
+    ("favorites.up", Glyph::ChevronUp),
+    ("favorites.down", Glyph::ChevronDown),
     ("list.search_everywhere", Glyph::Search),
     ("fix.download", Glyph::Download),
     ("fix.update", Glyph::Download),
@@ -915,6 +919,16 @@ impl CaptionTable {
                     (Cancel, "button.cancel"),
                 ],
             },
+            DialogId::Favorites => CaptionTable {
+                title: "favorites.title",
+                keyed: &[
+                    (Control(C::FavoritesRename), "favorites.rename"),
+                    (Control(C::FavoritesRemove), "favorites.remove"),
+                    (Control(C::FavoritesUp), "favorites.up"),
+                    (Control(C::FavoritesDown), "favorites.down"),
+                ],
+                plain: &[(Ok, "button.ok"), (Cancel, "button.cancel")],
+            },
             DialogId::Wear => CaptionTable {
                 title: "wear.title",
                 keyed: &[(Control(C::WearShow), "wear.show")],
@@ -993,6 +1007,7 @@ impl CaptionTable {
             | DialogId::ResultList
             | DialogId::Settings
             | DialogId::IndexedFolders
+            | DialogId::Favorites
             | DialogId::ServiceReport
             | DialogId::Wear
             | DialogId::FileOperationsFailed

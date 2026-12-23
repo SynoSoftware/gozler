@@ -1995,6 +1995,35 @@ impl ReportList {
         unsafe { send_pointer(self.0, LVM_SETCOLUMNW, index, &raw const column) };
     }
 
+    /// Lets the person edit a row's first cell in place, which
+    /// `DialogProc::name_edited` answers.
+    pub(crate) fn allow_name_edits(self) {
+        let _ = ListView(self.0).allow_name_edits();
+    }
+
+    pub(crate) fn edit_name(self, row: usize) {
+        self.0.focus();
+        ListView(self.0).edit_name(row as u64);
+    }
+
+    /// Whether the person is typing in the box of a row's first cell.
+    pub(crate) fn edits_name(self) -> bool {
+        Hwnd::focused().is_some_and(ListView::is_name_box)
+    }
+
+    /// Closes that box, and keeps what the person typed when `keep`.
+    pub(crate) fn end_name_edit(self, keep: bool) {
+        if keep {
+            self.0.focus();
+        } else {
+            ListView(self.0).cancel_name_edit();
+        }
+    }
+
+    pub(crate) fn focus(self) {
+        self.0.focus();
+    }
+
     /// Shows the arrow of `sort` on one of `columns` headers.
     pub(crate) fn show_sort(self, columns: usize, sort: HeaderSort) {
         ListView(self.0).show_sort(columns, Some((sort.column, !sort.descending)));

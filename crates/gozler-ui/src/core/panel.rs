@@ -57,8 +57,9 @@ pub(crate) use trail::Way;
 
 const PENDING_ROWS: usize = 32;
 
-/// How many folders a panel's drive menu offers (DESIGN.md: The drive menu).
-pub(crate) const HISTORY: usize = 10;
+/// How many folders a panel remembers after Gozler closes, besides the shown
+/// one (DESIGN.md: Back and Forward).
+const HISTORY: usize = 10;
 
 /// The most subfolders whose sizes one request asks gozlerd for.
 const SIZE_ROWS: u64 = 100_000;
@@ -1189,18 +1190,6 @@ impl Panel {
             || !self.trail.beyond(self.trail_at(), way).is_empty()
     }
 
-    /// The folders the drive menu offers: the last ones the panel showed,
-    /// newest first, without the shown one.
-    pub(crate) fn recent_folders(&self) -> Vec<&str> {
-        let shown = folder_key(&self.folder);
-        self.history
-            .iter()
-            .filter(|folder| folder_key(folder) != shown)
-            .map(String::as_str)
-            .take(HISTORY)
-            .collect()
-    }
-
     /// The route of the Go that reads.
     fn route(&self) -> Option<Route> {
         match self.read.as_ref()?.kind {
@@ -1425,7 +1414,7 @@ impl Panel {
         }
     }
 
-    /// Records the shown folder in the drive menu's history and as its
+    /// Records the shown folder in the panel's history and as its
     /// drive's last folder.
     fn note_folder(&mut self) {
         let key = folder_key(&self.folder);

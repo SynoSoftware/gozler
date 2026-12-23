@@ -1,4 +1,4 @@
-use super::{child, scroll_bar_width, send, send_pointer};
+use super::{Edit, child, scroll_bar_width, send, send_pointer};
 use crate::core::header_sort::HeaderSort;
 use crate::core::layout::{Px, column_sizing::cell_width};
 use crate::core::text::Text;
@@ -13,18 +13,18 @@ use windows::Win32::UI::Controls::{
     HDF_SORTDOWN, HDF_SORTUP, HDHITTESTINFO, HDI_FORMAT, HDITEMW, HDM_GETITEMRECT, HDM_GETITEMW,
     HDM_HITTEST, HDM_SETITEMW, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH,
     LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_STATE, LVIR_BOUNDS, LVIR_LABEL,
-    LVIS_DROPHILITED, LVIS_FOCUSED, LVIS_OVERLAYMASK, LVIS_SELECTED, LVITEMW, LVM_DELETECOLUMN,
-    LVM_ENSUREVISIBLE, LVM_GETCOLUMNORDERARRAY, LVM_GETCOLUMNW, LVM_GETCOLUMNWIDTH,
-    LVM_GETCOUNTPERPAGE, LVM_GETHEADER, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE,
-    LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT, LVM_GETSELECTIONMARK, LVM_GETSTRINGWIDTHW,
-    LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS, LVM_SCROLL,
-    LVM_SETCALLBACKMASK, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
+    LVIS_DROPHILITED, LVIS_FOCUSED, LVIS_OVERLAYMASK, LVIS_SELECTED, LVITEMW, LVM_CANCELEDITLABEL,
+    LVM_DELETECOLUMN, LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNORDERARRAY, LVM_GETCOLUMNW,
+    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETEDITCONTROL, LVM_GETHEADER, LVM_GETITEMCOUNT,
+    LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT, LVM_GETSELECTIONMARK,
+    LVM_GETSTRINGWIDTHW, LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS,
+    LVM_SCROLL, LVM_SETCALLBACKMASK, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
     LVM_SETSELECTIONMARK, LVN_BEGINDRAG, LVN_ITEMACTIVATE, LVN_ITEMCHANGING, LVNI_FOCUSED,
-    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP,
-    LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS,
-    LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
-    WC_LISTVIEWW,
+    LVNI_SELECTED, LVS_EDITLABELS, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
+    LVS_EX_HEADERDRAGDROP, LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT,
+    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK, NMHDR,
+    NMITEMACTIVATE, NMLISTVIEW, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     DragDetect, VIRTUAL_KEY, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT,
@@ -32,9 +32,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_STYLE, GetDlgCtrlID, GetWindowLongPtrW, IsWindow, SB_LINEDOWN, SB_LINEUP, WINDOW_EX_STYLE,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDBLCLK,
-    WM_RBUTTONDOWN, WM_VSCROLL, WS_TABSTOP, WS_VSCROLL,
+    EN_CHANGE, GWL_STYLE, GetDlgCtrlID, GetWindowLongPtrW, IsWindow, SB_LINEDOWN, SB_LINEUP,
+    SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NCDESTROY, WM_NOTIFY, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN,
+    WM_VSCROLL, WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::PWSTR;
 
@@ -86,6 +87,45 @@ impl ListView {
         } else {
             Err(windows::core::Error::from_thread())
         }
+    }
+
+    /// Lets [`ListView::edit_name`] open a box in a row. The parent gets the
+    /// box's `EN_CHANGE`, which the list, the box's own parent, keeps to
+    /// itself.
+    pub(crate) fn allow_name_edits(self) -> windows::core::Result<()> {
+        // SAFETY: this thread owns the control; the stateless subclass is
+        // removed when the control is destroyed.
+        unsafe {
+            let style = GetWindowLongPtrW(self.0.0, GWL_STYLE);
+            SetWindowLongPtrW(self.0.0, GWL_STYLE, style | LVS_EDITLABELS as isize);
+            if SetWindowSubclass(self.0.0, Some(name_box), 0, 0).as_bool() {
+                Ok(())
+            } else {
+                Err(windows::core::Error::from_thread())
+            }
+        }
+    }
+
+    /// Opens the list's own box over the name of `row`, which the list
+    /// focuses and selects alone. The list needs the focus.
+    pub(crate) fn edit_name(self, row: u64) -> Option<Edit> {
+        // The box shows only in a list that draws.
+        present::release(self.0);
+        let edit = send(self.0, LVM_EDITLABELW, row as usize, 0);
+        (edit != 0).then_some(Edit(Hwnd(HWND(edit as *mut _))))
+    }
+
+    /// Closes the box of [`ListView::edit_name`] and leaves the name as it
+    /// was.
+    pub(crate) fn cancel_name_edit(self) {
+        send(self.0, LVM_CANCELEDITLABEL, 0, 0);
+    }
+
+    /// Whether `window` is the box in which a list view edits a row's name.
+    pub(crate) fn is_name_box(window: Hwnd) -> bool {
+        let list = window.parent();
+        list.is_class("SysListView32")
+            && send(list, LVM_GETEDITCONTROL, 0, 0) == window.0.0 as isize
     }
 
     pub(crate) fn show_info_tips(self) {
@@ -899,6 +939,35 @@ unsafe extern "system" fn cursor_mouse(
     }
     // SAFETY: the original parameters are forwarded unchanged.
     unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// [`ListView::allow_name_edits`].
+unsafe extern "system" fn name_box(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    // Dark mode colours a box through its parent, which here is the list.
+    if message == WM_CTLCOLOREDIT
+        && let Some(colours) =
+            crate::win::dark::answer(message, wparam, lparam, crate::win::dark::Ground::Window)
+    {
+        return colours;
+    }
+    if message == WM_NCDESTROY {
+        // SAFETY: this control owns the stateless subclass until destruction.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(name_box), 0) };
+    }
+    // SAFETY: the original parameters are forwarded unchanged.
+    let answer = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    if message == WM_COMMAND && (wparam.0 >> 16) & 0xffff == EN_CHANGE as usize {
+        // SAFETY: a control's WM_COMMAND carries values only.
+        unsafe { SendMessageW(Hwnd(hwnd).parent().0, message, Some(wparam), Some(lparam)) };
+    }
+    answer
 }
 
 /// [`ListView::ask_before_selecting`]. It runs before

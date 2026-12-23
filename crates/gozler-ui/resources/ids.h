@@ -673,3 +673,12 @@
 #define IDC_MESSAGE_FOOTER_ICON 4404
 #define IDC_MESSAGE_FOOTER 4405
 #define IDC_MESSAGE_CHOICE 4410
+
+// Favorites: the folders that the person marked, and the buttons that act on
+// the selected one.
+#define IDD_FAVORITES 138
+#define IDC_FAVORITES_LIST 4601
+#define IDC_FAVORITES_RENAME 4602
+#define IDC_FAVORITES_REMOVE 4603
+#define IDC_FAVORITES_UP 4604
+#define IDC_FAVORITES_DOWN 4605
