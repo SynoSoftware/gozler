@@ -95,6 +95,18 @@ pub enum Request {
     /// The lifetime health of each disk under a fixed volume, as the
     /// disk reports it ([`Response::DiskHealth`]).
     DiskHealth,
+    /// Which programs use the files and folders asked about and what lies
+    /// below them ([`Response::Holders`]).
+    Holders(HoldersRequest),
+}
+
+/// What a [`Request::Holders`] asks about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldersRequest {
+    /// NT paths in UTF-16, such as `\Device\HarddiskVolume3\a.txt`, without a
+    /// backslash at the end.
+    pub paths: Vec<Vec<u16>>,
 }
 
 /// What a [`Request::Wear`] waits for. A struct of its own, so an unknown
@@ -273,6 +285,43 @@ pub enum Alarmed {
     /// [`Alarm::value`], and the level reached in [`Alarm::limit`]. Only a
     /// request with the limit on can cause it.
     NtfsMemory,
+}
+
+/// Which programs use what a [`Request::Holders`] asked about, as far as the
+/// client may see it. Files on a network share are left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Holders {
+    /// Each file or folder in use, once, whatever the number of its users.
+    pub files: Vec<UsedFile>,
+    /// How many programs that have files open Windows lets no other program
+    /// look into, not even the service.
+    pub protected: u32,
+    /// Whether Windows did not give the whole list in time.
+    pub late: bool,
+}
+
+/// A file or folder in a [`Holders`] with the ids of the processes that use
+/// it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsedFile {
+    /// Its NT path in UTF-16.
+    pub path: Vec<u16>,
+    pub is_folder: bool,
+    pub open: Vec<OpenIn>,
+    /// The processes that run this program.
+    pub running: Vec<u32>,
+    /// The processes that loaded this library.
+    pub loaded: Vec<u32>,
+}
+
+/// A handle that a process has to a [`UsedFile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenIn {
+    pub process: u32,
+    /// The handle's value in that process.
+    pub handle: u64,
+    /// The rights it was opened with, a Windows access mask.
+    pub access: u32,
 }
 
 /// One physical disk in a [`Response::DiskHealth`]. Each value the disk
@@ -514,6 +563,8 @@ pub enum Response {
     Wear(WearReply),
     /// Reply to [`Request::DiskHealth`], in the order of the disk numbers.
     DiskHealth { disks: Vec<Disk> },
+    /// Reply to [`Request::Holders`].
+    Holders(Holders),
     /// The request failed.
     Error {
         /// Machine-readable failure class.

@@ -922,7 +922,7 @@ impl Session {
         .map(|_| ())
     }
 
-    /// A settings input file must remain until the accepted child exits,
+    /// Runs `program` as administrator and gives its exit code once it ends,
     /// even if that takes longer than the window's lifetime.
     pub(crate) fn run_as_administrator_and_wait(
         &self,

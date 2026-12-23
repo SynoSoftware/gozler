@@ -1,10 +1,12 @@
 //! The common controls of the main window, which are created here, and the
 //! wrappers of the dialogs' controls, which their templates create.
 
+mod check_list;
 mod folder_tree;
 mod list_view;
 mod status_bar;
 
+pub(crate) use check_list::CheckList;
 pub(crate) use folder_tree::{FolderTree, TreeItem};
 pub(crate) use list_view::{ListColumn, ListView, ScrollEdge};
 pub(crate) use status_bar::StatusBar;
@@ -790,14 +792,21 @@ impl Button {
             WINDOW_EX_STYLE(0),
             id,
         )?;
+        Button(button).drop_anywhere();
+        Ok(Button(button))
+    }
+
+    /// Takes the split away from a split button, such as a dialog's template
+    /// declares, so it is a drop-down button as
+    /// [`Button::create_drop_down`] makes one.
+    pub(crate) fn drop_anywhere(self) {
         let info = BUTTON_SPLITINFO {
             mask: BCSIF_STYLE,
             uSplitStyle: BCSS_NOSPLIT,
             ..BUTTON_SPLITINFO::default()
         };
         // SAFETY: `info` outlives the call, which copies it.
-        unsafe { send_pointer(button, BCM_SETSPLITINFO, 0, &raw const info) };
-        Ok(Button(button))
+        unsafe { send_pointer(self.0, BCM_SETSPLITINFO, 0, &raw const info) };
     }
 }
 

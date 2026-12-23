@@ -48,20 +48,27 @@ pub fn is_elevated() -> bool {
 /// process token. Returns `Ok(())` only if both were enabled; a privilege
 /// the token does not hold surfaces as `ERROR_NOT_ALL_ASSIGNED`.
 pub fn enable_volume_privileges() -> Result<(), WinError> {
-    let token = open_current_process_token(TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)?;
-    let result = enable_privilege(token, "SeBackupPrivilege")
-        .and_then(|()| enable_privilege(token, "SeManageVolumePrivilege"));
-    // SAFETY: `token` is owned here; closed exactly once regardless of outcome.
-    unsafe { CloseHandle(token) };
-    result
+    enable(&["SeBackupPrivilege", "SeManageVolumePrivilege"])
 }
 
 /// Enables the privileges an elevated Setup helper needs to open another
 /// account's desktop token and start a process with it; fails if either is absent.
 pub fn enable_desktop_privileges() -> Result<(), WinError> {
+    enable(&["SeDebugPrivilege", "SeImpersonatePrivilege"])
+}
+
+/// Enables the privilege with which an administrator opens the processes of
+/// other accounts, Local System's included, whose own permissions refuse it.
+/// Fails without administrator rights.
+pub fn enable_debug_privilege() -> Result<(), WinError> {
+    enable(&["SeDebugPrivilege"])
+}
+
+/// Enables the privileges `names` for this process, up to the first that its
+/// token does not hold.
+fn enable(names: &[&str]) -> Result<(), WinError> {
     let token = open_current_process_token(TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)?;
-    let result = enable_privilege(token, "SeDebugPrivilege")
-        .and_then(|()| enable_privilege(token, "SeImpersonatePrivilege"));
+    let result = (names.iter()).try_for_each(|name| enable_privilege(token, name));
     // SAFETY: this function owns the token and closes it once on every outcome.
     unsafe { CloseHandle(token) };
     result

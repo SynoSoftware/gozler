@@ -47,7 +47,7 @@ pub fn process_writes() -> Result<Vec<ProcessWrites>, WinError> {
         .collect())
 }
 
-fn process_ids() -> Result<Vec<u32>, WinError> {
+pub(crate) fn process_ids() -> Result<Vec<u32>, WinError> {
     let mut ids = vec![0u32; 1024];
     loop {
         let bytes = u32::try_from(size_of_val(ids.as_slice()))
@@ -67,17 +67,22 @@ fn process_ids() -> Result<Vec<u32>, WinError> {
     }
 }
 
-/// The counter of process `id`, with its path read into `image`; `None`
-/// when the process cannot be opened or one of its values read.
-fn read(id: u32, image: &mut [u16]) -> Option<ProcessWrites> {
+/// Opens process `id` with `access`.
+pub(crate) fn open_process(id: u32, access: u32) -> Result<OwnedHandle, WinError> {
     // SAFETY: plain FFI; a null return is checked before the handle is used.
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
+    let raw = unsafe { OpenProcess(access, 0, id) };
     if raw.is_null() {
-        return None;
+        return Err(last_error("OpenProcess"));
     }
     // SAFETY: `raw` is a process handle that this call opened and owns; the
     // `OwnedHandle` closes it once.
-    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// The counter of process `id`, with its path read into `image`; `None`
+/// when the process cannot be opened or one of its values read.
+fn read(id: u32, image: &mut [u16]) -> Option<ProcessWrites> {
+    let process = open_process(id, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
     let handle = process.as_raw_handle();
     // Each of the three calls accepts a handle open with
     // PROCESS_QUERY_LIMITED_INFORMATION.

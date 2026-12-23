@@ -47,6 +47,7 @@ pub(crate) mod synchronize;
 pub(crate) mod text;
 pub(crate) mod theme;
 pub(crate) mod typed;
+pub(crate) mod unlock;
 pub(crate) mod update;
 pub(crate) mod viewer;
 pub(crate) mod viewer_window;

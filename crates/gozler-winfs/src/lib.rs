@@ -44,6 +44,8 @@ mod file_layout;
 #[cfg(windows)]
 mod file_stat;
 #[cfg(windows)]
+mod holders;
+#[cfg(windows)]
 mod journal;
 #[cfg(windows)]
 mod links;
@@ -63,6 +65,8 @@ mod pipe_trust;
 mod pool;
 #[cfg(windows)]
 mod processes;
+#[cfg(windows)]
+mod programs;
 #[cfg(windows)]
 mod registry;
 #[cfg(windows)]
@@ -111,7 +115,9 @@ pub use time_zone::local_time_zone;
 pub use working_set::{SelfMemory, pin_working_set, self_memory};
 
 #[cfg(windows)]
-pub use elevation::{enable_desktop_privileges, enable_volume_privileges, is_elevated};
+pub use elevation::{
+    enable_debug_privilege, enable_desktop_privileges, enable_volume_privileges, is_elevated,
+};
 
 #[cfg(windows)]
 pub use volume::{
@@ -148,8 +154,8 @@ pub use entry::{Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, o
 
 #[cfg(windows)]
 pub use file_id::{
-    Folder, RawFolderSecurity, open_folder, read_folder_descriptor, read_folder_security,
-    read_reparse_point, root_folder_id,
+    Folder, RawFolderSecurity, open_folder, read_descriptor_at, read_folder_descriptor,
+    read_folder_security, read_reparse_point, root_folder_id,
 };
 
 #[cfg(windows)]
@@ -177,10 +183,22 @@ pub use pipe_trust::pipe_server_is_trusted;
 pub use pool::pool_tags;
 
 #[cfg(windows)]
+pub use holders::{
+    Also, Asked, MappedFile, OpenHandle, OpenHandles, Wanted, close_handle, fold_path, handles_to,
+    mapped_files, open_handles, program_path, still_open,
+};
+
+#[cfg(windows)]
 pub use processes::{ProcessWrites, process_writes};
+
+#[cfg(windows)]
+pub use programs::{ProgramFacts, end_program, program_facts};
 
 #[cfg(windows)]
 pub use registry::{machine_string, machine_strings, set_machine_strings};
 
 #[cfg(windows)]
-pub use service::{ServiceState, service_program, service_state};
+pub use service::{
+    RunningService, ServiceState, may_stop_service, running_services, service_program,
+    service_state, stop_service,
+};

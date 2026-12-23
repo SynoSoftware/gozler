@@ -34,6 +34,7 @@ pub(super) mod requests;
 mod settings;
 mod shell;
 pub(super) mod tray;
+pub(super) mod unlock;
 pub(super) mod viewers;
 pub(super) mod wear;
 
@@ -49,6 +50,8 @@ pub(super) use shell::{
     AdministratorStart, DeleteAgain, OpenTarget, Opened, ShellPurpose, ShellTarget, push_data_dir,
     read_delete_list,
 };
+
+pub(super) use unlock::free_as_administrator;
 
 type Diagnostics = LinkedList<(PathBuf, String)>;
 
@@ -89,6 +92,8 @@ pub(super) enum Awaited {
     Pairing,
     Settings,
     Recovery,
+    /// The Unlock command's search for who uses the selection.
+    Holders,
     Listing(Side),
     /// Save selection to file… or a Load selection command of the panel.
     SelectionList(Side),
@@ -130,6 +135,7 @@ pub(super) struct Work {
     pub(super) shell: shell::Work,
     pub(super) operations: operations::Work,
     pub(super) queue: queue::Work,
+    pub(super) unlock: unlock::Work,
     pub(super) wear: wear::Watch,
     releases: [Task<ReleasePurpose, ReleaseAnswer>; 2],
     retiring: Option<Task<Retirement, ()>>,
@@ -168,6 +174,7 @@ impl Work {
             shell: shell::Work::new(waker.clone()),
             operations: operations::Work::new(waker.clone()),
             queue: queue::Work::new(waker.clone()),
+            unlock: unlock::Work::new(waker.clone()),
             wear: wear::Watch::new(waker.clone()),
             releases: [
                 Task::new(waker.clone(), Replacement::Cancel, check_release).background(),
@@ -214,6 +221,7 @@ impl Work {
         let icons = self.icons.tick(now);
         active |= icons.is_some_and(|waiting| waiting != Waiting::Expired);
         active |= self.links.tick(now);
+        active |= self.unlock.tick(now);
         for task in &mut self.releases {
             active |= task.tick(now).is_some();
         }
@@ -262,6 +270,7 @@ impl Work {
             Awaited::Pairing => self.settings.cancel_pairing(),
             Awaited::Settings => self.settings.cancel_read_registry(),
             Awaited::Recovery => {}
+            Awaited::Holders => self.unlock.cancel_command(),
             Awaited::Listing(side) => {
                 self.panels.cancel(side);
                 self.folders.cancel_read(side);
@@ -287,6 +296,9 @@ impl Work {
         if surface == Surface::Main {
             if let Some(waiting) = self.settings.registry_waiting(now) {
                 return Some((Awaited::Settings, waiting));
+            }
+            if let Some(waiting) = self.unlock.waiting(now) {
+                return Some((Awaited::Holders, waiting));
             }
             return self
                 .queue
@@ -373,6 +385,7 @@ impl Work {
         retired.append(self.indexed.take_retired());
         retired.append(self.icons.take_retired());
         retired.append(self.links.take_retired());
+        retired.append(self.unlock.take_retired());
         self.retire(retired);
     }
 
@@ -410,6 +423,7 @@ impl Work {
         retired.append(self.clipboard.close());
         retired.append(self.shell.close());
         retired.append(self.operations.close());
+        retired.append(self.unlock.close());
         let (settings_retired, settings) = self.settings.close();
         retired.append(settings_retired);
         let (queue_retired, queue) = self.queue.close();

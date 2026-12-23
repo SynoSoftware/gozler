@@ -619,6 +619,7 @@ fn kind(decoded: &Result<Decoded, DecodeError>) -> &'static str {
         Request::SortResultSnapshot(_) => "sort result snapshot",
         Request::Wear(_) => "wear",
         Request::DiskHealth => "disk health",
+        Request::Holders(_) => "holders",
     }
 }
 
@@ -670,11 +671,11 @@ impl Serving<'_> {
     ///
     /// `Hello`, `Status`, `SettingsSaved` and `DiskHealth` answer every
     /// client, because they show no name; `Status` also tells the client what
-    /// it sees. A request that reads the index's entries is refused when
-    /// gozlerd cannot tell who sent it, and the Include count answers only a
-    /// user who sees every file: its folder and name rules over the whole
-    /// index would let any other user count hidden entries until the counts
-    /// spell their names.
+    /// it sees. A request that reads the index's entries or names files in
+    /// use is refused when gozlerd cannot tell who sent it, and the Include
+    /// count answers only a user who sees every file: its folder and name
+    /// rules over the whole index would let any other user count hidden
+    /// entries until the counts spell their names.
     ///
     /// A request from a newer client may hold parts this daemon cannot read:
     /// the reply names the skipped parts in [`Response::Skipped`] before the
@@ -742,6 +743,9 @@ impl Serving<'_> {
             }
             Request::SortResultSnapshot(sort) => {
                 return self.sort_snapshot(&sort, viewer);
+            }
+            Request::Holders(asked) => {
+                return self.reply(crate::holders::answer(asked, viewer, stop));
             }
             Request::Hello { .. }
             | Request::Status { .. }

@@ -745,3 +745,22 @@ BEGIN
     CONTROL         "", IDC_MESSAGE_FOOTER_ICON, "Static", SS_ICON | SS_CENTERIMAGE, 7, 55, 10, 10
     LTEXT           "", IDC_MESSAGE_FOOTER, 20, 55, 173, 8, SS_NOPREFIX
 END
+
+// Unlock: the programs that use the items, what the selected one uses, and
+// what the main button leads to. Its procedure makes the lists as tall as
+// their rows, moves what is below them, and grows the dialog.
+IDD_UNLOCK DIALOGEX 0, 0, 382, 212
+STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    LTEXT           "", IDC_UNLOCK_HEADING, 7, 7, 368, 13, SS_NOPREFIX | SS_ENDELLIPSIS
+    CONTROL         "", IDC_UNLOCK_PROGRAMS, "SysListView32", LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | LVS_NOSORTHEADER | WS_BORDER | WS_TABSTOP, 7, 24, 368, 60
+    // Shown, with room made for it, only when something was not checked.
+    LTEXT           "", IDC_UNLOCK_UNCHECKED, 7, 87, 368, 8, SS_NOPREFIX | SS_ENDELLIPSIS | NOT WS_VISIBLE
+    LTEXT           "", IDC_UNLOCK_USES, 7, 91, 368, 8, SS_NOPREFIX | SS_ENDELLIPSIS
+    CONTROL         "", IDC_UNLOCK_ITEMS, "SysListView32", LVS_REPORT | LVS_SHOWSELALWAYS | LVS_SHAREIMAGELISTS | LVS_NOSORTHEADER | WS_BORDER | WS_TABSTOP, 7, 102, 368, 70
+    LTEXT           "", IDC_UNLOCK_RESULT, 7, 176, 368, 8, SS_NOPREFIX | SS_ENDELLIPSIS
+    CONTROL         "", IDC_UNLOCK_CHANGE, "BUTTON", BS_SPLITBUTTON | WS_TABSTOP, 7, 191, 50, 14
+    DEFPUSHBUTTON   "", IDOK, 271, 191, 50, 14
+    PUSHBUTTON      "", IDCANCEL, 325, 191, 50, 14
+END

@@ -10,6 +10,9 @@ use gozler_client::CancelToken;
 use std::io;
 use std::time::Instant;
 
+/// How long the wait for a copy goes on before it looks for a cancel again.
+const CANCEL_MS: u32 = 100;
+
 pub(in crate::app) struct Saves {
     task: Option<Task<Elevated, Result<(), NotSaved>>>,
 }
@@ -71,33 +74,57 @@ impl Saves {
 /// for it.
 fn run(session: &crate::win::shell::Session, job: &Elevated) -> Result<(), NotSaved> {
     let failed = |error: &io::Error| NotSaved::Failed(win::error_text(error));
-    let file = match job {
+    let ran = match job {
         Elevated::Save(changes) => {
-            let file =
-                std::env::temp_dir().join(format!("gozler-settings-{}.json", std::process::id()));
             let text = serde_json::to_string(changes).expect("the settings are plain data");
-            if let Err(error) = std::fs::write(&file, text) {
-                let _ = std::fs::remove_file(&file);
-                return Err(failed(&error));
-            }
-            Some(file)
+            // An accepted save runs to its end.
+            run_copy(session, SAVE_ARGUMENT, &text, &CancelToken::default())
         }
-        Elevated::Rebuild => None,
+        Elevated::Rebuild => run_and_wait(session, REBUILD_ARGUMENT),
     };
-    let arguments = match &file {
-        Some(file) => format!("{SAVE_ARGUMENT} \"{}\"", file.display()),
-        None => REBUILD_ARGUMENT.to_owned(),
-    };
-    let ran = std::env::current_exe().and_then(|program| {
-        session.run_as_administrator_and_wait(&program.display().to_string(), &arguments)
-    });
-    if let Some(file) = file {
-        let _ = std::fs::remove_file(&file);
-    }
     match ran {
         Ok(0) => Ok(()),
         Ok(code) => Err(failed(&io::Error::from_raw_os_error(code as i32))),
         Err(error) if win::shell::refused(&error) => Err(NotSaved::Declined),
         Err(error) => Err(failed(&error)),
     }
+}
+
+/// Runs a copy of the window as administrator with `argument` and a file that
+/// holds `text`, waits for it and gives its exit code. The file lives until
+/// the copy ends or `cancel` is set, so a copy that can wait for a person
+/// looks whether it is still there.
+pub(super) fn run_copy(
+    session: &crate::win::shell::Session,
+    argument: &str,
+    text: &str,
+    cancel: &CancelToken,
+) -> io::Result<u32> {
+    let file = std::env::temp_dir().join(format!(
+        "gozler-{}-{}.json",
+        argument.trim_start_matches('-'),
+        std::process::id()
+    ));
+    let ran = std::fs::write(&file, text)
+        .and_then(|()| std::env::current_exe())
+        .and_then(|program| {
+            let arguments = format!("{argument} \"{}\"", file.display());
+            let copy =
+                session.start_as_administrator(&program.display().to_string(), &arguments)?;
+            loop {
+                if let Some(code) = copy.wait(CANCEL_MS)? {
+                    return Ok(code);
+                }
+                if cancel.is_cancelled() {
+                    let _ = std::fs::remove_file(&file);
+                }
+            }
+        });
+    let _ = std::fs::remove_file(&file);
+    ran
+}
+
+fn run_and_wait(session: &crate::win::shell::Session, arguments: &str) -> io::Result<u32> {
+    let program = std::env::current_exe()?;
+    session.run_as_administrator_and_wait(&program.display().to_string(), arguments)
 }

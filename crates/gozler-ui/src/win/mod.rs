@@ -26,6 +26,7 @@ mod painting;
 pub(crate) mod pairing;
 pub(crate) mod pane;
 pub(crate) mod present;
+pub(crate) mod programs;
 pub(crate) mod shell;
 pub(crate) mod shortcut;
 pub(crate) mod status_transfer;
@@ -158,7 +159,7 @@ impl Hwnd {
     /// Whether the window's class is `class`, such as "#32770", a dialog's,
     /// which a page of a dialog has.
     fn is_class(self, class: &str) -> bool {
-        let mut name = [0u16; 16];
+        let mut name = [0u16; 32];
         // SAFETY: `name` is a local whose length the call is given.
         let length = unsafe { GetClassNameW(self.0, &mut name) };
         usize::try_from(length)

@@ -684,6 +684,16 @@
 #define IDC_MESSAGE_FOOTER 4405
 #define IDC_MESSAGE_CHOICE 4410
 
+// Unlock: who uses the selection, or what a stopped delete or move left.
+#define IDD_UNLOCK 137
+#define IDC_UNLOCK_HEADING 4501
+#define IDC_UNLOCK_PROGRAMS 4502
+#define IDC_UNLOCK_USES 4503
+#define IDC_UNLOCK_ITEMS 4504
+#define IDC_UNLOCK_RESULT 4505
+#define IDC_UNLOCK_CHANGE 4506
+#define IDC_UNLOCK_UNCHECKED 4507
+
 // Favorites: the folders that the person marked, and the buttons that act on
 // the selected one.
 #define IDD_FAVORITES 138

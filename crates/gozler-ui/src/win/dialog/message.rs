@@ -12,23 +12,21 @@
 
 use super::{
     DialogEnd, DialogMessage, DialogProc, Opened, end, horizontal_units, item, run_modal,
-    vertical_units,
+    set_default_button, vertical_units,
 };
 use crate::core::captions::{
     ButtonIcon, DialogCaptions, DialogItem, Guard, Question, QuestionBody,
 };
 use crate::core::ids::{ControlId, DialogId};
 use crate::core::layout::{Px, Rect, icon};
-use crate::win::controls::{Button, GlyphLabel, send};
+use crate::win::controls::{Button, GlyphLabel};
 use crate::win::gdi::{Font, Icon, TextMeter};
 use crate::win::{Hwnd, move_children};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::LoadIconWithScaleDown;
-use windows::Win32::UI::WindowsAndMessaging::{
-    DM_SETDEFID, IDI_ERROR, IDI_INFORMATION, IDI_WARNING, IDOK,
-};
+use windows::Win32::UI::WindowsAndMessaging::{IDI_ERROR, IDI_INFORMATION, IDI_WARNING, IDOK};
 use windows::core::{PCWSTR, s, w};
 
 /// The width, in dialog units, at which sentences wrap. A dialog unit is a
@@ -261,7 +259,7 @@ impl DialogProc for Showing<'_> {
             }
         }
         let focus = message.default_button();
-        send(dialog, DM_SETDEFID, usize::from(focus), 0);
+        set_default_button(dialog, focus);
         fonts.extend(font);
         Opened { focus, fonts }
     }

@@ -121,7 +121,7 @@ mod ids {
             );
             let _ = write!(
                 code,
-                "    pub(crate) fn id(self) -> u16 {{\n        self as u16\n    }}\n}}\n"
+                "    pub(crate) const fn id(self) -> u16 {{\n        self as u16\n    }}\n}}\n"
             );
         }
         let out = std::path::Path::new(&std::env::var("OUT_DIR").expect("cargo sets OUT_DIR"))

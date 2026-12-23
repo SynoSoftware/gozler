@@ -449,6 +449,16 @@ _Avoid_: preset, template, setting
 The name an entry holds for a moment while its batch renames entries in a
 circle, such as a swap of two names.
 
+**Holder**:
+A program that uses a file or folder, so it cannot be deleted or moved. The
+person reads "Used by".
+_Avoid_: locker, owner, blocker
+
+**Unlock**:
+To make holders let go of files and folders, and the dialog that shows them.
+It never changes the files.
+_Avoid_: release, unblock
+
 **Synchronization**:
 A one-way update of a destination folder tree from an authoritative source
 folder tree, after comparing and reviewing their differences.

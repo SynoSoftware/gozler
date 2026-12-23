@@ -352,6 +352,7 @@ fn presents(call: &str, file: &str, function: &str) -> bool {
                         | "set_column_width"
                         | "delete_column"
                 )
+                | ("win/controls/check_list.rs", "select" | "start_over")
                 | ("win/toolbar.rs", "set_checked" | "set_enabled")
                 | ("win/pane.rs", "set_vertical_scroll")
                 | ("win/present.rs", "send_image")

@@ -75,6 +75,8 @@ pub(crate) enum CommandId {
     MultiRename,
     /// Commander mode's Rename, in the row (DESIGN.md: Rename).
     Rename,
+    /// Who uses the selection, and frees it (DESIGN.md: Unlock).
+    Unlock,
     Back,
     Forward,
     /// Commander mode's filter of the panel's folder; [`Self::Filters`] is
@@ -119,7 +121,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    pub(crate) const ALL: [CommandId; 84] = [
+    pub(crate) const ALL: [CommandId; 85] = [
         CommandId::Open,
         CommandId::OpenFileLocation,
         CommandId::ShowInCommander,
@@ -167,6 +169,7 @@ impl CommandId {
         CommandId::Compare,
         CommandId::MultiRename,
         CommandId::Rename,
+        CommandId::Unlock,
         CommandId::Back,
         CommandId::Forward,
         CommandId::FilterFolder,
@@ -449,6 +452,14 @@ impl CommandId {
                 None,
                 Some(G::Rename),
                 COMMANDER,
+            ),
+            C::Unlock => (
+                "command.unlock",
+                const { &[Keystroke::ctrl_shift(Key::Letter(b'U'))] },
+                file_operation,
+                None,
+                Some(G::Unlock),
+                Both,
             ),
             C::Synchronize => (
                 "command.synchronize",
@@ -2074,6 +2085,7 @@ impl MenuItem {
                 | C::MoveToFolder
                 | C::MultiRename
                 | C::Rename
+                | C::Unlock
                 | C::Delete
                 | C::Paste
                 | C::SearchInThisFolder
@@ -2396,6 +2408,7 @@ fn every_menu() -> Vec<Menu> {
                     C::NewFolder,
                     C::Delete,
                 ]),
+                run(&[C::Unlock]),
                 run(&[C::Synchronize, C::Compare]),
                 run(&[C::ExportResults, C::Cancel]),
                 run(&[C::Settings]),
@@ -2597,6 +2610,7 @@ pub(crate) fn row_menu() -> Vec<Vec<MenuItem>> {
             C::MoveToFolder,
             C::Delete,
         ]),
+        run(&[C::Unlock]),
         run(&[C::SearchInThisFolder]),
         run(&[C::Properties]),
     ]
@@ -2647,7 +2661,12 @@ pub(crate) fn panel_row_menu(folder: bool) -> Vec<Vec<MenuItem>> {
         C::Rename,
         C::Delete,
     ]));
-    vec![open, files, run(&[C::Explore, C::Properties])]
+    vec![
+        open,
+        files,
+        run(&[C::Unlock]),
+        run(&[C::Explore, C::Properties]),
+    ]
 }
 
 /// The context menu on the empty area of a panel's list.

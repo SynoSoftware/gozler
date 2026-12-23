@@ -70,6 +70,9 @@ pub(crate) fn run() {
         // The copy that Settings starts as administrator saves and exits.
         std::process::exit(include::save_as_administrator(file));
     }
+    if let Some(file) = &arguments.unlock {
+        std::process::exit(work::free_as_administrator(file));
+    }
     if arguments.rebuild_index {
         std::process::exit(include::rebuild_as_administrator());
     }

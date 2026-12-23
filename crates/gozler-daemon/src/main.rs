@@ -23,6 +23,8 @@ mod bootstrap;
 #[cfg(windows)]
 mod disks;
 #[cfg(windows)]
+mod holders;
+#[cfg(windows)]
 mod include;
 #[cfg(windows)]
 mod pulse;

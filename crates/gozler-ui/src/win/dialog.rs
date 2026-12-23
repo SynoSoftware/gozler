@@ -14,7 +14,7 @@ mod message;
 
 pub(crate) use message::{ask, choose, error_box, info_box};
 
-use super::controls::{Button, TreeItem, has_image};
+use super::controls::{Button, TreeItem, has_image, send};
 use super::gdi::{Font, StaticColors, TextMeter, icons_shown};
 use super::notify::DispInfo;
 use super::{Hwnd, wide};
@@ -28,19 +28,20 @@ use std::rc::Rc;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    EMF_CENTERED, LVN_BEGINDRAG, LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW,
-    LVN_GETEMPTYMARKUP, LVN_GETINFOTIPW, LVN_ITEMCHANGED, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR,
-    NMLISTVIEW, NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVGETINFOTIPW, NMTREEVIEWW, NMTVITEMCHANGE,
-    TVE_EXPAND, TVIS_STATEIMAGEMASK, TVN_ITEMCHANGEDW, TVN_ITEMEXPANDINGW,
+    BCN_DROPDOWN, BS_SPLITBUTTON, EMF_CENTERED, LVIF_STATE, LVIS_STATEIMAGEMASK, LVN_BEGINDRAG,
+    LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_GETEMPTYMARKUP, LVN_GETINFOTIPW,
+    LVN_ITEMCHANGED, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMLISTVIEW, NMLVDISPINFOW,
+    NMLVEMPTYMARKUP, NMLVGETINFOTIPW, NMTREEVIEWW, NMTVITEMCHANGE, TVE_EXPAND, TVIS_STATEIMAGEMASK,
+    TVN_ITEMCHANGEDW, TVN_ITEMEXPANDINGW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, CBN_EDITCHANGE, CBN_SELCHANGE,
-    CBN_SELENDOK, CBS_DROPDOWN, CreateDialogParamW, DialogBoxParamW, EN_CHANGE, EN_KILLFOCUS,
-    EN_SETFOCUS, EN_UPDATE, EndDialog, EnumChildWindows, GWL_STYLE, GetDlgCtrlID, GetDlgItem,
-    GetParent, GetWindowLongPtrW, IDOK, MINMAXINFO, MapDialogRect, SendMessageW, SetWindowLongPtrW,
-    WINDOW_LONG_PTR_INDEX, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_GETMINMAXINFO, WM_INITDIALOG, WM_NCDESTROY, WM_NOTIFY, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_TIMER,
+    CBN_SELENDOK, CBS_DROPDOWN, CreateDialogParamW, DM_GETDEFID, DM_SETDEFID, DialogBoxParamW,
+    EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, EN_UPDATE, EndDialog, EnumChildWindows, GWL_STYLE,
+    GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, IDOK, MINMAXINFO, MapDialogRect,
+    SendMessageW, SetWindowLongPtrW, WINDOW_LONG_PTR_INDEX, WM_COMMAND, WM_CONTEXTMENU,
+    WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETMINMAXINFO, WM_INITDIALOG,
+    WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_SYSCOLORCHANGE, WM_TIMER,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -57,8 +58,9 @@ pub(crate) const REPLY: u32 = super::wake::WAKE + 6;
 
 /// A dialog message decoded for its handler.
 pub(crate) enum DialogMessage {
-    /// A click on the button or check box `id`, or OK and Cancel, which are
-    /// 1 and 2, from `Enter` and `Esc`.
+    /// A click on the button or check box `id`, or on the drop-down button
+    /// `id`, which asks for its menu; or OK and Cancel, which are 1 and 2,
+    /// from `Enter` and `Esc`.
     Command {
         id: u16,
     },
@@ -138,6 +140,13 @@ pub(crate) enum DialogMessage {
     RowDragged {
         id: u16,
         row: u64,
+    },
+    /// The check box of row `row` of the list view `id` changed, by a click,
+    /// the space bar or the dialog itself.
+    RowChecked {
+        id: u16,
+        row: usize,
+        checked: bool,
     },
     Other,
 }
@@ -535,7 +544,24 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                 }
                 NM_CLICK | NM_RETURN => DialogMessage::LinkActivated { id },
                 NM_DBLCLK => DialogMessage::DoubleClicked { id },
-                LVN_ITEMCHANGED => DialogMessage::Edited { id },
+                BCN_DROPDOWN => DialogMessage::Command { id },
+                LVN_ITEMCHANGED => {
+                    // SAFETY: LVN_ITEMCHANGED's lparam points to an
+                    // NMLISTVIEW.
+                    let notice = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
+                    let boxes = (notice.uNewState ^ notice.uOldState) & LVIS_STATEIMAGEMASK.0;
+                    match usize::try_from(notice.iItem) {
+                        Ok(row) if notice.uChanged.contains(LVIF_STATE) && boxes != 0 => {
+                            DialogMessage::RowChecked {
+                                id,
+                                row,
+                                // The second state image is the ticked box.
+                                checked: notice.uNewState & LVIS_STATEIMAGEMASK.0 == 2 << 12,
+                            }
+                        }
+                        _ => DialogMessage::Edited { id },
+                    }
+                }
                 TVN_ITEMEXPANDINGW => {
                     // SAFETY: TVN_ITEMEXPANDINGW's lparam points to an
                     // NMTREEVIEWW.
@@ -614,6 +640,7 @@ unsafe extern "system" fn procedure<D: DialogProc>(
         | DialogMessage::Reply
         | DialogMessage::Tree { .. }
         | DialogMessage::RowDragged { .. }
+        | DialogMessage::RowChecked { .. }
         | DialogMessage::Picked { .. }
         | DialogMessage::Updating { .. }
         | DialogMessage::Other => None,
@@ -781,6 +808,14 @@ pub(crate) fn set_ok_enabled(dialog: Hwnd, enabled: bool) {
     }
 }
 
+/// Makes `id` the button that `Enter` presses in `dialog`.
+pub(crate) fn set_default_button(dialog: Hwnd, id: u16) {
+    // The answer's low word is the ID that Enter presses now.
+    if send(dialog, DM_GETDEFID, 0, 0) as u16 != id {
+        send(dialog, DM_SETDEFID, usize::from(id), 0);
+    }
+}
+
 /// The dialog's control `id`.
 pub(crate) fn item(dialog: Hwnd, id: u16) -> Option<Hwnd> {
     // SAFETY: plain values.
@@ -820,6 +855,38 @@ pub(crate) fn widen(dialog: Hwnd, at: Px, extra: Px) {
     });
 }
 
+/// Makes `dialog` `extra` taller at `at`, a y of its client area, as
+/// [`widen`] makes it wider.
+pub(crate) fn heighten(dialog: Hwnd, at: Px, extra: Px) {
+    let moves: Vec<(Hwnd, Rect)> = (descendants(dialog).into_iter())
+        .filter(|control| control.parent() == dialog)
+        .map(|control| (control, control.rect_in(dialog)))
+        .filter_map(|(control, rect)| {
+            let rect = if rect.y >= at {
+                Rect {
+                    y: rect.y + extra,
+                    ..rect
+                }
+            } else if rect.bottom() >= at {
+                Rect {
+                    height: rect.height + extra,
+                    ..rect
+                }
+            } else {
+                return None;
+            };
+            Some((control, rect))
+        })
+        .collect();
+    super::move_children(&moves);
+    let outer = dialog.screen_rect();
+    dialog.set_rect(Rect {
+        y: outer.y - Px(extra.0 / 2),
+        height: outer.height + extra,
+        ..outer
+    });
+}
+
 /// Gives every push button of `dialog` and of its pages one width
 /// (DESIGN.md: Look): 50 DLU, as the templates give them, or the widest
 /// of their captions and `state`'s later captions in the current language,
@@ -854,7 +921,14 @@ pub(crate) fn size_buttons<D: DialogProc>(dialog: Hwnd, state: &D) -> Px {
     let width = children
         .buttons
         .iter()
-        .map(|&button| room(&button.text(), has_image(button)))
+        .map(|&button| {
+            let arrow = if button_type(button) == BS_SPLITBUTTON {
+                layout::drop_down_arrow(dpi)
+            } else {
+                Px(0)
+            };
+            room(&button.text(), has_image(button)) + arrow
+        })
         .chain(
             state
                 .later_captions()
@@ -1026,9 +1100,17 @@ pub(super) fn add_descendants(window: Hwnd, found: &mut Vec<Hwnd>) {
 /// Whether `control` is a push button, rather than a check box, an option
 /// button or a group box, which are buttons too.
 fn is_push_button(control: Hwnd) -> bool {
+    control.is_class("Button")
+        && matches!(
+            button_type(control),
+            BS_PUSHBUTTON | BS_DEFPUSHBUTTON | BS_SPLITBUTTON
+        )
+}
+
+/// Which kind of button `button` is, such as `BS_PUSHBUTTON`.
+fn button_type(button: Hwnd) -> i32 {
     // SAFETY: plain values.
-    let style = unsafe { GetWindowLongPtrW(control.0, GWL_STYLE) } as i32 & BS_TYPEMASK;
-    control.is_class("Button") && (style == BS_PUSHBUTTON || style == BS_DEFPUSHBUTTON)
+    unsafe { GetWindowLongPtrW(button.0, GWL_STYLE) as i32 & BS_TYPEMASK }
 }
 
 /// Narrows the link control `link` to its text, keeping its right edge,

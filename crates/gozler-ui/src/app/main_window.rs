@@ -136,6 +136,7 @@ mod shortcuts;
 mod synchronize;
 mod tabs;
 mod tray;
+mod unlock;
 mod wear;
 
 #[cfg(test)]
@@ -525,6 +526,11 @@ pub(crate) struct MainWindow {
     administrator_delete: RefCell<AdministratorDelete>,
     /// Multi-Rename's fields and the batches Undo reverses, until Exit.
     multi_rename: RefCell<multi_rename::Session>,
+    /// The last delete or move that the Unlock dialog started, so what it
+    /// leaves does not open the dialog again.
+    unlocking: Cell<Option<OperationId>>,
+    /// What the status bar says of the last Unlock, for a moment.
+    unlocked: RefCell<Option<(String, crate::core::status_bar::Notice)>>,
     shutdown: RefCell<Option<win::window::Shutdown>>,
 }
 
@@ -602,6 +608,8 @@ enum ModalStep {
     EnterFirst(ChunkAsk),
     /// A file operation's retained failure dialog.
     Operation(OperationDialog),
+    /// Who uses the selection, or what a delete or a move left.
+    Unlock(Box<super::work::unlock::Answer>),
     PreparedFailure(PreparedFailure),
     Synchronize(OperationId),
     /// The delete that a failure report's Retry asked for has ended.
@@ -711,6 +719,8 @@ impl MainWindow {
             delivering_operations: Cell::new(false),
             administrator_delete: RefCell::new(AdministratorDelete::None),
             multi_rename: RefCell::default(),
+            unlocking: Cell::new(None),
+            unlocked: RefCell::new(None),
         });
         let hwnd = win::window::create_window(class, Rc::clone(&window), placement)
             .expect("the main window opens");
@@ -1095,13 +1105,29 @@ impl MainWindow {
     }
 
     fn update_status(&self) {
-        let notice = self.model.borrow_mut().refresh_job_notice(Instant::now());
+        let now = Instant::now();
+        let notice = self.model.borrow_mut().refresh_job_notice(now);
+        let unlocked = {
+            let mut unlocked = self.unlocked.borrow_mut();
+            if let Some((_, notice)) = unlocked.as_mut() {
+                notice.update(false, true, now);
+            }
+            if unlocked
+                .as_ref()
+                .is_some_and(|(_, notice)| !notice.visible())
+            {
+                *unlocked = None;
+            }
+            unlocked
+                .as_ref()
+                .and_then(|(_, notice)| notice.remaining(now))
+        };
         let status = StatusCaptions::new(&self.model.borrow(), &*self.numbers.borrow());
         self.show_status(&status);
         // Read after the render, which starts or ends the wait.
         let held = self.controls().status.transfer_remaining(Instant::now());
         let parent = self.panel(Side::Left).list.hwnd().parent();
-        if let Some(remaining) = notice.into_iter().chain(held).min() {
+        if let Some(remaining) = notice.into_iter().chain(unlocked).chain(held).min() {
             parent.set_timer(
                 Timer::StatusNotice.id(),
                 remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32,
@@ -1164,6 +1190,14 @@ impl MainWindow {
             text: crate::core::work::waiting(self.model.borrow().strings(), None),
             progress: captions::JobProgress::Unmeasured,
             cancel: awaited.can_cancel(),
+        });
+        let waiting = waiting.or_else(|| {
+            let unlocked = self.unlocked.borrow();
+            unlocked.as_ref().map(|(text, _)| JobCaption {
+                text: text.clone(),
+                progress: captions::JobProgress::None,
+                cancel: false,
+            })
         });
         let cancel = self
             .model
@@ -2320,6 +2354,7 @@ impl MainWindow {
                 CommandId::Synchronize => return self.synchronize_folders(hwnd, None),
                 CommandId::MultiRename => return self.multi_rename_selected(list),
                 CommandId::Rename => return controls.panels.rename(self, active),
+                CommandId::Unlock => return self.prepare_selected(list, PathAction::Unlock),
                 CommandId::Delete => return self.delete_selected(hwnd, list),
                 CommandId::NewFolder => {
                     return self.controls().panels.new_folder(self, hwnd, active);
@@ -2816,6 +2851,7 @@ impl MainWindow {
                             let paths = Paths::Saved(paths.into());
                             self.model.borrow_mut().panels_mut().remember(side, paths);
                         }
+                        (PathAction::Unlock, Chosen::Paths(paths)) => self.unlock_paths(paths),
                         // The worker pairs each action with what it acts on.
                         (_, chosen) => self.retire_chosen(chosen),
                     }
@@ -2943,6 +2979,11 @@ impl MainWindow {
                 }
                 ModalStep::Operation(dialog) => {
                     if self.operation_dialog(hwnd, dialog) {
+                        break;
+                    }
+                }
+                ModalStep::Unlock(answer) => {
+                    if self.unlock(hwnd, *answer) {
                         break;
                     }
                 }
@@ -3464,6 +3505,7 @@ impl MainWindow {
         for (purpose, id, prepared) in prepared {
             self.defer(hwnd, ModalStep::PreparedPaths(purpose, id, prepared));
         }
+        self.take_unlock_answers(hwnd);
         let paired = self.created().work.borrow_mut().settings.take_pairing();
         if let Some((id, local, paired)) = paired {
             self.defer(hwnd, ModalStep::Paired(id, local, paired));
@@ -4757,23 +4799,33 @@ impl MainWindow {
                     self.refresh_operations();
                     return false;
                 }
-                let (operation, strings) = {
-                    let model = self.model.borrow();
-                    (model.operation_report(id), model.strings().clone())
-                };
-                let Some(operation) = operation else {
-                    return false;
-                };
-                self.created().work.borrow_mut().operations.prepare_report(
-                    Reporting {
-                        operation,
-                        strings,
-                        may_retry_as_administrator: win::instance::may_run_as_administrator(),
-                    },
-                    self.numbers.borrow().clone(),
-                );
+                !self.search_holders(id) && self.report_failure(id)
+            }
+            OperationDialog::Stopped(id) => {
+                self.search_holders(id);
+                false
             }
         }
+    }
+
+    /// Prepares the report of the ended operation `id`, unless it was shown;
+    /// whether it did, so the later modal steps wait for the report.
+    fn report_failure(&self, id: OperationId) -> bool {
+        let (operation, strings) = {
+            let model = self.model.borrow();
+            (model.operation_report(id), model.strings().clone())
+        };
+        let Some(operation) = operation else {
+            return false;
+        };
+        self.created().work.borrow_mut().operations.prepare_report(
+            Reporting {
+                operation,
+                strings,
+                may_retry_as_administrator: win::instance::may_run_as_administrator(),
+            },
+            self.numbers.borrow().clone(),
+        );
         true
     }
 

@@ -217,6 +217,37 @@ pub fn read_folder_descriptor(
     }
 }
 
+/// The security descriptor of the folder at the NT path `folder`, such as
+/// `\Device\HarddiskVolume3\Users\`, as the module doc describes it. The
+/// backslash at the end tells the root folder of a volume from the volume.
+///
+/// # Errors
+///
+/// As [`read_folder_descriptor`].
+pub fn read_descriptor_at(folder: &[u16]) -> Result<Vec<u8>, WinError> {
+    let path: Vec<u16> = (r"\\?\GLOBALROOT".encode_utf16())
+        .chain(folder.iter().copied())
+        .chain([0])
+        .collect();
+    // SAFETY: `path` is NUL-terminated and outlives the call; no security
+    // attributes and no template handle are supplied.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            READ_CONTROL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(last_error("CreateFileW (folder descriptor)"));
+    }
+    handle_descriptor(FileHandle(handle).as_handle())
+}
+
 /// A folder's descriptor and the raw `USN_RECORD` of
 /// `FSCTL_READ_FILE_USN_DATA`, read from one open in that order, so a
 /// permission change after the descriptor read gives the record a later USN.

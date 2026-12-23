@@ -9,6 +9,7 @@ use super::file_operations::{
 };
 use super::panel::PanelFollow;
 use super::text::{Numbers, Strings};
+use super::unlock::Purpose;
 use gozler_fileops::{Operation, OperationId, Outcome, Policy, Request, State};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -54,6 +55,9 @@ pub(crate) enum SourceStep {
 pub(crate) enum OperationDialog {
     /// The failure dialog of an ended operation.
     Report(OperationId),
+    /// A move, whose report shows in the transfer pane, left items that a
+    /// program may use, so Unlock can finish it.
+    Stopped(OperationId),
 }
 
 /// What the window does after a snapshot of the queue
@@ -356,6 +360,8 @@ impl Operations {
                         self.reports.insert(id, operation.clone());
                         if !file_operations::is_transfer(request) {
                             seen.dialogs.push(OperationDialog::Report(id));
+                        } else if Purpose::of(request, outcome).is_some() {
+                            seen.dialogs.push(OperationDialog::Stopped(id));
                         }
                     }
                     if !took {

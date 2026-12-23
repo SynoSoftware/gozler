@@ -6,9 +6,9 @@ use std::time::{Duration, Instant};
 
 use gozler_core::include::IndexSettings;
 use gozler_core::proto::{
-    DaemonStatus, Disk, FrameDecoder, MAX_SERVER_FRAME, PROTO_VERSION, ProtoError, QueryResults,
-    QueryTotals, Request, Response, ResultSnapshotId, SERVICE_NAME, SearchRequest, WearReply,
-    WearRequest, decode_response_frame, encode_request,
+    DaemonStatus, Disk, FrameDecoder, Holders, HoldersRequest, MAX_SERVER_FRAME, PROTO_VERSION,
+    ProtoError, QueryResults, QueryTotals, Request, Response, ResultSnapshotId, SERVICE_NAME,
+    SearchRequest, WearReply, WearRequest, decode_response_frame, encode_request,
 };
 use gozler_core::query::{FoldersLeftOut, ResultNames};
 use gozler_winfs::{ClientPipe, ServiceState};
@@ -335,6 +335,24 @@ impl Client {
         }
     }
 
+    /// Which programs use the files and folders at the NT `paths` and what
+    /// lies below them ([`Request::Holders`]). The caller keeps the request
+    /// below 64 KiB, at up to 6 bytes for each UTF-16 unit.
+    ///
+    /// Fails with [`ClientError::Refused`] when the service cannot read who
+    /// uses files, and with [`ProtoError::UnknownRequest`] in it from a
+    /// service older than this request.
+    pub fn holders(&mut self, paths: Vec<Vec<u16>>) -> Result<Holders, ClientError> {
+        self.send(&Request::Holders(HoldersRequest { paths }))?;
+        match self.next_response()? {
+            Response::Holders(holders) => Ok(holders),
+            Response::Error { code, message } => Err(ClientError::Refused { code, message }),
+            _ => Err(ClientError::Communication(
+                "unexpected reply to holders".into(),
+            )),
+        }
+    }
+
     /// Sends a [`Request::Wear`] and waits for its reply. The service holds
     /// the request until it has something to warn about, so the wait has no
     /// deadline, and it checks the cancel token only every
@@ -358,7 +376,8 @@ impl Client {
     }
 
     /// Writes one request. It never waits for the daemon: a request is a few
-    /// hundred bytes, and the pipe holds 64 KiB that the daemon has not read.
+    /// hundred bytes, or below 64 KiB for [`Request::Holders`], and the pipe
+    /// holds 64 KiB that the daemon has not read.
     fn send(&mut self, request: &Request) -> Result<(), ClientError> {
         // Every reply names only the folders it sent itself.
         self.names = ResultNames::default();

@@ -34,6 +34,7 @@ pub(in crate::app) enum PathPurpose {
     Delete(List),
     Rename(List),
     Remember(List),
+    Unlock(List),
 }
 
 impl PathPurpose {
@@ -43,7 +44,8 @@ impl PathPurpose {
             | Self::Move(list)
             | Self::Delete(list)
             | Self::Rename(list)
-            | Self::Remember(list) => list,
+            | Self::Remember(list)
+            | Self::Unlock(list) => list,
         }
     }
 }
@@ -71,6 +73,8 @@ pub(in crate::app) enum PathAction {
     /// Save selection: Restore selection selects these entries again in
     /// the panel (DESIGN.md: Selecting entries).
     Remember(Side),
+    /// Unlock: the search for who uses them.
+    Unlock,
 }
 
 impl PathAction {
@@ -85,6 +89,7 @@ impl PathAction {
             }
             Self::Delete { .. } => PathPurpose::Delete(list),
             Self::MultiRename { .. } => PathPurpose::Rename(list),
+            Self::Unlock => PathPurpose::Unlock(list),
         }
     }
 }
@@ -161,6 +166,7 @@ impl Work {
                         PathPurpose::Delete(list),
                         PathPurpose::Rename(list),
                         PathPurpose::Remember(list),
+                        PathPurpose::Unlock(list),
                     ]
                 })
                 .map(|purpose| {

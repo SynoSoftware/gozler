@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 pub(crate) const SAVE_ARGUMENT: &str = "--save-include";
 pub(crate) const REBUILD_ARGUMENT: &str = "--rebuild-index";
+/// The copy that frees files as administrator (DESIGN.md: Unlock).
+pub(crate) const UNLOCK_ARGUMENT: &str = "--unlock-as-administrator";
 pub(crate) const DELETE_ARGUMENT: &str = "--delete-as-administrator";
 pub(crate) const KEEP_ADMINISTRATOR_ARGUMENT: &str = "--keep-administrator";
 /// Opens only the compare window for two files (DESIGN.md: Compare by
@@ -92,6 +94,9 @@ pub(crate) struct Arguments {
     pub(crate) request: Option<Request>,
     pub(crate) new_window: bool,
     pub(crate) save_include: Option<PathBuf>,
+    /// The file with what the copy that runs as administrator frees. It is
+    /// no [`Request`], as [`Arguments::delete`] is not.
+    pub(crate) unlock: Option<PathBuf>,
     pub(crate) rebuild_index: bool,
     pub(crate) unregister_shortcut: bool,
     pub(crate) setup: Option<SetupChoices>,
@@ -261,6 +266,9 @@ impl Arguments {
                 "--sign-in" => result.sign_in = true,
                 "--unregister-shortcut" => result.unregister_shortcut = true,
                 SAVE_ARGUMENT => result.save_include = args.next().map(PathBuf::from),
+                UNLOCK_ARGUMENT => {
+                    result.unlock = Some(PathBuf::from(value(&mut args, &arg)?));
+                }
                 REBUILD_ARGUMENT => result.rebuild_index = true,
                 DELETE_ARGUMENT => delete_list = Some(PathBuf::from(value(&mut args, &arg)?)),
                 KEEP_ADMINISTRATOR_ARGUMENT => keeps_administrator = true,

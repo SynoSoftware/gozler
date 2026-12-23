@@ -233,7 +233,7 @@ pub(super) fn verbatim(path: &str) -> Vec<u16> {
 
 /// [`verbatim`] of a path in UTF-16, which holds every name a folder can
 /// hold, also one that is not valid Unicode.
-pub(super) fn verbatim_wide(path: &[u16]) -> Vec<u16> {
+pub(crate) fn verbatim_wide(path: &[u16]) -> Vec<u16> {
     let wide = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
     if path.starts_with(&wide(r"\\?\")) {
         path.to_vec()

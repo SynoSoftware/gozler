@@ -2657,7 +2657,11 @@ impl Report {
     }
 }
 
-fn reason_text(strings: &Strings, reason: Reason, windows_text: &dyn Fn(u32) -> String) -> String {
+pub(super) fn reason_text(
+    strings: &Strings,
+    reason: Reason,
+    windows_text: &dyn Fn(u32) -> String,
+) -> String {
     match reason {
         Reason::Failed(code) | Reason::RecoveryFailed(code) | Reason::CleanupFailed(code) => {
             windows_text(code)

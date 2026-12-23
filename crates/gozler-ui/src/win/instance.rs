@@ -241,7 +241,7 @@ fn system_time(time: FILETIME) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(since_unix.checked_mul(100)?))
 }
 
-fn process_id(window: Hwnd) -> u32 {
+pub(super) fn process_id(window: Hwnd) -> u32 {
     let mut process = 0;
     // SAFETY: `process` is a local the call fills in.
     unsafe { GetWindowThreadProcessId(window.0, Some(&mut process)) };

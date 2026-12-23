@@ -505,6 +505,7 @@ impl CaptionWidths {
 
 /// A push button is this much wider than its caption.
 const BUTTON_PADDING: Dip = Dip(24);
+const DROP_DOWN_ARROW: Dip = Dip(16);
 /// The narrowest push button, as Windows' guidelines size OK and Cancel.
 const BUTTON_MIN_WIDTH: Dip = Dip(75);
 
@@ -540,6 +541,11 @@ pub(crate) fn button_height(font_height: Px, dpi: Dpi) -> Px {
 /// font `font_height` tall.
 pub(crate) fn box_height(font_height: Px, dpi: Dpi) -> Px {
     font_height + BOX_HEADROOM.to_px(dpi)
+}
+
+/// The room for the arrow of a drop-down button, beside its caption.
+pub(crate) fn drop_down_arrow(dpi: Dpi) -> Px {
+    DROP_DOWN_ARROW.to_px(dpi)
 }
 
 /// The width of a push button whose caption is `caption` wide, with an icon

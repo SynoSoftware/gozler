@@ -55,6 +55,7 @@ use super::results::{Fix, ListButton};
 use super::selection::SELECTION_LIMIT;
 use super::settings::Mode;
 use super::text::{self, Numbers, Strings};
+use super::unlock;
 use gozler_client::NotRunning;
 
 /// The main window's captions, in the language and regional format of the
@@ -173,7 +174,7 @@ pub(crate) enum DialogItem {
 impl DialogItem {
     /// Its control ID. OK and Cancel are `IDOK` and `IDCANCEL`, which a
     /// dialog sends for `Enter` and `Esc`.
-    pub(crate) fn id(self) -> u16 {
+    pub(crate) const fn id(self) -> u16 {
         match self {
             DialogItem::Ok => 1,
             DialogItem::Cancel => 2,
@@ -229,6 +230,8 @@ const BUTTON_GLYPHS: &[(&str, Glyph)] = &[
     ("multi_rename.undo", Glyph::Undo),
     ("multi_rename.result_list", Glyph::Document),
     ("multi_rename.save_button", Glyph::Save),
+    ("unlock.change", Glyph::Edit),
+    ("unlock.title", Glyph::Unlock),
 ];
 
 /// The icon of a push button whose caption is the catalogue text `key`.
@@ -963,6 +966,12 @@ impl CaptionTable {
                 )],
                 plain: &[(Ok, "button.ok"), (Cancel, "button.cancel")],
             },
+            // DialogCaptions::unlock names a stopped delete or move.
+            DialogId::Unlock => CaptionTable {
+                title: "unlock.title",
+                keyed: &[(Control(C::UnlockChange), "unlock.change")],
+                plain: &[(Ok, "unlock.title"), (Cancel, "button.close")],
+            },
             // Nothing reads this table: the caller of a message box gives
             // every text, its title too (`win::dialog::ask`).
             DialogId::Message => CaptionTable {
@@ -1012,6 +1021,7 @@ impl CaptionTable {
             | DialogId::Wear
             | DialogId::FileOperationsFailed
             | DialogId::CommandShortcut
+            | DialogId::Unlock
             | DialogId::Message => None,
         }
     }
@@ -1082,6 +1092,27 @@ impl DialogCaptions {
         for (id, text) in &mut captions.items {
             if *id == label {
                 *text = strings.format("command_shortcut.shortcut_for", &[command]);
+            }
+        }
+        captions
+    }
+
+    /// The Unlock dialog's, for `purpose`: a stopped delete or move gives the
+    /// title and the main button its name, and leaves with Cancel.
+    pub(crate) fn unlock(strings: &Strings, purpose: &unlock::Purpose) -> DialogCaptions {
+        let mut captions = DialogCaptions::new(DialogId::Unlock, strings);
+        let command = strings.text(purpose.command());
+        command.clone_into(&mut captions.title);
+        for (id, text) in &mut captions.items {
+            if *id == DialogItem::Ok.id() {
+                command.clone_into(text);
+            } else if *id == DialogItem::Cancel.id() {
+                strings.text(purpose.dismiss()).clone_into(text);
+            }
+        }
+        for (id, glyph) in &mut captions.glyphs {
+            if *id == DialogItem::Ok.id() {
+                *glyph = purpose.glyph();
             }
         }
         captions

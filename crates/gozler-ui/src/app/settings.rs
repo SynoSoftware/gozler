@@ -3160,6 +3160,7 @@ impl DialogProc for SettingsDialog<'_> {
             | DialogMessage::Timer { .. }
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Key { .. }
             | DialogMessage::ColumnClicked { .. }
             | DialogMessage::ContextMenu { .. }
@@ -3383,6 +3384,7 @@ impl DialogProc for CommandShortcut<'_> {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }

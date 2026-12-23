@@ -506,6 +506,14 @@ fn impersonation_level(token: HANDLE) -> Result<SECURITY_IMPERSONATION_LEVEL, Wi
     Ok(level)
 }
 
+/// The account that `token`, open with `TOKEN_QUERY`, belongs to.
+pub(crate) fn token_user(token: HANDLE) -> Result<Sid, WinError> {
+    let user = token_information(token, TokenUser)?;
+    // SAFETY: on success the buffer starts with a TOKEN_USER, aligned as u64
+    // is, whose SID points into the same buffer, which lives here.
+    Ok(unsafe { Sid::copy_from((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) })
+}
+
 /// The `class` information of `token`, in u64s, so the structure at its
 /// start has the alignment it needs.
 fn token_information(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> Result<Vec<u64>, WinError> {

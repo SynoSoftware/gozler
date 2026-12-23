@@ -90,6 +90,8 @@ pub(crate) enum Glyph {
     Library,
     /// Two chain links: Copy path.
     Link,
+    /// A closed padlock: what Unlock leaves in place.
+    Lock,
     /// A page entering a folder: Move to folder…, and a move in the File
     /// operations window.
     MoveToFolder,
@@ -150,16 +152,21 @@ pub(crate) enum Glyph {
     TwoPage,
     /// An arrow turning back: Reset and Reset all.
     Undo,
+    /// An open padlock: Unlock.
+    Unlock,
     /// A film camera: the Videos kind.
     Video,
     /// An eye: View.
     View,
     /// Four squares: the All kind.
     ViewAll,
+    /// A triangle with an exclamation mark: what can cost the person work,
+    /// and what did not come free, in the Unlock dialog.
+    Warning,
 }
 
 impl Glyph {
-    pub(crate) const ALL: [Glyph; 68] = [
+    pub(crate) const ALL: [Glyph; 71] = [
         Glyph::Accept,
         Glyph::Add,
         Glyph::Back,
@@ -198,6 +205,7 @@ impl Glyph {
         Glyph::KeyboardShortcut,
         Glyph::Library,
         Glyph::Link,
+        Glyph::Lock,
         Glyph::MoveToFolder,
         Glyph::MusicNote,
         Glyph::NewFolder,
@@ -225,9 +233,11 @@ impl Glyph {
         Glyph::Sync,
         Glyph::TwoPage,
         Glyph::Undo,
+        Glyph::Unlock,
         Glyph::Video,
         Glyph::View,
         Glyph::ViewAll,
+        Glyph::Warning,
     ];
 
     /// Its character in the icon fonts.
@@ -272,6 +282,7 @@ impl Glyph {
             Glyph::KeyboardShortcut => '\u{EDA7}',
             Glyph::Library => '\u{E8F1}',
             Glyph::Link => '\u{E71B}',
+            Glyph::Lock => '\u{E72E}',
             Glyph::MoveToFolder => '\u{E8DE}',
             Glyph::MusicNote => '\u{EC4F}',
             Glyph::NewFolder => '\u{E8F4}',
@@ -298,9 +309,11 @@ impl Glyph {
             Glyph::SpeedHigh => '\u{EC4A}',
             Glyph::Sync => '\u{E895}',
             Glyph::Undo => '\u{E7A7}',
+            Glyph::Unlock => '\u{E785}',
             Glyph::Video => '\u{E714}',
             Glyph::View => '\u{E890}',
             Glyph::ViewAll => '\u{E8A9}',
+            Glyph::Warning => '\u{E7BA}',
         }
     }
 

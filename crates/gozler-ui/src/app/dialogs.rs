@@ -127,6 +127,7 @@ impl DialogProc for About<'_> {
             | DialogMessage::Timer { .. }
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
@@ -224,6 +225,7 @@ impl DialogProc for ServiceReport<'_> {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
@@ -364,6 +366,7 @@ impl DialogProc for CustomDate {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
@@ -514,6 +517,7 @@ impl DialogProc for CustomSize {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
@@ -751,6 +755,7 @@ impl DialogProc for Transfer {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
@@ -929,6 +934,7 @@ impl DialogProc for NewFolder<'_> {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
@@ -1018,6 +1024,7 @@ impl DialogProc for DeleteUnseen {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
@@ -1143,6 +1150,7 @@ impl DialogProc for SelectFiles {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
@@ -1274,6 +1282,7 @@ impl DialogProc for ViewerFind {
             | DialogMessage::Reply
             | DialogMessage::Tree { .. }
             | DialogMessage::RowDragged { .. }
+            | DialogMessage::RowChecked { .. }
             | DialogMessage::Focus { .. }
             | DialogMessage::KeysCaptured { .. }
             | DialogMessage::Key { .. }
