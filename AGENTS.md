@@ -11,11 +11,14 @@ the crate.
 
 ## Read for the change
 
-- `docs/DESIGN.md` describes how gozler works now and why. Read it before you
-  change command-line behavior, query syntax, output or exit codes.
+- `docs/DESIGN.md` describes how gozler works now and why. It is too long to
+  read whole, so read the sections for your change;
+  `git grep -nE '^##+ ' docs/DESIGN.md` lists them. Read "Command line" and
+  "Exit codes" before you change command-line behavior, output or exit codes,
+  and "The client parses, the daemon evaluates" before you change query syntax.
 - `docs/plans/` sets where gozler is going and outranks filed issues. Each
   plan says when it is scheduled, so read the plans before you act on an
-  issue. When a plan is done, its rules move into `docs/DESIGN.md` and the
+  issue. Read `docs/PLANNING.md` before you write or change a plan. When a plan is done, its rules move into `docs/DESIGN.md` and the
   help, and the plan is deleted, because a finished plan read as current
   misleads.
 - `docs/WRITING.md` says how the help, the messages, the exit-code meanings,
@@ -73,8 +76,8 @@ In code, slow work runs in the background through one owner. A call that can
 wait on a disk, the network, the service or another program, and a pass over
 more items than the owner's inline size, run through `core::work`,
 `win::work` and `app::work`, which decide cancelling, what a slow task shows
-and what happens at exit. Read "The window" in `docs/DESIGN.md` before you
-add such work. A thread written beside that owner carries its own copy of
+and what happens at exit. Read "Window rules" and "Shared code" in
+`docs/DESIGN.md` before you add such work. A thread written beside that owner carries its own copy of
 those rules, and a call left on the window's thread is how the window freezes
 on a dead share. Domain engines keep their own workers, scheduling and
 recovery. Messages to a control stay on the window's thread, which owns it.
@@ -207,23 +210,11 @@ sentences.
   structs by reference, and gives a helper extracted from it `#[inline]` or
   a look at the disassembly. Measure with the criterion benches in
   `crates/gozler-core/benches` before you claim a speed-up, and compare
-  with `pwsh ./build.ps1 -Bench <name filter> -Against <commit>`: it builds
-  the benches of that commit in a copy and those of the working tree, runs
-  them in turn 6 times each, and calls each case faster, slower or mixed.
-  A difference counts only when every run of one side lies beyond every run
-  of the other; report any other result as mixed. One source's medians
-  differ by up to 2 times between runs on this machine, so a run against an
-  older row of the results file cannot show a regression.
-  `pwsh ./build.ps1 -Bench <name filter>` alone keeps the medians of each
-  source it measures in `crates/gozler-core/benches/results.csv`, keyed by a
-  hash of the measured files, committed or not. When the file lacks any case
-  that the filter selects, it runs and records every selected case again;
-  the file shows where the time goes.
-  `build.ps1 -Timing optimizations` checks that each shortcut still beats
-  the work it replaces. A bench run is a build, so it follows
-  "Building and finishing". On Windows the benches count the bench thread's
-  CPU cycles, not wall time, so time the thread waits for a CPU does not
-  count.
+  with `pwsh ./build.ps1 -Bench <name filter> -Against <commit>`. A
+  difference counts only when every run of one side lies beyond every run of
+  the other; report any other result as mixed. Read "Comparing two versions"
+  in `docs/BENCHMARKS.md` before you run a bench or read its results. A bench
+  run is a build, so it follows "Building and finishing".
 - **Choose algorithms for the expected scale.** Consider time, memory and
   established library implementations. Among comparably effective solutions,
   choose the easiest to read; fewer lines do not justify an inferior algorithm.
@@ -333,47 +324,6 @@ investigation only when new evidence contradicts it. When you report a
 failure or a delay, say whether it is a product defect, a mistake in a newly
 written check or an environment restriction.
 
-## Writing a plan
-
-What a plan asks for around the code decides how long the work takes. The
-window's plan took about 2 hours for each of stages 3 to 5, while the es
-superset plan built a feature about every 25 minutes and the ReFS plan landed
-1,456 lines 1.5 hours after it was written. A plan does not ask for these:
-
-1. **A new set of agents for every stage.** Each new agent first reads the
-   spec, the design, the plan and the growing code, and an implementer, a
-   reviewer that fixed its own findings and rebuilt, and a third agent that
-   checked those fixes used about 11 builds in one stage. Write instead: one
-   implementer keeps its context through the stages and fixes the review's
-   findings; the reviewer reads and reports.
-2. **A slow end-to-end check as the proof of every item.** A check that drives
-   the window through UI Automation takes minutes per run, and rerunning every
-   earlier stage's checks multiplies that. Write instead: a rule that the core
-   decides is proven by a unit test, which runs in seconds, and the rest as
-   item 7 says.
-3. **Checks that depend on the machine's speed or on the foreground.** A fixed
-   3.5-second delay assumed that an export takes under 4 seconds, and it took
-   8.7; a check read the status text after the reply had replaced it; checks
-   needed the window in front while the owner used the machine. Each cost a
-   fix round for a defect in the check, not in the product. Write instead: a
-   check reads the state at the moment it tests it, and never waits a fixed
-   time.
-4. **Restructuring inside feature stages.** Restructuring items before a
-   stage's features make the stage and its review larger. Write instead:
-   restructuring before the plan, or as its own stage with its own proof.
-5. **A stage that waits for the owner.** A screenshot approval stopped the
-   work for about 8 hours. Write instead: what only the owner can check goes
-   into an After install list, and screenshots are saved for the owner to
-   review later, so no stage waits.
-6. **A screenshot of every state in every stage.** Screenshots of states that
-   no change touched cost review rounds and judge nothing new. Write instead:
-   each stage saves the screenshots of the states it adds.
-7. **A probe written as a regression suite.** A probe that reruns every few
-   seconds and opens every menu keeps windows flashing in front of the owner,
-   once for about an hour. Write instead: a screenshot set for the design,
-   code review for behavior, and one run for an API whose behavior is in
-   doubt.
-
 ## Contracts
 
 - **`gozler-core` runs on any OS.** Everything that interprets bytes lives
@@ -432,14 +382,17 @@ compilation or test run: `build.ps1` in any mode, a benchmark, a probe or a
 release package.
 
 1. **Before you ask,** finish the code, and check that the code, `docs/` and
-   the open issues cannot answer the question. All sessions share this
+   the open issues cannot answer the question. A mechanism that a plan or
+   `docs/DESIGN.md` rejected already has its answer, and so does a narrower
+   form of it. All sessions share this
    checkout, so if another session has built your code, use its result. Then
    ask, and say in one sentence what the build will tell us.
 2. **Before you start,** check whether another session still codes on the
    current tree. If one does, do not start: say who it is, and ask the owner
    if they are sure.
 3. **One approval is for one build, until it passes.** Fix everything it
-   reports as well as you can, and build again until it passes. The next
+   reports as well as you can, and build again until it passes. When the same
+   error returns after your fix, stop and report it instead. The next
    build needs a new approval. If the owner stops a build, ask again only
    for a new reason.
 
