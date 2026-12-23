@@ -2171,19 +2171,20 @@ impl Panels {
                 }
             },
         };
-        let entry = row.is_some_and(|row| {
+        let folder = row.and_then(|row| {
             let model = window.model.borrow();
-            matches!(
-                model.panels().row(side, row),
-                Some(Row::Entry(_) | Row::Result(_))
-            )
+            match model.panels().row(side, row)? {
+                Row::Up => None,
+                Row::Entry(entry) => Some(entry.is_folder()),
+                Row::Result(item) => Some(item.is_dir),
+            }
         });
-        let (groups, default) = match entry {
-            true => (
-                commands::panel_row_menu(),
+        let (groups, default) = match folder {
+            Some(folder) => (
+                commands::panel_row_menu(folder),
                 Some(MenuItem::Run(CommandId::Open)),
             ),
-            false => (commands::panel_menu(), None),
+            None => (commands::panel_menu(), None),
         };
         window.context_menu(hwnd, &groups, point, default, context);
     }

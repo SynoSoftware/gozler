@@ -1,14 +1,14 @@
 //! Clipboard publication retains its original selection and bounded retries.
 
-use crate::core::clipboard::{ClipboardData, ClipboardFormat, Publication};
+use crate::core::clipboard::{ClipboardData, ClipboardFormat, Files, Publication};
 use crate::core::commands::CommandId;
+use crate::core::open::Entries;
 use crate::core::work::{Id, Replacement, Retirement, Waiting};
 pub(in crate::app) use crate::win::clipboard::CopyFailure;
 use crate::win::clipboard::{self, ClipboardBlock, CopyAttempt};
 use crate::win::wake::OpenWaker;
 use crate::win::work::{OffThread, Task};
 use gozler_client::CancelToken;
-use gozler_core::proto::ResultItem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
@@ -22,7 +22,7 @@ struct Copy {
 }
 
 enum CopyData {
-    Rows(Arc<[ResultItem]>, ClipboardFormat),
+    Entries(Entries, ClipboardFormat),
     /// Text that an edit box selected, as `Ctrl+C` copies it.
     Text(String),
     Block(ClipboardBlock),
@@ -31,7 +31,7 @@ enum CopyData {
 impl Copy {
     fn items(&self) -> usize {
         match &self.data {
-            CopyData::Rows(files, _) => files.len(),
+            CopyData::Entries(entries, _) => entries.items(),
             CopyData::Text(_) => 1,
             CopyData::Block(block) => block.items(),
         }
@@ -73,7 +73,7 @@ impl Work {
         }
     }
 
-    pub(in crate::app) fn copy(&mut self, files: Arc<[ResultItem]>, format: ClipboardFormat) {
+    pub(in crate::app) fn copy(&mut self, entries: Entries, format: ClipboardFormat) {
         let command = match format {
             ClipboardFormat::Files => CommandId::Copy,
             ClipboardFormat::CutFiles => CommandId::Cut,
@@ -81,7 +81,7 @@ impl Work {
             ClipboardFormat::Names => CommandId::CopyName,
             ClipboardFormat::Folders => CommandId::CopyFolder,
         };
-        self.start(CopyData::Rows(files, format), command);
+        self.start(CopyData::Entries(entries, format), command);
     }
 
     /// Puts `text`, which an edit box selected, on the clipboard. The window
@@ -197,8 +197,17 @@ fn copy(copy: Copy, worker: &OffThread, cancel: &CancelToken) -> Copied {
         return Copied::Finished;
     }
     let block = match copy.data {
-        CopyData::Rows(files, format) => {
-            let Some(block) = ClipboardBlock::new(&ClipboardData::new(format, &files)) else {
+        CopyData::Entries(entries, format) => {
+            let block = match entries {
+                Entries::Results(files) => {
+                    ClipboardBlock::new(&ClipboardData::new(format, Files::Results(&files)))
+                }
+                entries => {
+                    let entries = entries.resolve();
+                    ClipboardBlock::new(&ClipboardData::new(format, Files::Entries(&entries)))
+                }
+            };
+            let Some(block) = block else {
                 return Copied::Finished;
             };
             block

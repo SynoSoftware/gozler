@@ -226,7 +226,7 @@ impl CommandId {
                 open,
                 None,
                 Some(G::FileExplorer),
-                SEARCH,
+                Both,
             ),
             C::Properties => (
                 "command.properties",
@@ -274,7 +274,7 @@ impl CommandId {
                 copy,
                 None,
                 Some(G::Copy),
-                SEARCH,
+                Both,
             ),
             C::CopyAsPath => (
                 "command.copy_as_path",
@@ -282,16 +282,9 @@ impl CommandId {
                 files,
                 None,
                 Some(G::Link),
-                SEARCH,
+                Both,
             ),
-            C::CopyName => (
-                "command.copy_name",
-                &[],
-                files,
-                None,
-                Some(G::Rename),
-                SEARCH,
-            ),
+            C::CopyName => ("command.copy_name", &[], files, None, Some(G::Rename), Both),
             C::CopyFolder => (
                 "command.copy_folder",
                 &[],
@@ -464,8 +457,8 @@ impl CommandId {
                 Some(G::Delete),
                 Both,
             ),
-            C::Cut => ("command.cut", &[], cut, None, Some(G::Cut), SEARCH),
-            C::Paste => ("command.paste", &[], paste, None, Some(G::Paste), SEARCH),
+            C::Cut => ("command.cut", &[], cut, None, Some(G::Cut), Both),
+            C::Paste => ("command.paste", &[], paste, None, Some(G::Paste), Both),
             C::FileOperations => (
                 "command.file_operations",
                 &[],
@@ -901,9 +894,13 @@ pub(crate) enum Focus {
     Panel,
     /// A panel's path box, whose `Enter`, `Esc` and `Tab` the window
     /// takes.
-    PathBox,
+    PathBox {
+        text_selected: bool,
+    },
     /// A search panel's search box (DESIGN.md: Search in a panel).
-    PanelSearch,
+    PanelSearch {
+        text_selected: bool,
+    },
     /// A search panel's Look in list.
     LookIn,
     Other,
@@ -947,7 +944,10 @@ fn searched(state: &State) -> bool {
 
 /// The selected entries, once the selection is read (DESIGN.md: The selection).
 fn files(state: &State) -> bool {
-    state.model.search_list().selection().files().is_some()
+    match state.list {
+        List::Search => state.model.search_list().selection().files().is_some(),
+        List::Panel(_) => chosen(state) > 0,
+    }
 }
 
 fn chosen(state: &State) -> usize {
@@ -987,34 +987,51 @@ fn transfer(state: &State) -> bool {
     file_operation(state) && !(state.model.mode() == Mode::Commander && both_search)
 }
 
-/// Cut acts on the selected files while the list has the focus, as Copy
-/// does (DESIGN.md: C8); the search box cuts its own text.
+/// Cut acts on the chosen entries while a list has the focus, as Copy
+/// does (DESIGN.md: C8); a text box cuts its own text.
 fn cut(state: &State) -> bool {
-    state.focus == Focus::List && file_operation(state)
+    matches!(state.focus, Focus::List | Focus::Panel) && file_operation(state)
 }
 
-/// Paste copies or moves the clipboard's files into the one selected
-/// folder while the list has the focus (DESIGN.md: Copy); the search box pastes
-/// text itself.
+/// Paste copies or moves the clipboard's files while a list has the focus:
+/// into Search's one selected folder, or into the folder that the panel
+/// shows (DESIGN.md: Copy). A text box pastes text itself.
 fn paste(state: &State) -> bool {
-    state.focus == Focus::List
-        && operations_available(state)
-        && state.model.clipboard_holds_files()
-        && (state.model.search_list().selection().files())
-            .is_some_and(|files| matches!(files, [folder] if folder.is_dir))
+    match state.focus {
+        Focus::List => paste_into(state),
+        Focus::Panel => can_paste(state) && lists_folder(state),
+        _ => false,
+    }
+}
+
+/// Paste into the one chosen folder.
+fn paste_into(state: &State) -> bool {
+    can_paste(state) && one_folder(state)
+}
+
+fn one_folder(state: &State) -> bool {
+    match state.list {
+        List::Search => (state.model.search_list().selection().files())
+            .is_some_and(|files| matches!(files, [folder] if folder.is_dir)),
+        List::Panel(side) => (state.model.panels().chosen_source(side))
+            .and_then(|entries| entries.one())
+            .is_some_and(|entry| entry.is_folder),
+    }
+}
+
+fn can_paste(state: &State) -> bool {
+    operations_available(state) && state.model.clipboard_holds_files()
 }
 
 /// Copy acts on the focused control (DESIGN.md: C8).
 fn copy(state: &State) -> bool {
     match state.focus {
-        Focus::SearchBox { text_selected } | Focus::Value { text_selected } => text_selected,
-        Focus::List => files(state),
-        Focus::RangeFilter
-        | Focus::Panel
-        | Focus::PathBox
-        | Focus::PanelSearch
-        | Focus::LookIn
-        | Focus::Other => false,
+        Focus::SearchBox { text_selected }
+        | Focus::Value { text_selected }
+        | Focus::PathBox { text_selected }
+        | Focus::PanelSearch { text_selected } => text_selected,
+        Focus::List | Focus::Panel => files(state),
+        Focus::RangeFilter | Focus::LookIn | Focus::Other => false,
     }
 }
 
@@ -1423,7 +1440,7 @@ pub(crate) fn control_key(focus: Focus, key: Keystroke) -> Option<KeyAction> {
     if key.key == Key::Tab && !key.ctrl && !key.alt {
         // In a panel, Tab switches panels (DESIGN.md: Keys).
         return Some(match focus {
-            Focus::Panel | Focus::PathBox | Focus::PanelSearch | Focus::LookIn => {
+            Focus::Panel | Focus::PathBox { .. } | Focus::PanelSearch { .. } | Focus::LookIn => {
                 KeyAction::Panel(PanelKey::OtherPanel)
             }
             _ => KeyAction::MoveTab {
@@ -1502,7 +1519,7 @@ fn focus_keys(focus: Focus) -> impl Iterator<Item = &'static (Keystroke, KeyActi
         }
         Focus::RangeFilter => const { &[(Keystroke::plain(Key::Enter), KeyAction::ChooseCustom)] },
         Focus::Panel => PANEL_KEYS,
-        Focus::PathBox => {
+        Focus::PathBox { .. } => {
             const {
                 &[
                     (
@@ -1516,7 +1533,7 @@ fn focus_keys(focus: Focus) -> impl Iterator<Item = &'static (Keystroke, KeyActi
                 ]
             }
         }
-        Focus::PanelSearch => {
+        Focus::PanelSearch { .. } => {
             const {
                 &[
                     (
@@ -1575,6 +1592,14 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
             KeyAction::Run(CommandId::Delete),
         ),
         (shift(Key::Delete), KeyAction::Run(CommandId::Delete)),
+        (
+            Keystroke::ctrl(Key::Letter(b'X')),
+            KeyAction::Run(CommandId::Cut),
+        ),
+        (
+            Keystroke::ctrl(Key::Letter(b'V')),
+            KeyAction::Run(CommandId::Paste),
+        ),
         (
             Keystroke::plain(Key::NumPlus),
             KeyAction::Run(CommandId::SelectFiles),
@@ -1823,6 +1848,9 @@ pub(crate) enum MenuItem {
     /// Switches whether the columns fill by themselves, of the header's
     /// menu.
     AutoFit,
+    /// Paste of a panel's folder row, into that folder, where Paste itself
+    /// pastes into the folder that the panel shows (DESIGN.md: Copy).
+    PasteInto,
     SortKey(SortKey),
     SortDirection(SortDir),
     /// `None` is Windows default, else an index into [`LANGUAGES`].
@@ -1846,7 +1874,10 @@ impl MenuItem {
             Self::Run(CommandId::ClearSelection) => true,
             Self::Run(CommandId::SelectAll) => !matches!(
                 focus,
-                Focus::SearchBox { .. } | Focus::Value { .. } | Focus::PathBox | Focus::PanelSearch
+                Focus::SearchBox { .. }
+                    | Focus::Value { .. }
+                    | Focus::PathBox { .. }
+                    | Focus::PanelSearch { .. }
             ),
             _ => false,
         }
@@ -1856,10 +1887,17 @@ impl MenuItem {
         use CommandId as C;
         match self {
             Self::Run(C::Copy | C::Cut)
-                if matches!(focus, Focus::SearchBox { .. } | Focus::Value { .. }) =>
+                if matches!(
+                    focus,
+                    Focus::SearchBox { .. }
+                        | Focus::Value { .. }
+                        | Focus::PathBox { .. }
+                        | Focus::PanelSearch { .. }
+                ) =>
             {
                 false
             }
+            Self::PasteInto => true,
             Self::Run(
                 C::Open
                 | C::ShowInCommander
@@ -1909,6 +1947,7 @@ impl MenuItem {
             }
             MenuItem::FitColumns => 0x700,
             MenuItem::AutoFit => 0x701,
+            MenuItem::PasteInto => 0x702,
             MenuItem::Mode(mode) => 0x900 + index(Mode::ALL.iter().position(|m| *m == mode)),
             MenuItem::Panel(action) => {
                 0x800 + index(PanelAction::ALL.iter().position(|a| *a == action))
@@ -1929,6 +1968,7 @@ impl MenuItem {
             0x600 => Column::ALL.get(n).copied().map(MenuItem::FitColumn),
             0x700 if n == 0 => Some(MenuItem::FitColumns),
             0x700 if n == 1 => Some(MenuItem::AutoFit),
+            0x700 if n == 2 => Some(MenuItem::PasteInto),
             0x800 => PanelAction::ALL.get(n).copied().map(MenuItem::Panel),
             0x900 => Mode::ALL.get(n).copied().map(MenuItem::Mode),
             BAR_DARK_MODE if n == 0 => Some(MenuItem::Run(CommandId::DarkMode)),
@@ -1952,6 +1992,7 @@ impl MenuItem {
             }
             MenuItem::FitColumns => "column.fit_columns",
             MenuItem::AutoFit => "column.auto_fit",
+            MenuItem::PasteInto => CommandId::Paste.row().label,
             MenuItem::Panel(_) => return String::new(),
         };
         strings.text(key).to_owned()
@@ -1990,6 +2031,7 @@ impl MenuItem {
             | MenuItem::FitColumn(_)
             | MenuItem::FitColumns
             | MenuItem::AutoFit => CommandId::Columns,
+            MenuItem::PasteInto => CommandId::Paste,
             MenuItem::SortKey(_) | MenuItem::SortDirection(_) => CommandId::SortBy,
             MenuItem::Language(_) => CommandId::Language,
             MenuItem::Panel(_) => CommandId::Commander,
@@ -2015,6 +2057,7 @@ impl MenuItem {
     pub(crate) fn enabled(self, state: &State) -> bool {
         let model = state.model;
         let shown = match self {
+            MenuItem::PasteInto => return paste_into(state),
             MenuItem::Column(column) => {
                 column.row().can_hide
                     && (model.mode() == Mode::Search || {
@@ -2033,6 +2076,7 @@ impl MenuItem {
             MenuItem::Run(command) => command.row().glyph,
             MenuItem::Mode(Mode::Search) => Some(Glyph::Search),
             MenuItem::Mode(Mode::Commander) => Some(Glyph::TwoPage),
+            MenuItem::PasteInto => CommandId::Paste.row().glyph,
             MenuItem::Column(_)
             | MenuItem::FitColumn(_)
             | MenuItem::FitColumns
@@ -2054,6 +2098,7 @@ impl MenuItem {
             MenuItem::Mode(_)
             | MenuItem::FitColumn(_)
             | MenuItem::FitColumns
+            | MenuItem::PasteInto
             | MenuItem::Panel(_) => Mark::None,
             MenuItem::SortKey(_) | MenuItem::SortDirection(_) | MenuItem::Language(_) => {
                 Mark::Radio
@@ -2074,7 +2119,10 @@ impl MenuItem {
                 }
             },
             MenuItem::AutoFit => model.settings.window.auto_fit,
-            MenuItem::FitColumn(_) | MenuItem::FitColumns | MenuItem::Panel(_) => false,
+            MenuItem::FitColumn(_)
+            | MenuItem::FitColumns
+            | MenuItem::PasteInto
+            | MenuItem::Panel(_) => false,
             MenuItem::SortKey(key) => model.shown_sort().key == key,
             MenuItem::SortDirection(dir) => model.shown_sort().dir == dir,
             MenuItem::Language(None) => model.settings.choices.language == LanguageChoice::Windows,
@@ -2410,20 +2458,25 @@ pub(crate) fn shown_row_menu(menu: ContextMenu, folder: bool, shift: bool) -> Ve
 
 /// A panel row's context menu (DESIGN.md: Menus in Commander mode). Its first
 /// item, Open, is the default, which does what a double-click does on one
-/// entry and acts on every chosen entry.
-pub(crate) fn panel_row_menu() -> Vec<Vec<MenuItem>> {
+/// entry and acts on every chosen entry. Paste shows only on a row that is a
+/// `folder`, which it pastes into.
+pub(crate) fn panel_row_menu(folder: bool) -> Vec<Vec<MenuItem>> {
     use CommandId as C;
-    let run = |commands: &[CommandId]| commands.iter().map(|c| MenuItem::Run(*c)).collect();
-    vec![
-        run(&[C::Open, C::View]),
-        run(&[C::CopyToFolder, C::MoveToFolder, C::Delete]),
-        run(&[C::Properties]),
-    ]
+    let run = |commands: &[CommandId]| -> Vec<MenuItem> {
+        commands.iter().map(|c| MenuItem::Run(*c)).collect()
+    };
+    let mut open = run(&[C::Open]);
+    open.extend(run(&[C::View]));
+    let mut files = run(&[C::Cut, C::Copy, C::CopyAsPath, C::CopyName]);
+    files.extend(folder.then_some(MenuItem::PasteInto));
+    files.extend(run(&[C::CopyToFolder, C::MoveToFolder, C::Delete]));
+    vec![open, files, run(&[C::Explore, C::Properties])]
 }
 
 /// The context menu on the empty area of a panel's list.
 pub(crate) fn panel_menu() -> Vec<Vec<MenuItem>> {
     vec![
+        vec![MenuItem::Run(CommandId::Paste)],
         vec![MenuItem::Run(CommandId::NewFolder)],
         vec![MenuItem::Run(CommandId::Refresh)],
     ]
@@ -2750,7 +2803,7 @@ mod tests {
                 assert_eq!(item.mark(), Mark::None);
             }
         }
-        assert!(!shown(Mode::Commander, CommandId::Copy));
+        assert!(!shown(Mode::Commander, CommandId::CopyFolder));
         assert!(shown(Mode::Search, CommandId::Find) && shown(Mode::Commander, CommandId::Find));
     }
 
@@ -2778,8 +2831,12 @@ mod tests {
         let back = Keystroke { shift: true, ..tab };
         for focus in [
             Focus::Panel,
-            Focus::PathBox,
-            Focus::PanelSearch,
+            Focus::PathBox {
+                text_selected: false,
+            },
+            Focus::PanelSearch {
+                text_selected: false,
+            },
             Focus::LookIn,
         ] {
             for key in [tab, back] {
@@ -2852,7 +2909,13 @@ mod tests {
                     }
                 }
             }
-            for menu in [row_menu(), tray_menu(), panel_row_menu(), panel_menu()] {
+            for menu in [
+                row_menu(),
+                tray_menu(),
+                panel_row_menu(true),
+                panel_row_menu(false),
+                panel_menu(),
+            ] {
                 let labels = menu.into_iter().flatten().map(|item| item.label(&strings));
                 assert_unique(language.tag, labels, &mut HashSet::new());
             }
@@ -2992,6 +3055,35 @@ mod tests {
         second.panels_mut().set_focused(Side::Left, Some(1));
         assert_eq!(offered(&second), [false; 3]);
         assert!(!enabled(&second, CommandId::NewFolder));
+    }
+
+    /// A search panel keeps the folder it searched, so Paste there would put
+    /// files in a folder that the person does not see; and `Ctrl+V` in a
+    /// text box pastes text (DESIGN.md: Copy).
+    #[test]
+    fn paste_writes_only_into_a_folder_that_the_panel_shows() {
+        use crate::core::model::{Instance, tests::model_for};
+        use crate::core::panel::tests::{file, list};
+        let mut model = model_for(Instance::First);
+        model.show_mode(Mode::Commander);
+        list(model.panels_mut(), r"C:\f", vec![file("a.txt", 1, 0)]);
+        let pastes = |model: &Model, focus| {
+            MenuItem::Run(CommandId::Paste).enabled(&State {
+                model,
+                operations_ready: true,
+                focus,
+                list: List::Panel(Side::Left),
+            })
+        };
+        assert!(!pastes(&model, Focus::Panel), "no files on the clipboard");
+        model.set_clipboard_holds_files(true);
+        assert!(pastes(&model, Focus::Panel));
+        let path_box = Focus::PathBox {
+            text_selected: false,
+        };
+        assert!(!pastes(&model, path_box));
+        assert!(model.panels_mut().enter_search(Side::Left));
+        assert!(!pastes(&model, Focus::Panel));
     }
 
     #[test]

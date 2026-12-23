@@ -16,8 +16,8 @@
     "view": "&Ver",
     "help": "Ay&uda",
     "language": "&Idioma",
-    "files_or_folders": "Solo archivos &o carpetas",
-    "focused_entry": "Según el elemento a&ctual",
+    "files_or_folders": "So&lo archivos o carpetas",
+    "focused_entry": "S&egún el elemento actual",
     "selection_list": "Lista de &selección"
   },
   "language": {
@@ -75,9 +75,9 @@
     "unselect_files": "&Deseleccionar archivos…",
     "invert_selection": "&Invertir selección",
     "select_same_extension": "Seleccionar misma e&xtensión",
-    "unselect_same_extension": "Deseleccionar misma exte&nsión",
-    "restore_selection": "&Restaurar selección",
-    "save_selection": "&Guardar selección",
+    "unselect_same_extension": "Deseleccionar &misma extensión",
+    "restore_selection": "Rest&aurar selección",
+    "save_selection": "G&uardar selección",
     "select_only_files": "Seleccionar solo &archivos…",
     "select_only_folders": "Seleccionar solo &carpetas…",
     "select_files_and_folders": "Seleccionar archivos &y carpetas…",

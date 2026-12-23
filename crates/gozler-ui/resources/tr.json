@@ -18,7 +18,7 @@
     "language": "D&il",
     "files_or_folders": "Yalnızca dosyalar veya k&lasörler",
     "focused_entry": "&Odaktaki öğeye göre",
-    "selection_list": "S&eçim listesi"
+    "selection_list": "Seç&im listesi"
   },
   "language": {
     "english": "İ&ngilizce",
@@ -72,12 +72,12 @@
     "edit": "&Düzenle",
     "new_folder": "Yeni klasö&r…",
     "select_files": "Dosyaları &seç…",
-    "unselect_files": "Dosyaların seçimini kal&dır…",
+    "unselect_files": "Dosyala&rın seçimini kaldır…",
     "invert_selection": "Seçimi ters &çevir",
     "select_same_extension": "Aynı &uzantıyı seç",
-    "unselect_same_extension": "Aynı uzantının seçimini &kaldır",
+    "unselect_same_extension": "Ay&nı uzantının seçimini kaldır",
     "restore_selection": "Seçimi &geri yükle",
-    "save_selection": "Seçimi ka&ydet",
+    "save_selection": "Seçimi k&aydet",
     "select_only_files": "Yalnızca &dosyaları seç…",
     "select_only_folders": "Yalnızca &klasörleri seç…",
     "select_files_and_folders": "Dosyaları &ve klasörleri seç…",

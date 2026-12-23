@@ -17,7 +17,7 @@
     "help": "&Help",
     "language": "&Taal",
     "files_or_folders": "Alleen bestanden of &mappen",
-    "focused_entry": "Zoals het hu&idige item",
+    "focused_entry": "Zoals het h&uidige item",
     "selection_list": "S&electielijst"
   },
   "language": {
@@ -72,12 +72,12 @@
     "edit": "&Bewerken",
     "new_folder": "&Nieuwe map…",
     "select_files": "Bestanden se&lecteren…",
-    "unselect_files": "Bestanden &deselecteren…",
+    "unselect_files": "&Bestanden deselecteren…",
     "invert_selection": "Selectie &omkeren",
     "select_same_extension": "Zelfde e&xtensie selecteren",
     "unselect_same_extension": "Zelfde extensie de&selecteren",
     "restore_selection": "Selectie &herstellen",
-    "save_selection": "Selectie o&pslaan",
+    "save_selection": "Sele&ctie opslaan",
     "select_only_files": "Alleen &bestanden selecteren…",
     "select_only_folders": "Alleen &mappen selecteren…",
     "select_files_and_folders": "Bestanden &en mappen selecteren…",

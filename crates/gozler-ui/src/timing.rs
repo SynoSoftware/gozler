@@ -5,7 +5,7 @@
 //! `pwsh ./build.ps1 -Timing timing`. A time is the median of 15 runs after
 //! one warm-up.
 
-use crate::core::clipboard::{ClipboardData, ClipboardFormat};
+use crate::core::clipboard::{ClipboardData, ClipboardFormat, Files};
 use crate::core::file_operations;
 use crate::core::model::Column;
 use crate::core::selection::{Sums, wide_path};
@@ -233,7 +233,7 @@ fn timing_select_all_and_copy() {
     let rows: Vec<ResultItem> = (0..100_000).map(|_| row(path("Projects", 9))).collect();
     time("clone 32,768 cached rows", || rows[..32_768].to_vec());
     for format in [ClipboardFormat::Files, ClipboardFormat::Paths] {
-        let data = ClipboardData::new(format, &rows);
+        let data = ClipboardData::new(format, Files::Results(&rows));
         time(&format!("copy {format:?}, size once, 100,000 rows"), || {
             data.len()
         });

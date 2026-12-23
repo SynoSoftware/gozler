@@ -4,6 +4,7 @@
 //! allocates one block of that size and the files are written into it once
 //! (DESIGN.md: Copy).
 
+use super::open::Selected;
 use gozler_core::proto::ResultItem;
 use std::ops::Range;
 use std::time::Duration;
@@ -74,13 +75,41 @@ const BACKSLASH: u16 = b'\\' as u16;
 const COLON: u16 = b':' as u16;
 const LINE_BREAK: [u16; 2] = [b'\r' as u16, b'\n' as u16];
 
+/// The entries that a copy names: a search's results, or the entries of a
+/// panel's folder.
+#[derive(Clone, Copy)]
+pub(crate) enum Files<'a> {
+    Results(&'a [ResultItem]),
+    Entries(&'a [Selected]),
+}
+
+impl Files<'_> {
+    fn len(self) -> usize {
+        match self {
+            Files::Results(files) => files.len(),
+            Files::Entries(entries) => entries.len(),
+        }
+    }
+
+    /// Calls `unit` with each UTF-16 unit of `part` of the path at `index`.
+    fn path_units(self, index: usize, part: Part, unit: &mut impl FnMut(u16)) {
+        match self {
+            Files::Results(files) => path_units(&files[index], part, unit),
+            Files::Entries(entries) => {
+                let path = &entries[index].path;
+                path[part_of(path, part)].iter().copied().for_each(unit);
+            }
+        }
+    }
+}
+
 pub(crate) struct ClipboardData<'a> {
     format: ClipboardFormat,
-    files: &'a [ResultItem],
+    files: Files<'a>,
 }
 
 impl<'a> ClipboardData<'a> {
-    pub(crate) fn new(format: ClipboardFormat, files: &'a [ResultItem]) -> ClipboardData<'a> {
+    pub(crate) fn new(format: ClipboardFormat, files: Files<'a>) -> ClipboardData<'a> {
         ClipboardData { format, files }
     }
 
@@ -125,10 +154,10 @@ impl<'a> ClipboardData<'a> {
 
     /// Calls `unit` with each UTF-16 unit of the format after the header.
     fn each_unit(&self, mut unit: impl FnMut(u16)) {
-        for (i, file) in self.files.iter().enumerate() {
+        for i in 0..self.files.len() {
             match self.format {
                 ClipboardFormat::Files | ClipboardFormat::CutFiles => {
-                    path_units(file, Part::Full, &mut unit);
+                    self.files.path_units(i, Part::Full, &mut unit);
                     unit(0);
                 }
                 ClipboardFormat::Paths => {
@@ -136,7 +165,7 @@ impl<'a> ClipboardData<'a> {
                         LINE_BREAK.into_iter().for_each(&mut unit);
                     }
                     unit(QUOTE);
-                    path_units(file, Part::Full, &mut unit);
+                    self.files.path_units(i, Part::Full, &mut unit);
                     unit(QUOTE);
                 }
                 ClipboardFormat::Names | ClipboardFormat::Folders => {
@@ -148,7 +177,7 @@ impl<'a> ClipboardData<'a> {
                     } else {
                         Part::Folder
                     };
-                    path_units(file, part, &mut unit);
+                    self.files.path_units(i, part, &mut unit);
                 }
             }
         }
@@ -231,7 +260,7 @@ mod tests {
     }
 
     fn written(format: ClipboardFormat, files: &[ResultItem]) -> Vec<u8> {
-        let data = ClipboardData::new(format, files);
+        let data = ClipboardData::new(format, Files::Results(files));
         let mut block = vec![0xAA; data.len()];
         data.write_into(&mut block);
         block

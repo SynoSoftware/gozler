@@ -1934,16 +1934,22 @@ impl MainWindow {
                 text_selected: value.has_selected_text(),
             };
         }
+        if let Some(side) = control.and_then(|c| controls.panels.panel_path(c)) {
+            return Focus::PathBox {
+                text_selected: self.panel(side).path.has_selected_text(),
+            };
+        }
+        if let Some(side) = control.and_then(|c| controls.panels.panel_search(c)) {
+            return Focus::PanelSearch {
+                text_selected: self.panel(side).search.has_selected_text(),
+            };
+        }
         match control {
             Some(control) if control == controls.search.row.input.hwnd() => Focus::SearchBox {
                 text_selected: controls.search.row.input.has_selected_text(),
             },
             Some(control) if control == controls.search.list.hwnd() => Focus::List,
             Some(control) if self.controls().panels.panel_list(control).is_some() => Focus::Panel,
-            Some(control) if self.controls().panels.panel_path(control).is_some() => Focus::PathBox,
-            Some(control) if self.controls().panels.panel_search(control).is_some() => {
-                Focus::PanelSearch
-            }
             // An open list takes Enter itself, to close.
             Some(control)
                 if self
@@ -2145,19 +2151,25 @@ impl MainWindow {
                         }
                         return;
                     }
+                    Focus::PathBox { .. } => {
+                        self.cancel_copy(hwnd);
+                        return self.copy_text(hwnd, self.panel(active).path.selected_text());
+                    }
+                    Focus::PanelSearch { .. } => {
+                        self.cancel_copy(hwnd);
+                        return self.copy_text(hwnd, self.panel(active).search.selected_text());
+                    }
                     Focus::List
                     | Focus::RangeFilter
                     | Focus::Panel
-                    | Focus::PathBox
-                    | Focus::PanelSearch
                     | Focus::LookIn
                     | Focus::Other => {
-                        return self.copy(hwnd, ClipboardFormat::Files);
+                        return self.copy(hwnd, list, ClipboardFormat::Files);
                     }
                 },
-                CommandId::CopyAsPath => return self.copy(hwnd, ClipboardFormat::Paths),
-                CommandId::CopyName => return self.copy(hwnd, ClipboardFormat::Names),
-                CommandId::CopyFolder => return self.copy(hwnd, ClipboardFormat::Folders),
+                CommandId::CopyAsPath => return self.copy(hwnd, list, ClipboardFormat::Paths),
+                CommandId::CopyName => return self.copy(hwnd, list, ClipboardFormat::Names),
+                CommandId::CopyFolder => return self.copy(hwnd, list, ClipboardFormat::Folders),
                 CommandId::SelectAll => match focus {
                     Focus::SearchBox { .. } => return controls.search.row.input.select_all(),
                     Focus::Value { .. } => {
@@ -2166,8 +2178,8 @@ impl MainWindow {
                         }
                         return;
                     }
-                    Focus::PathBox => return self.panel(active).path.select_all(),
-                    Focus::PanelSearch => return self.panel(active).search.select_all(),
+                    Focus::PathBox { .. } => return self.panel(active).path.select_all(),
+                    Focus::PanelSearch { .. } => return self.panel(active).search.select_all(),
                     Focus::List
                     | Focus::RangeFilter
                     | Focus::Panel
@@ -2287,8 +2299,8 @@ impl MainWindow {
                 // Not available in this version (DESIGN.md: Commands in Two
                 // panels).
                 CommandId::Edit => return,
-                CommandId::Cut => return self.copy(hwnd, ClipboardFormat::CutFiles),
-                CommandId::Paste => return self.paste(),
+                CommandId::Cut => return self.copy(hwnd, list, ClipboardFormat::CutFiles),
+                CommandId::Paste => return self.paste(list),
                 CommandId::FileOperations => return self.show_operations(None),
                 CommandId::Commander => {
                     return self.show_mode(hwnd, Mode::Commander);
@@ -2297,6 +2309,7 @@ impl MainWindow {
                     return;
                 }
             },
+            MenuItem::PasteInto => return self.paste_into_chosen(list),
             MenuItem::Column(column) if mode == Mode::Commander => {
                 (self.model.borrow_mut()).toggle_panel_column(active, column)
             }
@@ -3993,7 +4006,7 @@ impl MainWindow {
         }
         let selected = self.model.borrow().chosen_count(list);
         if selected > DRAG_LIMIT {
-            // Commander mode has no Edit > Copy, so a panel points to F5.
+            // In a panel, `F5` copies without the clipboard.
             let key = match list {
                 List::Search => "message.drag_limit",
                 List::Panel(_) => "message.drag_limit_panel",
@@ -4074,20 +4087,19 @@ impl MainWindow {
         self.error_box(hwnd, &text, title);
     }
 
-    /// Puts the selected files on the clipboard in `format` (DESIGN.md: C8, C9,
-    /// C10). The block holds this command's selection through background retries.
-    fn copy(&self, hwnd: Hwnd, format: ClipboardFormat) {
-        let files = {
-            let model = self.model.borrow();
-            model.search_list().selection().shared_files()
+    /// Puts `list`'s chosen entries on the clipboard in `format` (DESIGN.md:
+    /// C8, C9, C10). The block holds this command's selection through
+    /// background retries.
+    fn copy(&self, hwnd: Hwnd, list: List, format: ClipboardFormat) {
+        let Some(entries) = self.selected_source(list) else {
+            return;
         };
-        let Some(files) = files else { return };
         hwnd.kill_timer(Timer::Clipboard.id());
         self.created()
             .work
             .borrow_mut()
             .clipboard
-            .copy(files, format);
+            .copy(entries, format);
     }
 
     /// Puts the text that an edit box selected on the clipboard, as
@@ -5058,17 +5070,28 @@ impl MainWindow {
         }
     }
 
-    /// Paste on one selected folder: copies the files on the clipboard into
-    /// it, or moves them when they were cut (DESIGN.md: Copy), once a
-    /// thread has read them.
-    fn paste(&self) {
-        let Some(entry) = self
-            .selected_source(List::Search)
-            .and_then(|entries| entries.one())
-        else {
-            return;
-        };
-        let destination = PathBuf::from(OsString::from_wide(&entry.path));
+    /// Paste: into the folder that `list`'s panel shows, or into Search's
+    /// one selected folder (DESIGN.md: Copy).
+    fn paste(&self, list: List) {
+        match list {
+            List::Search => self.paste_into_chosen(list),
+            List::Panel(side) => {
+                let folder = (self.model.borrow().panels().panel(side).folder()).to_owned();
+                self.paste_files(PathBuf::from(folder));
+            }
+        }
+    }
+
+    fn paste_into_chosen(&self, list: List) {
+        let folder = (self.selected_source(list)).and_then(|entries| entries.one());
+        if let Some(folder) = folder {
+            self.paste_files(PathBuf::from(OsString::from_wide(&folder.path)));
+        }
+    }
+
+    /// Copies the files on the clipboard into `destination`, or moves them
+    /// when they were cut, once a thread has read them.
+    fn paste_files(&self, destination: PathBuf) {
         let sequence = clipboard::sequence();
         let Some(id) = self.accept_transfer(destination.clone(), false) else {
             return;
