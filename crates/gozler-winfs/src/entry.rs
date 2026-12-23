@@ -29,10 +29,11 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo,
-    FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo, FileIdInfo,
-    FileStandardInfo, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, OPEN_EXISTING,
-    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
+    FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileFullDirectoryInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+    VOLUME_NAME_DOS, VOLUME_NAME_GUID,
 };
 
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -62,6 +63,8 @@ pub enum Access {
     /// Also read its content with [`Entry::read_at`], as the window's Viewer
     /// does.
     Read,
+    /// Also write its content.
+    Write,
 }
 
 impl Access {
@@ -90,6 +93,7 @@ impl Access {
             Access::DeleteReadOnly => FILE_READ_ATTRIBUTES | DELETE | FILE_WRITE_ATTRIBUTES,
             Access::SetAttributes => FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
             Access::Read => FILE_READ_ATTRIBUTES | FILE_READ_DATA,
+            Access::Write => FILE_READ_ATTRIBUTES | FILE_WRITE_DATA,
         }
     }
 

@@ -39,6 +39,7 @@ use crate::{
 };
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 
@@ -2135,6 +2136,117 @@ fn a_continued_move_keeps_a_source_it_guesses_is_done() {
     };
     assert_eq!(listed, [kept]);
     assert!(source.exists());
+}
+
+/// A file that another program keeps from being deleted stays only at its
+/// source, with both engines: a copy of it at the destination would make the
+/// same move, run again once the file is free, keep the source.
+#[test]
+fn a_move_does_not_copy_a_file_it_cannot_delete() {
+    for settings in [SpeedSettings::automatic(), ring_settings()] {
+        let scratch = Scratch::new("move-held");
+        let source = scratch.write(r"src\report.docx", b"report");
+        let out = scratch.path("out");
+        fs::create_dir(&out).expect("a destination");
+        let holder = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only
+            .open(&source)
+            .expect("held");
+        let plan = CopyPlan::new(VolumeClass::HardDisk, &settings, Layout::TwoDisks);
+        let sources = std::slice::from_ref(&source);
+        let listed = copy_directly(sources, &out, plan, first_run(None), true);
+        assert_eq!(listed, [failed(&source, ERROR_SHARING_VIOLATION)]);
+        assert!(fs::read_dir(&out).expect("list").next().is_none());
+
+        drop(holder);
+        let listed = copy_directly(sources, &out, plan, first_run(None), true);
+        assert_eq!(listed, []);
+        assert!(!source.exists());
+        assert_eq!(fs::read(out.join("report.docx")).expect("moved"), b"report");
+    }
+}
+
+fn icacls(path: &Path, args: &[&str]) {
+    let status = Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("run icacls");
+    assert!(status.success(), "icacls {args:?} failed");
+}
+
+/// Keeps `source` from being deleted, by its own permissions and by those of
+/// its folder.
+fn deny_delete(source: &Path) {
+    icacls(source, &["/deny", "*S-1-1-0:(DE)"]);
+    icacls(
+        source.parent().expect("a folder"),
+        &["/deny", "*S-1-1-0:(DC)"],
+    );
+}
+
+/// A move that may not delete its source leaves the destination as it was,
+/// with both engines: Replace would otherwise cost the person the file there.
+#[test]
+fn a_refused_move_keeps_the_file_it_would_replace() {
+    for settings in [SpeedSettings::automatic(), ring_settings()] {
+        let scratch = Scratch::new("move-denied");
+        let source = scratch.write(r"src\tool.exe", b"new");
+        let theirs = scratch.write(r"out\tool.exe", b"old one");
+        deny_delete(&source);
+        let plan = CopyPlan::new(VolumeClass::HardDisk, &settings, Layout::TwoDisks);
+        let rule = first_run(Some(Policy::Replace));
+        let sources = std::slice::from_ref(&source);
+        let listed = copy_directly(sources, &scratch.path("out"), plan, rule, true);
+        // Before the asserts, so the scratch folder can always be deleted.
+        icacls(&scratch.path("src"), &["/reset", "/t"]);
+        assert_eq!(listed, [failed(&source, ERROR_ACCESS_DENIED)]);
+        assert_eq!(fs::read(&theirs).expect("theirs stays"), b"old one");
+    }
+}
+
+/// A source whose delete Windows refuses only after the copy, as it does for
+/// a running program, stays at its place alone, unless the copy replaced a
+/// file: then the copy stays too, because nothing else is left there. The
+/// permissions, which change during the copy, stand in for the program.
+#[test]
+fn a_move_takes_back_the_copy_of_a_source_it_cannot_delete() {
+    for settings in [SpeedSettings::automatic(), ring_settings()] {
+        for replaces in [false, true] {
+            let scratch = Scratch::new("move-refused");
+            let source = scratch.write(r"src\tool.exe", b"new");
+            let out = scratch.path("out");
+            let copy = out.join("tool.exe");
+            fs::create_dir(&out).expect("a destination");
+            if replaces {
+                fs::write(&copy, b"old one").expect("a file to replace");
+            }
+            let progress = Progress::default();
+            let denied = source.clone();
+            *progress.at_first_report.lock().expect("no hook") =
+                Some(Box::new(move || deny_delete(&denied)));
+            let copying = Copying {
+                plan: CopyPlan::new(VolumeClass::HardDisk, &settings, Layout::TwoDisks),
+                rule: first_run(Some(Policy::Replace)),
+                moving: true,
+                target: NTFS,
+                cancel: &AtomicBool::new(false),
+                closing: &AtomicBool::new(false),
+                pause: &Pause::default(),
+                progress: &progress,
+                io: &IoThreads::default(),
+                index: &NoIndex,
+            };
+            let listed = copy_with(std::slice::from_ref(&source), &out, &copying).listed;
+            // Before the asserts, so the scratch folder can always be deleted.
+            icacls(&scratch.path("src"), &["/reset", "/t"]);
+            assert_eq!(listed, [failed(&source, ERROR_ACCESS_DENIED)]);
+            assert_eq!(fs::read(&source).expect("the source stays"), b"new");
+            assert_eq!(fs::read(&copy).ok(), replaces.then(|| b"new".to_vec()));
+        }
+    }
 }
 
 /// A move across volumes keeps a source that changes while it is copied,

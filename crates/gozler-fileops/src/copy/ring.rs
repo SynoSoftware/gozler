@@ -21,7 +21,7 @@ use gozler_winfs::{
 };
 
 use super::streams::{finish_streams, has_other_streams};
-use super::{Handed, Snapshot, Walk, Write};
+use super::{Handed, Made, Snapshot, Walk, Write};
 use crate::listing::join;
 use crate::operation::{CurrentFile, Reason};
 use crate::place::{Placed, place};
@@ -88,8 +88,7 @@ struct Job {
     failed: Option<u32>,
     /// Bytes written, which the progress counts.
     written: u64,
-    /// Its path at the destination, with the prefix.
-    to: Vec<u16>,
+    made: Made,
     /// Set when the loop reads its first block, which is when the person
     /// would call it started: the hard-disk profile opens files ahead.
     current: Option<Arc<CurrentFile>>,
@@ -220,6 +219,11 @@ impl Ring {
             release(walk, handed);
             return None;
         }
+        if let Some(error) = walk.held(file, folder) {
+            walk.list_entry(&file.path, Reason::Failed(error), file.size, folder);
+            release(walk, handed);
+            return None;
+        }
         let cancel = walk.copying.cancel;
         let overlapped = file.size >= OVERLAPPED_FROM;
         let opened = retry(cancel, || {
@@ -297,13 +301,23 @@ impl Ring {
             }
         }
         let created = match resumed {
-            Some((destination, path)) => Placed::Named((destination, true, path)),
+            Some((destination, path)) => {
+                let made = Made {
+                    path,
+                    replaced: true,
+                };
+                Placed::Named((destination, true, made))
+            }
             None => {
                 let create = |to: &[u16], existing| {
+                    let made = Made {
+                        path: to.to_vec(),
+                        replaced: existing == Existing::Replace,
+                    };
                     if existing == Existing::Replace {
                         match open_in_place(cancel, to, open) {
                             Ok(InPlace::File(destination)) => {
-                                return Ok((destination, true, to.to_vec()));
+                                return Ok((destination, true, made));
                             }
                             // Deleted through the handle, which closes at the
                             // end of the arm, so the name is free for the
@@ -316,12 +330,12 @@ impl Ring {
                         }
                     }
                     retry(cancel, || create_ring_destination(to, open).map_err(code))
-                        .map(|created| (created, false, to.to_vec()))
+                        .map(|created| (created, false, made))
                 };
                 place(&file.target, placing, walk.copying.rule.choice, create)
             }
         };
-        let (destination, compare, to) = match created {
+        let (destination, compare, made) = match created {
             Placed::Named(named) => named,
             Placed::Skipped => {
                 walk.list_entry(&file.path, Reason::Skipped, file.size, folder);
@@ -353,7 +367,7 @@ impl Ring {
             chunks: 0,
             failed: None,
             written: 0,
-            to,
+            made,
             current: None,
         };
         // The bytes of a file written in place that the copy keeps.
@@ -588,6 +602,7 @@ impl Ring {
             basic,
             before,
             written,
+            made,
             ..
         } = job;
         if let Err(error) = finish_streams(&source, &destination, size, basic) {
@@ -598,7 +613,7 @@ impl Ring {
             return;
         }
         drop((source, destination));
-        walk.finish(&handed.file, handed.folder.as_ref(), before);
+        walk.finish(&handed.file, handed.folder.as_ref(), before, &made);
         release(walk, handed);
     }
 
@@ -856,7 +871,8 @@ impl Loop<'_, '_> {
             if job.current.is_none() {
                 let progress = self.walk.copying.progress;
                 let file = &job.handed.file;
-                let current = progress.start_file(&file.path, Some(job.to.clone()), job.size);
+                let current =
+                    progress.start_file(&file.path, Some(job.made.path.clone()), job.size);
                 current.set_done(job.written);
                 job.current = Some(current);
             }

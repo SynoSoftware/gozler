@@ -25,8 +25,8 @@ use gozler_core::layout::FolderEntry;
 use gozler_core::links::{ReparseTarget, parse_reparse_data};
 use gozler_winfs::{
     Access, CopyAction, CopyOptions, CopySource, CopyState, Entry, EntryStat, Existing,
-    FileIdentity, Reparse, copy_file, create_folder, create_symlink, free_space, open_entry,
-    path_attributes, windows_build,
+    FileIdentity, Reparse, WinError, copy_file, create_folder, create_symlink, free_space,
+    open_entry, path_attributes, windows_build,
 };
 
 use crate::conflicts::{Decision, Rule, Run, Wanted, decide, interrupted_replace};
@@ -47,9 +47,9 @@ use crate::volumes::CopyPlan;
 use crate::win32::{
     COPY_FILE_22H2_BUILD, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE,
     ERROR_HANDLE_DISK_FULL, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND,
-    ERROR_REQUEST_ABORTED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, IO_DESIRED_SIZE,
-    IO_REPARSE_TAG_SYMLINK, MAX_PATH, is_gone, is_name_surrogate,
+    ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
+    IO_DESIRED_SIZE, IO_REPARSE_TAG_SYMLINK, MAX_PATH, is_gone, is_name_surrogate,
 };
 use ring::Ring;
 
@@ -333,6 +333,38 @@ enum Write {
     Replace { interrupted: bool },
     /// The file an interrupted run was writing, which the copy resumes.
     Resume,
+}
+
+/// A copy that is whole.
+struct Made {
+    /// Its path at the destination, with the prefix.
+    path: Vec<u16>,
+    /// Whether a file of the person's can have stood there, which the copy,
+    /// or the interrupted run that it resumes, wrote over.
+    replaced: bool,
+}
+
+/// Opens `file`'s source as its delete does: below its source folder, which
+/// can grant the delete when the file's own permissions do not.
+fn open_source(file: &File, folder: Option<&Folder>, access: Access) -> Result<Entry, WinError> {
+    match folder {
+        Some(folder) => (folder.children()).open_child(&file.name, access, Reparse::Open),
+        None => open_entry(&file.from, access, Reparse::Open),
+    }
+}
+
+/// Whether a program runs from `file`'s source, or has it loaded. Windows
+/// then does not open it for writing. A file that a program only keeps
+/// others from writing gives the same refusal, although it can be deleted,
+/// so the first bytes tell whether it is a program at all.
+fn is_running(file: &File, folder: Option<&Folder>) -> bool {
+    let refused = open_source(file, folder, Access::Write)
+        .is_err_and(|error| error.code == ERROR_SHARING_VIOLATION);
+    let mut start = [0; 2];
+    refused
+        && open_source(file, folder, Access::Read)
+            .is_ok_and(|source| source.read_at(0, &mut start).is_ok())
+        && start == *b"MZ"
 }
 
 impl File {
@@ -1026,6 +1058,9 @@ impl Walk<'_> {
                 folder: folder_link,
             }
         };
+        if let Some(error) = self.held(file, folder_ref) {
+            return self.list_entry(&file.path, Reason::Failed(error), file.size, folder_ref);
+        }
         let unbuffered = self.is_large(file.size);
         let progress = self.copying.progress;
         let mut reported = 0u64;
@@ -1121,7 +1156,10 @@ impl Walk<'_> {
             if copied.is_err() && name_was_free && !taken {
                 self.remove_residue(to);
             }
-            copied
+            copied.map(|()| Made {
+                path: to.to_vec(),
+                replaced: existing == Existing::Replace,
+            })
         };
         let mut placing = file.placing();
         // A link put at a resumed file's name since the listing is not this
@@ -1134,7 +1172,7 @@ impl Walk<'_> {
             placing.replace = false;
         }
         let error = match place(&file.target, placing, self.copying.rule.choice, copy_to) {
-            Placed::Named(()) => return self.finish(file, folder, before),
+            Placed::Named(made) => return self.finish(file, folder, before, &made),
             Placed::Skipped => {
                 return self.list_entry(&file.path, Reason::Skipped, file.size, folder_ref);
             }
@@ -1157,6 +1195,33 @@ impl Walk<'_> {
         }
     }
 
+    /// The error that keeps a move from deleting `file`'s source. Asked
+    /// before the copy, so a file that stays is not copied in vain and
+    /// Replace writes over nothing.
+    ///
+    /// A program that runs from the source opens for delete, and Windows
+    /// refuses only the delete itself. Without a Replace [`Walk::take_back`]
+    /// follows that refusal. A Replace has nothing to go back to, so it asks
+    /// for a program too.
+    fn held(&self, file: &File, folder: Option<&Folder>) -> Option<u32> {
+        if !self.copying.moving {
+            return None;
+        }
+        let access = Access::delete(file.attributes);
+        let opened = retry(self.copying.cancel, || {
+            open_source(file, folder, access).map_err(|error| error.code)
+        });
+        match opened.err() {
+            // The copy finds out that the source is gone, or that the run
+            // was cancelled.
+            Some(error) if is_gone(error) || error == ERROR_OPERATION_ABORTED => None,
+            None if matches!(file.write, Write::Replace { .. }) && is_running(file, folder) => {
+                Some(ERROR_SHARING_VIOLATION)
+            }
+            refused => refused,
+        }
+    }
+
     /// A copy of a folder link that failed can leave the plain folder that
     /// `CopyFile2` made first, which a later run refuses as a folder at a
     /// link's name. Removes it; the caller calls this only where the name
@@ -1176,9 +1241,15 @@ impl Walk<'_> {
         }
     }
 
-    /// Counts a file copied whole at its final name and, for a move, deletes
-    /// its source when `before` still describes it.
-    fn finish(&self, file: &File, folder: Option<&Arc<Folder>>, before: Option<Snapshot>) {
+    /// Counts a file whose copy `made` is whole and, for a move, deletes its
+    /// source when `before` still describes it.
+    fn finish(
+        &self,
+        file: &File,
+        folder: Option<&Arc<Folder>>,
+        before: Option<Snapshot>,
+        made: &Made,
+    ) {
         let folder_ref = folder.map(|folder| &**folder);
         let progress = self.copying.progress;
         if let Some(before) = before {
@@ -1186,18 +1257,14 @@ impl Walk<'_> {
             // so a cancel leaves each file in one place: the cancel's
             // `CancelSynchronousIo` may abort the delete once, so it is tried
             // again, and a failure is listed even after the cancel, because
-            // the file is then at both places.
+            // the file can then be at both places.
             let never = AtomicBool::new(false);
             let access = Access::delete(file.attributes);
-            let open = || match folder {
-                Some(folder) => (folder.children()).open_child(&file.name, access, Reparse::Open),
-                None => open_entry(&file.from, access, Reparse::Open),
-            };
             let aborted = |code| code == ERROR_OPERATION_ABORTED;
             // The handle that deletes is the one compared, so the entry
             // deleted is the one found unchanged.
             let deleted = retry_also(&never, aborted, || {
-                let source = open().map_err(|error| error.code)?;
+                let source = open_source(file, folder_ref, access).map_err(|error| error.code)?;
                 if Snapshot::of(&source)? != before {
                     return Ok(false);
                 }
@@ -1207,7 +1274,13 @@ impl Walk<'_> {
                 Ok(true) => None,
                 Err(error) if is_gone(error) => None,
                 Ok(false) => Some(Reason::SourceChanged),
-                Err(error) => Some(Reason::Failed(error)),
+                Err(error) => {
+                    // What Replace wrote over is gone, so its copy stays.
+                    if !made.replaced {
+                        self.take_back(file, &before, &made.path);
+                    }
+                    Some(Reason::Failed(error))
+                }
             };
             if let Some(reason) = reason {
                 if let Some(folder) = folder_ref {
@@ -1220,6 +1293,36 @@ impl Walk<'_> {
             }
         }
         progress.add_items(1);
+    }
+
+    /// Deletes the copy at `to` of a source that a move could not delete. A
+    /// file left at both places makes the same move, run again, keep the
+    /// source or copy the file under a second name. The copy stays unless the
+    /// source is seen to be there as `before` describes it, because it can
+    /// then be the only one.
+    fn take_back(&self, file: &File, before: &Snapshot, to: &[u16]) {
+        let source = open_entry(&file.from, Access::Inspect, Reparse::Open);
+        let is_there =
+            source.is_ok_and(|source| Snapshot::of(&source).is_ok_and(|now| now == *before));
+        if !is_there {
+            return;
+        }
+        // As in `finish`, a cancel does not stop it.
+        let never = AtomicBool::new(false);
+        let aborted = |code| code == ERROR_OPERATION_ABORTED;
+        let removed = retry_also(&never, aborted, || {
+            let copy = open_entry(to, Access::delete(file.attributes), Reparse::Open)
+                .map_err(|error| error.code)?;
+            self.destination.delete_entry(&copy)
+        });
+        if let Err(error) = removed
+            && !is_gone(error)
+        {
+            self.listed.lock().expect("no worker panics").push(Listed {
+                path: crate::receive::plain(to),
+                reason: Reason::CleanupFailed(error),
+            });
+        }
     }
 
     /// Gives up one count of `folder`; for a move, each source folder that

@@ -2797,7 +2797,16 @@ hard-disk mode is in Ring copy.
   a program can replace a file by renaming a new one over it. A source folder is
   deleted when it is empty (D3). A cancel takes effect before a file's
   copy is complete or after its source's delete, never between them, so a
-  cancel or a failure leaves each file in one place.
+  cancel or a failure leaves each file in one place. A file that Windows
+  does not let the move open for delete is not copied, so the destination
+  stays as it was. For a running program Windows allows that open and
+  refuses only the delete itself. The copy is then deleted again, once the
+  source is seen to be unchanged, so the same move, run again when the file
+  is free, starts from nothing. The copy stays when the source cannot be
+  read any more, because it can then be the only one, and when it replaced
+  a file, because nothing else is left at that name. So before a Replace the
+  move also looks whether a program runs from the source, which Windows then
+  does not open for writing, and leaves both files alone.
 
 ### Batch rename
 
