@@ -16,7 +16,10 @@ use crate::core::captions::{
 };
 use crate::core::glyph::Glyph;
 use crate::core::ids::ControlId;
-use crate::core::layout::{Px, Rect, RightWidth, StatusLayout, TextForm};
+use crate::core::layout::{
+    COMPACT_GAP, Dip, JOB_TEXT_MIN_WIDTH, Px, Rect, RightWidth, StatusLayout, TRANSFER_MIN_WIDTH,
+    TextForm,
+};
 use crate::core::status_transfer::Click;
 use crate::win::controls::{self, Label, Tooltip};
 use crate::win::gdi::{Font, TextMeter, severity_color};
@@ -287,22 +290,25 @@ impl StatusBar {
         self.show_view(&view.join(" · "));
         let Some(layout) = layout else { return false };
         let dpi = self.bar.hwnd().dpi();
-        let base = crate::core::layout::Dpi::new(96).expect("96 is not zero");
+        let gap = COMPACT_GAP.to_px(dpi);
         let minimum = work.iter().fold(Px(0), |width, (_, job)| {
             width
-                + Px(48).rescale(base, dpi)
+                + JOB_TEXT_MIN_WIDTH.to_px(dpi)
                 + if job.progress != JobProgress::None {
-                    layout.progress.width + Px(6).rescale(base, dpi)
+                    layout.progress.width + gap
                 } else {
                     Px(0)
                 }
                 + if job.cancel {
-                    layout.cancel.width + Px(6).rescale(base, dpi)
+                    layout.cancel.width + gap
                 } else {
                     Px(0)
                 }
-        }) + Px(if transfer_caption.is_some() { 240 } else { 0 }).rescale(base, dpi)
-            + Px(6 * work.len() as i32 + 12).rescale(base, dpi);
+        }) + if transfer_caption.is_some() {
+            TRANSFER_MIN_WIDTH.to_px(dpi)
+        } else {
+            Px(0)
+        } + Dip(COMPACT_GAP.0 * (work.len() as i32 + 2)).to_px(dpi);
         self.work_width.set(minimum);
         let layout = if self.transfer.is_some() {
             self.show_window_end(layout, &right, memory)
@@ -351,9 +357,8 @@ impl StatusBar {
         };
         let meter = TextMeter::new(&font);
         let dpi = self.bar.hwnd().dpi();
-        let base = crate::core::layout::Dpi::new(96).expect("96 is not zero");
-        let gap = Px(6).rescale(base, dpi);
-        let padding = Px(4).rescale(base, dpi);
+        let gap = COMPACT_GAP.to_px(dpi);
+        let padding = Dip(4).to_px(dpi);
         let indexing_minimum = activity.first().map_or(Px(0), |caption| {
             meter.plain_width(&caption.compact) + padding
         });
@@ -381,12 +386,9 @@ impl StatusBar {
             + Px(gap.0 * activity.len().saturating_sub(1) as i32);
         let entries = jobs.len() + usize::from(transfer.is_some());
         let activity_reserved = activity_wanted
-            .min(Px(150).rescale(base, dpi))
+            .min(Dip(150).to_px(dpi))
             .max(indexing_minimum)
-            .min(
-                (layout.middle.width - Px(150 * entries as i32).rescale(base, dpi) - gap)
-                    .max(Px(0)),
-            );
+            .min((layout.middle.width - Dip(150 * entries as i32).to_px(dpi) - gap).max(Px(0)));
         let mut wanted = Vec::new();
         let mut minimum = Vec::new();
         for (_, job) in jobs {
@@ -400,11 +402,11 @@ impl StatusBar {
                 Px(0)
             };
             wanted.push(meter.plain_width(&job.text).min(layout.running_text) + padding + controls);
-            minimum.push(Px(48).rescale(base, dpi) + controls);
+            minimum.push(JOB_TEXT_MIN_WIDTH.to_px(dpi) + controls);
         }
         if let Some((caption, control)) = transfer.zip(self.transfer) {
             wanted.push(control.width(caption, layout.middle));
-            minimum.push(Px(240).rescale(base, dpi));
+            minimum.push(TRANSFER_MIN_WIDTH.to_px(dpi));
         }
         let room = (layout.middle.width
             - activity_reserved
@@ -653,10 +655,7 @@ impl StatusBar {
     }
 
     fn content_inset(&self) -> Px {
-        Px(6).rescale(
-            crate::core::layout::Dpi::new(96).expect("96 is not zero"),
-            self.bar.hwnd().dpi(),
-        )
+        Dip(6).to_px(self.bar.hwnd().dpi())
     }
 
     pub(super) fn cancelled(&self, event: ControlEvent) -> Option<WorkId> {

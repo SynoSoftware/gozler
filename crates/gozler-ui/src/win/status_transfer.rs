@@ -4,7 +4,7 @@ use super::{Hwnd, move_children};
 use crate::core::captions::JobProgress;
 use crate::core::glyph::Glyph;
 use crate::core::ids::ControlId;
-use crate::core::layout::{Dpi, Px, Rect, glyph_gap, icon_glyph_height};
+use crate::core::layout::{Dpi, Px, Rect, icon};
 use crate::core::status_bar::Held;
 use crate::core::status_transfer::{Caption, Layout, Widths};
 use gozler_fileops::OperationId;
@@ -185,7 +185,7 @@ impl Transfer {
         let mut hold = |column: usize, needed: Px| held[column].fit(needed, now);
         let widths = Widths {
             icon: if caption.glyph.is_some() && icons {
-                icon_glyph_height(dpi) + glyph_gap(dpi)
+                icon::TEXT_HEIGHT.to_px(dpi) + icon::GAP.to_px(dpi)
             } else {
                 Px(0)
             },
@@ -253,7 +253,7 @@ impl Transfer {
         if let Some(glyph) = applied.glyph
             && (appearance_changed || previous.is_none_or(|old| old.glyph != applied.glyph))
         {
-            self.icon.show_glyph(glyph, icon_glyph_height(dpi));
+            self.icon.show_glyph(glyph, icon::TEXT_HEIGHT.to_px(dpi));
         }
         if geometry_changed {
             let mut children = vec![

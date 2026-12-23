@@ -1,7 +1,7 @@
 use super::captions::JobProgress;
 use super::file_operations::QueueAction;
 use super::glyph::Glyph;
-use super::layout::{Dpi, Px, Rect};
+use super::layout::{COMPACT_GAP, Dip, Dpi, Px, Rect, icon};
 use gozler_fileops::OperationId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,8 +90,9 @@ pub(crate) struct Layout {
 
 impl Layout {
     pub(crate) fn compute(middle: Rect, widths: &Widths, dpi: Dpi) -> Layout {
-        let px = |value| Px(value).rescale(Dpi::new(96).expect("96 is not zero"), dpi);
-        let gap = px(6);
+        let px = |dip: Dip| dip.to_px(dpi);
+        let gap = px(COMPACT_GAP);
+        let icon_side = px(icon::TEXT_HEIGHT);
         let end = middle.right();
         let line = |x: Px, width: Px| Rect {
             x,
@@ -103,9 +104,9 @@ impl Layout {
         let icon = (widths.icon > Px(0) && x + widths.icon <= end).then(|| {
             let rect = Rect {
                 x,
-                y: middle.y + Px((middle.height - px(16)).0 / 2),
-                width: px(16),
-                height: px(16),
+                y: middle.y + Px((middle.height - icon_side).0 / 2),
+                width: icon_side,
+                height: icon_side,
             };
             x = x + widths.icon;
             rect
@@ -132,11 +133,11 @@ impl Layout {
         let progress = widths
             .bar
             .then(|| {
-                place(px(64), &|x, width| Rect {
+                place(px(Dip(64)), &|x, width| Rect {
                     x,
-                    y: middle.y + Px((middle.height - px(10)).0 / 2),
+                    y: middle.y + Px((middle.height - px(Dip(10))).0 / 2),
                     width,
-                    height: px(10),
+                    height: px(Dip(10)),
                 })
             })
             .flatten();

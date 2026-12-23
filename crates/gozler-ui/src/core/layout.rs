@@ -1,9 +1,9 @@
 //! Where every control of the main window goes (DESIGN.md: window rule 7).
 //! Sizes are designed in [`Dip`] and become [`Px`] only here, so a size can
-//! never mix the two (rule 6). The spacing follows Microsoft's Windows desktop
-//! layout guidelines at 96 DPI: 11 px margins and gaps between groups, 7 px
-//! between related controls, 23 px tall text boxes and lists, 17 px check
-//! boxes.
+//! never mix the two (rule 6). At 96 DPI: 12 px margins, 14 px between
+//! groups, 8 px between related controls, 26 px tall push buttons, 23 px tall
+//! text boxes and lists, 17 px check boxes. Margins and push buttons are as
+//! Windows makes them in the dialogs, in dialog units of the same font.
 
 use super::captions::{MEMORY_FIGURES, MODIFIED_ROW, MemoryWidest, StatusWidest, WindowCaptions};
 use super::commands::INSPECTOR_BUTTONS;
@@ -14,6 +14,7 @@ use std::num::NonZeroU32;
 use std::ops::{Add, Sub};
 
 pub(crate) mod column_sizing;
+pub(crate) mod icon;
 
 /// Device-independent pixels, as the layout is designed; 96 DPI pixels.
 /// `ui.json` saves one as its number.
@@ -68,17 +69,6 @@ fn overlaps_rows(a: Rect, b: Rect) -> bool {
     a.y < b.bottom() && b.y < a.bottom()
 }
 
-/// The height of an icon glyph, such as the inspector's copy icon, on a
-/// monitor of `dpi`: 16 px at 100 %.
-pub(crate) fn icon_glyph_height(dpi: Dpi) -> Px {
-    Dip(16).to_px(dpi)
-}
-
-/// Between an icon and the text after it.
-pub(crate) fn glyph_gap(dpi: Dpi) -> Px {
-    Dip(4).to_px(dpi)
-}
-
 /// Where the list draws a cell's text after the left edge of the cell's
 /// label, which a cell the window draws itself keeps, so the two line up.
 /// Measured against the list's own drawing at 96 DPI.
@@ -130,19 +120,23 @@ impl Rect {
     }
 }
 
-/// The window's edges and the gaps between groups.
-const MARGIN: Dip = Dip(11);
+/// Between the window's edges and its controls.
+pub(crate) const MARGIN: Dip = Dip(12);
 /// Between related controls, such as the match controls.
-const RELATED: Dip = Dip(7);
+pub(crate) const RELATED: Dip = Dip(8);
 /// Between groups, such as the strip and the panes; a one-pixel divider
 /// sits in the middle of it.
-const GROUP: Dip = Dip(11);
-/// A text box or a drop-down list is this much taller than its font.
-const CONTROL_PADDING: Dip = Dip(8);
+pub(crate) const GROUP: Dip = Dip(14);
+/// A text box, a drop-down list and a button beside one are this much taller
+/// than their font.
+const BOX_HEADROOM: Dip = Dip(8);
+/// A push button is this much taller than its font, so it is as tall as the
+/// dialogs' buttons: 14 dialog units, Windows' own height.
+const BUTTON_HEADROOM: Dip = Dip(11);
 /// A check box is this much taller than its font.
 const CHECK_BOX_PADDING: Dip = Dip(2);
 /// A check box's box and the gap before its caption.
-const CHECK_BOX_CHROME: Dip = Dip(20);
+pub(crate) const CHECK_BOX_CHROME: Dip = Dip(20);
 /// A drop-down list's arrow button, borders and text inset.
 const DROP_DOWN_CHROME: Dip = Dip(30);
 /// The search box keeps room for a few words when the window is narrow.
@@ -155,8 +149,8 @@ const LABEL_GAP: Dip = Dip(4);
 const LIST_BOX_CHROME: Dip = Dip(6);
 /// The rows the Location list shows; more scroll in the list.
 const LOCATION_ROWS: usize = 5;
-/// A vertical scroll bar, as Windows draws it at 100 %.
-const SCROLL_BAR: Dip = Dip(17);
+/// How thick a scroll bar is, as Windows draws it at 100 %.
+pub(crate) const SCROLL_BAR: Dip = Dip(17);
 /// The lines one notch of the mouse wheel scrolls, as Windows' default.
 const WHEEL_LINES: i32 = 3;
 /// One notch of the mouse wheel, `WHEEL_DELTA`.
@@ -166,8 +160,6 @@ const LIST_MIN_WIDTH: Dip = Dip(300);
 const ROW_PADDING: Dip = Dip(7);
 /// The header and three rows stay visible at the minimum size.
 const LIST_MIN_ROWS: i32 = 4;
-/// The inspector's icon, the shell's large icon at 100 %.
-const ICON: Dip = Dip(32);
 /// The inspector's heading keeps room for a short name when the window is
 /// narrow; a longer name ends in an ellipsis.
 const HEADING_MIN_WIDTH: Dip = Dip(100);
@@ -191,8 +183,16 @@ const STATUS_BUTTON_PADDING: Dip = Dip(6);
 /// The room between the status bar's edges, or a part's border, and the
 /// controls in it.
 const STATUS_INSET: Dip = Dip(2);
-const PROGRESS_WIDTH: Dip = Dip(100);
-const PROGRESS_HEIGHT: Dip = Dip(12);
+/// Between the parts of one compact line, such as the transfers and jobs in
+/// the status bar and the parts of each.
+pub(crate) const COMPACT_GAP: Dip = Dip(6);
+/// The room a job's text keeps in the status bar when the jobs do not fit.
+pub(crate) const JOB_TEXT_MIN_WIDTH: Dip = Dip(48);
+/// The room the transfer summary keeps in the status bar when the entries do
+/// not fit.
+pub(crate) const TRANSFER_MIN_WIDTH: Dip = Dip(240);
+pub(crate) const PROGRESS_WIDTH: Dip = Dip(100);
+pub(crate) const PROGRESS_HEIGHT: Dip = Dip(12);
 
 /// The largest result count the status bar is sized for; a larger one ends
 /// in an ellipsis instead of moving the parts (DESIGN.md: Look).
@@ -264,7 +264,7 @@ pub(crate) struct ToolHeights {
 impl ToolHeights {
     pub(crate) fn new(dpi: Dpi, font_height: Px) -> ToolHeights {
         ToolHeights {
-            row: font_height + CONTROL_PADDING.to_px(dpi),
+            row: box_height(font_height, dpi),
             copy: InspectorLayout::copy_side(dpi, font_height),
             status: font_height + STATUS_BUTTON_PADDING.to_px(dpi),
         }
@@ -501,10 +501,11 @@ const BUTTON_MIN_WIDTH: Dip = Dip(75);
 
 /// The room a button needs for a caption `caption` wide, with an image
 /// before it when `with_image`: an icon, or the administrator shield of a
-/// button that runs as administrator, which is as large.
+/// button that runs as administrator, which stands against its caption and
+/// so needs the same room.
 pub(crate) fn button_content(caption: Px, with_image: bool, dpi: Dpi) -> Px {
     if with_image {
-        caption + icon_glyph_height(dpi) + glyph_gap(dpi)
+        caption + icon::TEXT_HEIGHT.to_px(dpi) + icon::GAP.to_px(dpi)
     } else {
         caption
     }
@@ -521,6 +522,17 @@ pub(crate) fn button_room(content: Px, dpi: Dpi) -> Px {
     content + BUTTON_PADDING.to_px(dpi)
 }
 
+/// The height of a push button in a font `font_height` tall.
+pub(crate) fn button_height(font_height: Px, dpi: Dpi) -> Px {
+    font_height + BUTTON_HEADROOM.to_px(dpi)
+}
+
+/// The height of a text box, a drop-down list and a button beside one, in a
+/// font `font_height` tall.
+pub(crate) fn box_height(font_height: Px, dpi: Dpi) -> Px {
+    font_height + BOX_HEADROOM.to_px(dpi)
+}
+
 /// The width of a push button whose caption is `caption` wide, with an icon
 /// before it, as Retry under a message has.
 pub(crate) fn image_button_width(caption: Px, dpi: Dpi) -> Px {
@@ -533,9 +545,9 @@ pub(crate) fn status_last_part(text: Px, dpi: Dpi) -> Px {
     text + STATUS_PART_PADDING.to_px(dpi) + SCROLL_BAR.to_px(dpi)
 }
 
-/// The space above the Viewer's message in the area that shows the file,
-/// as the prototype draws it.
-const VIEWER_MESSAGE_TOP: Dip = Dip(60);
+/// The space above a message that stands in place of a file's text, as the
+/// prototype draws it.
+pub(crate) const MESSAGE_TOP: Dip = Dip(60);
 
 /// The part of `area`, the area that shows the file, left of its vertical
 /// scroll bar, which the area always shows.
@@ -567,7 +579,7 @@ pub(crate) fn viewer_message(
     let area = viewer_page(area, dpi);
     let message = Rect {
         x: area.x + px(MARGIN),
-        y: area.y + px(VIEWER_MESSAGE_TOP),
+        y: area.y + px(MESSAGE_TOP),
         width: viewer_message_width(area, dpi),
         height: text_height,
     };
@@ -575,7 +587,7 @@ pub(crate) fn viewer_message(
         x: area.x + Px((area.width.0 - retry_width.0) / 2),
         y: message.bottom() + px(RELATED),
         width: retry_width,
-        height: font_height + px(CONTROL_PADDING),
+        height: button_height(font_height, dpi),
     };
     (message, retry)
 }
@@ -739,7 +751,7 @@ impl MessageArea {
     ) -> Vec<Rect> {
         let gap = RELATED.to_px(self.dpi);
         let width = width.min(self.text.width);
-        let height = font_height + CONTROL_PADDING.to_px(self.dpi);
+        let height = button_height(font_height, self.dpi);
         let columns = ((self.text.width.0 + gap.0) / (width.0 + gap.0)).max(1) as usize;
         (0..count)
             .map(|index| {
@@ -820,7 +832,7 @@ impl FilterLayout {
     fn compute(area: Rect, dpi: Dpi, font_height: Px, widths: &FilterWidths) -> FilterLayout {
         let px = |dip: Dip| dip.to_px(dpi);
         let related = px(RELATED);
-        let side = font_height + px(CONTROL_PADDING);
+        let side = box_height(font_height, dpi);
         let tools = Rect {
             x: area.right() - widths.tools,
             y: area.y,
@@ -862,7 +874,7 @@ impl FilterLayout {
         widths: &FilterWidths,
     ) -> FilterLayout {
         let px = |dip: Dip| dip.to_px(dpi);
-        let control_height = font_height + px(CONTROL_PADDING);
+        let control_height = box_height(font_height, dpi);
         let check_height = font_height + px(CHECK_BOX_PADDING);
         let mut y = Px(0);
         let mut next = |height: Px, gap: Dip| {
@@ -891,7 +903,7 @@ impl FilterLayout {
             Px(widths.location_row.0 * LOCATION_ROWS as i32) + px(LIST_BOX_CHROME),
             RELATED,
         );
-        let choose_folder = next(control_height, RELATED);
+        let choose_folder = next(button_height(font_height, dpi), RELATED);
         let only_directly = next(check_height, GROUP);
         let date_label = label(next(font_height, LABEL_GAP));
         let date = next(control_height, GROUP);
@@ -1046,22 +1058,23 @@ impl InspectorLayout {
         let px = |dip: Dip| dip.to_px(dpi);
         let related = px(RELATED);
         let width = captions.inspector_button_width(dpi);
-        let button_height = font_height + px(CONTROL_PADDING);
+        let button_height = button_height(font_height, dpi);
+        let hide_side = box_height(font_height, dpi);
         let row = Rect {
-            height: px(ICON).max(button_height),
+            height: px(icon::LARGE).max(hide_side),
             ..area
         };
         let icon = Rect {
-            y: row.y + Px((row.height.0 - px(ICON).0) / 2),
-            width: px(ICON),
-            height: px(ICON),
+            y: row.y + Px((row.height.0 - px(icon::LARGE).0) / 2),
+            width: px(icon::LARGE),
+            height: px(icon::LARGE),
             ..row
         };
         let hide = Rect {
-            x: area.right() - button_height,
-            y: row.y + Px((row.height.0 - button_height.0) / 2),
-            width: button_height,
-            height: button_height,
+            x: area.right() - hide_side,
+            y: row.y + Px((row.height.0 - hide_side.0) / 2),
+            width: hide_side,
+            height: hide_side,
         };
         let heading_x = icon.right() + related;
         let heading = Rect {
@@ -1155,7 +1168,7 @@ impl InspectorLayout {
     /// row, then a gap, then the rows one under the other.
     fn row_top(dpi: Dpi, font_height: Px, index: usize) -> Px {
         let px = |dip: Dip| dip.to_px(dpi);
-        let heading = px(ICON).max(font_height + px(CONTROL_PADDING));
+        let heading = px(icon::LARGE).max(box_height(font_height, dpi));
         (0..index).fold(heading + px(RELATED), |top, row| {
             top + Self::row_height(dpi, font_height, row) + px(LABEL_GAP)
         })
@@ -1165,12 +1178,11 @@ impl InspectorLayout {
     /// one, Copy path's and the buttons', so the buttons of two rows never
     /// touch, and a value's on the others.
     fn row_height(dpi: Dpi, font_height: Px, index: usize) -> Px {
-        let padding = if index == MODIFIED_ROW || index == Self::FIELD_ROWS - 1 {
-            CONTROL_PADDING
+        if index == MODIFIED_ROW || index == Self::FIELD_ROWS - 1 {
+            button_height(font_height, dpi)
         } else {
-            VALUE_PADDING
-        };
-        font_height + padding.to_px(dpi)
+            font_height + VALUE_PADDING.to_px(dpi)
+        }
     }
 
     /// A button's place on field row `index`, from the pane's top, which
@@ -1193,8 +1205,8 @@ impl InspectorLayout {
     fn min_width(dpi: Dpi, font_height: Px, captions: &CaptionWidths) -> Px {
         let px = |dip: Dip| dip.to_px(dpi);
         let button = captions.inspector_button_width(dpi);
-        let hide = font_height + px(CONTROL_PADDING);
-        let heading = px(ICON) + px(RELATED) + px(HEADING_MIN_WIDTH) + px(RELATED) + hide;
+        let hide = box_height(font_height, dpi);
+        let heading = px(icon::LARGE) + px(RELATED) + px(HEADING_MIN_WIDTH) + px(RELATED) + hide;
         let buttons =
             (1..INSPECTOR_BUTTONS.len()).fold(button, |sum, _| sum + px(RELATED) + button);
         heading.max(captions.inspector_labels + px(GROUP) + px(RELATED) + buttons)
@@ -1424,7 +1436,7 @@ impl Layout {
         let px = |dip: Dip| dip.to_px(dpi);
         let (margin, related) = (px(MARGIN), px(RELATED));
         let show_inspector = panes.inspector && panes.content == InspectorContent::Transfers;
-        let control_height = font_height + px(CONTROL_PADDING);
+        let control_height = box_height(font_height, dpi);
         let line_height = font_height + px(ROW_PADDING);
         let list_min_width = LIST_MIN_WIDTH.to_px(dpi);
         let list_min_height = Px(line_height.0 * LIST_MIN_ROWS);
@@ -1452,8 +1464,9 @@ impl Layout {
         };
         let path_row = related + control_height + related;
         let status_line = Px(1) + line_height;
+        let key_height = button_height(font_height, dpi);
         let key_row = if panes.key_bar {
-            Px(1) + related + control_height + related
+            Px(1) + related + key_height + related
         } else {
             Px(0)
         };
@@ -1646,7 +1659,7 @@ impl Layout {
                     x: edge(i),
                     y: key_y,
                     width: edge(i + 1) - related - edge(i),
-                    height: control_height,
+                    height: key_height,
                 }
             })
         });
@@ -1674,7 +1687,7 @@ impl Layout {
         let margin = px(MARGIN);
         let related = px(RELATED);
         let group = px(GROUP);
-        let control_height = font_height + px(CONTROL_PADDING);
+        let control_height = box_height(font_height, dpi);
         let centred = |height: Px| margin + Px((control_height.0 - height.0) / 2);
 
         // The strip, from the right edge: the match mode, its label and the
@@ -1919,12 +1932,12 @@ pub(crate) fn status_first_part_width(text: Px, dpi: Dpi) -> Px {
 /// The width of a status bar part after a divider that shows a `text` wide
 /// text whole, after an icon when `icon` is true.
 pub(crate) fn status_part_width(text: Px, icon: bool, dpi: Dpi) -> Px {
-    let icon = if icon {
-        icon_glyph_height(dpi) + glyph_gap(dpi)
+    let before = if icon {
+        icon::TEXT_HEIGHT.to_px(dpi) + icon::GAP.to_px(dpi)
     } else {
         Px(0)
     };
-    icon + text + STATUS_DIVIDED_PART_PADDING.to_px(dpi)
+    before + text + STATUS_DIVIDED_PART_PADDING.to_px(dpi)
 }
 
 /// The widths that a part of the status bar's right group needs to show
@@ -1959,7 +1972,7 @@ impl StatusLayout {
     }
 
     pub(crate) fn place_entries(&self, widths: &[Px], dpi: Dpi) -> Vec<Rect> {
-        let gap = Dip(6).to_px(dpi);
+        let gap = COMPACT_GAP.to_px(dpi);
         let mut x = self.middle.x;
         widths
             .iter()

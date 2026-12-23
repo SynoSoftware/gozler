@@ -21,45 +21,45 @@ use crate::core::commands::Keystroke;
 use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::layout::column_sizing;
-use crate::core::layout::{self, Dpi, Px, Size, glyph_gap, icon_glyph_height};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use crate::core::layout::{self, Dpi, Px, Size};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT;
 use windows::Win32::UI::Controls::{
-    BCM_GETIMAGELIST, BCM_SETIMAGELIST, BCM_SETSHIELD, BCM_SETSPLITINFO, BCSIF_STYLE, BCSS_NOSPLIT,
-    BS_SPLITBUTTON, BST_CHECKED, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN,
+    BCM_GETIDEALSIZE, BCM_GETIMAGELIST, BCM_SETIMAGELIST, BCM_SETSHIELD, BCM_SETSPLITINFO,
+    BCSIF_STYLE, BCSS_NOSPLIT, BS_SPLITBUTTON, BST_CHECKED, BUTTON_IMAGELIST,
     BUTTON_IMAGELIST_ALIGN_CENTER, BUTTON_IMAGELIST_ALIGN_LEFT, BUTTON_SPLITINFO, CB_SETCUEBANNER,
     COMBOBOXINFO, EM_GETCUEBANNER, EM_GETMARGINS, EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL,
-    EM_SETCUEBANNER, EM_SETSEL, GetComboBoxInfo, HIMAGELIST, HKM_GETHOTKEY, HKM_SETHOTKEY,
-    HKM_SETRULES, HOTKEYF_ALT, HOTKEYF_CONTROL, HOTKEYF_EXT, HOTKEYF_SHIFT, ICC_BAR_CLASSES,
-    ICC_HOTKEY_CLASS, ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
-    ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT,
-    LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE,
-    LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_NOCOLUMNHEADER, LVS_REPORT,
-    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSCW_AUTOSIZE, LVSIL_SMALL,
-    PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE, PROGRESS_CLASSW, TOOLTIPS_CLASSW,
-    TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTEXTW,
-    TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW,
-    TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32, WC_LISTVIEWW,
+    EM_SETCUEBANNER, EM_SETSEL, GetComboBoxInfo, HKM_GETHOTKEY, HKM_SETHOTKEY, HKM_SETRULES,
+    HOTKEYF_ALT, HOTKEYF_CONTROL, HOTKEYF_EXT, HOTKEYF_SHIFT, ICC_BAR_CLASSES, ICC_HOTKEY_CLASS,
+    ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES,
+    ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
+    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT,
+    LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE,
+    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
+    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
+    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP,
+    LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,
+    PROGRESS_CLASSW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK,
+    TTM_ADDTOOLW, TTM_GETTEXTW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
+    TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32,
+    WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_ICON, BS_PUSHBUTTON, CB_ADDSTRING,
-    CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETLBTEXT, CB_GETLBTEXTLEN,
-    CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CB_SHOWDROPDOWN, CBN_CLOSEUP, CBN_SELCHANGE,
-    CBN_SELENDCANCEL, CBN_SELENDOK, CBS_DROPDOWNLIST, CreateWindowExW, EN_CHANGE, EN_KILLFOCUS,
-    EN_SETFOCUS, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GWL_STYLE, GetWindowLongPtrW, HICON,
-    HMENU, IMAGE_ICON, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN,
-    LB_RESETCONTENT, LB_SETCURSEL, SM_CXVSCROLL, STM_GETIMAGE, STM_SETIMAGE, SendMessageW,
-    SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXTLENGTH, WM_KILLFOCUS, WM_NCDESTROY,
-    WM_SETTEXT, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
-    WS_VISIBLE, WS_VSCROLL,
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_ICON, BS_LEFT, BS_PUSHBUTTON,
+    CB_ADDSTRING, CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETLBTEXT,
+    CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CB_SHOWDROPDOWN, CBN_CLOSEUP,
+    CBN_SELCHANGE, CBN_SELENDCANCEL, CBN_SELENDOK, CBS_DROPDOWNLIST, CreateWindowExW, EN_CHANGE,
+    EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GWL_STYLE,
+    GetWindowLongPtrW, HICON, HMENU, IMAGE_ICON, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
+    LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, SM_CXVSCROLL, STM_GETIMAGE,
+    STM_SETIMAGE, SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXTLENGTH,
+    WM_KILLFOCUS, WM_NCDESTROY, WM_SETFONT, WM_SETTEXT, WM_SIZE, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -622,7 +622,8 @@ impl Button {
 
     /// Shows `icon` before the caption: a glyph at the button's DPI, in the
     /// system colours of now, and only while icons show, so the owner calls
-    /// this again when any of them changes; or the administrator shield.
+    /// this again when any of them changes; or the administrator shield,
+    /// which Windows centres together with the caption by itself.
     pub(crate) fn set_icon(self, icon: Option<ButtonIcon>) {
         let glyph = match icon {
             Some(ButtonIcon::Glyph(glyph)) => Some(glyph),
@@ -640,14 +641,47 @@ impl Button {
         }
     }
 
-    /// Shows `glyph` before the caption, or no image for `None` and while
-    /// icons are hidden. Does not clear an administrator shield; use
+    /// Shows `glyph` directly before the caption, the two centred in the
+    /// button as one group (DESIGN.md: Look), or no image for `None` and
+    /// while icons are hidden. Does not clear an administrator shield; use
     /// [`Self::set_icon`] when changing that decoration.
     pub(crate) fn set_glyph(self, glyph: Option<Glyph>) {
         let dpi = self.0.dpi();
-        let images = glyph.and_then(|glyph| button_images(glyph, icon_glyph_height(dpi)));
-        let gap = glyph_gap(dpi).0;
-        self.set_images(images, BUTTON_IMAGELIST_ALIGN_LEFT, gap);
+        let side = layout::icon::TEXT_HEIGHT.to_px(dpi);
+        let images = glyph.and_then(|glyph| button_images(glyph, side));
+        self.set_placement(if images.is_some() { BS_LEFT } else { 0 });
+        self.set_images(BUTTON_IMAGELIST {
+            himl: images.unwrap_or_default(),
+            margin: RECT {
+                // Stays until `centre_group` decides it.
+                left: self.images().margin.left,
+                right: layout::icon::GAP.to_px(dpi).0,
+                ..RECT::default()
+            },
+            uAlign: BUTTON_IMAGELIST_ALIGN_LEFT,
+        });
+        if images.is_some() {
+            // SAFETY: the procedure uses no data, and removes itself on
+            // WM_NCDESTROY, the button's last message; setting it again
+            // only replaces it.
+            let _ = unsafe { SetWindowSubclass(self.0.0, Some(keep_group_centred), 0, 0) };
+            self.centre_group();
+        }
+    }
+
+    /// Centres the glyph and the caption after it, which `BS_LEFT` keeps
+    /// together, through the room before the glyph. By itself Windows puts
+    /// the glyph at the button's edge and centres only the caption.
+    fn centre_group(self) {
+        let mut images = self.images();
+        // A width of 0 asks for the width that the content needs, which
+        // counts the images' margins.
+        let mut ideal = SIZE::default();
+        // SAFETY: `ideal` is a local the call reads and fills in.
+        unsafe { send_pointer(self.0, BCM_GETIDEALSIZE, 0, &raw mut ideal) };
+        let group = ideal.cx - images.margin.left;
+        images.margin.left = ((self.0.client_size().width.0 - group) / 2).max(0);
+        self.set_images(images);
     }
 
     /// Shows only `glyph`, in the button's middle, also while icons are
@@ -656,51 +690,55 @@ impl Button {
     /// button's DPI and in the system colours of now, so the owner calls
     /// this again when either changes.
     pub(crate) fn set_lone_icon(self, glyph: Option<Glyph>) {
-        let side = icon_glyph_height(self.0.dpi());
+        let side = layout::icon::SMALL.to_px(self.0.dpi());
         let images = glyph.and_then(|glyph| lone_button_images(glyph, side));
         // A centred image alone does not hide the caption: Windows draws
         // both, one over the other. `BS_ICON` has it draw only the image.
-        // SAFETY: plain values on a window of this thread.
-        unsafe {
-            let style = GetWindowLongPtrW(self.0.0, GWL_STYLE);
-            let changed = if images.is_some() {
-                style | BS_ICON as isize
-            } else {
-                style & !(BS_ICON as isize)
-            };
-            if changed != style {
-                SetWindowLongPtrW(self.0.0, GWL_STYLE, changed);
-                self.0.invalidate();
-            }
-        }
-        self.set_images(images, BUTTON_IMAGELIST_ALIGN_CENTER, 0);
+        self.set_placement(if images.is_some() { BS_ICON } else { 0 });
+        self.set_images(BUTTON_IMAGELIST {
+            himl: images.unwrap_or_default(),
+            uAlign: BUTTON_IMAGELIST_ALIGN_CENTER,
+            ..BUTTON_IMAGELIST::default()
+        });
     }
 
-    /// Shows `images`, a six-state list, aligned as `align` says, `gap`
-    /// pixels from the caption; `None` removes the image. The image the
-    /// button already shows is not set again, which would draw the button
-    /// again for nothing.
-    fn set_images(self, images: Option<HIMAGELIST>, align: BUTTON_IMAGELIST_ALIGN, gap: i32) {
-        let list = BUTTON_IMAGELIST {
-            himl: images.unwrap_or_default(),
-            margin: RECT {
-                left: gap,
-                right: gap,
-                ..RECT::default()
-            },
-            uAlign: align,
-        };
-        let mut shown = BUTTON_IMAGELIST::default();
-        // SAFETY: `shown` is a local the call fills in.
-        unsafe { send_pointer(self.0, BCM_GETIMAGELIST, 0, &raw mut shown) };
+    fn style(self) -> isize {
+        // SAFETY: plain values; a stale handle gives 0.
+        unsafe { GetWindowLongPtrW(self.0.0, GWL_STYLE) }
+    }
+
+    /// Places the button's image and caption by `placement`: `BS_LEFT` for
+    /// a glyph and the caption after it, `BS_ICON` for an image alone, or 0
+    /// for Windows' own placement.
+    fn set_placement(self, placement: i32) {
+        let style = self.style();
+        let changed = (style & !((BS_ICON | BS_LEFT) as isize)) | placement as isize;
+        if changed != style {
+            // SAFETY: plain values on a window of this thread.
+            unsafe { SetWindowLongPtrW(self.0.0, GWL_STYLE, changed) };
+            self.0.invalidate();
+        }
+    }
+
+    fn images(self) -> BUTTON_IMAGELIST {
+        let mut images = BUTTON_IMAGELIST::default();
+        // SAFETY: `images` is a local the call fills in.
+        unsafe { send_pointer(self.0, BCM_GETIMAGELIST, 0, &raw mut images) };
+        images
+    }
+
+    /// Shows `list`, whose images are for the button's six states; a null
+    /// list removes the image. The list the button already shows is not set
+    /// again, which would draw the button again for nothing.
+    fn set_images(self, list: BUTTON_IMAGELIST) {
+        let shown = self.images();
         if shown.himl == list.himl && shown.margin == list.margin && shown.uAlign == list.uAlign {
             return;
         }
         // The button does not repaint for a new image list.
         super::present::mark_after(self.0, || {
             // SAFETY: `list` outlives the call; the button keeps the image
-            // list without owning it, and `win::gdi` keeps it alive. A null
-            // list removes the image.
+            // list without owning it, and `win::gdi` keeps it alive.
             unsafe { send_pointer(self.0, BCM_SETIMAGELIST, 0, &raw const list) };
         });
     }
@@ -754,10 +792,35 @@ impl Button {
 /// Whether the push button `button` shows an image list's icon before its
 /// caption.
 pub(super) fn has_image(button: Hwnd) -> bool {
-    let mut list = BUTTON_IMAGELIST::default();
-    // SAFETY: `list` is a local the call fills in.
-    unsafe { send_pointer(button, BCM_GETIMAGELIST, 0, &raw mut list) };
-    !list.himl.is_invalid()
+    !Button(button).images().himl.is_invalid()
+}
+
+/// [`Button::set_glyph`]'s procedure on the button: the room before the
+/// glyph depends on the button's width, its caption and its font.
+unsafe extern "system" fn keep_group_centred(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    // SAFETY: the parameters are the ones Windows passed.
+    let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    let button = Button(Hwnd(hwnd));
+    match msg {
+        // Without `BS_LEFT` the button now shows something else, such as
+        // the shield, which Windows places.
+        WM_SIZE | WM_SETTEXT | WM_SETFONT if button.style() & BS_LEFT as isize != 0 => {
+            button.centre_group();
+        }
+        WM_NCDESTROY => {
+            // SAFETY: the button gets no message after this one.
+            let _ = unsafe { RemoveWindowSubclass(hwnd, Some(keep_group_centred), 0) };
+        }
+        _ => {}
+    }
+    result
 }
 
 /// An up-down control that steps the number in the edit box beside it,
@@ -1126,7 +1189,7 @@ impl IconList {
     /// the system colours of now, and only while icons show, so the owner
     /// calls this again when any of them changes.
     pub(crate) fn set_icons(self, glyphs: &[Glyph]) {
-        let side = icon_glyph_height(self.0.dpi());
+        let side = layout::icon::TEXT_HEIGHT.to_px(self.0.dpi());
         let images = glyph_list(glyphs, side, system_color(COLOR_WINDOWTEXT))
             .filter(|_| icons_shown())
             .unwrap_or_default();
@@ -1281,14 +1344,14 @@ impl IconList {
 pub(crate) fn show_heading_icon(icon: GlyphLabel, title: Hwnd, glyph: Glyph) {
     let parent = title.parent();
     let dpi = title.dpi();
-    let side = icon_glyph_height(dpi);
+    let side = layout::icon::TEXT_HEIGHT.to_px(dpi);
     let shown = icons_shown();
     icon.show_glyph(glyph, side);
     icon.0.set_visible(shown);
     let place = icon.0.rect_in(parent);
     let heading = title.rect_in(parent);
     let x = if shown {
-        place.x + side + glyph_gap(dpi)
+        place.x + side + layout::icon::GAP.to_px(dpi)
     } else {
         place.x
     };

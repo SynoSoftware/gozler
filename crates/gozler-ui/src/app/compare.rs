@@ -25,7 +25,9 @@ use crate::core::compare_window::{
     encodings_enabled, encodings_text, menu_states, note_text, number_row, title, zoomed,
 };
 use crate::core::ids::{ControlId, DialogId, IconId};
-use crate::core::layout::{Dpi, Px, Rect, Size, WHEEL_DELTA, image_button_width};
+use crate::core::layout::{
+    Dip, Px, Rect, Size, WHEEL_DELTA, box_height, button_height, image_button_width,
+};
 use crate::core::panel::Side;
 use crate::core::settings::{CompareState, Placement};
 use crate::core::text::{self, Numbers as _, Strings};
@@ -767,8 +769,7 @@ impl CompareWindow {
             // Windows' default size fills most of a large screen, while two
             // files read side by side in less, as in Total Commander.
             let at = hwnd.screen_rect();
-            let size =
-                |dip: i32| Px(dip).rescale(Dpi::new(96).expect("96 is not zero"), hwnd.dpi());
+            let size = |dip: i32| Dip(dip).to_px(hwnd.dpi());
             hwnd.set_rect(Rect {
                 width: size(DEFAULT_SIZE.0),
                 height: size(DEFAULT_SIZE.1),
@@ -2047,7 +2048,8 @@ impl CompareWindow {
             image_button_width(meter.width(&c.encodings.hwnd().text()), dpi)
         });
         Some(CompareSizes {
-            line: Px(meter.height().0 * 3 / 2 + 2),
+            line: box_height(meter.height(), dpi),
+            button_line: button_height(meter.height(), dpi),
             text: meter.height(),
             browse: button("compare.browse").max(button("compare.browse_right")),
             buttons: [

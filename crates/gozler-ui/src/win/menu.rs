@@ -6,7 +6,7 @@ use super::keys::virtual_key;
 use super::{Hwnd, wide};
 use crate::core::commands::{Keystroke, Mark, MenuNode};
 use crate::core::glyph::Glyph;
-use crate::core::layout::{Px, icon_glyph_height};
+use crate::core::layout::{Px, icon};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_GRAYTEXT, COLOR_MENUTEXT, HBITMAP, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
@@ -27,7 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, PWSTR};
 
-/// A menu handle, and the side of its items' icons in its window's pixels.
+/// A menu handle, and the side of the icons beside its items' texts, in its
+/// window's pixels. A [`MenuNode::BarIcon`] has no text and is larger; the
+/// bar keeps that side ([`Menu::bar_icon_side`]).
 /// A menu bar that a window shows is destroyed with the window or by
 /// [`replace_menu_bar`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,7 +48,9 @@ pub(crate) struct Menu {
 /// draws a new bar once, and Windows measures it at the window's DPI.
 pub(crate) fn replace_menu_bar(window: Hwnd, menus: &[MenuNode]) -> windows::core::Result<()> {
     let old = Menu::of(window);
-    if let Some(old) = old.filter(|old| old.built_side() == old.icon_side && old.has_titles(menus))
+    let bar_icon_side = icon::SMALL.to_px(window.dpi());
+    if let Some(old) =
+        old.filter(|old| old.bar_icon_side() == bar_icon_side && old.has_titles(menus))
     {
         old.replace_submenus(menus)?;
         for node in menus {
@@ -59,17 +63,17 @@ pub(crate) fn replace_menu_bar(window: Hwnd, menus: &[MenuNode]) -> windows::cor
     let bar = Menu {
         // SAFETY: no parameters.
         handle: unsafe { CreateMenu() }?,
-        icon_side: icon_glyph_height(window.dpi()),
+        icon_side: icon::TEXT_HEIGHT.to_px(window.dpi()),
     };
-    // The bar keeps the side its icons were built at.
+    // The bar keeps the side of its own icons, which it is built with.
     let info = MENUINFO {
         cbSize: size_of::<MENUINFO>() as u32,
         fMask: MIM_MENUDATA,
-        dwMenuData: bar.icon_side.0 as usize,
+        dwMenuData: bar_icon_side.0 as usize,
         ..Default::default()
     };
-    // SAFETY: `info` outlives the call. Without the data the next
-    // replacement builds the bar again.
+    // SAFETY: `info` outlives the call. Without the data the bar shows no
+    // icon of its own, and the next replacement builds it again.
     let _ = unsafe { SetMenuInfo(bar.handle, &info) };
     if let Err(error) = bar.append(menus) {
         bar.destroy();
@@ -108,7 +112,7 @@ pub(crate) fn set_bar_icon(window: Hwnd, id: u16, enabled: bool) {
     let Some(glyph) = Glyph::from_data(item.dwItemData) else {
         return;
     };
-    let (bitmap, state) = bar_icon_look(glyph, bar.built_side(), enabled);
+    let (bitmap, state) = bar_icon_look(glyph, bar.bar_icon_side(), enabled);
     // Windows adds other bits, such as the highlight, to the state it
     // reports.
     let greyed = item.fState.0 & MFS_GRAYED.0 != 0;
@@ -144,7 +148,7 @@ pub(super) fn bar_icon_side(bar: HMENU) -> Px {
         handle: bar,
         icon_side: Px(0),
     }
-    .built_side()
+    .bar_icon_side()
 }
 
 /// Gives the item at `position` of `menu` the name `name` for screen
@@ -180,7 +184,7 @@ impl Menu {
         let handle = unsafe { GetMenu(window.0) };
         (!handle.is_invalid()).then(|| Menu {
             handle,
-            icon_side: icon_glyph_height(window.dpi()),
+            icon_side: icon::TEXT_HEIGHT.to_px(window.dpi()),
         })
     }
 
@@ -233,7 +237,8 @@ impl Menu {
                     // It stands at the right end, after the Language menu.
                     item.fType = MFT_RIGHTJUSTIFY;
                     item.wID = u32::from(*id);
-                    (item.hbmpItem, item.fState) = bar_icon_look(*glyph, self.icon_side, *enabled);
+                    (item.hbmpItem, item.fState) =
+                        bar_icon_look(*glyph, self.bar_icon_side(), *enabled);
                     item.dwItemData = glyph.data();
                 }
             }
@@ -321,7 +326,7 @@ impl Menu {
         default: Option<u16>,
         mut live: impl FnMut(Option<Menu>),
     ) -> Option<u16> {
-        let menu = Menu::popup(icon_glyph_height(owner.dpi())).ok()?;
+        let menu = Menu::popup(icon::TEXT_HEIGHT.to_px(owner.dpi())).ok()?;
         let chosen = menu.append(items).ok().map(|()| {
             for &(id, enabled, checked) in states {
                 menu.set_state(id, enabled, checked);
@@ -410,8 +415,8 @@ impl Menu {
         Ok(menu)
     }
 
-    /// The icon side the bar was built at ([`replace_menu_bar`]).
-    fn built_side(self) -> Px {
+    /// The side of the bar's own icons, as [`replace_menu_bar`] built it.
+    fn bar_icon_side(self) -> Px {
         let mut info = MENUINFO {
             cbSize: size_of::<MENUINFO>() as u32,
             fMask: MIM_MENUDATA,

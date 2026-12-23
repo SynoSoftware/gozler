@@ -9,7 +9,7 @@
 pub(super) mod batch;
 mod layout;
 #[cfg(windows)]
-pub(crate) use layout::{CARD_ICON, Layout, Metrics, ROW_ICON};
+pub(crate) use layout::{LINE_PADDING, Layout, Metrics};
 
 use super::captions::{Guard, Question, QuestionBody};
 use super::commands::{Mark, MenuNode};

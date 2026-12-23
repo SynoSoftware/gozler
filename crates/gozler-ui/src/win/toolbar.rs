@@ -12,7 +12,7 @@ use super::gdi::{disabled_color, glyph_list, icons_shown, system_color};
 use super::notify::{ControlEvent, Notification};
 use super::{Hwnd, wide};
 use crate::core::glyph::Glyph;
-use crate::core::layout::{Px, icon_glyph_height};
+use crate::core::layout::{Px, icon};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_BTNTEXT, COLOR_WINDOW};
 use windows::Win32::UI::Controls::{
@@ -145,7 +145,7 @@ impl Toolbar {
     /// beside it. Call it again on a DPI, theme or Show icons change, after
     /// the toolbar's font, which resets the buttons' size.
     pub(crate) fn show_images(self, height: Px) {
-        let side = icon_glyph_height(self.0.dpi());
+        let side = icon::SMALL.to_px(self.0.dpi());
         let buttons = self.buttons();
         let glyphs: Vec<Glyph> = buttons
             .iter()

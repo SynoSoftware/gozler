@@ -18,7 +18,7 @@ use crate::core::captions::{
     ButtonIcon, DialogCaptions, DialogItem, Guard, Question, QuestionBody,
 };
 use crate::core::ids::{ControlId, DialogId};
-use crate::core::layout::{Dip, Px, Rect};
+use crate::core::layout::{Px, Rect, icon};
 use crate::win::controls::{Button, GlyphLabel, send};
 use crate::win::gdi::{Font, Icon, TextMeter};
 use crate::win::{Hwnd, move_children};
@@ -235,13 +235,13 @@ impl DialogProc for Showing<'_> {
             dialog,
             ControlId::MessageIcon,
             message.icon,
-            Dip(32).to_px(dpi),
+            icon::LARGE.to_px(dpi),
         );
         self.show_icon(
             dialog,
             ControlId::MessageFooterIcon,
             footer.map(|_| IDI_INFORMATION),
-            Dip(16).to_px(dpi),
+            icon::SMALL.to_px(dpi),
         );
         let captions = (message.choices.iter().enumerate())
             .map(|(index, caption)| (choice_id(index), *caption))
@@ -302,7 +302,11 @@ impl DialogProc for Showing<'_> {
         let across = |units| horizontal_units(dialog, units);
         let down = |units| vertical_units(dialog, units);
         let (margin, top, related, group) = (across(7), down(7), down(4), down(7));
-        let (icon_side, small, small_gap) = (Dip(32).to_px(dpi), Dip(16).to_px(dpi), across(4));
+        let (icon_side, small, small_gap) = (
+            icon::LARGE.to_px(dpi),
+            icon::SMALL.to_px(dpi),
+            icon::GAP.to_px(dpi),
+        );
         let part = |id: ControlId| item(dialog, id.id());
         let icon = part(ControlId::MessageIcon);
         let heading = part(ControlId::MessageHeading);

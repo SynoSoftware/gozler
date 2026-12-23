@@ -8,7 +8,7 @@ use super::commands::{Key, Keystroke, Mark, MenuNode};
 use super::compare::rtf::Style;
 use super::compare::{LINE_COUNT_LIMIT, LINES_LIMIT, SHOWN_LIMIT, Shown};
 use super::glyph::Glyph;
-use super::layout::{Dpi, Px, Rect, Size};
+use super::layout::{self, Dip, Dpi, Px, Rect, Size};
 use super::panel::Side;
 use super::text::{self, Numbers, Strings, menu_label};
 use super::viewer::{CODE_PAGES, CodePage, Encoding, Mode};
@@ -620,8 +620,10 @@ pub(crate) fn number_row(shown: &Shown, side: Side, digits: Option<usize>) -> (S
 /// and their captions in the window's fonts.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct CompareSizes {
-    /// The height of a path box, a button and a check box.
+    /// The height of a path box, its Browse… and the extra lines box.
     pub(crate) line: Px,
+    /// The height of the other buttons, and so of their rows.
+    pub(crate) button_line: Px,
     /// The height of a label's text.
     pub(crate) text: Px,
     pub(crate) browse: Px,
@@ -693,14 +695,10 @@ pub(crate) fn compare_layout(
     two_line_list: bool,
     dpi: Dpi,
 ) -> CompareLayout {
-    let px = |dip: i32| {
-        Px(dip)
-            .rescale(Dpi::new(96).expect("96 is not zero"), dpi)
-            .0
-    };
-    // The message stands as far below the top of the sides' place as the
-    // Viewer's below its area's.
-    let (margin, gap, scroll_bar, message_top) = (px(11), px(7), px(17), px(60));
+    let px = |dip: Dip| dip.to_px(dpi).0;
+    let (margin, gap) = (px(layout::MARGIN), px(layout::RELATED));
+    let group_gap = px(layout::GROUP);
+    let (scroll_bar, message_top) = (px(layout::SCROLL_BAR), px(layout::MESSAGE_TOP));
     let rect = |x: i32, y: i32, width: i32, height: i32| Rect {
         x: Px(x),
         y: Px(y),
@@ -708,15 +706,16 @@ pub(crate) fn compare_layout(
         height: Px(height.max(0)),
     };
     let width = area.width.0;
-    let line = sizes.line.0;
+    let path_line = sizes.line.0;
+    let line = sizes.button_line.0;
     let text = sizes.text.0;
     let label = |x: i32, y: i32, caption: Px| rect(x, y + (line - text) / 2, caption.0, text);
     let half = ((width - 2 * margin - gap) / 2).max(0);
-    let mut layout = CompareLayout::default();
+    let mut placed = CompareLayout::default();
     for (index, x) in [margin, margin + half + gap].into_iter().enumerate() {
         let browse = sizes.browse.0.min(half);
-        layout.paths[index] = rect(x, margin, half - browse - gap, line);
-        layout.browse[index] = rect(x + half - browse, margin, browse, line);
+        placed.paths[index] = rect(x, margin, half - browse - gap, path_line);
+        placed.browse[index] = rect(x + half - browse, margin, browse, path_line);
     }
     // Each item goes on its row while it fits, else at the start of the
     // next; `lead` is the space before it on the same row.
@@ -731,46 +730,52 @@ pub(crate) fn compare_layout(
         *at = (x + item_width, y);
         rect(x, y, item_width, line)
     };
-    let mut at = (margin, margin + line + gap);
-    let check = |caption: Px| caption.0 + px(20);
+    let mut at = (margin, margin + path_line + gap);
+    let check = |caption: Px| caption.0 + px(layout::CHECK_BOX_CHROME);
     for (index, button) in sizes.buttons.into_iter().enumerate() {
         // Find… and Find next are a group of their own.
-        let lead = if index == 3 { 2 * gap } else { gap };
-        layout.buttons[index] = place(&mut at, button.0, lead);
+        let lead = if index == 3 { group_gap } else { gap };
+        placed.buttons[index] = place(&mut at, button.0, lead);
     }
     for (index, caption) in sizes.options.into_iter().enumerate() {
-        let lead = if index == 0 { 2 * gap } else { gap };
-        layout.options[index] = place(&mut at, check(caption), lead);
+        let lead = if index == 0 { group_gap } else { gap };
+        placed.options[index] = place(&mut at, check(caption), lead);
     }
     // The second row starts below the first, however the first went on.
     at = (margin, at.1 + line + gap);
-    layout.views[0] = place(&mut at, check(sizes.views[0]), 0);
-    let extra_box = sizes.extra.0 + px(16);
-    let only = check(sizes.views[1]) + gap + sizes.extra_label.0 + px(4) + extra_box;
-    let group = place(&mut at, only, 2 * gap);
-    layout.views[1] = rect(group.x.0, group.y.0, check(sizes.views[1]), line);
-    layout.extra_label = label(
-        layout.views[1].right().0 + gap,
+    placed.views[0] = place(&mut at, check(sizes.views[0]), 0);
+    let extra_box = sizes.extra.0 + px(Dip(16));
+    let only = check(sizes.views[1]) + gap + sizes.extra_label.0 + px(Dip(4)) + extra_box;
+    let group = place(&mut at, only, group_gap);
+    placed.views[1] = rect(group.x.0, group.y.0, check(sizes.views[1]), line);
+    placed.extra_label = label(
+        placed.views[1].right().0 + gap,
         group.y.0,
         sizes.extra_label,
     );
-    layout.extra = rect(group.right().0 - extra_box, group.y.0, extra_box, line);
-    layout.views[2] = place(&mut at, check(sizes.views[2]), 2 * gap);
-    layout.save = place(&mut at, sizes.save.0, 2 * gap);
-    layout.encodings = place(&mut at, sizes.encodings.0, gap);
+    placed.extra = rect(
+        group.right().0 - extra_box,
+        group.y.0 + (line - path_line) / 2,
+        extra_box,
+        path_line,
+    );
+    placed.views[2] = place(&mut at, check(sizes.views[2]), group_gap);
+    placed.save = place(&mut at, sizes.save.0, group_gap);
+    placed.encodings = place(&mut at, sizes.encodings.0, gap);
     let cancel = sizes.cancel.0;
-    let progress = px(100);
-    let running = place(&mut at, progress + gap + cancel, 2 * gap);
-    layout.cancel = rect(end - cancel, running.y.0, cancel, line);
-    layout.progress = rect(
-        layout.cancel.x.0 - gap - progress,
-        running.y.0 + (line - px(12)) / 2,
+    let progress = px(layout::PROGRESS_WIDTH);
+    let progress_height = px(layout::PROGRESS_HEIGHT);
+    let running = place(&mut at, progress + gap + cancel, group_gap);
+    placed.cancel = rect(end - cancel, running.y.0, cancel, line);
+    placed.progress = rect(
+        placed.cancel.x.0 - gap - progress,
+        running.y.0 + (line - progress_height) / 2,
         progress,
-        px(12),
+        progress_height,
     );
     let top = running.y.0 + line + gap;
     let list_height = if two_line_list {
-        2 * sizes.row.0 + px(4)
+        2 * sizes.row.0 + px(Dip(4))
     } else {
         0
     };
@@ -792,23 +797,23 @@ pub(crate) fn compare_layout(
     for (index, side) in sides.into_iter().enumerate() {
         // The line numbers stand at the side's left, and the side's text
         // starts after them.
-        let numbers = (sizes.numbers[index].0 + px(4)).min(side.width.0 / 2);
-        layout.numbers[index] = rect(side.x.0, side.y.0, numbers, side.height.0 - scroll_bar);
-        layout.sides[index] = rect(
+        let numbers = (sizes.numbers[index].0 + px(Dip(4))).min(side.width.0 / 2);
+        placed.numbers[index] = rect(side.x.0, side.y.0, numbers, side.height.0 - scroll_bar);
+        placed.sides[index] = rect(
             side.x.0 + numbers,
             side.y.0,
             side.width.0 - numbers,
             side.height.0,
         );
     }
-    layout.message = rect(
+    placed.message = rect(
         margin,
         top + message_top,
         width - 2 * margin,
         bottom - top - message_top,
     );
-    layout.list = rect(0, bottom + list_gap, width, list_height);
-    layout
+    placed.list = rect(0, bottom + list_gap, width, list_height);
+    placed
 }
 
 #[cfg(test)]
@@ -818,6 +823,7 @@ mod tests {
     fn sizes() -> CompareSizes {
         CompareSizes {
             line: Px(23),
+            button_line: Px(26),
             text: Px(15),
             browse: Px(75),
             buttons: [Px(75), Px(75), Px(75), Px(60), Px(75)],
@@ -878,7 +884,8 @@ mod tests {
         assert_eq!(wide.views[0].y, wide.encodings.y);
         let narrow = at(500);
         assert!(narrow.cancel.y > narrow.views[0].y);
-        assert_eq!(narrow.extra.y, narrow.views[1].y);
+        assert!(narrow.extra.y >= narrow.views[1].y);
+        assert!(narrow.extra.bottom() <= narrow.views[1].bottom());
         assert!(narrow.extra_label.right() <= narrow.extra.x);
         let all = [
             narrow.buttons.as_slice(),
@@ -892,7 +899,7 @@ mod tests {
             &narrow.encodings,
             &narrow.cancel,
         ]) {
-            assert!(each.right() <= Px(500 - 11), "{each:?}");
+            assert!(each.right() <= Px(500 - 12), "{each:?}");
         }
         assert!(narrow.views[0].y > narrow.options[3].y);
         assert!(narrow.sides[0].y > narrow.cancel.bottom());

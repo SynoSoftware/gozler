@@ -12,7 +12,7 @@
 
 use super::commands::{Key, Keystroke, Mark, MenuNode};
 use super::glyph::Glyph;
-use super::layout::{Dpi, Px, Rect, Size};
+use super::layout::{Dip, Dpi, Px, Rect, Size};
 use super::text::{self, Numbers, Strings, menu_label};
 use super::viewer::{
     self, CODE_PAGES, CodePage, CodePageText, Detected, Encoding, HEX_ROW_BYTES, LINE_BYTES, Mode,
@@ -1907,14 +1907,13 @@ pub(crate) fn title(
     )
 }
 
-/// The space between the area's edges and its text, in pixels at 96 DPI,
-/// as the prototype draws it.
-const INSET: (i32, i32) = (8, 4);
+/// The space between the area's edges and its text, as the prototype draws
+/// it.
+const INSET: (Dip, Dip) = (Dip(8), Dip(4));
 
 /// The space before the text and above its first row in the area.
 pub(crate) fn text_inset(dpi: Dpi) -> (Px, Px) {
-    let at = |px: i32| Px(px).rescale(Dpi::new(96).expect("96 is not zero"), dpi);
-    (at(INSET.0), at(INSET.1))
+    (INSET.0.to_px(dpi), INSET.1.to_px(dpi))
 }
 
 pub(crate) fn waiting_layout(

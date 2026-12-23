@@ -6,13 +6,13 @@
 use super::work::{CheckPurpose, DeleteAgain, QueueAccepted, QueueClient};
 use crate::core::captions::{ButtonIcon, DialogCaptions, DialogItem};
 use crate::core::file_operations::{
-    self, Bar, CARD_ICON, Detail, Failure, Layout, Metrics, QueueAction, ROW_GLYPHS, ROW_ICON,
-    Report, Row, RowButtons, RowLine, RowPhase, Rows, Taskbar, View, icon_index,
+    self, Bar, Detail, Failure, Layout, Metrics, QueueAction, ROW_GLYPHS, Report, Row, RowButtons,
+    RowLine, RowPhase, Rows, Taskbar, View, icon_index,
 };
 use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::ids::{ControlId, DialogId};
-use crate::core::layout::{Px, Rect, button_content, button_room};
+use crate::core::layout::{Dip, Px, RELATED, Rect, icon, image_button_width};
 use crate::core::operations::{QueueStep, Source, SourceStep};
 use crate::core::text::Strings;
 use crate::core::work::Retirement;
@@ -716,10 +716,7 @@ pub(super) fn show_failure(
 
 /// `dip` at the DPI of `hwnd`.
 fn px(dip: i32, hwnd: Hwnd) -> Px {
-    Px(dip).rescale(
-        crate::core::layout::Dpi::new(96).expect("96 is not zero"),
-        hwnd.dpi(),
-    )
+    Dip(dip).to_px(hwnd.dpi())
 }
 
 fn show_text(control: Hwnd, text: &str) {
@@ -895,7 +892,8 @@ impl Pane {
 
     fn apply_glyphs(&self) {
         let c = self.controls();
-        c.list.set_icons(&ROW_GLYPHS, px(ROW_ICON, c.list.hwnd()));
+        c.list
+            .set_icons(&ROW_GLYPHS, icon::LARGE.to_px(c.list.hwnd().dpi()));
         for (button, glyph) in [
             (c.hide, Glyph::ChevronDown),
             (c.all, Glyph::Cancel),
@@ -922,7 +920,8 @@ impl Pane {
         let c = self.controls();
         let view = self.view.borrow();
         if let Some(card) = view.as_ref().and_then(|v| v.card.as_ref()) {
-            c.icon.show_glyph(card.glyph, px(CARD_ICON, c.icon.hwnd()));
+            c.icon
+                .show_glyph(card.glyph, icon::LARGE.to_px(c.icon.hwnd().dpi()));
             let buttons = card.phase.buttons();
             if let Some(run) = buttons.run {
                 c.pause.set_icon(Some(ButtonIcon::Glyph(run.glyph())));
@@ -996,7 +995,7 @@ impl Pane {
                 heading_width: px(100, hwnd),
                 label_width: px(60, hwnd),
                 percent_width: px(36, hwnd),
-                hide_width: px(75, hwnd),
+                hide_width: image_button_width(Px(0), dpi),
             };
         };
         let ui = TextMeter::new(&fonts.ui);
@@ -1031,8 +1030,7 @@ impl Pane {
             )
             .max()
             .unwrap_or_default();
-        let hide_width =
-            button_room(button_content(hide_caption, true, dpi), dpi).max(px(75, hwnd));
+        let hide_width = image_button_width(hide_caption, dpi);
         let metrics = Metrics {
             dpi,
             icons: crate::win::gdi::icons_shown(),
@@ -1062,8 +1060,9 @@ impl Pane {
             card.is_some(),
         );
         if report {
-            let gap = px(8, hwnd);
-            let line = self.metrics(hwnd).line + px(3, hwnd);
+            let metrics = self.metrics(hwnd);
+            let gap = RELATED.to_px(metrics.dpi);
+            let line = metrics.line + file_operations::LINE_PADDING.to_px(metrics.dpi);
             let button_y = layout.summary.y - gap - layout.cancel.height;
             layout.cancel.y = button_y;
             layout.pause.y = button_y;

@@ -5,7 +5,7 @@
 //! its keyboard and its accessibility.
 
 use super::{Palette, brush, partial_palette};
-use crate::core::layout::{Dpi, Px};
+use crate::core::layout::Dip;
 use crate::win::Hwnd;
 use crate::win::gdi::{Font, draw_text, paint_buffered};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -301,8 +301,6 @@ impl Painter {
 
     /// `pixels` at 96 DPI, at the button's DPI.
     fn scaled(&self, pixels: i32) -> i32 {
-        Px(pixels)
-            .rescale(Dpi::new(96).expect("96 is not zero"), self.button.dpi())
-            .0
+        Dip(pixels).to_px(self.button.dpi()).0
     }
 }

@@ -1,6 +1,6 @@
 use super::{child, send, send_pointer};
 use crate::core::glyph::Glyph;
-use crate::core::layout::{self, Px, glyph_gap, icon_glyph_height};
+use crate::core::layout::{self, Px};
 use crate::win::dark::{StatusColours, brush, status_colours};
 use crate::win::gdi::{Font, TextMeter, draw_text, glyph_icon, icons_shown, paint_buffered};
 use crate::win::{Hwnd, wide};
@@ -163,7 +163,7 @@ impl StatusBar {
     /// and only while icons show, or no icon for `None`, so the owner calls
     /// this again when any of them or the system colours change.
     pub(crate) fn set_icon(self, part: usize, glyph: Option<Glyph>, color: COLORREF) {
-        let side = icon_glyph_height(self.0.dpi());
+        let side = layout::icon::TEXT_HEIGHT.to_px(self.0.dpi());
         let icon = glyph
             .filter(|_| icons_shown())
             .and_then(|glyph| glyph_icon(glyph, side, color))
@@ -216,8 +216,8 @@ impl StatusBar {
     fn paint(self, dc: HDC, colours: StatusColours) {
         let size = self.0.client_size();
         let dpi = self.0.dpi();
-        let gap = glyph_gap(dpi).0;
-        let side = icon_glyph_height(dpi).0;
+        let gap = layout::icon::GAP.to_px(dpi).0;
+        let side = layout::icon::TEXT_HEIGHT.to_px(dpi).0;
         let fill = |left, top, right, bottom, colour| {
             let rect = RECT {
                 left,

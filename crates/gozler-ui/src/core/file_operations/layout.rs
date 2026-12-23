@@ -1,14 +1,11 @@
 //! Positions native transfer controls within the shared inspector's client area.
 
-use crate::core::layout::{Dpi, Px, Rect, Size};
+use crate::core::layout::{Dip, Dpi, MARGIN, Px, RELATED, Rect, Size, button_height, icon};
 
-/// `dip` at `dpi`, rounded as the main window's layout rounds.
-fn px(dip: i32, dpi: Dpi) -> Px {
-    Px(dip).rescale(Dpi::new(96).expect("96 is not zero"), dpi)
-}
-
-pub(crate) const CARD_ICON: i32 = 32;
-pub(crate) const ROW_ICON: i32 = 32;
+/// A line of text is this much taller than its font.
+pub(crate) const LINE_PADDING: Dip = Dip(3);
+/// A progress bar in the pane.
+const BAR_HEIGHT: Dip = Dip(18);
 
 /// What the layout measures: the fonts' line heights and the widths of the
 /// captions that a longer translation widens.
@@ -73,13 +70,14 @@ impl Layout {
         flipped: bool,
         selected: bool,
     ) -> Layout {
-        let d = |dip| px(dip, m.dpi);
-        let margin = d(12);
-        let gap = d(8);
-        let button = m.line + d(12);
+        let d = |dip: Dip| dip.to_px(m.dpi);
+        let margin = d(MARGIN);
+        let gap = d(RELATED);
+        let button = button_height(m.line, m.dpi);
+        let bar = d(BAR_HEIGHT);
         let utility = if m.icons { button } else { m.hide_width };
-        let line = m.line + d(3);
-        let title_line = m.title_line + d(3);
+        let line = m.line + d(LINE_PADDING);
+        let title_line = m.title_line + d(LINE_PADDING);
         let right = size.width - margin;
         let bottom = size.height - margin;
         let rect = |x: Px, y: Px, width: Px, height: Px| Rect {
@@ -126,10 +124,10 @@ impl Layout {
             bottom - y - line - gap,
         );
         let end = x + width;
-        let icon = d(CARD_ICON);
-        l.icon = rect(x, y, icon, icon);
-        let text_x = if m.icons { x + icon + gap } else { x };
-        let speed_width = d(110).min(Px(width.0 / 3));
+        let side = icon::LARGE.to_px(m.dpi);
+        l.icon = rect(x, y, side, side);
+        let text_x = if m.icons { x + side + gap } else { x };
+        let speed_width = d(Dip(110)).min(Px(width.0 / 3));
         l.rate = rect(end - speed_width, y, speed_width, title_line);
         l.files_rate = rect(l.rate.x, y + title_line, speed_width, line);
         l.title = rect(text_x, y, l.rate.x - text_x - gap, title_line);
@@ -144,18 +142,18 @@ impl Layout {
         l.to = rect(value, y, end - value, line);
         y = y + line + gap;
         l.overall = rect(x, y, m.label_width, line);
-        l.total_bar = rect(value, y, percent_x - gap - value, d(18));
+        l.total_bar = rect(value, y, percent_x - gap - value, bar);
         l.percent = rect(percent_x, y, m.percent_width, line);
-        y = y + d(18).max(line);
+        y = y + bar.max(line);
         l.items = rect(x, y, Px(width.0 / 2), line);
         l.bytes = rect(x + Px(width.0 / 2), y, width - Px(width.0 / 2), line);
         y = y + line + gap;
         l.doing = rect(x, y, m.label_width, line);
         l.file = rect(value, y, end - value, line);
         y = y + line;
-        l.file_bar = rect(value, y, percent_x - gap - value, d(18));
+        l.file_bar = rect(value, y, percent_x - gap - value, bar);
         l.file_percent = rect(percent_x, y, m.percent_width, line);
-        y = y + d(18).max(line);
+        y = y + bar.max(line);
         l.file_bytes = rect(value, y, end - value, line);
         l.cancel = rect(end - m.hide_width, bottom - button, m.hide_width, button);
         l.pause = rect(
@@ -177,7 +175,9 @@ impl Layout {
     /// Fits every progress row above the actions, also with a larger Windows font.
     pub(crate) fn min_height(m: Metrics) -> Px {
         let layout = Self::compute(Size::default(), m, false, false, true);
-        (layout.file_bytes.bottom() + px(8, m.dpi) + m.line + px(24, m.dpi)).max(px(300, m.dpi))
+        let px = |dip: Dip| dip.to_px(m.dpi);
+        let buttons = px(RELATED) + button_height(m.line, m.dpi) + px(MARGIN);
+        (layout.file_bytes.bottom() + buttons).max(px(Dip(300)))
     }
 }
 
