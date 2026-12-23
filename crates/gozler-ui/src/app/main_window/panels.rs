@@ -4,12 +4,13 @@
 //! The list owns the focus and the selection, as Search's list does (DESIGN.md:
 //! The selection).
 
-use super::super::dialogs::{NewFolder, SelectFiles, TransferMode, TransferStart};
+use super::super::dialogs::{NewFolder, SelectFiles};
 use super::super::icons::Changed;
 use super::super::work::{Load, Loaded, Save, Source};
 use super::favorites::{self, FAVORITE_IDS};
 use super::rename::{Renaming, cleared};
 use super::selection::{Origin, Scroll};
+use super::transfer::TransferStart;
 use super::{MainWindow, MeasuredColumn, ModalStep, Selected, Timer, command_title, measure_fits};
 use crate::core::captions::{self, DialogCaptions, PanelCaptions};
 use crate::core::commands::{self, CommandId, Mark, MenuItem, MenuNode, PanelAction, PanelKey};
@@ -603,10 +604,7 @@ impl Panels {
     ) {
         window.retire_model();
         let panes = window.model.borrow().panes();
-        if panes.inspector
-            && panes.maximized
-            && panes.content == crate::core::layout::InspectorContent::Transfers
-        {
+        if panes.page {
             shown.extend(self.panel(side).hwnds().map(|hwnd| (hwnd, false)));
             return;
         }
@@ -655,11 +653,7 @@ impl Panels {
 
     fn panel_visible(&self, window: &MainWindow) -> bool {
         let model = window.model.borrow();
-        let panes = model.panes();
-        model.mode() == Mode::Commander
-            && !(panes.inspector
-                && panes.maximized
-                && panes.content == crate::core::layout::InspectorContent::Transfers)
+        model.mode() == Mode::Commander && !model.panes().page
     }
 
     pub(super) fn show_panel_message(&self, window: &MainWindow, side: Side) {
@@ -718,7 +712,7 @@ impl Panels {
         show_text(c.message.hwnd(), text);
         show_text(c.retry.hwnd(), &caption);
         show_text(c.choose_drive.hwnd(), &choose_caption);
-        c.retry.set_glyph(captions::button_glyph(key));
+        c.retry.set_icon(captions::ButtonIcon::of(key, false));
         if visible
             && message.is_some()
             && let Some(placed) = placed
@@ -1472,13 +1466,18 @@ impl Panels {
             win::dialog::error_box(Some(hwnd), &text, &title);
         }
         let c = self.panel(side);
+        // The File operations page, which covers the panel, keeps the focus.
+        let covered = window.model.borrow().page_shown();
         match typed {
             Some(text) => {
-                c.path.hwnd().focus();
+                if !covered {
+                    c.path.hwnd().focus();
+                }
                 c.path.hwnd().set_text(&text);
                 c.path.select_to_end();
             }
-            None => c.list.hwnd().focus(),
+            None if !covered => c.list.hwnd().focus(),
+            None => {}
         }
     }
 
@@ -1938,8 +1937,13 @@ impl Panels {
         let ask = window.model.borrow_mut().panels_mut().go(side, path, focus);
         let generation = ask.generation;
         self.read(window, side, Some(ask));
+        let hwnd = self.panel(side).list.hwnd().parent();
         if window.model.borrow().mode() == Mode::Search {
-            self.enter_commander(window, self.panel(side).list.hwnd().parent());
+            self.enter_commander(window, hwnd);
+        } else {
+            // The File operations page would hide the entry.
+            let shown = window.model.borrow_mut().show_mode(Mode::Commander);
+            window.apply(hwnd, shown);
         }
         (side, generation)
     }
@@ -2407,8 +2411,6 @@ impl Panels {
             return None;
         }
         let model = window.model.borrow();
-        let strings = model.strings();
-        let numbers = window.numbers.borrow();
         let panels = model.panels();
         let active = panels.panel(side);
         let other = panels.panel(side.other());
@@ -2423,22 +2425,6 @@ impl Panels {
                 Some((panel::last_name(&path).to_owned(), entry.is_folder))
             }
             _ => None,
-        };
-        let (title, name_line, items_line) = match moves {
-            false => (
-                "file_operations.copy_to_title",
-                "transfer.copy_name",
-                "transfer.copy_items",
-            ),
-            true => (
-                "file_operations.move_to_title",
-                "transfer.move_name",
-                "transfer.move_items",
-            ),
-        };
-        let line = match &one {
-            Some((name, _)) => strings.format(name_line, &[name]),
-            None => strings.count(items_line, count as u64, &*numbers, &[]),
         };
         let other =
             (other.destination()).map_or_else(String::new, |folder| panel::join(folder, ""));
@@ -2457,16 +2443,10 @@ impl Panels {
             _ => active.folder().to_owned(),
         };
         Some(TransferStart {
+            moves,
             policy: model.choices().copy_policy,
-            mode: if moves {
-                TransferMode::Move
-            } else {
-                TransferMode::Copy {
-                    single_folder: one.as_ref().is_some_and(|(_, folder)| *folder),
-                }
-            },
-            title: strings.text(title).to_owned(),
-            line,
+            single_folder: one.as_ref().is_some_and(|(_, folder)| *folder),
+            edited: None,
             text,
             selected,
             folder,

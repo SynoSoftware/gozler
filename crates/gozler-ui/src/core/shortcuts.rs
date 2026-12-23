@@ -320,6 +320,10 @@ const LATER_DEFAULTS: &[(CommandId, Keystroke)] = &[
     (CommandId::MultiRename, Keystroke::ctrl(Key::Letter(b'M'))),
     (CommandId::Rename, Keystroke::plain(Key::Function(2))),
     (CommandId::Unlock, Keystroke::ctrl_shift(Key::Letter(b'U'))),
+    (
+        CommandId::FileOperations,
+        Keystroke::ctrl(Key::Letter(b'J')),
+    ),
 ];
 
 impl<'de> Deserialize<'de> for CommandShortcuts {

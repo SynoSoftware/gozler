@@ -1,6 +1,7 @@
 //! What the copy engine reads about a volume's disks, to choose its workers
 //! and which operations wait for each other; what the service reads about a
-//! physical disk for its health; and the running Windows build.
+//! physical disk for its health; how busy a physical disk is, for the window;
+//! and the running Windows build.
 //!
 //! The volume is opened with no access rights, as BetterCopy opens it, so
 //! no administrator right is needed for these queries. A disk's health log
@@ -10,16 +11,17 @@ use core::mem::{offset_of, size_of, zeroed};
 use core::ptr;
 
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
-use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_DATA, GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
     OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_EXTENT, IOCTL_STORAGE_QUERY_PROPERTY, NVMeDataTypeLogPage,
-    PropertyStandardQuery, ProtocolTypeNvme, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_ID,
-    STORAGE_PROPERTY_QUERY, STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA,
-    StorageDeviceProperty, StorageDeviceProtocolSpecificProperty, StorageDeviceSeekPenaltyProperty,
+    DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_EXTENT, DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE,
+    IOCTL_STORAGE_QUERY_PROPERTY, NVMeDataTypeLogPage, PropertyStandardQuery, ProtocolTypeNvme,
+    STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
+    STORAGE_PROTOCOL_DATA_DESCRIPTOR, STORAGE_PROTOCOL_SPECIFIC_DATA, StorageDeviceProperty,
+    StorageDeviceProtocolSpecificProperty, StorageDeviceSeekPenaltyProperty,
 };
 use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 
@@ -64,16 +66,7 @@ pub fn volume_storage(volume: &[u16]) -> Result<VolumeStorage, WinError> {
     let path: Vec<u16> = volume.iter().copied().chain(Some(0)).collect();
     let handle = open(&path, 0, "CreateFileW (volume_storage)")?;
 
-    let mut penalty = [0u8; size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
-    let seek_penalty = ioctl_in_bytes(
-        handle.as_handle(),
-        IOCTL_STORAGE_QUERY_PROPERTY,
-        &query(StorageDeviceSeekPenaltyProperty),
-        &mut penalty,
-    )
-    .ok()
-    .filter(|&bytes| bytes as usize >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>())
-    .map(|_| penalty[offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty)] != 0);
+    let seek_penalty = seek_penalty(&handle);
 
     // The descriptor's fixed part; the strings after it are not needed.
     let mut device = [0u8; size_of::<STORAGE_DEVICE_DESCRIPTOR>()];
@@ -116,6 +109,78 @@ pub fn volume_storage(volume: &[u16]) -> Result<VolumeStorage, WinError> {
         seek_penalty,
         device,
         disks,
+    })
+}
+
+/// [`VolumeStorage::seek_penalty`] of the open volume or disk `device`.
+fn seek_penalty(device: &FileHandle) -> Option<bool> {
+    let mut penalty = [0u8; size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>()];
+    ioctl_in_bytes(
+        device.as_handle(),
+        IOCTL_STORAGE_QUERY_PROPERTY,
+        &query(StorageDeviceSeekPenaltyProperty),
+        &mut penalty,
+    )
+    .ok()
+    .filter(|&bytes| bytes as usize >= size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>())
+    .map(|_| penalty[offset_of!(DEVICE_SEEK_PENALTY_DESCRIPTOR, IncursSeekPenalty)] != 0)
+}
+
+/// [`VolumeStorage::seek_penalty`] of physical disk `disk`; `None` also when
+/// it cannot be opened. It needs no administrator right.
+pub fn disk_seek_penalty(disk: u32) -> Option<bool> {
+    let handle = open(&disk_path(disk), 0, "CreateFileW (disk_seek_penalty)").ok()?;
+    seek_penalty(&handle)
+}
+
+/// What Windows counted of a physical disk's work, by every program, since it
+/// started counting. Two of them say how busy the disk was between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskPerformance {
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    /// The operations. Windows counts them in 32 bits, so the numbers start
+    /// again at 0 after 2^32.
+    pub reads: u32,
+    pub writes: u32,
+    /// How long the disk had no work, in 100 ns.
+    pub idle_time: u64,
+    /// The system time of this answer, in 100 ns.
+    pub query_time: u64,
+}
+
+/// Reads the counters of physical disk `disk`. It needs no administrator
+/// right and does not touch the media. The disk is open only for the call,
+/// because an open handle can keep Windows from ejecting it.
+///
+/// # Errors
+///
+/// The disk could not be opened, as after it was removed, or its driver keeps
+/// no counters.
+pub fn disk_performance(disk: u32) -> Result<DiskPerformance, WinError> {
+    const CONTEXT: &str = "IOCTL_DISK_PERFORMANCE";
+    let handle = open(&disk_path(disk), 0, "CreateFileW (disk_performance)")?;
+    let mut counted = DISK_PERFORMANCE::default();
+    let bytes =
+        ioctl_out(handle.as_handle(), IOCTL_DISK_PERFORMANCE, &mut counted).map_err(|code| {
+            WinError {
+                code,
+                context: CONTEXT,
+            }
+        })?;
+    if (bytes as usize) < size_of::<DISK_PERFORMANCE>() {
+        return Err(WinError {
+            code: ERROR_INVALID_DATA,
+            context: CONTEXT,
+        });
+    }
+    Ok(DiskPerformance {
+        bytes_read: counted.BytesRead as u64,
+        bytes_written: counted.BytesWritten as u64,
+        reads: counted.ReadCount,
+        writes: counted.WriteCount,
+        idle_time: counted.IdleTime as u64,
+        query_time: counted.QueryTime as u64,
     })
 }
 

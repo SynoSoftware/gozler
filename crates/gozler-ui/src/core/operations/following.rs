@@ -12,20 +12,21 @@ pub(crate) enum FollowChange {
     Started(OperationId, Source),
     Submitted(OperationId),
     Reported(OperationId),
-    Select(Detail),
-    Open(Option<OperationId>),
-    CloseReport,
+    Page(file_operations::page::Change),
 }
 
 pub(crate) struct Presentation {
     pub(crate) status: Option<StatusOperation>,
     pub(crate) speed: Option<Speed>,
     pub(crate) progress: OperationProgress,
-    pub(crate) view: Arc<View>,
-    pub(crate) caption: Option<crate::core::status_transfer::Caption>,
+    pub(crate) caption: Option<Caption>,
+    pub(crate) warning: Option<Warning>,
+    /// Work goes on by itself, so more files can fail.
+    pub(crate) runs: bool,
     pub(crate) backlog: String,
+    /// The File operations page, while it is open.
+    pub(crate) page: Option<file_operations::page::Sheet>,
     reports: HashMap<OperationId, Operation>,
-    transfers: HashSet<OperationId>,
     ended: HashSet<OperationId>,
 }
 
@@ -41,9 +42,6 @@ impl Presentation {
         Some(Arc::clone(outcome))
     }
 
-    pub(crate) fn is_transfer(&self, id: OperationId) -> bool {
-        self.transfers.contains(&id)
-    }
     pub(crate) fn has_ended(&self, id: OperationId) -> bool {
         self.ended.contains(&id)
     }
@@ -53,10 +51,10 @@ pub(crate) struct Following {
     pub(crate) operations: Operations,
     pub(crate) snapshot: Arc<[Operation]>,
     pub(crate) taken: Arc<Taken>,
+    pub(crate) local: Arc<LocalDrives>,
     pub(crate) received: bool,
     pub(crate) changes: LinkedList<FollowChange>,
     pub(crate) prior: Option<StatusOperation>,
-    pub(crate) prior_view: Option<Arc<View>>,
     pub(crate) now: Instant,
     pub(crate) strings: Strings,
     pub(crate) keepers: Option<Keepers>,
@@ -77,9 +75,6 @@ pub(crate) struct Followed {
 pub(crate) struct Reporting {
     pub(crate) operation: Operation,
     pub(crate) strings: Strings,
-    /// Whether Windows can start the window again as administrator for the
-    /// same person, so a denied delete offers Retry.
-    pub(crate) may_retry_as_administrator: bool,
 }
 
 pub(crate) struct PreparedFailure {
@@ -108,7 +103,6 @@ impl Reporting {
             &self.operation.request,
             &outcome,
             windows_text,
-            self.may_retry_as_administrator,
         );
         PreparedFailure {
             id: self.operation.id,
@@ -166,13 +160,10 @@ fn operation_items(operation: &Operation) -> usize {
 
 impl Operations {
     pub(super) fn items(&self) -> usize {
-        let mut items = self.phases.len()
-            + self.sources.len()
-            + self.reports.len()
-            + self.meters.len()
-            + self.numbered.len();
+        let mut items =
+            self.phases.len() + self.sources.len() + self.reports.len() + self.meters.len();
         if items <= INLINE_ITEMS {
-            for operation in self.reports.values().chain(self.selected_ended.iter()) {
+            for operation in self.reports.values() {
                 items = items.saturating_add(operation_items(operation));
                 if items > INLINE_ITEMS {
                     break;
@@ -189,8 +180,7 @@ impl Following {
             + self.snapshot.len()
             + self.changes.len()
             + self.taken.len()
-            + self.keepers.as_ref().map_or(0, Keepers::items)
-            + self.prior_view.as_ref().map_or(0, |view| view.rows.len());
+            + self.keepers.as_ref().map_or(0, Keepers::items);
         if items <= INLINE_ITEMS {
             for operation in &*self.snapshot {
                 items = items.saturating_add(operation_items(operation));
@@ -211,20 +201,18 @@ impl Following {
             .prior
             .as_ref()
             .and_then(|operation| self.operations.speed(operation.id()));
-        let mut sources = Vec::new();
+        self.operations.know_drives(&self.local);
         let mut queue = Vec::new();
         for change in self.changes {
             match change {
                 FollowChange::Started(id, source) => self.operations.started(id, source),
-                FollowChange::Submitted(id) => {
-                    sources.extend(self.operations.submitted(id));
-                }
+                FollowChange::Submitted(id) => self.operations.submitted(id),
                 FollowChange::Reported(id) => {
                     queue.extend(self.operations.reported(id));
                 }
-                FollowChange::Select(detail) => self.operations.select(detail),
-                FollowChange::Open(id) => self.operations.open_selection(id, &self.snapshot),
-                FollowChange::CloseReport => self.operations.close_report(),
+                FollowChange::Page(change) => {
+                    self.operations.change_page(change, &self.snapshot);
+                }
             }
         }
         let release = self.keepers.map(|keepers| {
@@ -247,66 +235,51 @@ impl Following {
                 dialogs: Vec::new(),
                 sources: Vec::new(),
                 ended: Vec::new(),
+                failing: Vec::new(),
             }
         };
         queue.append(&mut seen.queue);
         seen.queue = queue;
-        sources.append(&mut seen.sources);
-        seen.sources = sources;
+        let work = file_operations::retries::split(&self.snapshot);
         let ended = (!seen.ended.is_empty()).then(|| {
             Arc::new(Ended {
                 operations: std::mem::take(&mut seen.ended),
-                in_queue: self.snapshot.iter().map(|operation| operation.id).collect(),
+                in_queue: work.iter().map(|operation| operation.id).collect(),
                 taken: Arc::clone(&self.taken),
             })
         });
-        let counts_changed = self.received && self.operations.record(&self.snapshot, self.now);
-        let status = self.operations.status(&self.snapshot);
+        let counts_changed = self.received && self.operations.record(&work, self.now);
+        let status = self.operations.status(&work);
         let speed = status
             .as_ref()
             .and_then(|operation| self.operations.speed(operation.id()));
         let progress = OperationProgress {
             status_changed: status != self.prior || counts_changed || speed != prior_speed,
             taskbar: file_operations::taskbar(&self.snapshot),
-            polls: self
-                .snapshot
+            polls: work
                 .iter()
                 .any(|operation| matches!(operation.state, State::Running(_))),
         };
         let backlog = status.as_ref().map_or_else(String::new, |operation| {
             self.operations.backlog(&self.strings, numbers, operation)
         });
-        let shown = self.operations.with_reports(&self.snapshot);
-        let transfers = shown
-            .iter()
-            .filter(|operation| file_operations::is_transfer(&operation.request))
-            .map(|operation| operation.id)
-            .collect();
-        let mut view = file_operations::view(
-            &self.strings,
+        let words = Words {
+            strings: &self.strings,
             numbers,
-            &shown,
-            &self.operations.meters,
-            self.operations.detail,
-        );
-        if let Some(prior) = &self.prior_view {
-            view.rows.reuse_order(&prior.rows);
-        }
-        if let Some(report) = &mut view.report {
-            let prior = self.prior_view.as_ref();
-            report.sort_rows(prior.and_then(|view| view.report.as_ref()), windows_text);
-        }
-        let view = Arc::new(view);
-        let caption = self.operations.transfer_caption(&self.strings, numbers);
+            windows: windows_text,
+        };
+        let (caption, warning) = self.operations.captions(&words, &self.snapshot);
+        let page = self.operations.sheet(&words, &self.snapshot);
         let presentation = Arc::new(Presentation {
             status,
             speed,
             progress,
-            view,
             caption,
+            warning,
+            runs: file_operations::unseen::runs(&self.snapshot),
             backlog,
+            page,
             reports: self.operations.reports.clone(),
-            transfers,
             ended: self
                 .operations
                 .phases

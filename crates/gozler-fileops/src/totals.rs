@@ -1,13 +1,15 @@
-//! Prepare's totals, from gozlerd's index, because the person never waits
-//! for a walk that counts (D5). gozlerd answers for a folder only where its
-//! index holds everything the disk holds below it: on a live volume, with
-//! every size known, and with Include settings that keep every entry there.
-//! Anywhere else the operation has no total.
+//! What gozlerd's index says of the selected folders: prepare's totals,
+//! because the person never waits for a walk that counts (D5), and how the
+//! files compare with the destination's. For a total
+//! gozlerd answers for a folder only where its index holds everything the
+//! disk holds below it: on a live volume, with every size known, and with
+//! Include settings that keep every entry there. Anywhere else the operation
+//! has no total.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use gozler_core::proto::{DaemonStatus, VolumeStatus};
+use gozler_core::proto::{CompareRequest, Compared, DaemonStatus, VolumeStatus};
 
 use crate::identity::Identity;
 use crate::operation::Total;
@@ -28,6 +30,18 @@ pub(crate) trait Index: Send + Sync {
     /// is not gozlerd names no file.
     fn largest(&self, folders: &[&Identity], _from: u64, _cancel: &Arc<AtomicBool>) -> Largest {
         Largest::none(folders.len(), false)
+    }
+
+    /// How the entries of `request` compare with the folder they would go
+    /// into, in their order, or `None` when gozlerd gives no answer, as one
+    /// older than the request does not. Stops waiting for gozlerd once
+    /// `cancel` is set. An index that is not gozlerd compares nothing.
+    fn compare(
+        &self,
+        _request: CompareRequest,
+        _cancel: &Arc<AtomicBool>,
+    ) -> Option<Vec<Option<Compared>>> {
+        None
     }
 }
 
@@ -74,7 +88,7 @@ fn scope(status: &DaemonStatus, folder: &Identity) -> Option<String> {
 }
 
 #[cfg(windows)]
-pub(crate) use gozlerd::{Counting, Gozlerd, totals};
+pub(crate) use gozlerd::{Counting, Gozlerd, entered, totals};
 
 #[cfg(windows)]
 mod gozlerd {
@@ -82,7 +96,7 @@ mod gozlerd {
     use std::sync::atomic::AtomicBool;
 
     use gozler_client::{CancelToken, Client, ClientError};
-    use gozler_core::proto::{PIPE_NAME, Returns, Rows, SearchRequest};
+    use gozler_core::proto::{CompareRequest, Compared, PIPE_NAME, Returns, Rows, SearchRequest};
     use gozler_core::query::{Clause, Kind, ParsedQuery, SizeRange, Term, Test};
     use gozler_core::types::{SortDir, SortKey, SortSpec};
 
@@ -211,39 +225,52 @@ mod gozlerd {
                 .collect();
             Largest { paths, failed }
         }
+
+        fn compare(
+            &self,
+            request: CompareRequest,
+            cancel: &Arc<AtomicBool>,
+        ) -> Option<Vec<Option<Compared>>> {
+            let cancel = CancelToken::from(Arc::clone(cancel));
+            let mut client = Client::connect(PIPE_NAME, true, cancel).ok()?;
+            client.compare(request).ok()
+        }
     }
 
     /// Whether the walks enter the entry, so gozlerd counts what is below it.
-    fn entered(entry: &Selected) -> bool {
+    pub(crate) fn entered(entry: &Selected) -> bool {
         is_folder(entry.tag.attributes, entry.tag.reparse_tag)
     }
 
     /// Each entry's total: the entry, and everything below a folder that
-    /// the walks enter. `None` when `index` cannot answer for every folder.
+    /// the walks enter. `None` for each such folder when `index` cannot
+    /// answer for all of them.
     pub(crate) fn totals(
         entries: &[&Selected],
         index: &dyn Index,
         cancel: &Arc<AtomicBool>,
-    ) -> Option<Vec<Total>> {
+    ) -> Vec<Option<Total>> {
         let folders: Vec<&Identity> = (entries.iter())
             .filter(|entry| entered(entry))
             .map(|entry| &entry.identity)
             .collect();
-        let mut below = index.below(&folders, cancel)?.into_iter();
-        let totals = entries.iter().map(|&entry| {
-            if entered(entry) {
-                let below = below.next().expect("one total for each folder");
-                Total {
-                    items: 1 + below.items,
-                    bytes: below.bytes,
+        let mut below = index.below(&folders, cancel).map(Vec::into_iter);
+        (entries.iter())
+            .map(|&entry| {
+                if entered(entry) {
+                    let below = below.as_mut()?.next().expect("one total for each folder");
+                    Some(Total {
+                        items: 1 + below.items,
+                        bytes: below.bytes,
+                    })
+                } else {
+                    // A link is copied or deleted as a link, without its
+                    // target's bytes.
+                    let bytes = if entry.folder() { 0 } else { entry.stat.size };
+                    Some(Total { items: 1, bytes })
                 }
-            } else {
-                // A link is copied or deleted as a link, without its target's bytes.
-                let bytes = if entry.folder() { 0 } else { entry.stat.size };
-                Total { items: 1, bytes }
-            }
-        });
-        Some(totals.collect())
+            })
+            .collect()
     }
 
     /// A delete's total, which gozlerd gives while the delete already runs,

@@ -5,6 +5,7 @@ pub(crate) const ERROR_INVALID_FUNCTION: u32 = 1;
 pub(crate) const ERROR_FILE_NOT_FOUND: u32 = 2;
 pub(crate) const ERROR_PATH_NOT_FOUND: u32 = 3;
 pub(crate) const ERROR_ACCESS_DENIED: u32 = 5;
+pub(crate) const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub(crate) const ERROR_INVALID_DATA: u32 = 13;
 pub(crate) const ERROR_WRITE_FAULT: u32 = 29;
 pub(crate) const ERROR_SHARING_VIOLATION: u32 = 32;
@@ -15,11 +16,16 @@ pub(crate) const ERROR_NOT_SUPPORTED: u32 = 50;
 pub(crate) const ERROR_FILE_EXISTS: u32 = 80;
 pub(crate) const ERROR_INVALID_PARAMETER: u32 = 87;
 pub(crate) const ERROR_DISK_FULL: u32 = 112;
+pub(crate) const ERROR_INVALID_NAME: u32 = 123;
 pub(crate) const ERROR_DIR_NOT_EMPTY: u32 = 145;
+pub(crate) const ERROR_BROKEN_PIPE: u32 = 109;
 pub(crate) const ERROR_ALREADY_EXISTS: u32 = 183;
 pub(crate) const ERROR_FILE_TOO_LARGE: u32 = 223;
 pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
+pub(crate) const ERROR_PROCESS_ABORTED: u32 = 1067;
+pub(crate) const ERROR_CANCELLED: u32 = 1223;
 pub(crate) const ERROR_REQUEST_ABORTED: u32 = 1235;
+pub(crate) const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 pub(crate) const ERROR_REPARSE_POINT_ENCOUNTERED: u32 = 4395;
 
 /// Whether a failed open or delete means that the entry is not there.

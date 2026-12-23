@@ -5,6 +5,7 @@
 
 use super::commands::{CommandId, MenuItem, row_menu};
 use super::dates::DateFormat;
+use super::drives::Peaks;
 use super::favorites::Favorites;
 use super::glyph::Glyph;
 use super::ids::DialogId;
@@ -1021,10 +1022,6 @@ pub(crate) struct WindowState {
         deserialize_with = "inspector_height_or_default"
     )]
     pub(crate) inspector_height: Dip,
-    #[serde(default, deserialize_with = "or_default")]
-    pub(crate) inspector_maximized: bool,
-    #[serde(default = "on", deserialize_with = "on_or_default")]
-    pub(crate) transfers_flipped: bool,
     /// Whether the notification of the first hide to the notification area
     /// has shown, which it does once (DESIGN.md: Window lifetime).
     #[serde(default, deserialize_with = "or_default")]
@@ -1045,6 +1042,14 @@ pub(crate) struct WindowState {
         skip_serializing_if = "Option::is_none"
     )]
     pub(crate) destination_folder: Option<String>,
+    /// The folders that the Copy and Move dialog went to, newest first, which
+    /// its box lists again (DESIGN.md: Copy and Move).
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub(crate) destinations: Vec<String>,
     /// The masks typed in Select files… and the other mask boxes, newest
     /// first, which the box lists again (DESIGN.md: Selecting entries).
     #[serde(
@@ -1070,6 +1075,14 @@ pub(crate) struct WindowState {
     pub(crate) compare: CompareState,
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) multi_rename: MultiRenameState,
+    /// The most that each disk and server did in one second, which the drive
+    /// cards of the File operations page compare with.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Peaks::is_empty"
+    )]
+    pub(crate) drive_peaks: Peaks,
 }
 
 impl Default for WindowState {
@@ -1085,17 +1098,17 @@ impl Default for WindowState {
             filters: Filters::default(),
             inspector: on(),
             inspector_height: inspector_height(),
-            inspector_maximized: false,
-            transfers_flipped: true,
             tray_notice_shown: false,
             last_update_check: None,
             destination_folder: None,
+            destinations: Vec::new(),
             masks: Vec::new(),
             favorites: Favorites::default(),
             panels: SavedPanels::default(),
             viewer: ViewerState::default(),
             compare: CompareState::default(),
             multi_rename: MultiRenameState::default(),
+            drive_peaks: Peaks::default(),
         }
     }
 }
@@ -1756,7 +1769,7 @@ mod tests {
         }"#;
         let settings: Settings = serde_json::from_str(text).expect("the file is an object");
         assert_eq!(settings.choices.language, LanguageChoice::Windows);
-        assert_eq!(settings.choices.copy_policy, Policy::UpdateChanged);
+        assert_eq!(settings.choices.copy_policy, Policy::UpdateNewer);
         assert!(settings.choices.select_folders);
         assert_eq!(
             settings.window.placement,
@@ -1786,6 +1799,34 @@ mod tests {
         let text = r#"{ "window": { "inspector_height": 2147483647 } }"#;
         let settings: Settings = serde_json::from_str(text).expect("the file is an object");
         assert_eq!(settings.window.inspector_height, inspector_height());
+    }
+
+    /// A peak that cannot be read, or a zero to divide by, must cost the
+    /// person neither the peaks of the other drives nor a setting.
+    #[test]
+    fn a_damaged_drive_peak_loses_only_itself() {
+        let text = r#"{ "window": { "filter_pane": false, "drive_peaks": {
+            "a": { "bytes": "fast" }, "b": { "bytes": 0 }, "c": 5,
+            "d": { "bytes": 500, "operations": 90 }
+        } } }"#;
+        let settings: Settings = serde_json::from_str(text).expect("the file is an object");
+        assert!(!settings.window.filter_pane);
+        let saved = serde_json::to_value(&settings.window.drive_peaks).expect("peaks serialize");
+        assert_eq!(
+            saved,
+            serde_json::json!({ "d": { "bytes": 500, "operations": 90 } })
+        );
+    }
+
+    /// The transfer pane had a layout of its own in the file. A person who
+    /// used it must not lose the rest of the window's settings.
+    #[test]
+    fn a_file_with_the_transfer_panes_layout_still_loads() {
+        let text = r#"{ "window": { "filter_pane": false, "inspector_height": 340,
+            "inspector_maximized": true, "transfers_flipped": false } }"#;
+        let settings: Settings = serde_json::from_str(text).expect("the file is an object");
+        assert!(!settings.window.filter_pane);
+        assert_eq!(settings.window.inspector_height, Dip(340));
     }
 
     /// An earlier version saved each column's width, and its file keeps its
@@ -1867,11 +1908,10 @@ mod tests {
                 },
                 inspector: false,
                 inspector_height: Dip(250),
-                inspector_maximized: false,
-                transfers_flipped: true,
                 tray_notice_shown: true,
                 last_update_check: Some(1_790_000_000),
                 destination_folder: Some(r"E:\Backup".into()),
+                destinations: vec![r"E:\Backup\".into(), r"\\nas\media\".into()],
                 masks: vec!["*.jpg *.png".into(), "*.*|*.bak".into()],
                 favorites: {
                     let mut favorites = Favorites::default();
@@ -1933,6 +1973,11 @@ mod tests {
                         ..History::default()
                     },
                 },
+                drive_peaks: serde_json::from_value(serde_json::json!({
+                    r"\\nas": { "bytes": 123_456_789 },
+                    "0123456789abcdef": { "bytes": 943_718_400, "operations": 52_000 },
+                }))
+                .expect("peaks as they are saved"),
             },
         };
         let text = settings.changes(&Settings::default()).apply(Some("{}"));

@@ -55,11 +55,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ENABLE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
     WM_HOTKEY, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-    WM_NOTIFY, WM_PARENTNOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETICON,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT,
-    WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
+    WM_NOTIFY, WM_PARENTNOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CONTROLPARENT, WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -241,16 +241,6 @@ pub(crate) trait WindowProc: 'static {
     fn message(&self, hwnd: Hwnd, message: Message<'_>) -> Option<LRESULT>;
 }
 
-/// The colour that a window class fills its windows' background with: a
-/// system colour, or its dark form (`win::dark`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Background {
-    /// The window colour, as File Explorer's views have.
-    Window,
-    /// The system dialog colour.
-    Dialog,
-}
-
 /// The executable's icon resource `icon`, at the size of the system metric
 /// `metric`; none when the resource is missing.
 fn load_icon(icon: u16, metric: SYSTEM_METRICS_INDEX) -> HICON {
@@ -291,12 +281,8 @@ pub(crate) fn set_icons(window: Hwnd, icon: u16) {
 }
 
 /// Registers the class `name`, whose windows run `W`'s handler, with the
-/// executable's icon and `background`.
-pub(crate) fn register_class<W: WindowProc>(
-    name: &str,
-    icon: u16,
-    background: Background,
-) -> windows::core::Result<()> {
+/// executable's icon and the window colour as its ground.
+pub(crate) fn register_class<W: WindowProc>(name: &str, icon: u16) -> windows::core::Result<()> {
     // SAFETY: a null name asks for the executable's own module.
     let instance = unsafe { GetModuleHandleW(PCWSTR::null()) }?;
     let name = wide(name);
@@ -311,7 +297,7 @@ pub(crate) fn register_class<W: WindowProc>(
         lpszClassName: PCWSTR(name.as_ptr()),
         ..Default::default()
     };
-    super::dark::register_class(class, background)
+    super::dark::register_class(class)
 }
 
 /// Creates a hidden top-level window of the class `class`, owned by `state`.
@@ -523,6 +509,9 @@ thread_local! {
     static FILTERING: Cell<bool> = const { Cell::new(false) };
     /// How many times Shift went down in [`run_messages`] ([`shift_presses`]).
     static SHIFT_PRESSES: Cell<u32> = const { Cell::new(0) };
+    /// When a key or a mouse button last went down in [`run_messages`]
+    /// ([`since_press`]).
+    static LAST_PRESS: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Whether a menu, a drag or a move or size of a window holds this thread's
@@ -552,7 +541,9 @@ pub(crate) fn input_held() -> bool {
 /// takes its own keys, or, with `own` false, no longer, as a Viewer does
 /// while it is open (DESIGN.md: The Viewer). The message loop offers each key
 /// pressed in it to the window first, as [`Message::KeyDown`], then to its
-/// `IsDialogMessageW` for `Tab` and the access keys among its controls.
+/// `IsDialogMessageW` for `Tab` and the access keys among its controls. A child
+/// window of the main one, such as the File operations page, is offered its
+/// keys before the main window's accelerators.
 pub(crate) fn own_keys(window: Hwnd, own: bool) {
     OWN_KEYS.with_borrow_mut(|windows| {
         windows.retain(|named| *named != window.0);
@@ -578,6 +569,16 @@ pub(super) fn offer_key(window: HWND, target: HWND, key: WPARAM, flags: LPARAM) 
         )
     }
     .0 != 0
+}
+
+/// The child window of `main` that [`own_keys`] names and that holds `target`.
+fn key_owner(main: HWND, target: HWND) -> Option<HWND> {
+    let main = Hwnd(main);
+    OWN_KEYS.with_borrow(|windows| {
+        (windows.iter().copied()).find(|&window| {
+            main.is_parent_of(Hwnd(window)) && Hwnd(window).is_parent_of(Hwnd(target))
+        })
+    })
 }
 
 /// The key that [`offer_key`] offers in the message `msg`, and the control
@@ -622,15 +623,15 @@ fn route_other(root: HWND, msg: &MSG) -> bool {
 
 /// Runs the thread's message loop until `WM_QUIT`, giving each message to
 /// the keys of the top-level window it belongs to, so a key pressed in one
-/// window never runs another window's command. For the main window, the
-/// accelerators come first, then the keys the main window takes for its
-/// focused control, then the access keys of the main window's toolbar
-/// buttons, which are not windows that `IsDialogMessageW` can match, then
-/// `IsDialogMessageW` for Tab, the access keys, `Enter` and `Esc` among the
-/// main window's controls (DESIGN.md: window rule 8). A key that
-/// `IsDialogMessageW` moves the focus with is reported to the main window,
-/// which no control notifies of it. A message for a window that
-/// [`own_keys`] names, or for one
+/// window never runs another window's command. For the main window, the keys
+/// of a child window that [`own_keys`] names come first, then the
+/// accelerators, then the keys the main window takes for its focused control,
+/// then the access keys of the main window's toolbar buttons, which are not
+/// windows that `IsDialogMessageW` can match, then `IsDialogMessageW` for Tab,
+/// the access keys, `Enter` and `Esc` among the main window's controls
+/// (DESIGN.md: window rule 8). A key that `IsDialogMessageW` moves the focus
+/// with is reported to the main window, which no control notifies of it. A
+/// message for another top-level window that [`own_keys`] names, or for one
 /// of their controls, goes through `route_other`, and one for any other
 /// window, such as a tooltip, is only dispatched.
 ///
@@ -697,6 +698,17 @@ fn run_messages(
     // SAFETY: `msg` is a local that each call fills in or reads.
     unsafe {
         while !done() && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            if matches!(
+                msg.message,
+                WM_KEYDOWN
+                    | WM_SYSKEYDOWN
+                    | WM_HOTKEY
+                    | WM_LBUTTONDOWN
+                    | WM_RBUTTONDOWN
+                    | WM_MBUTTONDOWN
+            ) {
+                note_press();
+            }
             // A thread message has no window, and belongs to the main one.
             let root = if msg.hwnd.is_invalid() {
                 main.0
@@ -735,6 +747,12 @@ fn run_messages(
             {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+                continue;
+            }
+            if matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN)
+                && let Some(owner) = key_owner(main.0, msg.hwnd)
+                && offer_key(owner, msg.hwnd, msg.wParam, msg.lParam)
+            {
                 continue;
             }
             if accelerators().translate(main, &msg) {
@@ -1359,6 +1377,26 @@ fn keystroke(key: VIRTUAL_KEY) -> Option<Keystroke> {
         shift: held(VK_SHIFT),
         key,
     })
+}
+
+/// Counts this moment as a press. A dialog and a menu read their input in a
+/// loop of their own, so the caller that sees one open says so here.
+pub(crate) fn note_press() {
+    LAST_PRESS.set(Some(Instant::now()));
+}
+
+/// The time since the person last pressed a key or a mouse button in a window
+/// of this thread.
+pub(crate) fn since_press() -> Duration {
+    (LAST_PRESS.get()).map_or(Duration::MAX, |pressed| pressed.elapsed())
+}
+
+/// Whether the person works in `window` or in a dialog that belongs to it.
+pub(crate) fn is_in_front(window: Hwnd) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOTOWNER, GetForegroundWindow};
+    // SAFETY: plain values; Windows answers no window for one that is gone.
+    let front = unsafe { GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) };
+    front == window.0
 }
 
 /// How many times Shift has gone down in the main window's message loop,

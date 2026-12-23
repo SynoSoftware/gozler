@@ -155,6 +155,7 @@ mod measure {
                     policy: Policy::default(),
                     sources,
                     destination: Destination::Folder(out.to_owned()),
+                    left_out: Vec::new(),
                 },
                 settings,
             );
@@ -374,7 +375,7 @@ mod measure {
                     if Some(id) == large_id {
                         large_done = Some(done);
                     }
-                    engine.queue.remove(id);
+                    engine.queue.release(id);
                     false
                 } else {
                     true

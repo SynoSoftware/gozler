@@ -4,8 +4,21 @@
 //! `char::to_uppercase` differs from it in many units, such as U+00B5 and
 //! U+0131.
 
+/// `unit` in upper case, as Windows compares names: one unit to one unit.
+pub fn upper(unit: u16) -> u16 {
+    match unit {
+        // The table changes no ASCII unit but a–z, which most names hold.
+        0x61..=0x7a => unit - 0x20,
+        0..0x80 => unit,
+        _ => match UPPER.binary_search_by_key(&unit, |&(lower, _)| lower) {
+            Ok(i) => UPPER[i].1,
+            Err(_) => unit,
+        },
+    }
+}
+
 /// `(unit, upper-case unit)`, sorted by unit.
-pub(super) const UPPER: [(u16, u16); 973] = [
+const UPPER: [(u16, u16); 973] = [
     (0x0061, 0x0041),
     (0x0062, 0x0042),
     (0x0063, 0x0043),

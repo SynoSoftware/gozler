@@ -1,30 +1,36 @@
+use super::check_list::free_boxes;
 use super::{Edit, child, scroll_bar_width, send, send_pointer};
+use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
-use crate::core::layout::{Px, column_sizing::cell_width};
+use crate::core::layout::{Px, Rect, column_sizing::cell_width, icon};
 use crate::core::text::Text;
-use crate::win::gdi::ImageList;
+use crate::win::gdi::{ImageList, colored_glyph_list, icons_shown, severity_color, system_color};
 use crate::win::present::{self, Repaint};
 use crate::win::{Hwnd, wide};
+use gozler_core::alarm::Severity;
 use std::ops::Range;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{ClientToScreen, MapWindowPoints, ScreenToClient};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_WINDOWTEXT, ClientToScreen, MapWindowPoints, ScreenToClient,
+};
 use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 use windows::Win32::UI::Controls::{
     HDF_SORTDOWN, HDF_SORTUP, HDHITTESTINFO, HDI_FORMAT, HDITEMW, HDM_GETITEMRECT, HDM_GETITEMW,
     HDM_HITTEST, HDM_SETITEMW, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH,
-    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVIF_STATE, LVIR_BOUNDS, LVIR_LABEL,
-    LVIS_DROPHILITED, LVIS_FOCUSED, LVIS_OVERLAYMASK, LVIS_SELECTED, LVITEMW, LVM_CANCELEDITLABEL,
-    LVM_DELETECOLUMN, LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNORDERARRAY, LVM_GETCOLUMNW,
-    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETEDITCONTROL, LVM_GETHEADER, LVM_GETITEMCOUNT,
+    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVHT_ONITEMICON, LVHT_ONITEMSTATEICON,
+    LVIF_STATE, LVIR_BOUNDS, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED, LVIS_OVERLAYMASK,
+    LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_CANCELEDITLABEL, LVM_DELETECOLUMN,
+    LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNORDERARRAY, LVM_GETCOLUMNW, LVM_GETCOLUMNWIDTH,
+    LVM_GETCOUNTPERPAGE, LVM_GETEDITCONTROL, LVM_GETHEADER, LVM_GETIMAGELIST, LVM_GETITEMCOUNT,
     LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT, LVM_GETSELECTIONMARK,
     LVM_GETSTRINGWIDTHW, LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS,
     LVM_SCROLL, LVM_SETCALLBACKMASK, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVM_SETSELECTIONMARK, LVN_BEGINDRAG, LVN_ITEMACTIVATE, LVN_ITEMCHANGING, LVNI_FOCUSED,
-    LVNI_SELECTED, LVS_EDITLABELS, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT,
-    LVS_EX_HEADERDRAGDROP, LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT,
-    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, WC_LISTVIEWW,
+    LVM_SETSELECTIONMARK, LVN_BEGINDRAG, LVN_ITEMACTIVATE, LVN_ITEMCHANGING, LVN_KEYDOWN,
+    LVNI_FOCUSED, LVNI_SELECTED, LVS_EDITLABELS, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_OWNERDATA,
+    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK,
+    NM_DBLCLK, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     DragDetect, VIRTUAL_KEY, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT,
@@ -138,6 +144,74 @@ impl ListView {
             LVS_EX_INFOTIP as usize,
             LVS_EX_INFOTIP as isize,
         );
+    }
+
+    /// Gives the rows check boxes, whose ticks the window keeps, because a
+    /// virtual list keeps none: the list asks for each
+    /// ([`DispInfo::set_box`]), and a press changes nothing by itself
+    /// ([`ListView::pressed_box`]). The owner calls [`ListView::free_boxes`]
+    /// before the list is destroyed.
+    ///
+    /// [`DispInfo::set_box`]: crate::win::notify::DispInfo::set_box
+    pub(crate) fn show_boxes(self) {
+        let boxes = LVS_EX_CHECKBOXES;
+        send(
+            self.0,
+            LVM_SETEXTENDEDLISTVIEWSTYLE,
+            boxes as usize,
+            boxes as isize,
+        );
+        let asked = LVIS_DROPHILITED.0 | LVIS_OVERLAYMASK.0 | LVIS_STATEIMAGEMASK.0;
+        send(self.0, LVM_SETCALLBACKMASK, asked as usize, 0);
+    }
+
+    /// Frees the images of [`ListView::show_boxes`].
+    pub(crate) fn free_boxes(self) {
+        free_boxes(self.0);
+    }
+
+    /// The row whose check box the person pressed with the mouse or the space
+    /// bar, if `header`, a notification of a control, says so.
+    ///
+    /// # Safety
+    /// `header` is the start of the structure that its code names, as Windows
+    /// sent it with `WM_NOTIFY`.
+    pub(in crate::win) unsafe fn pressed_box(header: *const NMHDR) -> Option<usize> {
+        // SAFETY: the caller's contract.
+        let NMHDR { hwndFrom, code, .. } = unsafe { *header };
+        let list = Hwnd(hwndFrom);
+        if !matches!(code, NM_CLICK | NM_DBLCLK | LVN_KEYDOWN) || !list.is_class("SysListView32") {
+            return None;
+        }
+        let row = if code == LVN_KEYDOWN {
+            // SAFETY: a list view sends LVN_KEYDOWN with an NMLVKEYDOWN, which
+            // may be unaligned, because the header packs it.
+            let key =
+                unsafe { (&raw const (*header.cast::<NMLVKEYDOWN>()).wVKey).read_unaligned() };
+            ListView(list).focused().filter(|_| key == VK_SPACE.0)?
+        } else {
+            // SAFETY: a list view sends a click with an NMITEMACTIVATE.
+            let point = unsafe { (*header.cast::<NMITEMACTIVATE>()).ptAction };
+            let mut hit = LVHITTESTINFO {
+                pt: point,
+                ..Default::default()
+            };
+            // SAFETY: `hit` is a local that the list reads and fills in.
+            let row = unsafe { send_pointer(list, LVM_HITTEST, 0, &raw mut hit) };
+            // The flag is also a bit of LVHT_ONITEM.
+            u64::try_from(row)
+                .ok()
+                .filter(|_| hit.flags == LVHT_ONITEMSTATEICON)?
+        };
+        usize::try_from(row).ok()
+    }
+
+    /// The height that shows `rows` rows; `None` while the list is empty.
+    pub(crate) fn height(self, rows: usize) -> Option<Px> {
+        let (top, row) = self.row_places()?;
+        let border = self.0.screen_rect().height - self.0.client_size().height;
+        // The first row starts under the header.
+        Some(border + Px(top + row * rows as i32))
     }
 
     /// The controls created before the list lie above it, such as the
@@ -584,6 +658,100 @@ impl ListView {
         // SAFETY: plain values; releasing a capture this thread no longer
         // holds does nothing.
         let _ = unsafe { ReleaseCapture() };
+    }
+
+    /// Shows `glyphs` as the rows' icons, which [`DispInfo::set_image`]
+    /// numbers in this order: all in the text colour of now, then all in
+    /// yellow. While icons are hidden it shows none.
+    ///
+    /// [`DispInfo::set_image`]: crate::win::notify::DispInfo::set_image
+    pub(crate) fn set_glyphs(self, glyphs: &[Glyph]) {
+        let icons: Vec<_> = [
+            system_color(COLOR_WINDOWTEXT),
+            severity_color(Severity::Elevated),
+        ]
+        .into_iter()
+        .flat_map(|color| glyphs.iter().map(move |&glyph| (glyph, color)))
+        .collect();
+        let images = icons_shown()
+            .then(|| colored_glyph_list(&icons, icon::TEXT_HEIGHT.to_px(self.0.dpi())))
+            .flatten()
+            .unwrap_or_default();
+        // The list shares the image list, which `colored_glyph_list` keeps
+        // alive.
+        if send(self.0, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0) != images.0 {
+            present::mark_after(self.0, || {
+                send(self.0, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images.0)
+            });
+        }
+    }
+
+    /// The row whose icon is at `point`, in screen coordinates.
+    pub(crate) fn icon_at(self, (x, y): (i32, i32)) -> Option<u64> {
+        let mut hit = LVHITTESTINFO {
+            pt: POINT { x, y },
+            ..Default::default()
+        };
+        // SAFETY: `hit.pt` is a local the call converts in place.
+        if !unsafe { ScreenToClient(self.0.0, &mut hit.pt) }.as_bool() {
+            return None;
+        }
+        // SAFETY: `hit` is a local that the list reads and fills in.
+        let row = unsafe { send_pointer(self.0, LVM_HITTEST, 0, &raw mut hit) };
+        u64::try_from(row)
+            .ok()
+            .filter(|_| hit.flags.contains(LVHT_ONITEMICON))
+    }
+
+    /// The top of the first row, above the list's own top when it is
+    /// scrolled, and the height of every row.
+    fn row_places(self) -> Option<(i32, i32)> {
+        let mut rect = RECT {
+            left: LVIR_BOUNDS as i32,
+            ..RECT::default()
+        };
+        // SAFETY: `rect` is a local that the list reads the part from and
+        // fills in; a list without rows fails.
+        let found = unsafe { send_pointer(self.0, LVM_GETITEMRECT, 0, &raw mut rect) } != 0;
+        (found && rect.bottom > rect.top).then_some((rect.top, rect.bottom - rect.top))
+    }
+
+    /// The gap between two rows nearest `point`, in the client coordinates of
+    /// the list's parent: 0 before the first row, the row count after the
+    /// last.
+    pub(crate) fn gap_at(self, point: (i32, i32)) -> Option<usize> {
+        let (top, row) = self.row_places()?;
+        let y = point.1 - self.0.rect_in(self.0.parent()).y.0 - top;
+        let gap = (y + row / 2).div_euclid(row).max(0) as u64;
+        usize::try_from(gap.min(self.count())).ok()
+    }
+
+    /// The line between two rows that marks [`Self::gap_at`]'s `gap`,
+    /// `height` tall, in the client coordinates of the list's parent.
+    pub(crate) fn gap_line(self, gap: usize, height: Px) -> Option<Rect> {
+        let (top, row) = self.row_places()?;
+        let list = self.0.rect_in(self.0.parent());
+        let header = self.header().client_size().height;
+        let y = Px(top + row * i32::try_from(gap).ok()? - height.0 / 2);
+        Some(Rect {
+            y: list.y + y.max(header).min(list.height - height),
+            height,
+            ..list
+        })
+    }
+
+    /// The edge that the list scrolls toward while a dragged row is held at
+    /// `point`, in the client coordinates of the list's parent.
+    pub(crate) fn edge_past(self, point: (i32, i32)) -> Option<ScrollEdge> {
+        let list = self.0.rect_in(self.0.parent());
+        let y = Px(point.1);
+        if y < list.y + self.header().client_size().height {
+            Some(ScrollEdge::Top)
+        } else if y >= list.bottom() {
+            Some(ScrollEdge::Bottom)
+        } else {
+            None
+        }
     }
 
     /// The edge that the list scrolls toward while dragged files rest at
@@ -1044,7 +1212,7 @@ unsafe extern "system" fn selection_guard(
 mod tests {
     use super::*;
     use crate::win::notify::ListNotify;
-    use crate::win::window::{self, Background, Message, WindowProc};
+    use crate::win::window::{self, Message, WindowProc};
     use std::cell::Cell;
     use std::rc::Rc;
     use windows::Win32::Foundation::LRESULT;
@@ -1089,7 +1257,7 @@ mod tests {
         crate::win::shell::initialize_com();
         crate::win::controls::initialize();
         let class = "gozler.test.short-header";
-        window::register_class::<HeaderProbe>(class, 0, Background::Window).unwrap();
+        window::register_class::<HeaderProbe>(class, 0).unwrap();
         let probe = Rc::new(HeaderProbe {
             list: Cell::new(None),
             header: Text {

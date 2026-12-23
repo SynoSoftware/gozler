@@ -5,7 +5,10 @@ use super::wake::OpenWaker;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
+use windows::Win32::UI::Shell::{
+    NIN_BALLOONHIDE, NIN_BALLOONSHOW, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NIN_SELECT,
+    NINF_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA, GetWindowLongPtrW, HWND_MESSAGE,
     RegisterClassW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CONTEXTMENU, WM_NCCREATE,
@@ -26,7 +29,13 @@ pub(crate) enum TrayEvent {
     Show,
     /// A right-click, or the Menu key or `Shift+F10`, with the point to
     /// show the menu at, in screen coordinates.
-    Menu { point: (i32, i32) },
+    Menu {
+        point: (i32, i32),
+    },
+    NoticeShown,
+    /// The notification went without a click.
+    NoticeClosed,
+    NoticeClicked,
 }
 
 impl TrayEvent {
@@ -38,6 +47,9 @@ impl TrayEvent {
         match u32::from(low(lparam.0 as usize)) {
             NIN_SELECT => Some(TrayEvent::Show),
             event if event == NIN_SELECT | NINF_KEY => Some(TrayEvent::Show),
+            NIN_BALLOONSHOW => Some(TrayEvent::NoticeShown),
+            NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => Some(TrayEvent::NoticeClosed),
+            NIN_BALLOONUSERCLICK => Some(TrayEvent::NoticeClicked),
             WM_CONTEXTMENU => Some(TrayEvent::Menu {
                 // The coordinates are signed words.
                 point: (

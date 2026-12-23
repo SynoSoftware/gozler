@@ -6,7 +6,8 @@
 //! the folders pays for a broad search, then what keeping folder sizes costs
 //! over the same tree, and what a sort change in the window asks. Over a
 //! volume shaped like a system drive, it measures a folder tree to a depth
-//! and the `repeats:` test, and what applying a journal batch costs.
+//! and the `repeats:` test, and what applying a journal batch costs. Last, it
+//! measures comparing a folder with the one it would be copied into.
 //! Run with `cargo bench -p gozler-core`.
 
 // Measure the effect of a thread-caching allocator on the alloc-heavy broad
@@ -22,9 +23,10 @@ use gozler_core::index::volume::{Room, make_room};
 use gozler_core::index::writes::Writes;
 use gozler_core::index::{NTFS_ROOT_FRN, VolumeIndex};
 use gozler_core::links::{FolderLink, Links};
+use gozler_core::proto::{CompareEntry, CompareRequest, Destination};
 use gozler_core::query::{
     CompiledQuery, HeldVolume, IndexedVolume, ParseOptions, QueryStart, ResultRows, ResultSnapshot,
-    RowsSpec, TermMatch, Viewer, parse_query, parse_query_with, run_query,
+    RowsSpec, TermMatch, Viewer, compare, parse_query, parse_query_with, run_query,
 };
 use gozler_core::scope::VolumeMounts;
 use gozler_core::types::{Frn, SortDir, SortKey, SortSpec};
@@ -133,7 +135,7 @@ fn compiled(query: &str) -> CompiledQuery {
 
 /// The groups of this file, so a bench can tell that the filter selects
 /// another group's cases and build nothing ([`measure::selected`]).
-const GROUPS: [&str; 9] = [
+const GROUPS: [&str; 10] = [
     "query_2M",
     "query_2M_broad_none",
     "linked_release_2M",
@@ -143,6 +145,7 @@ const GROUPS: [&str; 9] = [
     "folder_tree_2.6M",
     "repeats_2.6M",
     "journal_batch_2.1M",
+    "compare_100k",
 ];
 
 fn bench_query(c: &mut Criterion<measure::Measure>) {
@@ -1198,10 +1201,59 @@ fn commit_now() -> u64 {
     measure::private_bytes()
 }
 
+/// What the Copy dialog waits for: a folder of 100,000 files compared with a
+/// folder that holds a file of each name, half of them older.
+fn bench_compare(c: &mut Criterion<measure::Measure>) {
+    const FILES: u64 = 100_000;
+    if !measure::selected("compare_100k", &GROUPS) {
+        return;
+    }
+    let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
+    let (from, backup, into) = (frn(1000), frn(1001), frn(1002));
+    idx.insert_enum(&enum_rec(from, NTFS_ROOT_FRN, "photos", true));
+    idx.insert_enum(&enum_rec(backup, NTFS_ROOT_FRN, "backup", true));
+    idx.insert_enum(&enum_rec(into, backup, "Photos", true));
+    for number in 0..FILES {
+        let name = format!("document_{number}_report.txt");
+        let (file, copy) = (frn(2000 + number), frn(2000 + FILES + number));
+        idx.insert_enum(&enum_rec(file, from, &name, false));
+        idx.set_stat(file, number, 50);
+        idx.insert_enum(&enum_rec(copy, into, &name, false));
+        idx.set_stat(copy, number, 49 + (number % 2) as i64);
+    }
+    let volumes = [BenchVolume {
+        index: &idx,
+        mounts: [r"C:\".to_string()],
+    }];
+    let request = CompareRequest {
+        volume: String::new(),
+        entries: vec![CompareEntry {
+            file_id: from,
+            name: "photos".encode_utf16().collect(),
+        }],
+        into: Destination::Folder {
+            volume: String::new(),
+            file_id: backup,
+        },
+        limit_ms: 10_000,
+    };
+    let never = AtomicBool::new(false);
+    let older = || {
+        let answers = compare(&volumes, black_box(&request), Viewer::Everything, &never)
+            .expect("the name is valid");
+        answers[0].as_ref().map(|photos| photos.older.files)
+    };
+    assert_eq!(older(), Some(FILES / 2));
+    let mut group = c.benchmark_group("compare_100k");
+    group.sample_size(20);
+    group.bench_function("same names", |b| b.iter(older));
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = measure::criterion();
     targets = bench_query, bench_window_search, bench_linked_release, bench_folder_sizes, bench_sort_change,
-        bench_folder_tree, bench_repeats, bench_journal_batch, bench_growth_hold
+        bench_folder_tree, bench_repeats, bench_journal_batch, bench_growth_hold, bench_compare
 }
 criterion_main!(benches);

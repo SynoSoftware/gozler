@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gozler_winfs::{Access, Existing, Reparse, create_folder, open_entry, path_attributes, rename};
@@ -19,10 +20,12 @@ use crate::identity::{Identity, PathTrie};
 use crate::listing::{LISTING_WORDS, join};
 use crate::names::{Holder, Names, fold, numbered_name};
 use crate::operation::{
-    Found, Listed, Pause, Prepared, Progress, Reason, Refusal, Rename, Renamed, Request, Total,
+    self, Found, Left, Listed, Pause, Place, Prepared, Progress, Reason, Refusal, Rename, Renamed,
+    Request, Total,
 };
-use crate::prepare::{Preparation, Ready, Work};
-use crate::receive::{failure, open_destination, plain, verbatim};
+use crate::prepare::{Preparation, Ready, Work, locations};
+use crate::receive::{failure, left, open_destination, plain, verbatim};
+use crate::waits::Plan;
 use crate::win32::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_PATH_NOT_FOUND, FILE_ATTRIBUTE_DIRECTORY,
@@ -79,6 +82,8 @@ struct Target {
     missing: Vec<Vec<u16>>,
     /// The folder, with `\\?\`.
     path: Vec<u16>,
+    /// The folder as the person writes it, which the listed entries share.
+    shown: Arc<Path>,
     /// Its names, with the names the batch gives, for a number the run
     /// picks itself.
     names: Names,
@@ -95,6 +100,41 @@ struct Moved {
 enum Located {
     At { path: Vec<u16>, temporary: bool },
     Done(Vec<u16>),
+}
+
+/// The folders of new paths as the person writes them, one for all the
+/// entries that go there.
+#[derive(Default)]
+struct Shown(HashMap<Vec<u16>, Arc<Path>>);
+
+impl Shown {
+    fn folder(&mut self, path: &[u16]) -> Arc<Path> {
+        if let Some(folder) = self.0.get(path) {
+            return Arc::clone(folder);
+        }
+        let folder: Arc<Path> = PathBuf::from(OsString::from_wide(path)).into();
+        self.0.insert(path.to_vec(), Arc::clone(&folder));
+        folder
+    }
+}
+
+/// The entries of a batch, each with the new path it asked for.
+pub(crate) fn entries(asked: &[Rename]) -> Vec<Left> {
+    let mut shown = Shown::default();
+    (asked.iter())
+        .map(|rename| {
+            let path: Vec<u16> = rename.path.as_os_str().encode_wide().collect();
+            let name: Vec<u16> = rename.name.as_os_str().encode_wide().collect();
+            let to = new_path(&path, &name).map(|(folder, name)| {
+                let folder = shown.folder(&folder);
+                Place::new(&folder, &rename.path, &OsString::from_wide(&name))
+            });
+            Left {
+                to,
+                ..Left::new(rename.path.clone())
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn prepare(
@@ -114,6 +154,7 @@ pub(crate) fn prepare(
     // Parallel to `targets`: each folder's volume, folded.
     let mut volumes: Vec<Vec<u16>> = Vec::new();
     let mut by_path: HashMap<Vec<u16>, Result<usize, u32>> = HashMap::new();
+    let mut shown = Shown::default();
     let mut page = vec![0u64; LISTING_WORDS];
     for (index, rename) in asked.iter().enumerate() {
         if let Some(pause) = preparing.pause {
@@ -128,6 +169,8 @@ pub(crate) fn prepare(
             failures.push(failure(&path, ERROR_INVALID_NAME));
             continue;
         };
+        let shown = shown.folder(&folder_path);
+        let failed = |code| left(&shown, &path, &new_name, None).listed(Reason::Failed(code));
         let original = verbatim(&path);
         let (at, at_temporary) = match (&rename.found, continuing) {
             (Some(found), true) => {
@@ -146,7 +189,7 @@ pub(crate) fn prepare(
                         continue;
                     }
                     None => {
-                        failures.push(failure(&path, ERROR_FILE_NOT_FOUND));
+                        failures.push(failed(ERROR_FILE_NOT_FOUND));
                         continue;
                     }
                 }
@@ -163,12 +206,12 @@ pub(crate) fn prepare(
         let (identity, file, tag) = match opened {
             Ok((identity, file, tag)) => (Identity::new(identity), file, tag),
             Err(error) => {
-                failures.push(failure(&path, error.code));
+                failures.push(failed(error.code));
                 continue;
             }
         };
         let folder = *by_path.entry(fold(&folder_path)).or_insert_with(|| {
-            let (target, folder, volume) = open_folder(&folder_path, &mut page, preparing)?;
+            let (target, folder, volume) = open_folder(&shown, &mut page, preparing)?;
             targets.push(target);
             folders.push(folder);
             volumes.push(volume);
@@ -177,11 +220,11 @@ pub(crate) fn prepare(
         let folder = match folder {
             Ok(folder) if fold(identity.volume()) == volumes[folder] => folder,
             Ok(_) => {
-                failures.push(failure(&path, ERROR_NOT_SAME_DEVICE));
+                failures.push(failed(ERROR_NOT_SAME_DEVICE));
                 continue;
             }
             Err(code) => {
-                failures.push(failure(&path, code));
+                failures.push(failed(code));
                 continue;
             }
         };
@@ -211,6 +254,9 @@ pub(crate) fn prepare(
     for (target, folder) in targets.iter_mut().zip(folders) {
         target.names = folder.names;
     }
+    let places =
+        (entries.iter()).map(|entry| (entry.path.as_slice(), volumes[entry.folder].as_slice()));
+    let devices = Plan::beside(locations(places, operation::Access::None));
     let mut resolved = Vec::new();
     let mut renaming = 0;
     for (index, decision) in plan.decisions.into_iter().enumerate() {
@@ -238,7 +284,8 @@ pub(crate) fn prepare(
             }
             Decision::InUse => {
                 entry.failed = true;
-                failures.push(failure(&entry.path, ERROR_ALREADY_EXISTS));
+                let failed = entry.left(&targets[entry.folder]);
+                failures.push(failed.listed(Reason::Failed(ERROR_ALREADY_EXISTS)));
             }
             Decision::Duplicate => entry.failed = true,
         }
@@ -250,7 +297,7 @@ pub(crate) fn prepare(
             total: Some(Total { items, bytes: 0 }),
         },
         work: vec![(
-            crate::waits::Plan::default(),
+            devices,
             Work::Renames(Box::new(Batch {
                 entries,
                 folders: targets,
@@ -260,6 +307,7 @@ pub(crate) fn prepare(
             })),
         )],
         failures,
+        claim: None,
         resolved: Some(Request::Rename {
             entries: resolved,
             in_use,
@@ -267,15 +315,15 @@ pub(crate) fn prepare(
     })
 }
 
-/// Opens and lists the folder `path` of new paths, following links as a
+/// Opens and lists the folder `shown` of new paths, following links as a
 /// copy's destination does. Returns it with its volume, folded.
 fn open_folder(
-    path: &[u16],
+    shown: &Arc<Path>,
     page: &mut [u64],
     preparing: &Preparation<'_>,
 ) -> Result<(Target, Folder, Vec<u16>), u32> {
     let opened = open_destination(
-        Path::new(&OsString::from_wide(path)),
+        shown,
         &PathTrie::default(),
         preparing.cancel,
         preparing.pause,
@@ -298,6 +346,7 @@ fn open_folder(
             opened: destination.verbatim,
             missing: destination.missing,
             path,
+            shown: Arc::clone(shown),
             names: Names::default(),
         },
         Folder {
@@ -454,7 +503,8 @@ pub(crate) fn run(
                     }
                     Err(error) => {
                         entry.failed = true;
-                        listed.push(failure(&entry.path, error.code));
+                        let failed = entry.left(&folders[entry.folder]);
+                        progress.list(&mut listed, failed.listed(Reason::Failed(error.code)));
                         progress.add_items(1);
                     }
                 }
@@ -483,7 +533,7 @@ pub(crate) fn run(
                         });
                     }
                     Err(code) => {
-                        let mut failed = failure(&entry.path, code);
+                        let mut failed = entry.left(folder).listed(Reason::Failed(code));
                         // No entry keeps a temporary name.
                         if entry.at_temporary {
                             match rename_back(&entry.at, &entry.original, entry.is_folder) {
@@ -499,14 +549,19 @@ pub(crate) fn run(
                                     entry.at = back;
                                 }
                                 Err(code) => {
+                                    let at = plain(&entry.at);
+                                    let asked = OsString::from_wide(&entry.asked);
                                     failed = Listed {
-                                        path: plain(&entry.at),
                                         reason: Reason::Failed(code),
+                                        size: None,
+                                        to: Some(Place::new(&folder.shown, &at, &asked)),
+                                        path: at,
+                                        stayed: None,
                                     }
                                 }
                             }
                         }
-                        listed.push(failed);
+                        progress.list(&mut listed, failed);
                     }
                 }
                 if entry.at_temporary {
@@ -560,6 +615,13 @@ fn rename_free(
         }
     }
     Err(ERROR_ALREADY_EXISTS)
+}
+
+impl Moving {
+    /// The entry at its own path, which was to go into `folder`.
+    fn left(&self, folder: &Target) -> Left {
+        left(&folder.shown, &self.path, &self.asked, None)
+    }
 }
 
 impl Target {
@@ -656,10 +718,7 @@ pub(crate) fn restore_temporaries(entries: &[Rename]) -> Vec<Listed> {
             continue;
         }
         if let Err(code) = rename_back(&at, &original, is_folder_path(&at)) {
-            listed.push(Listed {
-                path: plain(&at),
-                reason: Reason::Failed(code),
-            });
+            listed.push(Listed::new(plain(&at), Reason::Failed(code)));
         }
     }
     listed

@@ -1,5 +1,6 @@
 //! Physical-device admission and explicit ordering. Ready work gets every
-//! device together or none; waiting work reserves nothing.
+//! device together or none. Waiting work reserves nothing, except while a
+//! retry goes first: a retry of a few files then costs no copy its turn.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -14,6 +15,8 @@ pub(crate) struct Plan {
     pub(crate) disks: Vec<Disk>,
     /// The volumes and shares that hold `disks`.
     pub(crate) locations: Vec<Location>,
+    /// Those that it uses without waiting for them, as a delete does.
+    pub(crate) beside: Vec<Location>,
 }
 
 /// A transfer without a beat for this long stands still, the window's limit
@@ -39,7 +42,7 @@ impl Plan {
         disks.dedup();
         Self {
             disks,
-            locations: Vec::new(),
+            ..Self::default()
         }
     }
 
@@ -52,6 +55,18 @@ impl Plan {
             locations,
             ..Self::new(disks)
         }
+    }
+
+    pub(crate) fn beside(locations: Vec<Location>) -> Self {
+        Self {
+            beside: locations,
+            ..Self::default()
+        }
+    }
+
+    /// Every location that it uses.
+    pub(crate) fn uses(&self) -> impl Iterator<Item = &Location> {
+        self.locations.iter().chain(&self.beside)
     }
 
     /// What a transfer keeps that has stood `still` that long, when
@@ -75,41 +90,156 @@ pub(crate) fn wait(later: &Plan, earlier: &Plan) -> Option<Wait> {
         .then_some(Wait::Disk)
 }
 
-pub(crate) fn waits<'a>(
-    running: &[(TransferId, &'a Plan)],
-    waiting: &[(TransferId, &'a Plan)],
-    limit: TransferLimit,
-) -> Vec<Option<(TransferId, Wait)>> {
-    let mut use_of: HashMap<&'a Disk, (u32, TransferId)> = HashMap::new();
-    for &(id, plan) in running {
-        reserve(&mut use_of, id, plan);
-    }
-    waiting
-        .iter()
-        .map(|&(id, plan)| {
-            let blocker = plan.disks.iter().find_map(|disk| {
-                use_of.get(disk).and_then(|&(count, owner)| {
-                    (count >= limit.get()).then_some((owner, Wait::Disk))
-                })
-            });
-            if blocker.is_none() {
-                reserve(&mut use_of, id, plan);
-            }
-            blocker
-        })
-        .collect()
+/// What a transfer that has its devices is to a retry that needs them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Stand {
+    /// It makes room.
+    Yields,
+    /// It goes first too, because it is a retry that works.
+    First,
+    /// The retry waits for it: it does not answer, or it is a retry that the
+    /// person paused and that is not quiet yet.
+    Stays,
 }
 
-fn reserve<'a>(use_of: &mut HashMap<&'a Disk, (u32, TransferId)>, id: TransferId, plan: &'a Plan) {
-    for disk in &plan.disks {
-        let (count, _) = use_of.entry(disk).or_insert((0, id));
-        *count += 1;
+/// The transfers on each disk.
+#[derive(Default)]
+struct Holders<'a>(HashMap<&'a Disk, Vec<TransferId>>);
+
+impl<'a> Holders<'a> {
+    fn add(&mut self, id: TransferId, plan: &'a Plan) {
+        for disk in &plan.disks {
+            self.0.entry(disk).or_default().push(id);
+        }
+    }
+
+    fn on(&self, disk: &Disk) -> &[TransferId] {
+        self.0.get(disk).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    /// Those on the disks of `plan` that at least `many` are on, each once.
+    fn sharing(&self, plan: &Plan, many: usize) -> Vec<TransferId> {
+        let mut sharing = Vec::new();
+        for disk in &plan.disks {
+            let on = self.on(disk);
+            if on.len() < many {
+                continue;
+            }
+            for id in on {
+                if !sharing.contains(id) {
+                    sharing.push(*id);
+                }
+            }
+        }
+        sharing
+    }
+}
+
+/// Who has which disk. It takes the transfers in this order: those that run,
+/// the retries that wait, by the order of the presses, and then every other
+/// one that waits, in the run order.
+///
+/// A retry goes first on its disks, as Run first does: no other transfer than
+/// a retry shares a disk with it, also when the limit has room for one. One
+/// that cannot start, because it waits for an earlier retry or for a disk
+/// that does not answer, holds up nothing.
+pub(crate) struct Grants<'a> {
+    limit: usize,
+    /// Those that run, and those that keep their disks while they wait.
+    holders: Holders<'a>,
+    /// Those of them that make no room for a retry.
+    fixed: Holders<'a>,
+    /// The retries that run, or that start as soon as the others made room.
+    first: Holders<'a>,
+}
+
+impl<'a> Grants<'a> {
+    pub(crate) fn new(limit: TransferLimit) -> Grants<'a> {
+        Grants {
+            limit: limit.get() as usize,
+            holders: Holders::default(),
+            fixed: Holders::default(),
+            first: Holders::default(),
+        }
+    }
+
+    /// `id` has the disks of `plan`.
+    pub(crate) fn run(&mut self, id: TransferId, plan: &'a Plan, stand: Stand) {
+        self.holders.add(id, plan);
+        if stand != Stand::Yields {
+            self.fixed.add(id, plan);
+        }
+        if stand == Stand::First {
+            self.first.add(id, plan);
+        }
+    }
+
+    /// What the retry `id` waits for; empty when it can run now.
+    pub(crate) fn retry(&mut self, id: TransferId, plan: &'a Plan) -> Vec<TransferId> {
+        let fixed = self.fixed.sharing(plan, self.limit);
+        if !fixed.is_empty() {
+            return fixed;
+        }
+        let on = self.holders.sharing(plan, self.limit);
+        self.run(id, plan, Stand::First);
+        on
+    }
+
+    /// What `id`, which is no retry, waits for; empty when it can run now.
+    /// One that `returns` had its turn before the retry that it waits for
+    /// came, and keeps all its disks from the ones after it until then.
+    pub(crate) fn copy(
+        &mut self,
+        id: TransferId,
+        plan: &'a Plan,
+        returns: bool,
+    ) -> Vec<TransferId> {
+        let mut on = self.first.sharing(plan, 1);
+        let keeps = returns && !on.is_empty();
+        for holder in self.holders.sharing(plan, self.limit) {
+            if !on.contains(&holder) {
+                on.push(holder);
+            }
+        }
+        if on.is_empty() || keeps {
+            self.run(id, plan, Stand::Yields);
+        }
+        on
+    }
+
+    /// Whether a retry goes first on a disk of `plan`.
+    pub(crate) fn displaces(&self, plan: &Plan) -> bool {
+        !self.first.sharing(plan, 1).is_empty()
+    }
+
+    /// Whether a copy that needs `disk` and comes after all others waits for
+    /// `operation`.
+    pub(crate) fn blocks(&self, operation: OperationId, disk: &Disk) -> bool {
+        let among = |ids: &[TransferId]| ids.iter().any(|id| id.operation == operation);
+        let on = self.holders.on(disk);
+        among(self.first.on(disk)) || (on.len() >= self.limit && among(on))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operation::Access;
+
+    /// What each of `waiting` waits for, in the run order.
+    fn waits(
+        running: &[(TransferId, &Plan)],
+        waiting: &[(TransferId, &Plan)],
+        limit: TransferLimit,
+    ) -> Vec<Vec<TransferId>> {
+        let mut grants = Grants::new(limit);
+        for &(id, plan) in running {
+            grants.run(id, plan, Stand::Yields);
+        }
+        (waiting.iter())
+            .map(|&(id, plan)| grants.copy(id, plan, false))
+            .collect()
+    }
 
     fn id(operation: u64) -> TransferId {
         TransferId {
@@ -133,6 +263,7 @@ mod tests {
             root: Vec::new(),
             disks: vec![Disk::Number(disk)],
             name: name.into(),
+            access: Access::Both,
         };
         let plan = Plan::of(vec![location(r"\\nas\media", 1), location("C:", 2)]);
         let kept = |still, opened: [bool; 2]| plan.kept(still, &opened).map(|kept| kept.disks);
@@ -152,7 +283,23 @@ mod tests {
                 &[(id(2), &blocked), (id(3), &independent)],
                 TransferLimit::default(),
             ),
-            vec![Some((id(1), Wait::Disk)), None],
+            vec![vec![id(1)], Vec::new()],
+        );
+    }
+
+    /// A copy whose two disks are held by two operations waits for both, so
+    /// naming one would make the person cancel or wait for it in vain.
+    #[test]
+    fn a_copy_that_needs_two_held_disks_waits_for_both_holders() {
+        let (first, second) = (on(&[1]), on(&[2]));
+        let both = on(&[1, 2]);
+        assert_eq!(
+            waits(
+                &[(id(1), &first), (id(2), &second)],
+                &[(id(3), &both)],
+                TransferLimit::default(),
+            ),
+            vec![vec![id(1), id(2)]],
         );
     }
 
@@ -168,7 +315,7 @@ mod tests {
                 &[(id(2), &first), (id(3), &second), (id(4), &independent),],
                 TransferLimit::try_from(2).unwrap(),
             ),
-            vec![None, Some((id(1), Wait::Disk)), None],
+            vec![Vec::new(), vec![id(1), id(2)], Vec::new()],
         );
     }
 }

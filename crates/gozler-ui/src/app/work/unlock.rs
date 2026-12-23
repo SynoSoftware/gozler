@@ -10,28 +10,26 @@ use crate::core::unlock::{Asked, Found, Lock, Order, Process, Purpose, Refusal};
 use crate::core::work::{Replacement, Retirement, Waiting};
 use crate::win::wake::OpenWaker;
 use crate::win::work::Task;
-use gozler_fileops::{OperationId, Request};
-use std::collections::VecDeque;
 use std::time::Instant;
 
-/// Who asks for a search. Each has a slot of its own, so the person's
-/// question never replaces the search that a stopped delete waits for.
+/// Who asks for a search. Each has a slot of its own, so the Unlock command
+/// never replaces the search that a Retry waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::app) enum Asker {
     /// The Unlock command.
     Command,
-    /// A delete or move that stopped.
-    Operation(OperationId),
     /// The open dialog, after a press.
     Dialog,
+    /// Retry, on files that programs can hold.
+    Retry,
 }
 
 impl Asker {
     fn slot(self) -> usize {
         match self {
             Asker::Command => 0,
-            Asker::Operation(_) => 1,
-            Asker::Dialog => 2,
+            Asker::Dialog => 1,
+            Asker::Retry => 2,
         }
     }
 }
@@ -43,12 +41,9 @@ pub(in crate::app) struct Search {
 }
 
 pub(in crate::app) struct Answer {
-    pub(in crate::app) asker: Asker,
     pub(in crate::app) purpose: Purpose,
     pub(in crate::app) asked: Asked,
     pub(in crate::app) found: Found,
-    /// The stopped delete or move again, for what it left.
-    pub(in crate::app) again: Option<Request>,
 }
 
 pub(in crate::app) enum Job {
@@ -60,9 +55,6 @@ pub(in crate::app) enum Job {
 
 pub(in crate::app) struct Work {
     searches: [Task<Search, Answer>; 3],
-    /// The stopped deletes and moves that wait for the search of an earlier
-    /// one, because the report of each waits for its own.
-    stopped: VecDeque<Search>,
     watching: Task<Vec<(Process, Lock)>, Vec<bool>>,
     freeing: Task<Job, Result<(), Refusal>>,
 }
@@ -74,7 +66,6 @@ impl Work {
                 Task::new(waker.clone(), Replacement::Cancel, find::find)
                     .with_size(|search: &Search| search.asked.size())
             }),
-            stopped: VecDeque::new(),
             watching: Task::new(
                 waker.clone(),
                 Replacement::Cancel,
@@ -90,40 +81,42 @@ impl Work {
     }
 
     pub(in crate::app) fn search(&mut self, search: Search) {
-        let task = &mut self.searches[search.asker.slot()];
-        if matches!(search.asker, Asker::Operation(_)) && task.is_running() {
-            self.stopped.push_back(search);
-        } else {
-            task.replace(search);
-        }
+        self.searches[search.asker.slot()].replace(search);
     }
 
-    /// The answers to the command and to a stopped operation, which open the
-    /// dialog.
+    /// The answers that open the dialog: all but the open dialog's own.
     pub(in crate::app) fn take_answers(&mut self) -> Vec<Answer> {
-        let answers = (self.searches[..2].iter_mut())
-            .filter_map(|search| search.take().map(|(_, answer)| answer))
-            .collect();
-        if !self.searches[1].is_running()
-            && let Some(next) = self.stopped.pop_front()
-        {
-            self.searches[1].replace(next);
-        }
-        answers
+        (self.searches.iter_mut().enumerate())
+            .filter(|(slot, _)| *slot != Asker::Dialog.slot())
+            .filter_map(|(_, search)| search.take().map(|(_, answer)| answer))
+            .collect()
     }
 
     /// The answer to the open dialog.
     pub(in crate::app) fn take_again(&mut self) -> Option<Answer> {
-        self.searches[2].take().map(|(_, answer)| answer)
+        self.searches[Asker::Dialog.slot()]
+            .take()
+            .map(|(_, answer)| answer)
     }
 
-    /// How the Unlock command waits for its answer.
+    /// How the Unlock command, or a Retry, waits for its answer.
     pub(super) fn waiting(&self, now: Instant) -> Option<Waiting> {
-        self.searches[0].waiting(now)
+        [Asker::Command, Asker::Retry]
+            .into_iter()
+            .find_map(|asker| self.searches[asker.slot()].waiting(now))
     }
 
+    /// Cancels what [`Self::waiting`] is about.
     pub(super) fn cancel_command(&mut self) {
-        self.searches[0].cancel();
+        for asker in [Asker::Command, Asker::Retry] {
+            self.searches[asker.slot()].cancel();
+        }
+    }
+
+    /// Whether the programs that hold the files of a Retry are being looked
+    /// for, so its dialog is still to come.
+    pub(in crate::app) fn searches_for_retry(&self) -> bool {
+        self.searches[Asker::Retry.slot()].is_running()
     }
 
     /// Asks which of `watched` are still used, unless the last question has
@@ -157,7 +150,7 @@ impl Work {
     /// The dialog closes: what still runs for it ends as soon as it can, and
     /// its answer no longer counts.
     pub(in crate::app) fn stop_dialog(&mut self) {
-        self.searches[2].cancel();
+        self.searches[Asker::Dialog.slot()].cancel();
         self.watching.cancel();
         self.freeing.cancel();
     }
@@ -182,7 +175,6 @@ impl Work {
 
     pub(super) fn close(&mut self) -> Retirement {
         self.stop_dialog();
-        self.stopped.clear();
         let mut retired = self.freeing.close_delivery();
         retired.append(self.watching.close_delivery());
         for search in &mut self.searches {

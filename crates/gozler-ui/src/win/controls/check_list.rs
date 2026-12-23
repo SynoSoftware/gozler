@@ -177,11 +177,17 @@ impl CheckList {
 
     /// Frees the images of the check boxes, before the list is destroyed.
     pub(crate) fn close(&self) {
-        let images = send(self.hwnd(), LVM_SETIMAGELIST, LVSIL_STATE as usize, 0);
-        if images != 0 {
-            // SAFETY: the list made these images for its check boxes and has
-            // just let go of them.
-            let _ = unsafe { ImageList_Destroy(Some(HIMAGELIST(images))) };
-        }
+        free_boxes(self.hwnd());
+    }
+}
+
+/// Frees the images that `list`, which shares its image lists, made for its
+/// check boxes.
+pub(super) fn free_boxes(list: Hwnd) {
+    let images = send(list, LVM_SETIMAGELIST, LVSIL_STATE as usize, 0);
+    if images != 0 {
+        // SAFETY: the list made these images for its check boxes and has just
+        // let go of them.
+        let _ = unsafe { ImageList_Destroy(Some(HIMAGELIST(images))) };
     }
 }

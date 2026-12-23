@@ -107,11 +107,7 @@ impl Viewers {
         main: Hwnd,
     ) -> windows::core::Result<()> {
         if !self.registered.get() {
-            window::register_class::<Viewer>(
-                WINDOW_CLASS,
-                IconId::Gozler.id(),
-                window::Background::Window,
-            )?;
+            window::register_class::<Viewer>(WINDOW_CLASS, IconId::Gozler.id())?;
             register_area()?;
             self.registered.set(true);
         }
@@ -536,7 +532,7 @@ impl Viewer {
         let _ = replace_menu_bar(hwnd, &menu_bar(&self.strings.borrow()));
         if let Some(c) = self.controls.get() {
             c.retry
-                .set_glyph(captions::button_glyph(self.message_button()));
+                .set_icon(captions::ButtonIcon::of(self.message_button(), false));
         }
     }
 
@@ -562,7 +558,7 @@ impl Viewer {
         let key = self.message_button();
         let caption = self.strings.borrow().text(key).to_owned();
         c.retry.hwnd().set_text(&caption);
-        c.retry.set_glyph(captions::button_glyph(key));
+        c.retry.set_icon(captions::ButtonIcon::of(key, false));
         c.message.hwnd().set_text(&text);
         c.message.hwnd().set_visible(message.is_some());
         if !retry && Hwnd::focused() == Some(c.retry.hwnd()) {

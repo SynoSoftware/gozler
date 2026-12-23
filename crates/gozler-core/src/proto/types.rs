@@ -98,6 +98,9 @@ pub enum Request {
     /// Which programs use the files and folders asked about and what lies
     /// below them ([`Response::Holders`]).
     Holders(HoldersRequest),
+    /// How the files of selected entries compare with the ones in the folder
+    /// they would be copied into ([`Response::Compared`]).
+    Compare(CompareRequest),
 }
 
 /// What a [`Request::Holders`] asks about.
@@ -107,6 +110,44 @@ pub struct HoldersRequest {
     /// NT paths in UTF-16, such as `\Device\HarddiskVolume3\a.txt`, without a
     /// backslash at the end.
     pub paths: Vec<Vec<u16>>,
+}
+
+/// What a [`Request::Compare`] compares: entries of one volume, and the
+/// folder they would be copied into.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompareRequest {
+    /// The GUID path of the entries' volume, as [`VolumeStatus::guid`], with
+    /// or without its last backslash.
+    pub volume: String,
+    pub entries: Vec<CompareEntry>,
+    pub into: Destination,
+    /// How long the service may count, in milliseconds. It never counts
+    /// longer than a search tests one volume.
+    pub limit_ms: u32,
+}
+
+/// One selected entry of a [`CompareRequest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompareEntry {
+    pub file_id: Frn,
+    /// The name it would get in the destination, in UTF-16. Always sent,
+    /// because a file ID does not say which of a file's hard links is meant.
+    pub name: Vec<u16>,
+}
+
+/// Where a [`CompareRequest`]'s entries would go.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum Destination {
+    /// A folder that does not exist yet, so it holds no name.
+    New,
+    Folder {
+        /// As [`CompareRequest::volume`].
+        volume: String,
+        file_id: Frn,
+    },
 }
 
 /// What a [`Request::Wear`] waits for. A struct of its own, so an unknown
@@ -322,6 +363,88 @@ pub struct OpenIn {
     pub handle: u64,
     /// The rights it was opened with, a Windows access mask.
     pub access: u32,
+}
+
+/// How one selected entry compares with what the destination holds. Each
+/// file below the entry, or the entry itself when it is a file, is in one
+/// class. A folder link is copied as a link, so it adds no file. The classes
+/// say what each conflict rule does: "Replace older files" writes `missing`
+/// and `older`, for example, and leaves the others.
+///
+/// The default is an entry that the service had no time to compare.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compared {
+    /// What has the entry's name in the destination folder.
+    pub there: Standing,
+    /// No file or folder has the name.
+    #[serde(default, skip_serializing_if = "ClassTotals::is_empty")]
+    pub missing: ClassTotals,
+    /// The destination's file was last written before the source.
+    #[serde(default, skip_serializing_if = "ClassTotals::is_empty")]
+    pub older: ClassTotals,
+    /// The destination's file was last written after the source.
+    #[serde(default, skip_serializing_if = "ClassTotals::is_empty")]
+    pub newer: ClassTotals,
+    /// The same date and size.
+    #[serde(default, skip_serializing_if = "ClassTotals::is_empty")]
+    pub same: ClassTotals,
+    /// The same date and another size.
+    #[serde(default, skip_serializing_if = "ClassTotals::is_empty")]
+    pub resized: ClassTotals,
+    /// Files that no rule copies: a folder or a folder link has the file's
+    /// name, or a file or a folder link has the name of a folder above it.
+    #[serde(default, skip_serializing_if = "ClassTotals::is_empty")]
+    pub blocked: ClassTotals,
+    /// Files for which the index cannot tell: the destination is not
+    /// indexed, the client may not list the folder there, the index may lack
+    /// the name, or a date or size that decides the class is unknown.
+    #[serde(default, skip_serializing_if = "ClassTotals::is_empty")]
+    pub unknown: ClassTotals,
+    /// Whether every file below the entry is in its class with its size.
+    /// `false` when the time ran out, when an index that was read is not
+    /// complete, or when a folder or a size could not be read; every number
+    /// is then "at least". Files in `unknown` alone leave it `true`.
+    pub complete: bool,
+}
+
+/// What has a selected entry's name in the destination folder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Standing {
+    /// The index cannot tell ([`Compared::unknown`]).
+    #[default]
+    Unknown,
+    Nothing,
+    /// A file, with its size when the index knows it.
+    File {
+        size: Option<u64>,
+    },
+    /// A folder, with the summed size of the files below it when the index
+    /// knows it.
+    Folder {
+        size: Option<u64>,
+    },
+    /// A junction or a symbolic link to a folder, into which nothing is
+    /// copied.
+    FolderLink,
+}
+
+/// The files of one class of a [`Compared`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassTotals {
+    pub files: u64,
+    /// The summed size of the source files.
+    pub bytes: u64,
+    /// The summed size of the files that have their names in the
+    /// destination.
+    pub there_bytes: u64,
+    /// The size of the largest source file.
+    pub largest: u64,
+}
+
+impl ClassTotals {
+    pub fn is_empty(&self) -> bool {
+        self.files == 0
+    }
 }
 
 /// One physical disk in a [`Response::DiskHealth`]. Each value the disk
@@ -565,6 +688,10 @@ pub enum Response {
     DiskHealth { disks: Vec<Disk> },
     /// Reply to [`Request::Holders`].
     Holders(Holders),
+    /// Reply to [`Request::Compare`]: one answer for each entry, in the
+    /// request's order. `None` is an entry that is not in the index or that
+    /// the client may not see, which the reply does not tell apart.
+    Compared { entries: Vec<Option<Compared>> },
     /// The request failed.
     Error {
         /// Machine-readable failure class.

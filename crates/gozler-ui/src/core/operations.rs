@@ -4,13 +4,15 @@
 //! the work owner moves the follower through each received snapshot;
 //! `app` applies its ordered steps and immutable presentation.
 
+use super::file_operations::retries::LocalDrives;
 use super::file_operations::{
-    self, Completion, Detail, Failure, LastEnded, Meter, Speed, StatusOperation, Taskbar, View,
+    self, Completion, Failure, LastEnded, Meter, Speed, StatusOperation, Taskbar, unseen::Failing,
 };
 use super::panel::PanelFollow;
+use super::status_transfer::{Caption, Warning};
 use super::text::{Numbers, Strings};
-use super::unlock::Purpose;
-use gozler_fileops::{Operation, OperationId, Outcome, Policy, Request, State};
+use super::unlock::Words;
+use gozler_fileops::{Operation, OperationId, Outcome, Request, State};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,9 +36,14 @@ pub(crate) enum Source {
 /// A call to the queue.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QueueStep {
-    /// The window records acceptance through `Model::operation_submitted`.
+    /// The queue's answer comes back through `Model::operation_submitted`.
     Submit { id: OperationId },
-    /// Removes an ended operation, which changes the queue's taken entries.
+    /// No list keeps the ended operation or retry, so its entries are not
+    /// taken any more. An operation stays in the queue while it still lists
+    /// entries.
+    Release(OperationId),
+    /// Takes everything off the list of an ended operation, so it leaves the
+    /// queue and does not come back at the next start.
     Remove(OperationId),
 }
 
@@ -53,11 +60,8 @@ pub(crate) enum SourceStep {
 /// it runs its own message loop (DESIGN.md: window rule 13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OperationDialog {
-    /// The failure dialog of an ended operation.
+    /// The failure dialog of a new folder.
     Report(OperationId),
-    /// A move, whose report shows in the transfer pane, left items that a
-    /// program may use, so Unlock can finish it.
-    Stopped(OperationId),
 }
 
 /// What the window does after a snapshot of the queue
@@ -93,6 +97,8 @@ pub(super) struct Seen {
     /// The operations that ended since the snapshot before, each with its
     /// request, which the lists compare with what they show.
     pub(super) ended: Vec<(OperationId, Arc<Request>)>,
+    /// The ends that the person must learn of without a dialog.
+    pub(super) failing: Vec<Failing>,
 }
 
 /// Where an operation is in its life, as the window follows it.
@@ -101,26 +107,22 @@ enum Phase {
     /// Nothing waits for the window: the operation prepares, waits, runs or
     /// was interrupted.
     Live,
-    Submitting {
-        numbered: bool,
-    },
-    /// Ended; it stays in the queue while a list keeps its taken entries.
+    Submitting,
+    /// Ended, and a list keeps its taken entries.
     Kept,
-    /// Ended, and leaving the queue.
-    Removed,
+    /// Ended, and no list keeps it.
+    Released,
 }
 
 impl Phase {
     fn ended(&self) -> bool {
-        matches!(self, Phase::Kept | Phase::Removed)
+        matches!(self, Phase::Kept | Phase::Released)
     }
 }
 
 /// Every operation in the queue as the window follows it.
 #[derive(Debug, Default)]
 pub(crate) struct Operations {
-    detail: Option<Detail>,
-    selected_ended: Option<Operation>,
     batch: file_operations::batch::Batch,
     transfer: Option<StatusOperation>,
     phases: HashMap<OperationId, Phase>,
@@ -129,11 +131,10 @@ pub(crate) struct Operations {
     reports_changed: bool,
     meters: HashMap<OperationId, Meter>,
     counts: Counts,
-    /// Keep both can choose a numbered name the window does not know.
-    numbered: HashSet<OperationId>,
     /// The operation reported last, which the status bar shows after the
     /// queue let it go.
     last_ended: Option<LastEnded>,
+    page: file_operations::page::Page,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -141,6 +142,8 @@ struct Counts {
     queued: u64,
     running: u64,
     interrupted: u64,
+    /// The files that running operations could not do so far.
+    failed: u64,
 }
 
 impl Operations {
@@ -148,11 +151,13 @@ impl Operations {
         let prior_bar = (self.batch.bar(), self.batch.gap());
         let prior_speed = self.transfer.as_ref().and_then(|op| self.speed(op.id()));
         self.batch.record(snapshot);
+        self.page.clock(snapshot, now);
         let mut counts = Counts::default();
         let mut running = HashSet::new();
         for operation in snapshot {
-            if matches!(operation.state, State::Running(_)) {
+            if let State::Running(progress) = &operation.state {
                 running.insert(operation.id);
+                counts.failed += progress.failed;
             }
             match &operation.state {
                 State::Preparing
@@ -198,7 +203,7 @@ impl Operations {
         let queued = self.counts.queued.saturating_sub(u64::from(matches!(
             operation,
             StatusOperation::Pending {
-                phase: Pending::Preparing | Pending::Waiting | Pending::Review,
+                phase: Pending::Preparing | Pending::Asking | Pending::Waiting | Pending::Review,
                 ..
             }
         )));
@@ -212,24 +217,9 @@ impl Operations {
                     }
                 ),
         ));
-        if matches!(
-            operation,
-            StatusOperation::Pending {
-                phase: Pending::Interrupted,
-                ..
-            }
-        ) {
-            return strings.count(
-                "file_operations.restored",
-                self.counts.interrupted,
-                numbers,
-                &[],
-            );
-        }
         [
             ("file_operations.queued", queued),
             ("file_operations.active", active),
-            ("file_operations.restored", self.counts.interrupted),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
@@ -242,61 +232,6 @@ impl Operations {
         self.meters.get(&id).and_then(Meter::speed)
     }
 
-    #[cfg(test)]
-    pub(super) fn view(
-        &self,
-        strings: &Strings,
-        numbers: &dyn Numbers,
-        snapshot: &[Operation],
-    ) -> View {
-        file_operations::view(
-            strings,
-            numbers,
-            &self.with_reports(snapshot),
-            &self.meters,
-            self.detail,
-        )
-    }
-
-    pub(super) fn select(&mut self, detail: Detail) {
-        if self.detail.is_none_or(|prior| prior.id() != detail.id()) {
-            self.selected_ended = None;
-        }
-        self.detail = Some(detail);
-    }
-
-    pub(super) fn open_selection(&mut self, select: Option<OperationId>, snapshot: &[Operation]) {
-        if let Some(id) = select {
-            self.select(Detail::Progress(id));
-        } else if self.detail.is_none() {
-            let shown = self.with_reports(snapshot);
-            if let Some(op) = shown
-                .iter()
-                .find(|op| {
-                    file_operations::is_transfer(&op.request)
-                        && matches!(&op.state, State::Running(running) if running.is_active())
-                })
-                .or_else(|| {
-                    shown
-                        .iter()
-                        .find(|op| file_operations::is_transfer(&op.request))
-                })
-            {
-                self.select(Detail::Progress(op.id));
-            }
-        }
-        if let Some(op) = snapshot.iter().find(|op| {
-            self.detail.is_some_and(|detail| detail.id() == op.id)
-                && matches!(op.state, State::Ended(_))
-        }) {
-            self.selected_ended = Some(op.clone());
-        }
-    }
-
-    pub(super) fn close_report(&mut self) {
-        self.detail = self.detail.map(|detail| Detail::Progress(detail.id()));
-    }
-
     /// The queue prepares the operation `id`, whose files came from
     /// `source`.
     pub(super) fn started(&mut self, id: OperationId, source: Source) {
@@ -306,16 +241,27 @@ impl Operations {
     /// Follows `snapshot`, the queue's operations at `now`. A prepared
     /// operation is submitted, and
     /// an ended one reports what failed, or is reported at once; each only
-    /// once.
+    /// once. One that ended before the window started only shows its report.
     pub(super) fn accept(&mut self, snapshot: &[Operation], _now: Instant) -> Seen {
-        let present: HashSet<OperationId> = snapshot.iter().map(|operation| operation.id).collect();
+        let present: HashSet<OperationId> = (snapshot.iter())
+            .flat_map(|one| {
+                [one.id]
+                    .into_iter()
+                    .chain(one.retries.iter().map(|retry| retry.id))
+            })
+            .collect();
         self.phases.retain(|id, _| present.contains(id));
-        (self.numbered).retain(|id| present.contains(id));
+        // An operation stays in the queue while it lists files, so one that
+        // left it was cleared.
+        let reports = self.reports.len();
+        self.reports.retain(|id, _| present.contains(id));
+        self.reports_changed |= self.reports.len() != reports;
         let mut seen = Seen {
             queue: Vec::new(),
             dialogs: Vec::new(),
             sources: Vec::new(),
             ended: Vec::new(),
+            failing: Vec::new(),
         };
         for operation in snapshot {
             let id = operation.id;
@@ -323,28 +269,18 @@ impl Operations {
             let phase = self.phases.entry(id).or_insert(Phase::Live);
             match &operation.state {
                 State::Prepared(_) if matches!(phase, Phase::Live) => {
-                    *phase = Phase::Submitting {
-                        numbered: request.policy() == Some(Policy::KeepBoth),
-                    };
+                    *phase = Phase::Submitting;
                     seen.queue.push(QueueStep::Submit { id });
                 }
+                State::Ended(_) if operation.restored && !phase.ended() => {
+                    *phase = Phase::Released;
+                    self.reports.insert(id, operation.clone());
+                    self.reports_changed = true;
+                }
                 State::Ended(outcome) if !phase.ended() => {
-                    let took = outcome.items > 0
-                        && matches!(
-                            **request,
-                            Request::Delete { .. }
-                                | Request::Move { .. }
-                                | Request::Rename { .. }
-                                | Request::Synchronize { .. }
-                        );
-                    *phase = if took { Phase::Kept } else { Phase::Removed };
-                    self.last_ended = Some((
-                        id,
-                        Completion::of(request, outcome, self.numbered.contains(&id)),
-                    ));
-                    if self.detail.is_some_and(|detail| detail.id() == id) {
-                        self.selected_ended = Some(operation.clone());
-                    }
+                    let took = took(request, outcome);
+                    *phase = if took { Phase::Kept } else { Phase::Released };
+                    self.last_ended = Some((id, Completion::of(request, outcome)));
                     seen.ended.push((id, Arc::clone(request)));
                     if let Some(source) = self.sources.remove(&id) {
                         let succeeded = outcome.succeeded;
@@ -358,37 +294,74 @@ impl Operations {
                     }
                     if file_operations::reports(outcome) {
                         self.reports.insert(id, operation.clone());
-                        if !file_operations::is_transfer(request) {
+                        self.reports_changed = true;
+                        if matches!(**request, Request::NewFolder { .. }) {
                             seen.dialogs.push(OperationDialog::Report(id));
-                        } else if Purpose::of(request, outcome).is_some() {
-                            seen.dialogs.push(OperationDialog::Stopped(id));
+                        } else {
+                            (seen.failing).extend(Failing::of(id, request, outcome));
                         }
                     }
                     if !took {
-                        seen.queue.push(QueueStep::Remove(id));
+                        seen.queue.push(QueueStep::Release(id));
+                    }
+                }
+                // Clear or a retry took files off the list.
+                State::Ended(outcome) => {
+                    if let Some(report) = self.reports.get_mut(&id)
+                        && !matches!(&report.state,
+                            State::Ended(known) if Arc::ptr_eq(known, outcome))
+                    {
+                        *report = operation.clone();
+                        self.reports_changed = true;
+                        if outcome.listed.is_empty() {
+                            self.reports.remove(&id);
+                        }
                     }
                 }
                 _ => {}
             }
+            self.accept_retries(operation, &mut seen);
         }
         seen
     }
 
-    /// Records the accepted choice; source acknowledgement waits for completion.
-    pub(super) fn submitted(&mut self, id: OperationId) -> Option<SourceStep> {
-        let phase = self.phases.get_mut(&id)?;
-        let Phase::Submitting { numbered } = *phase else {
-            return None;
-        };
-        *phase = Phase::Live;
-        if numbered {
-            self.numbered.insert(id);
+    /// Follows the retries of `operation`. The queue keeps one that ended
+    /// until it is released, which waits as after a move while a list still
+    /// shows what it took.
+    fn accept_retries(&mut self, operation: &Operation, seen: &mut Seen) {
+        let request = &operation.request;
+        for retry in &operation.retries {
+            let phase = self.phases.entry(retry.id).or_insert(Phase::Live);
+            let State::Ended(outcome) = &retry.state else {
+                continue;
+            };
+            if phase.ended() {
+                continue;
+            }
+            let took = took(request, outcome);
+            *phase = if took { Phase::Kept } else { Phase::Released };
+            self.last_ended = Some((retry.id, Completion::of(request, outcome)));
+            seen.ended.push((retry.id, Arc::clone(request)));
+            (seen.failing).extend(Failing::of(operation.id, request, outcome));
+            if !took {
+                seen.queue.push(QueueStep::Release(retry.id));
+            }
         }
-        None
     }
 
+    /// The queue answered the submit. It refuses one that Edit gave another
+    /// request meanwhile, which is submitted again once it is prepared.
+    pub(super) fn submitted(&mut self, id: OperationId) {
+        if let Some(phase @ Phase::Submitting) = self.phases.get_mut(&id) {
+            *phase = Phase::Live;
+        }
+    }
+
+    /// The person cleared the report of the operation `id`, or closed its
+    /// dialog.
     pub(super) fn reported(&mut self, id: OperationId) -> Option<QueueStep> {
-        self.reports_changed |= self.reports.remove(&id).is_some();
+        let shown = self.reports.remove(&id).is_some();
+        self.reports_changed |= shown;
         if self
             .transfer
             .as_ref()
@@ -396,11 +369,7 @@ impl Operations {
         {
             self.transfer = self.transfer_status(&[]);
         }
-        if self.detail.is_some_and(|detail| detail.id() == id) {
-            self.detail = Some(Detail::Progress(id));
-            self.selected_ended = None;
-        }
-        None
+        shown.then_some(QueueStep::Remove(id))
     }
 
     pub(super) fn with_reports(&self, snapshot: &[Operation]) -> Vec<Operation> {
@@ -410,10 +379,6 @@ impl Operations {
             .filter(|operation| {
                 !matches!(operation.state, State::Ended(_))
                     || self.reports.contains_key(&operation.id)
-                    || self
-                        .selected_ended
-                        .as_ref()
-                        .is_some_and(|op| op.id == operation.id)
             })
             .cloned()
             .collect();
@@ -425,12 +390,47 @@ impl Operations {
             .collect();
         reports.sort_unstable_by_key(|operation| operation.id);
         shown.extend(reports);
-        if let Some(selected) = &self.selected_ended
-            && !shown.iter().any(|op| op.id == selected.id)
-        {
-            shown.push(selected.clone());
-        }
         shown
+    }
+
+    /// The drives that the denied files of the next snapshot are on.
+    pub(super) fn know_drives(&mut self, local: &Arc<LocalDrives>) {
+        self.page.know_drives(local);
+    }
+
+    pub(super) fn change_page(
+        &mut self,
+        change: file_operations::page::Change,
+        snapshot: &[Operation],
+    ) {
+        let listed = self.page_operations(snapshot);
+        self.page.change(change, &listed);
+    }
+
+    /// What the page shows, while it is open.
+    pub(super) fn sheet(
+        &mut self,
+        words: &Words,
+        snapshot: &[Operation],
+    ) -> Option<file_operations::page::Sheet> {
+        if !self.page.is_open() {
+            return None;
+        }
+        let now = file_operations::page::Now {
+            snapshot,
+            listed: self.page_operations(snapshot),
+            meters: &self.meters,
+            batch: &self.batch,
+        };
+        Some(self.page.sheet(words, now))
+    }
+
+    /// The operations that the page lists: work, and what still lists files.
+    /// The person waits for a new folder in the panel, so it is none of them.
+    fn page_operations(&self, snapshot: &[Operation]) -> Vec<Operation> {
+        let mut listed = self.with_reports(snapshot);
+        listed.retain(|operation| !matches!(*operation.request, Request::NewFolder { .. }));
+        listed
     }
 
     /// The reported operations that stay in the queue while a list keeps
@@ -441,16 +441,16 @@ impl Operations {
             .map(|(id, _)| *id)
     }
 
-    /// Removes from the queue the kept operations `released`, which no
-    /// list keeps any more.
+    /// Releases the kept operations `released`, which no list keeps any
+    /// more.
     pub(super) fn release(&mut self, released: &[OperationId]) -> Vec<QueueStep> {
         let mut steps = Vec::new();
         for id in released {
             if let Some(phase) = self.phases.get_mut(id)
                 && matches!(phase, Phase::Kept)
             {
-                *phase = Phase::Removed;
-                steps.push(QueueStep::Remove(*id));
+                *phase = Phase::Released;
+                steps.push(QueueStep::Release(*id));
             }
         }
         steps
@@ -471,71 +471,68 @@ impl Operations {
         } else {
             &independent
         };
-        StatusOperation::of(shown, self.last_ended.as_ref(), &reported, &self.numbered)
+        StatusOperation::of(shown, self.last_ended.as_ref(), &reported)
     }
 
     fn reported_ids(&self) -> HashSet<OperationId> {
         (self.phases.iter())
-            .filter(|(_, phase)| matches!(phase, Phase::Kept | Phase::Removed))
+            .filter(|(_, phase)| matches!(phase, Phase::Kept | Phase::Released))
             .map(|(id, _)| *id)
             .collect()
     }
-    pub(super) fn transfer_caption(
-        &self,
-        strings: &Strings,
-        numbers: &dyn Numbers,
-    ) -> Option<super::status_transfer::Caption> {
-        let operation = self.transfer.as_ref()?;
-        let report = self
-            .reports
-            .get(&operation.id())
-            .or_else(|| {
-                self.reports
-                    .values()
-                    .filter(|op| file_operations::is_transfer(&op.request))
-                    .min_by_key(|op| op.id)
-            })
-            .map(|op| op.id);
-        Some(file_operations::transfer_caption(
-            strings,
-            numbers,
-            operation,
-            self.speed(operation.id()),
-            &self.batch,
-            self.reports
-                .values()
-                .filter(|op| self.batch.contains(op.id) || op.id == operation.id())
-                .fold(0, |errors, op| {
-                    errors
-                        | match &*op.request {
-                            Request::Copy { .. } => 1,
-                            Request::Move { .. } | Request::Rename { .. } => 2,
-                            Request::Synchronize { .. } => 4,
-                            _ => 0,
-                        }
-                }),
-            report,
-        ))
+
+    /// The status bar's transfer summary and its warning (DESIGN.md: Status
+    /// bar): what moves, else what ended transfers left alone.
+    pub(super) fn captions(
+        &mut self,
+        words: &Words,
+        snapshot: &[Operation],
+    ) -> (Option<Caption>, Option<Warning>) {
+        let listed = self.page_operations(snapshot);
+        self.page.count(&listed);
+        let moves = self.transfer.as_ref().and_then(|operation| {
+            let speed = self.speed(operation.id());
+            let mut caption =
+                file_operations::transfer_caption(words, operation, speed, &self.batch)?;
+            if matches!(operation, StatusOperation::Running { running, .. } if running.is_active())
+                && let Some(says) =
+                    file_operations::retries::caption(words, snapshot, operation.id())
+            {
+                caption.activity.clone_from(&says);
+                caption.status = says;
+            }
+            Some(caption)
+        });
+        let caption = moves.or_else(|| {
+            let (newest, says) = self.page.kept(words, &listed)?;
+            Some(file_operations::kept_caption(words, newest, says))
+        });
+        (caption, self.page.warning(words, &listed))
     }
 
     fn transfer_status(&self, snapshot: &[Operation]) -> Option<StatusOperation> {
-        let mut transfers: Vec<_> = snapshot
+        let transfers: Vec<_> = snapshot
             .iter()
             .filter(|op| {
                 file_operations::is_transfer(&op.request) && !matches!(op.state, State::Ended(_))
             })
             .cloned()
             .collect();
-        let mut reports: Vec<_> = self
-            .reports
-            .values()
-            .filter(|op| file_operations::is_transfer(&op.request))
-            .cloned()
-            .collect();
-        reports.sort_unstable_by_key(|op| std::cmp::Reverse(op.id));
-        transfers.extend(reports);
-        StatusOperation::of(&transfers, None, &HashSet::new(), &self.numbered)
+        StatusOperation::of(&transfers, None, &HashSet::new())
     }
+}
+
+/// Whether an operation for `request` that ended as `outcome` took entries
+/// away, which the lists leave out until they are read again.
+fn took(request: &Request, outcome: &Outcome) -> bool {
+    outcome.items > 0
+        && matches!(
+            request,
+            Request::Delete { .. }
+                | Request::Move { .. }
+                | Request::Rename { .. }
+                | Request::Synchronize { .. }
+        )
 }
 
 /// Whether `request` moves its entries, so a move of cut files tells the
@@ -564,6 +561,10 @@ mod tests {
             request: Arc::new(request),
             folder: SourcesFolder::Pending,
             state,
+            restored: false,
+            editable: false,
+            devices: Vec::new(),
+            retries: Vec::new(),
         }
     }
 
@@ -572,6 +573,7 @@ mod tests {
             policy: gozler_fileops::Policy::default(),
             sources: vec![PathBuf::from(r"C:\f\a")],
             destination: Destination::Folder(PathBuf::from(r"D:\b")),
+            left_out: Vec::new(),
         }
     }
 
@@ -580,6 +582,7 @@ mod tests {
             policy: gozler_fileops::Policy::default(),
             sources: vec![PathBuf::from(r"C:\f\a")],
             destination: Destination::Folder(PathBuf::from(r"D:\b")),
+            left_out: Vec::new(),
         }
     }
 
@@ -595,6 +598,7 @@ mod tests {
             items: 0,
             bytes: 0,
             passed: 0,
+            failed: 0,
             total: None,
             renames: false,
             paused: false,
@@ -606,9 +610,10 @@ mod tests {
 
     fn waiting() -> State {
         State::Waiting {
-            on: id(99),
+            on: vec![id(99)],
             reason: Wait::Disk,
             total: None,
+            short: None,
         }
     }
 
@@ -622,10 +627,7 @@ mod tests {
     /// Ended as `end` after `items` items, with one failed entry when
     /// `failed`.
     fn ended(end: End, items: u64, failed: bool) -> State {
-        let listed = Listed {
-            path: PathBuf::from(r"C:\f\a"),
-            reason: Reason::Failed(5),
-        };
+        let listed = Listed::new(PathBuf::from(r"C:\f\a"), Reason::Failed(5));
         State::Ended(Arc::new(Outcome {
             succeeded: end == End::Complete && !failed,
             end,
@@ -638,12 +640,19 @@ mod tests {
         }))
     }
 
-    fn numbered(status: Option<StatusOperation>) -> Option<bool> {
-        match status? {
-            StatusOperation::Ended { numbered, .. } => Some(numbered),
-            StatusOperation::Summary { completion, .. } => Some(completion.numbered),
-            StatusOperation::Running { .. } | StatusOperation::Pending { .. } => None,
-        }
+    /// What the status bar says after `snapshot`: the transfer summary and
+    /// the text of the warning.
+    fn bar(
+        operations: &mut Operations,
+        snapshot: &[Operation],
+    ) -> (Option<Caption>, Option<String>) {
+        let words = Words {
+            strings: &english(),
+            numbers: &English,
+            windows: &|code| code.to_string(),
+        };
+        let (caption, warning) = operations.captions(&words, snapshot);
+        (caption, warning.map(|warning| warning.text))
     }
 
     /// A cancelled command replaces stale success even before its first item.
@@ -672,31 +681,26 @@ mod tests {
         assert_eq!(shown(&operations, &[]), Some(id(4)));
     }
 
-    /// Keep both may give an entry a numbered name that the window does not
-    /// know, so only a Keep both that the queue accepted keeps the status
-    /// line from naming the entry.
+    /// A cleared file that stays in the list, or comes back with its
+    /// operation, reads as a failure that Clear did not take.
     #[test]
-    fn keep_both_counts_only_once_the_queue_accepts_the_submit() {
+    fn a_list_follows_what_clear_takes_off() {
         let mut operations = Operations::default();
-        let mut request = copy();
-        if let Request::Copy { policy, .. } = &mut request {
-            *policy = Policy::KeepBoth;
-        }
-        let prepared = [
-            op(1, request.clone(), prepared(1)),
-            op(2, request, prepared(1)),
-        ];
-        operations.accept(&prepared, Instant::now());
-        operations.submitted(id(2));
-        let first = [
-            op(1, copy(), ended(End::Complete, 1, false)),
-            op(2, copy(), waiting()),
-        ];
-        operations.accept(&first, Instant::now());
-        assert_eq!(numbered(operations.status(&[])), Some(false));
-        let second = [op(2, copy(), ended(End::Complete, 1, false))];
-        operations.accept(&second, Instant::now());
-        assert_eq!(numbered(operations.status(&second)), Some(true));
+        let now = Instant::now();
+        operations.accept(&[op(1, copy(), ended(End::Complete, 2, true))], now);
+        let State::Ended(outcome) = ended(End::Complete, 2, true) else {
+            unreachable!("ended gives an ended state");
+        };
+        let mut fewer = (*outcome).clone();
+        fewer.listed[0].path = PathBuf::from(r"C:\f\left");
+        operations.accept(&[op(1, copy(), State::Ended(Arc::new(fewer)))], now);
+        let shown = operations.with_reports(&[]);
+        let State::Ended(outcome) = &shown[0].state else {
+            unreachable!("a report has ended");
+        };
+        assert_eq!(outcome.listed[0].path, PathBuf::from(r"C:\f\left"));
+        operations.accept(&[], now);
+        assert!(operations.with_reports(&[]).is_empty());
     }
 
     /// Accepting a move does not prove it succeeded, so Cut survives until
@@ -708,7 +712,7 @@ mod tests {
         let seen = operations.accept(&[op(1, move_to(), prepared(0))], Instant::now());
         assert_eq!(seen.queue, [QueueStep::Submit { id: id(1) }]);
         assert!(seen.sources.is_empty());
-        assert_eq!(operations.submitted(id(1)), None);
+        operations.submitted(id(1));
         let complete = [op(1, move_to(), ended(End::Complete, 1, false))];
         assert_eq!(
             operations.accept(&complete, Instant::now()).sources,
@@ -733,10 +737,10 @@ mod tests {
             End::Complete,
             1,
             0,
-            vec![Listed {
-                path: "operations.json".into(),
-                reason: Reason::RecoveryFailed(5),
-            }],
+            vec![Listed::new(
+                "operations.json".into(),
+                Reason::RecoveryFailed(5),
+            )],
             Shortfalls::default(),
         );
         let complete = [op(3, move_to(), State::Ended(Arc::new(recovery_failed)))];
@@ -750,46 +754,88 @@ mod tests {
         assert_eq!(operations.with_reports(&[]).len(), 1);
     }
 
+    /// A retry that is never released stays in the queue for good, one that a
+    /// list still shows files of gives them back too soon, and one that is
+    /// told twice opens the page again.
     #[test]
-    fn a_dormant_interrupted_transfer_does_not_hide_the_completed_error_report() {
-        let strings = english();
+    fn a_retry_that_ended_is_released_and_told_once() {
+        let mut operations = Operations::default();
+        let now = Instant::now();
+        let retried = |request: Request, end: End| {
+            let mut operation = op(1, request, ended(End::Complete, 2, true));
+            operation.retries = vec![gozler_fileops::Retrying {
+                id: id(2),
+                how: gozler_fileops::Retry::Again,
+                files: [Listed::new(PathBuf::from(r"C:\f\a"), Reason::Failed(5))].into(),
+                state: ended(end, 1, true),
+                retried: None,
+                as_administrator: false,
+            }];
+            [operation]
+        };
+        operations.accept(&[op(1, copy(), ended(End::Complete, 2, true))], now);
+        let snapshot = retried(copy(), End::Complete);
+        let seen = operations.accept(&snapshot, now);
+        assert_eq!(seen.queue, [QueueStep::Release(id(2))]);
+        assert_eq!(seen.failing.len(), 1);
+        let seen = operations.accept(&snapshot, now);
+        assert!(seen.queue.is_empty() && seen.failing.is_empty());
+
+        let mut operations = Operations::default();
+        operations.accept(&retried(move_to(), End::Cancelled), now);
+        assert!(operations.kept().any(|kept| kept == id(2)));
+    }
+
+    /// The warning is the only sign of files that failed once the page is
+    /// closed, so work that starts and a restart must not hide it, and what a
+    /// rule left alone must not raise it.
+    #[test]
+    fn the_warning_stays_until_the_files_are_cleared() {
         let now = Instant::now();
         let mut operations = Operations::default();
-        let restored = [
-            op(1, copy(), State::Interrupted),
-            op(2, move_to(), State::Interrupted),
-        ];
-        operations.record(&restored, now);
-        assert_eq!(
-            operations.transfer_caption(&strings, &English).unwrap().id,
-            id(1)
+        let kept = Outcome::new(
+            End::Complete,
+            2,
+            0,
+            vec![Listed::new(
+                PathBuf::from(r"C:\f\b"),
+                Reason::Skipped(gozler_fileops::Skipped::Newer),
+            )],
+            Shortfalls::default(),
         );
-        let started = [
-            op(1, copy(), running()),
-            op(2, move_to(), State::Interrupted),
+        let restored = Operation {
+            restored: true,
+            ..op(1, copy(), ended(End::Complete, 3, true))
+        };
+        let mut failing = running();
+        let State::Running(progress) = &mut failing else {
+            unreachable!("running returns running work");
+        };
+        progress.failed = 2;
+        let mut snapshot = vec![
+            restored,
+            op(2, delete(), ended(End::Complete, 3, true)),
+            op(3, move_to(), State::Interrupted),
+            op(4, copy(), State::Ended(Arc::new(kept))),
+            op(5, copy(), failing),
         ];
-        operations.accept(&started, now);
-        operations.record(&started, now);
-        let failed = [
-            op(1, copy(), ended(End::Complete, 1, true)),
-            op(2, move_to(), State::Interrupted),
-        ];
-        assert_eq!(operations.status(&failed).unwrap().id(), id(1));
-        operations.accept(&failed, now);
-        operations.select(Detail::Report(id(1)));
-        operations.close_report();
-        operations.record(&failed, now);
-        for snapshot in [&failed[..], &failed[1..]] {
-            operations.record(snapshot, now);
-            assert_eq!(operations.status(snapshot).unwrap().id(), id(1));
-            let caption = operations.transfer_caption(&strings, &English).unwrap();
-            assert_eq!(caption.id, id(1));
-            assert_eq!(caption.activity, "Copy: Completed with errors");
-            assert_eq!(
-                caption.report.unwrap(),
-                file_operations::QueueAction::Report
-            );
-        }
+        // The delete alone has just ended with failures.
+        assert_eq!(operations.accept(&snapshot, now).failing.len(), 1);
+        assert!(operations.record(&snapshot, now));
+        let (caption, warning) = bar(&mut operations, &snapshot);
+        assert_eq!(caption.unwrap().id, id(5));
+        assert_eq!(
+            warning.unwrap(),
+            "2 files failed, 2 more so far · 1 operation interrupted"
+        );
+        snapshot.truncate(4);
+        operations.accept(&snapshot, now);
+        operations.record(&snapshot, now);
+        operations.reported(id(1));
+        operations.reported(id(2));
+        let (caption, warning) = bar(&mut operations, &snapshot);
+        assert_eq!(caption.unwrap().status, "1 kept");
+        assert_eq!(warning.unwrap(), "1 operation interrupted");
     }
 
     #[test]
@@ -842,19 +888,19 @@ mod tests {
         );
     }
 
-    /// Refreshing the lists does not release the report before its deferred
-    /// dialog consumes the immutable outcome.
+    /// Refreshing the lists does not take the files that a delete left off the
+    /// File operations page.
     #[test]
     fn completion_releases_taken_entries_without_acknowledging_the_report() {
         let mut operations = Operations::default();
         let failed = [op(1, delete(), ended(End::Complete, 3, true))];
         let seen = operations.accept(&failed, Instant::now());
-        assert_eq!(seen.dialogs, [OperationDialog::Report(id(1))]);
+        assert_eq!(seen.failing.len(), 1);
         assert!(seen.queue.is_empty());
         assert_eq!(operations.kept().count(), 1);
-        assert_eq!(operations.release(&[id(1)]), [QueueStep::Remove(id(1))]);
+        assert_eq!(operations.release(&[id(1)]), [QueueStep::Release(id(1))]);
         assert_eq!(operations.with_reports(&[]).len(), 1);
-        assert_eq!(operations.reported(id(1)), None);
+        assert_eq!(operations.reported(id(1)), Some(QueueStep::Remove(id(1))));
         assert!(operations.with_reports(&[]).is_empty());
         assert!(operations.with_reports(&failed).is_empty());
         assert_eq!(
@@ -863,160 +909,27 @@ mod tests {
         );
     }
 
+    /// Its end was reported before Gozler closed. Reporting it again at every
+    /// start opens a dialog or the page, or tells the clipboard of a paste that is long
+    /// over, but its files must show until the person clears them.
     #[test]
-    fn completing_the_selected_transfer_does_not_retarget_its_buttons() {
-        let strings = english();
-        let now = Instant::now();
+    fn an_operation_that_ended_before_the_start_only_shows_its_report() {
         let mut operations = Operations::default();
-        let initial = [op(1, copy(), running()), op(2, move_to(), running())];
-        operations.open_selection(None, &initial);
-        let finished = [
-            op(1, copy(), ended(End::Complete, 1, false)),
-            op(2, move_to(), running()),
-        ];
-        operations.accept(&finished, now);
-        operations.record(&finished, now);
-        let remaining = &finished[1..];
-        let view = operations.view(&strings, &English, remaining);
-        let card = view
-            .card
-            .expect("the selected successful outcome remains visible");
-        assert_eq!(card.id, id(1));
-        assert!(matches!(
-            card.phase,
-            file_operations::RowPhase::Completed { .. }
-        ));
-        assert!(card.phase.buttons().run.is_none());
-        assert_eq!(
-            card.phase.buttons().end,
-            file_operations::QueueAction::Clear
-        );
-        let caption = operations.transfer_caption(&strings, &English).unwrap();
-        assert_eq!(caption.id, id(2));
-        assert_eq!(
-            caption.cancel.unwrap(),
-            file_operations::QueueAction::Cancel
-        );
-        operations.reported(id(1));
-        operations.open_selection(None, remaining);
-        assert!(
-            operations
-                .view(&strings, &English, remaining)
-                .card
-                .is_none()
-        );
-        operations.open_selection(Some(id(2)), remaining);
-        assert_eq!(
-            operations
-                .view(&strings, &English, remaining)
-                .card
-                .unwrap()
-                .id,
-            id(2)
-        );
-    }
-
-    #[test]
-    fn closing_a_report_retains_it_but_clearing_releases_it() {
-        let strings = english();
-        let mut operations = Operations::default();
-        let failed = [op(1, copy(), ended(End::Complete, 3, true))];
-        operations.accept(&failed, Instant::now());
-        operations.select(Detail::Report(id(1)));
-        assert_eq!(
-            operations
-                .view(&strings, &English, &[])
-                .report
-                .unwrap()
-                .outcome
-                .listed
-                .len(),
-            1
-        );
-        operations.close_report();
-        let view = operations.view(&strings, &English, &[]);
-        assert!(view.report.is_none());
-        assert_eq!(view.card.unwrap().id, id(1));
-        operations.select(Detail::Report(id(1)));
-        assert!(operations.view(&strings, &English, &[]).report.is_some());
-        operations.reported(id(1));
-        assert!(operations.view(&strings, &English, &[]).rows.is_empty());
-    }
-
-    #[test]
-    fn successful_transfers_disappear_and_clearing_errors_removes_the_status() {
-        let strings = english();
-        let now = Instant::now();
-        let mut operations = Operations::default();
-        let success = [op(1, copy(), ended(End::Complete, 3, false))];
-        operations.accept(&success, now);
-        operations.record(&success, now);
-        assert!(operations.transfer_caption(&strings, &English).is_none());
-        let failures = [
-            op(2, copy(), ended(End::Complete, 2, true)),
-            op(3, move_to(), ended(End::Complete, 2, true)),
-        ];
-        operations.accept(&failures, now);
-        operations.record(&failures, now);
-        operations.reported(id(2));
-        operations.record(&failures, now);
-        assert_eq!(
-            operations
-                .transfer_caption(&strings, &English)
-                .unwrap()
-                .activity,
-            "Move: Completed with errors"
-        );
-        operations.reported(id(3));
-        assert!(operations.transfer_caption(&strings, &English).is_none());
-        operations.record(&failures, now);
-        assert!(operations.transfer_caption(&strings, &English).is_none());
-    }
-
-    #[test]
-    fn a_fast_failure_reports_the_failed_type_independently_of_delete() {
-        let strings = english();
-        let now = Instant::now();
-        let mut operations = Operations::default();
-        let snapshot = [
-            op(1, copy(), ended(End::Complete, 3, true)),
-            op(2, delete(), running()),
-        ];
-        operations.accept(&snapshot, now);
-        operations.record(&snapshot, now);
-        assert_eq!(operations.status(&snapshot).unwrap().id(), id(2));
-        let caption = operations.transfer_caption(&strings, &English).unwrap();
-        assert_eq!(caption.activity, "Copy: Completed with errors");
-        assert!(caption.pause.is_none() && caption.cancel.is_none());
-        assert!(caption.report.is_some());
-        let next = [op(3, move_to(), running())];
-        operations.accept(&next, now);
-        operations.record(&next, now);
-        let failed = [op(3, move_to(), ended(End::Complete, 2, true))];
-        operations.accept(&failed, now);
-        operations.record(&failed, now);
-        assert_eq!(
-            operations
-                .transfer_caption(&strings, &English)
-                .unwrap()
-                .activity,
-            "Move: Completed with errors"
-        );
-        let running_both = [op(4, copy(), running()), op(5, move_to(), running())];
-        operations.record(&running_both, now);
-        let failed_both = [
-            op(4, copy(), ended(End::Complete, 1, true)),
-            op(5, move_to(), ended(End::Complete, 1, true)),
-        ];
-        operations.accept(&failed_both, now);
-        operations.record(&failed_both, now);
-        assert_eq!(
-            operations
-                .transfer_caption(&strings, &English)
-                .unwrap()
-                .activity,
-            "Copy & Move: Completed with errors"
-        );
+        let restored = [1, 2].map(|n| Operation {
+            restored: true,
+            ..op(
+                n,
+                if n == 1 { copy() } else { delete() },
+                ended(End::Complete, 3, true),
+            )
+        });
+        let seen = operations.accept(&restored, Instant::now());
+        assert!(seen.queue.is_empty() && seen.dialogs.is_empty() && seen.failing.is_empty());
+        assert!(seen.sources.is_empty() && seen.ended.is_empty());
+        assert_eq!(operations.status(&restored), None);
+        assert_eq!(operations.with_reports(&restored).len(), 2);
+        assert_eq!(operations.reported(id(1)), Some(QueueStep::Remove(id(1))));
+        assert_eq!(operations.with_reports(&restored).len(), 1);
     }
 
     fn measured(done: u64, total: u64, paused: bool, renames: bool) -> State {
@@ -1025,6 +938,7 @@ mod tests {
             items: done,
             bytes: if renames { 0 } else { done },
             passed: 0,
+            failed: 0,
             total: Some(gozler_fileops::Total {
                 items: total,
                 bytes: total,
@@ -1073,12 +987,13 @@ mod tests {
 
         // No other copy can run, so all that is left waits.
         let waiting = State::Waiting {
-            on: id(1),
+            on: vec![id(1)],
             reason: Wait::Disk,
             total: Some(gozler_fileops::Total {
                 items: 300,
                 bytes: 300,
             }),
+            short: None,
         };
         let mut batch = file_operations::batch::Batch::default();
         batch.record(&[
@@ -1111,12 +1026,13 @@ mod tests {
         use file_operations::{Bar, Measure};
         let mut batch = file_operations::batch::Batch::default();
         let waiting = State::Waiting {
-            on: id(1),
+            on: vec![id(1)],
             reason: Wait::Disk,
             total: Some(gozler_fileops::Total {
                 items: 100,
                 bytes: 100,
             }),
+            short: None,
         };
         batch.record(&[
             op(1, copy(), measured(40, 100, false, false)),
@@ -1160,10 +1076,10 @@ mod tests {
         );
     }
 
+    /// A paused or yielded copy named first hides the one that moves.
     #[test]
-    fn priority_waiting_still_offers_manual_pause_and_preserves_it_on_return() {
-        use file_operations::{QueueAction, RowPhase, Taskbar};
-        let strings = english();
+    fn the_status_bar_names_what_moves_before_what_waits() {
+        use file_operations::{QueueAction, Taskbar};
         let now = Instant::now();
         let mut operations = Operations::default();
         let mut yielded = measured(20, 100, false, false);
@@ -1175,50 +1091,48 @@ mod tests {
             op(1, copy(), yielded),
             op(2, copy(), measured(10, 100, false, false)),
         ];
-        operations.open_selection(Some(id(1)), &snapshot);
         operations.record(&snapshot, now);
-        let view = operations.view(&strings, &English, &snapshot);
-        let card = view.card.unwrap();
-        assert_eq!(card.status, "Waiting");
-        assert_eq!(card.phase.buttons().run, Some(QueueAction::Pause));
-        assert!(card.rate.is_empty() && card.files_rate.is_empty());
-        assert_eq!(view.rows[0].phase, RowPhase::Running { paused: false });
-        assert!(view.rows[0].detail.whole(&strings).starts_with("Waiting"));
-        assert_eq!(
-            operations.transfer_caption(&strings, &English).unwrap().id,
-            id(2)
-        );
+        assert_eq!(bar(&mut operations, &snapshot).0.unwrap().id, id(2));
         operations.record(&snapshot[..1], now);
-        let waiting_caption = operations.transfer_caption(&strings, &English).unwrap();
-        assert_eq!(waiting_caption.activity, "Copy: Waiting");
-        assert_eq!(waiting_caption.pause.unwrap(), QueueAction::Pause);
-        assert!(waiting_caption.byte_rate.is_empty() && waiting_caption.file_rate.is_empty());
+        let caption = bar(&mut operations, &snapshot[..1]).0.unwrap();
+        assert_eq!(caption.activity, "Copy: Waiting");
+        assert_eq!(caption.pause.unwrap(), QueueAction::Pause);
+        assert!(caption.byte_rate.is_empty() && caption.left.is_empty());
         let State::Running(running) = &mut snapshot[0].state else {
-            panic!("the selected operation remains running")
+            panic!("the first operation remains running")
         };
-        running.paused = true;
-        operations.record(&snapshot[..1], now);
-        let card = operations
-            .view(&strings, &English, &snapshot[..1])
-            .card
-            .unwrap();
-        assert_eq!(card.status, "Paused");
-        assert_eq!(card.phase.buttons().run, Some(QueueAction::Resume));
-        assert!(matches!(
-            file_operations::taskbar(&snapshot[..1]),
-            Taskbar::Paused(_)
-        ));
-        let State::Running(running) = &mut snapshot[0].state else {
-            panic!("the selected operation remains running")
-        };
-        running.yielded = false;
+        (running.yielded, running.paused) = (false, true);
         snapshot[1].state = waiting();
         operations.record(&snapshot, now);
-        let caption = operations.transfer_caption(&strings, &English).unwrap();
+        let caption = bar(&mut operations, &snapshot).0.unwrap();
         assert_eq!(caption.id, id(1));
         assert_eq!(caption.activity, "Copy: Paused");
-        assert!(caption.paused);
         assert_eq!(caption.pause.unwrap(), QueueAction::Resume);
+        assert!(matches!(
+            file_operations::taskbar(&snapshot),
+            Taskbar::Paused(_)
+        ));
+    }
+
+    /// Nothing moves until the share answers, which the taskbar button must
+    /// say also for a delete, whose total is not known.
+    #[test]
+    fn work_that_waits_for_a_silent_drive_turns_the_taskbar_button_yellow() {
+        use file_operations::Taskbar;
+        let State::Running(mut stuck) = running() else {
+            unreachable!("running returns running work");
+        };
+        stuck.waiting_for = Some(PathBuf::from(r"\\nas\media"));
+        let stuck = op(1, delete(), State::Running(stuck));
+        assert!(matches!(
+            file_operations::taskbar(std::slice::from_ref(&stuck)),
+            Taskbar::Paused(_)
+        ));
+        let both = [stuck, op(2, copy(), measured(10, 100, false, false))];
+        assert!(matches!(
+            file_operations::taskbar(&both),
+            Taskbar::Measured(_)
+        ));
     }
 
     #[test]
@@ -1269,78 +1183,31 @@ mod tests {
         );
     }
 
+    /// A failure that is told in a dialog and on the page, or again with the
+    /// next snapshot, reads as a second failure.
     #[test]
-    fn a_report_without_file_rows_still_explains_why_the_transfer_stopped() {
-        let strings = english();
-        let mut operations = Operations::default();
-        let failed = [op(
-            1,
-            copy(),
-            ended(End::Refused(Refusal::SourceUnavailable), 0, false),
-        )];
-        operations.accept(&failed, Instant::now());
-        operations.select(Detail::Report(id(1)));
-        let report = operations.view(&strings, &English, &[]).report.unwrap();
-        assert!(report.outcome.listed.is_empty());
-        assert_eq!(
-            report.summary,
-            "The clipboard or dropped files are no longer available."
-        );
-        let disk_full = [op(
-            2,
-            copy(),
-            ended(
-                End::DiskFull(gozler_fileops::NoRoom {
-                    path: PathBuf::from(r"D:\b\large.zip"),
-                    size: 20,
-                    free: Some(10),
-                }),
-                0,
-                false,
-            ),
-        )];
-        operations.accept(&disk_full, Instant::now());
-        operations.select(Detail::Report(id(2)));
-        let report = operations.view(&strings, &English, &[]).report.unwrap();
-        assert!(report.outcome.listed.is_empty());
-        assert!(report.summary.contains("The destination disk is full"));
-        assert!(report.summary.contains("large.zip"));
-    }
-
-    #[test]
-    fn independent_delete_reports_once_while_transfers_stay_inline() {
+    fn a_new_folder_reports_in_its_dialog_and_the_rest_on_the_page() {
         let now = Instant::now();
         let mut operations = Operations::default();
+        let new_folder = Request::NewFolder {
+            path: PathBuf::from(r"C:\f\new"),
+        };
         let snapshot = [
-            op(1, delete(), ended(End::Complete, 1, true)),
-            op(2, copy(), ended(End::Complete, 1, true)),
+            op(1, new_folder, ended(End::Complete, 1, true)),
+            op(2, delete(), ended(End::Complete, 1, true)),
+            op(3, copy(), ended(End::Cancelled, 1, true)),
         ];
-        assert_eq!(
-            operations.accept(&snapshot, now).dialogs,
-            [OperationDialog::Report(id(1))]
-        );
-        assert!(operations.accept(&snapshot, now).dialogs.is_empty());
-        let running = [op(3, copy(), running()), op(4, delete(), running())];
-        operations.record(&running, now);
-        assert_eq!(operations.status(&running).unwrap().id(), id(4));
-        assert_eq!(
-            operations
-                .transfer_caption(&english(), &English)
-                .unwrap()
-                .id,
-            id(3)
-        );
-    }
-
-    #[test]
-    fn a_finished_cancel_has_no_live_actions_or_folder_in_its_status() {
-        let strings = english();
-        let mut operations = Operations::default();
-        let now = Instant::now();
-        let cancelled = [op(1, copy(), ended(End::Cancelled, 0, false))];
-        operations.accept(&cancelled, now);
-        operations.record(&cancelled, now);
-        assert!(operations.transfer_caption(&strings, &English).is_none());
+        let seen = operations.accept(&snapshot, now);
+        assert_eq!(seen.dialogs, [OperationDialog::Report(id(1))]);
+        let State::Ended(outcome) = &snapshot[1].state else {
+            unreachable!("ended returns ended work");
+        };
+        let failing: Vec<_> = Failing::of(id(2), &snapshot[1].request, outcome)
+            .into_iter()
+            .collect();
+        assert_eq!((failing.len(), &seen.failing), (1, &failing));
+        let again = operations.accept(&snapshot, now);
+        assert!(again.dialogs.is_empty() && again.failing.is_empty());
     }
 
     #[test]

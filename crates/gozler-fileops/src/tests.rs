@@ -2,6 +2,7 @@
 //! temporary folder. None reads or writes any other folder, and none needs
 //! a running gozlerd.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, FileTimes};
 use std::os::windows::ffi::OsStrExt;
@@ -13,20 +14,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
+use gozler_core::proto::{ClassTotals, CompareRequest, Compared};
 use gozler_winfs::{
     Access, FileIdentity, Reparse, RingOpen, allocated_size, create_ring_destination, open_entry,
     system_time,
 };
 
-use crate::conflicts::{Rule, Run};
+use crate::again::{self, Rerun};
+use crate::conflicts::{Before, Rule, Run};
 use crate::copy::{Copied, Copying, Source, TargetVolume, copy};
+use crate::delete::{Stayed, walk::Deleting};
 use crate::identity::Identity;
 use crate::io_threads::IoThreads;
 use crate::listing::{FILES_PER_ITEM, LISTING_WORDS};
 use crate::location::Reach;
 use crate::names::Names;
 use crate::operation::{Found, Pause, Progress};
-use crate::place::Target;
+use crate::place::{Below, Target};
 use crate::prepare::{Preparation, Work};
 use crate::receive::{read_listed, receive, verbatim};
 use crate::ring_plan::{Layout, OVERLAPPED_FROM};
@@ -34,9 +38,10 @@ use crate::saved::{self, Saved};
 use crate::totals::Index;
 use crate::volumes::{CopyPlan, VolumeClass};
 use crate::{
-    Count, Destination, End, InUse, LargeFileLimit, Listed, OperationId, Outcome, Policy, Preset,
-    Queue, Reason, Refusal, Rename, Renamed, Request, RingBlock, RingBuffer, RingHardDisk, RingSsd,
-    Shortfalls, SourcesFolder, SpeedSettings, State, Taken, Total,
+    Count, Destination, End, InUse, LargeFileLimit, LeftOut, Listed, NoFit, OperationId, Outcome,
+    Place, Policy, Preset, Queue, Reason, Refusal, Rename, Renamed, Request, Retried, Retry,
+    Retrying, RingBlock, RingBuffer, RingHardDisk, RingSsd, Shortfalls, Skipped, SourcesFolder,
+    SpeedSettings, State, Taken, Total,
 };
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
@@ -123,6 +128,26 @@ struct Answers(Total);
 impl Index for Answers {
     fn below(&self, folders: &[&Identity], _: &Arc<AtomicBool>) -> Option<Vec<Total>> {
         Some(vec![self.0; folders.len()])
+    }
+}
+
+/// gozlerd comparing every entry with one answer, and keeping what it was
+/// asked.
+struct Compares(Compared, Arc<Mutex<Vec<CompareRequest>>>);
+
+impl Index for Compares {
+    fn below(&self, _: &[&Identity], _: &Arc<AtomicBool>) -> Option<Vec<Total>> {
+        None
+    }
+
+    fn compare(
+        &self,
+        request: CompareRequest,
+        _: &Arc<AtomicBool>,
+    ) -> Option<Vec<Option<Compared>>> {
+        let answers = vec![Some(self.0.clone()); request.entries.len()];
+        self.1.lock().expect("no test thread panics").push(request);
+        Some(answers)
     }
 }
 
@@ -352,6 +377,7 @@ fn synchronization_waits_for_commit_releases_devices_and_keeps_extras_by_default
             sources: vec![other],
             destination: Destination::Folder(scratch.path("other-out")),
             policy: Policy::UpdateChanged,
+            left_out: Vec::new(),
         },
         None,
     );
@@ -416,10 +442,7 @@ fn synchronization_deletes_only_unchanged_approved_extras_and_empty_folders() {
         fs::read(arrived).expect("unapproved child kept"),
         b"unapproved"
     );
-    assert!(outcome.listed.contains(&Listed {
-        path: changed,
-        reason: Reason::SynchronizationChanged
-    }));
+    assert!(rows(&outcome.listed).contains(&(changed, Reason::SynchronizationChanged)));
 }
 
 #[test]
@@ -532,7 +555,13 @@ fn synchronization_continue_compares_again_without_replaying_deletions() {
     };
     let saved =
         Saved::new(&request, system_time(), &SpeedSettings::automatic()).expect("intent saved");
-    saved::write(&scratch.saved(), std::iter::once(&saved)).expect("persist interrupted intent");
+    saved::write(
+        &scratch.saved(),
+        std::iter::once(&saved),
+        std::iter::empty(),
+        std::iter::empty(),
+    )
+    .expect("persist interrupted intent");
     let arrived = scratch.write(r"destination\arrived.txt", b"after interruption");
     let watched = Watched::new(&scratch.saved());
     let operation = watched
@@ -590,18 +619,20 @@ fn delete(sources: &[PathBuf]) -> Outcome {
     })
 }
 
-fn failed(path: &Path, error: u32) -> Listed {
-    Listed {
-        path: path.to_path_buf(),
-        reason: Reason::Failed(error),
-    }
+/// The listed entries without their sizes and places, for the tests that are
+/// about what is listed and why.
+fn rows(listed: &[Listed]) -> Vec<(PathBuf, Reason)> {
+    (listed.iter())
+        .map(|entry| (entry.path.clone(), entry.reason))
+        .collect()
 }
 
-fn skipped(path: &Path) -> Listed {
-    Listed {
-        path: path.to_path_buf(),
-        reason: Reason::Skipped,
-    }
+fn failed(path: &Path, error: u32) -> (PathBuf, Reason) {
+    (path.to_path_buf(), Reason::Failed(error))
+}
+
+fn skipped(path: &Path) -> (PathBuf, Reason) {
+    (path.to_path_buf(), Reason::Skipped(Skipped::Exists))
 }
 
 /// Copies `sources` into `destination` with the walk itself, so a test
@@ -691,15 +722,88 @@ fn copy_listed(
         Names::default()
     };
     let target = Arc::new(Target::new(destination.verbatim, names, false));
+    let below = Arc::new(Below {
+        folder: Arc::clone(target.folder()),
+        names: Vec::new(),
+    });
     let sources = (received.entries.into_iter())
         .map(|selected| Source {
             name: selected.identity.name().to_vec(),
             selected,
+            below: Arc::clone(&below),
             own_folder: false,
             shared: false,
+            before: None,
         })
         .collect();
     copy(sources, target, copying)
+}
+
+/// Files of one transfer can go to several folders below the destination.
+/// Each must arrive in its own, and a junction in the place of one must not
+/// lead a file out of the destination.
+#[test]
+fn a_file_goes_into_its_folder_below_the_destination_and_through_no_link() {
+    let scratch = Scratch::new("below");
+    let paths = [
+        scratch.write(r"src\a.txt", b"first"),
+        scratch.write(r"src\b.txt", b"second"),
+        scratch.write(r"src\c.txt", b"third"),
+    ];
+    let out = scratch.path("out");
+    fs::create_dir_all(out.join("Music")).expect("a folder that stands");
+    fs::create_dir_all(scratch.path("outside")).expect("the junction's target");
+    junction(&out.join("link"), &scratch.path("outside"));
+    let (cancel, progress) = (AtomicBool::new(false), Progress::default());
+    let copying = Copying {
+        plan: CopyPlan::new(
+            VolumeClass::Ssd,
+            &SpeedSettings::automatic(),
+            Layout::OneDisk,
+        ),
+        rule: first_run(Some(Policy::Replace)),
+        moving: false,
+        target: NTFS,
+        cancel: &cancel,
+        closing: &AtomicBool::new(false),
+        pause: &Pause::default(),
+        reach: &Reach::default(),
+        progress: &progress,
+        io: &IoThreads::default(),
+        index: &NoIndex,
+    };
+    let (received, destination) = receive(&paths, Some(&out), &cancel, None).expect("received");
+    let destination = destination.expect("a destination");
+    let names = (destination.names(&mut vec![0u64; LISTING_WORDS], || false))
+        .expect("the destination's names");
+    let target = Arc::new(Target::new(destination.verbatim, names, false));
+    let folders: [&[&str]; 3] = [&["Music", "new"], &["music", "NEW"], &["link"]];
+    let sources = (received.entries.into_iter().zip(folders))
+        .map(|(selected, folder)| Source {
+            name: selected.identity.name().to_vec(),
+            selected,
+            below: Arc::new(Below {
+                folder: out.join(folder.join(r"\")).into(),
+                names: (folder.iter())
+                    .map(|name| name.encode_utf16().collect())
+                    .collect(),
+            }),
+            own_folder: false,
+            shared: false,
+            before: None,
+        })
+        .collect();
+
+    let copied = copy(sources, target, &copying);
+
+    let read = |path: &str| fs::read(out.join(path)).expect("it arrived");
+    assert_eq!(read(r"Music\new\a.txt"), b"first");
+    assert_eq!(read(r"Music\new\b.txt"), b"second");
+    assert_eq!(
+        rows(&copied.listed),
+        [failed(&paths[2], ERROR_ALREADY_EXISTS)]
+    );
+    assert!(files_below(&scratch.path("outside")).is_empty());
 }
 
 fn first_run(choice: Option<Policy>) -> Rule {
@@ -801,8 +905,26 @@ fn a_delete_does_not_wait_for_its_total() {
     drop(release);
 }
 
+/// A delete waits for no disk, and without its disk it would have no drive
+/// card.
+#[test]
+fn a_delete_names_the_disk_that_it_works_on() {
+    let scratch = Scratch::new("delete-disk");
+    let watched = Watched::new(&scratch.saved());
+    let (id, _) = watched.prepared(Request::Delete {
+        sources: vec![scratch.file("gone.txt")],
+    });
+    let devices = (watched.queue.operation(id).expect("prepared")).devices;
+    assert!(!devices.is_empty());
+    assert!(
+        devices
+            .iter()
+            .all(|device| device.access == crate::Access::None)
+    );
+}
+
 /// An ended delete still takes its source from a list that keeps it, and
-/// from no other list, until the window removes it from the queue.
+/// from no other list, until the window releases it.
 #[test]
 fn an_ended_delete_is_taken_only_where_kept() {
     let scratch = Scratch::new("taken");
@@ -817,8 +939,739 @@ fn an_ended_delete_is_taken_only_where_kept() {
     let row = units(&file);
     let taken = watched.taken_when(|taken| !taken.contains(&row, |_| false));
     assert!(taken.contains(&row, |kept| kept == id));
-    watched.queue.remove(id);
+    watched.queue.release(id);
     watched.taken_when(Taken::is_empty);
+}
+
+/// The files that an ended operation lists are the only record of what was
+/// not copied, so they survive a restart, and a file that the person cleared
+/// does not come back. Nothing is left of an operation that lists nothing.
+#[test]
+fn an_ended_operation_keeps_what_it_lists_until_it_is_cleared() {
+    let scratch = Scratch::new("ended");
+    let copy = |sources| Request::Copy {
+        policy: Policy::default(),
+        sources,
+        destination: Destination::Folder(scratch.path("out")),
+        left_out: Vec::new(),
+    };
+    let lists_nothing = copy(vec![scratch.file("a.txt")]);
+    let failing = copy(vec![scratch.path("gone.txt"), scratch.path("lost.txt")]);
+    let loaded = |watched: &Watched| -> Vec<(Request, Vec<Listed>)> {
+        (watched.queue.operations().iter())
+            .map(|operation| {
+                assert!(operation.restored);
+                let State::Ended(outcome) = &operation.state else {
+                    panic!("not ended: {:?}", operation.state)
+                };
+                ((*operation.request).clone(), outcome.listed.clone())
+            })
+            .collect()
+    };
+
+    let watched = Watched::new(&scratch.saved());
+    watched.run(lists_nothing, None);
+    let listed = watched.run(failing.clone(), None).listed;
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    drop(watched);
+
+    let watched = Watched::new(&scratch.saved());
+    assert_eq!(loaded(&watched), [(failing.clone(), listed.clone())]);
+    let id = watched.queue.operations()[0].id;
+    let cleared = HashSet::from([listed[0].clone()]);
+    watched.queue.clear(id, &cleared);
+    drop(watched);
+
+    let watched = Watched::new(&scratch.saved());
+    assert_eq!(loaded(&watched), [(failing, listed[1..].to_vec())]);
+    let id = watched.queue.operations()[0].id;
+    watched.queue.remove(id);
+    drop(watched);
+    assert_eq!(loaded(&Watched::new(&scratch.saved())), []);
+    assert_eq!(reports(&scratch), Vec::<PathBuf>::new());
+}
+
+/// A row of a list: the entry at `path`, which was to go into the folder
+/// `to`.
+fn row(path: &Path, reason: Reason, to: &Path) -> Listed {
+    Listed {
+        path: path.to_path_buf(),
+        reason,
+        size: None,
+        to: Some(Place {
+            folder: to.into(),
+            name: None,
+            before: Before::default(),
+        }),
+        stayed: None,
+    }
+}
+
+/// The row of a delete that could not delete the entry at `path`.
+fn stayed(path: &Path) -> Listed {
+    let entry = open_entry(&verbatim(&units(path)), Access::Inspect, Reparse::Open);
+    let stayed = Stayed::of(&entry.expect("the entry that stays"), None);
+    assert!(stayed.is_some(), "the temporary folder has file IDs");
+    Listed {
+        stayed,
+        ..Listed::new(path.into(), Reason::Failed(ERROR_SHARING_VIOLATION))
+    }
+}
+
+/// `request`, ended, as the saved file and its report keep it.
+fn ended_with(request: &Request, listed: Vec<Listed>) -> saved::Ended {
+    let shortfalls = Shortfalls::default();
+    saved::Ended {
+        report: saved::report_name(OperationId::for_tests(1), 1),
+        request: Arc::new(request.clone()),
+        settings: SpeedSettings::automatic(),
+        outcome: Arc::new(Outcome::new(End::Complete, 0, 0, listed, shortfalls)),
+    }
+}
+
+/// A queue that loaded `request`, ended with `listed`, and its id. A retry
+/// `cut` was running on it since that time when a crash came.
+fn loaded(
+    scratch: &Scratch,
+    (request, listed): (&Request, Vec<Listed>),
+    index: Box<dyn Index>,
+    cut: Option<i64>,
+) -> (Watched, OperationId) {
+    let ended = ended_with(request, listed.clone());
+    let retry = cut.and_then(|started| {
+        let files = (listed.clone(), Retry::Again);
+        let retry = Rerun::new(OperationId::for_tests(1), files, request, &listed);
+        let asked = again::request(request, &listed, Retry::Again).expect("it runs again");
+        saved::SavedRetry::new(&ended.report, &retry, &asked, (started, &ended.settings))
+    });
+    let path = scratch.saved();
+    saved::write_report(&path, &ended).expect("write the report");
+    saved::write(
+        &path,
+        std::iter::empty(),
+        std::iter::once(&ended),
+        retry.iter(),
+    )
+    .expect("write the saved file");
+    let watched = Watched::with_index(&path, index);
+    let id = watched.queue.operations()[0].id;
+    (watched, id)
+}
+
+/// What `id` lists once none of its retries is at work.
+fn settled(watched: &Watched, id: OperationId) -> Vec<Listed> {
+    loop {
+        let operation = watched.queue.operation(id).expect("it keeps its retries");
+        let ended = |retry: &Retrying| matches!(retry.state, State::Ended(_));
+        if operation.retries.iter().all(ended) {
+            let State::Ended(outcome) = operation.state else {
+                panic!("not ended: {:?}", operation.state)
+            };
+            return outcome.listed.clone();
+        }
+        (watched.wakes.recv_timeout(Duration::from_secs(30))).expect("the retry moves on");
+    }
+}
+
+/// Runs everything that `id` lists again, and returns what it lists then.
+fn retried(watched: &Watched, id: OperationId, how: Retry) -> Vec<Listed> {
+    let all = settled(watched, id).into_iter().collect();
+    watched.queue.retry(id, &all, how).expect("a retry");
+    settled(watched, id)
+}
+
+fn copy_to(out: &Path, policy: Policy, sources: Vec<PathBuf>) -> Request {
+    Request::Copy {
+        sources,
+        destination: Destination::Folder(out.to_path_buf()),
+        policy,
+        left_out: Vec::new(),
+    }
+}
+
+/// A retry that wrote a file into the destination itself, or under its old
+/// name, would leave it where nobody looks for it, and take it off the list.
+#[test]
+fn a_retried_file_goes_into_its_folder_and_under_its_name() {
+    let scratch = Scratch::new("retry-place");
+    let out = scratch.path("out");
+    let nested = scratch.write(r"src\Music\2026\a.txt", b"nested");
+    let renamed = scratch.write(r"src\b.txt", b"renamed");
+    let request = copy_to(
+        &out,
+        Policy::default(),
+        vec![scratch.path(r"src\Music"), renamed.clone()],
+    );
+    let failed = Reason::Failed(ERROR_SHARING_VIOLATION);
+    let mut new_name = row(&renamed, failed, &out);
+    new_name.to.as_mut().expect("a place").name = Some("c.txt".into());
+    let listed = vec![row(&nested, failed, &out.join(r"Music\2026")), new_name];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    assert_eq!(retried(&watched, id, Retry::Again), []);
+
+    let arrived = [r"Music\2026\a.txt", "c.txt"].map(PathBuf::from);
+    assert_eq!(files_below(&out), arrived);
+    let operation = watched.queue.operation(id).expect("not released");
+    let both = Retried {
+        done: 2,
+        failed: 0,
+        untried: 0,
+    };
+    assert_eq!(operation.retries[0].retried, Some(both));
+}
+
+/// A typed destination that was refused before it was decided must be
+/// decided at the retry, or the entry could never be copied.
+#[test]
+fn a_retry_decides_a_typed_destination() {
+    let scratch = Scratch::new("retry-typed");
+    let source = scratch.write(r"src\a.txt", b"typed");
+    let to = scratch.path("new.txt");
+    let request = Request::Copy {
+        sources: vec![source.clone()],
+        destination: Destination::Typed(to.clone()),
+        policy: Policy::default(),
+        left_out: Vec::new(),
+    };
+    let refused = Reason::Refused(Refusal::DestinationMissing);
+    let listed = vec![Listed::new(source, refused)];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    assert_eq!(retried(&watched, id, Retry::Again), []);
+    assert_eq!(fs::read(&to).expect("the copy"), b"typed");
+}
+
+/// Retry follows the operation's rule, so it never writes over a file that
+/// the person edited at the destination unless that rule or the button says
+/// so. What the rule keeps stays on the list.
+#[test]
+fn only_replace_or_the_rule_writes_over_an_edited_file() {
+    let failed = Reason::Failed(ERROR_SHARING_VIOLATION);
+    let newer = Reason::Skipped(Skipped::Newer);
+    let exists = Reason::Skipped(Skipped::Exists);
+    for (policy, reason, how, replaced, numbered, left) in [
+        (
+            Policy::UpdateNewer,
+            failed,
+            Retry::Again,
+            false,
+            false,
+            Some(newer),
+        ),
+        (
+            Policy::Skip,
+            failed,
+            Retry::Again,
+            false,
+            false,
+            Some(exists),
+        ),
+        (Policy::KeepBoth, failed, Retry::Again, false, true, None),
+        (
+            Policy::UpdateChanged,
+            failed,
+            Retry::Again,
+            true,
+            false,
+            None,
+        ),
+        (
+            Policy::UpdateNewer,
+            newer,
+            Retry::Replace,
+            true,
+            false,
+            None,
+        ),
+        (
+            Policy::UpdateNewer,
+            newer,
+            Retry::KeepBoth,
+            false,
+            true,
+            None,
+        ),
+    ] {
+        let scratch = Scratch::new("retry-edited");
+        let source = scratch.write(r"src\a.txt", b"source");
+        set_modified(&source, SystemTime::now() - Duration::from_secs(3600));
+        let edited = scratch.write(r"out\a.txt", b"edited by the person");
+        let out = scratch.path("out");
+        let request = copy_to(&out, policy, vec![source.clone()]);
+        let listed = vec![row(&source, reason, &out)];
+        let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+        let listed = retried(&watched, id, how);
+
+        let case = format!("{policy:?} {how:?}");
+        let reasons: Vec<_> = listed.iter().map(|entry| entry.reason).collect();
+        assert_eq!(reasons, Vec::from_iter(left), "{case}");
+        let is_replaced = fs::read(&edited).expect("the file there") == b"source";
+        assert_eq!(is_replaced, replaced, "{case}");
+        assert_eq!(out.join("a (2).txt").exists(), numbered, "{case}");
+    }
+}
+
+/// After a full disk Keep both must not copy what had arrived a second time
+/// under a number.
+#[test]
+fn a_retry_after_a_full_disk_copies_only_the_rest() {
+    let scratch = Scratch::new("retry-full");
+    let out = scratch.path("out");
+    let arrived = scratch.write(r"src\tree\a.txt", b"arrived");
+    scratch.write(r"src\tree\b.txt", b"rest");
+    fs::create_dir_all(out.join("tree")).expect("the folder that was made");
+    fs::copy(&arrived, out.join(r"tree\a.txt")).expect("what had arrived");
+    let tree = scratch.path(r"src\tree");
+    let request = copy_to(&out, Policy::KeepBoth, vec![tree.clone()]);
+    let listed = vec![row(&tree, Reason::NoSpace, &out)];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    assert_eq!(retried(&watched, id, Retry::Again), []);
+
+    let whole = [r"tree\a.txt", r"tree\b.txt"].map(PathBuf::from);
+    assert_eq!(files_below(&out), whole);
+}
+
+/// Of two selected files with one name the first arrived. A retry of the
+/// second, which knows only its own file, must not replace it.
+#[test]
+fn a_retry_never_replaces_the_copy_of_another_selected_file() {
+    let scratch = Scratch::new("retry-shared");
+    let out = scratch.path("out");
+    let first = scratch.path(r"src\one\r.txt");
+    let second = scratch.write(r"src\two\r.txt", b"second");
+    scratch.write(r"out\r.txt", b"the first");
+    let request = copy_to(&out, Policy::UpdateChanged, vec![first, second.clone()]);
+    let listed = vec![row(&second, Reason::Failed(ERROR_SHARING_VIOLATION), &out)];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    assert_eq!(retried(&watched, id, Retry::Again), []);
+    assert_eq!(fs::read(out.join("r.txt")).expect("r.txt"), b"the first");
+    assert_eq!(fs::read(out.join("r (2).txt")).expect("r (2)"), b"second");
+}
+
+/// A retried move takes its source along. A source that somebody deleted
+/// since stays listed, also when a file of its name is at the destination:
+/// "moved" would be a lie about a file that is lost.
+#[test]
+fn a_retried_move_does_not_take_a_missing_source_for_moved() {
+    let scratch = Scratch::new("retry-move");
+    let out = scratch.path("out");
+    let source = scratch.write(r"src\a.txt", b"moved");
+    let gone = scratch.path(r"src\gone.txt");
+    scratch.write(r"out\gone.txt", b"another file");
+    let request = Request::Move {
+        sources: vec![source.clone(), gone.clone()],
+        destination: Destination::Folder(out.clone()),
+        policy: Policy::default(),
+        left_out: Vec::new(),
+    };
+    let held = Reason::Failed(ERROR_SHARING_VIOLATION);
+    let listed = vec![row(&source, held, &out), row(&gone, held, &out)];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    let listed = retried(&watched, id, Retry::Again);
+
+    assert_eq!(rows(&listed), [failed(&gone, ERROR_FILE_NOT_FOUND)]);
+    assert!(!source.exists());
+    assert_eq!(fs::read(out.join("a.txt")).expect("the file"), b"moved");
+}
+
+/// A retried delete deletes the file that failed and the folders that it
+/// empties. A file that a program put into one of them since the delete is
+/// nothing that the person chose, and must stay.
+#[test]
+fn a_retried_delete_leaves_what_came_later() {
+    let scratch = Scratch::new("retry-delete");
+    let watched = Watched::new(&scratch.saved());
+    for later in [false, true] {
+        let tree = scratch.path(format!("tree-{later}"));
+        let file = scratch.file(tree.join(r"sub\held.txt"));
+        scratch.file(tree.join("beside.txt"));
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only
+            .open(&file)
+            .expect("hold the file");
+        let sources = vec![tree.clone()];
+        let (id, _) = watched.prepared(Request::Delete { sources });
+        watched.queue.submit(id).expect("prepared");
+        let listed = watched.ended(id).listed;
+        assert_eq!(rows(&listed), [failed(&file, ERROR_SHARING_VIOLATION)]);
+        drop(handle);
+        let added = tree.join(r"sub\later.txt");
+        if later {
+            scratch.file(&added);
+        }
+
+        assert_eq!(retried(&watched, id, Retry::Again), []);
+
+        assert!(!file.exists());
+        assert_eq!((added.exists(), tree.exists()), (later, later));
+    }
+}
+
+/// Nobody has seen what a folder holds that the delete could not read, so its
+/// retry deletes what was there then and leaves what was created since. Of a
+/// folder that the delete had emptied it deletes nothing but the folder. Both
+/// stay on the list with what they hold.
+#[test]
+fn a_retried_folder_keeps_what_was_created_since() {
+    let scratch = Scratch::new("retry-delete-folder");
+    let [unread, emptied] = [r"tree\unread", r"tree\emptied"].map(|path| scratch.path(path));
+    let old = scratch.file(r"tree\unread\deep\old.txt");
+    let later = scratch.file(r"tree\unread\deep\later.txt");
+    let created = SystemTime::now() + Duration::from_secs(3600);
+    (fs::OpenOptions::new().write(true).open(&later))
+        .and_then(|file| file.set_times(FileTimes::new().set_created(created)))
+        .expect("set the creation time");
+    let added = scratch.file(r"tree\emptied\added.txt");
+    let mut listed = vec![stayed(&unread), stayed(&emptied)];
+    listed[1].stayed.as_mut().expect("known").emptied = true;
+    let request = Request::Delete {
+        sources: vec![scratch.path("tree")],
+    };
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    let mut left = rows(&retried(&watched, id, Retry::Again));
+    left.sort_by(|(one, _), (other, _)| one.cmp(other));
+
+    let not_empty = 145;
+    let deep = unread.join("deep");
+    let expected = [failed(&emptied, not_empty), failed(&deep, not_empty)];
+    assert_eq!(left, expected);
+    assert!(!old.exists());
+    assert!(later.exists() && added.exists());
+}
+
+/// Since the delete a folder can have become a link to files that the person
+/// did not choose, and another file can have the name of the one that failed.
+/// A retry that went by the path would delete those.
+#[test]
+fn a_retried_delete_touches_neither_a_link_nor_another_file() {
+    let scratch = Scratch::new("retry-delete-other");
+    let linked = scratch.file(r"tree\sub\linked.txt");
+    let reused = scratch.file(r"tree\reused.txt");
+    let listed = vec![stayed(&linked), stayed(&reused)];
+    fs::rename(scratch.path(r"tree\sub"), scratch.path("outside")).expect("move the folder");
+    junction(&scratch.path(r"tree\sub"), &scratch.path("outside"));
+    let another = scratch.write("another.txt", b"another");
+    fs::rename(&another, &reused).expect("replace the file");
+    let request = Request::Delete {
+        sources: vec![scratch.path("tree")],
+    };
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    let left = retried(&watched, id, Retry::Again);
+
+    assert_eq!(rows(&left), [(reused.clone(), Reason::SourceChanged)]);
+    assert_eq!(fs::read(&reused).expect("the other file"), b"another");
+    assert!(scratch.path(r"outside\linked.txt").exists());
+}
+
+/// A drive that is away does not make its files deleted. They stay listed,
+/// and the retry works once the drive is back.
+#[test]
+fn a_retried_delete_does_not_take_a_missing_drive_for_deleted() {
+    let scratch = Scratch::new("retry-delete-away");
+    let file = scratch.file(r"tree\a.txt");
+    let mut away = stayed(&file);
+    let known = away.stayed.as_mut().expect("known");
+    known.volume ^= 1;
+    fs::remove_file(&file).expect("another drive has no such file");
+    let request = Request::Delete {
+        sources: vec![scratch.path("tree")],
+    };
+    let (watched, id) = loaded(&scratch, (&request, vec![away]), Box::new(NoIndex), None);
+
+    let left = retried(&watched, id, Retry::Again);
+
+    assert_eq!(rows(&left), [failed(&file, ERROR_FILE_NOT_FOUND)]);
+    assert!(request.can_retry(&left[0], Retry::Again));
+    assert!(scratch.path("tree").exists());
+}
+
+/// A first run deletes the source folders that it empties. After a retry of
+/// the last file they would stay behind empty, but one that holds another
+/// file, and one that the person did not select, must stay.
+#[test]
+fn a_retried_move_deletes_only_the_folders_that_it_emptied() {
+    let scratch = Scratch::new("retry-move-folders");
+    let out = scratch.path("out");
+    let moved = scratch.file(r"src\all\deep\a.txt");
+    let beside = scratch.file(r"src\part\deep\b.txt");
+    let kept = scratch.file(r"src\part\kept.txt");
+    let request = Request::Move {
+        sources: vec![scratch.path(r"src\all"), scratch.path(r"src\part")],
+        destination: Destination::Folder(out.clone()),
+        policy: Policy::default(),
+        left_out: Vec::new(),
+    };
+    let held = Reason::Failed(ERROR_SHARING_VIOLATION);
+    let listed = vec![
+        row(&moved, held, &out.join(r"all\deep")),
+        row(&beside, held, &out.join(r"part\deep")),
+    ];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    assert_eq!(retried(&watched, id, Retry::Again), []);
+
+    let arrived = [r"all\deep\a.txt", r"part\deep\b.txt"].map(PathBuf::from);
+    assert_eq!(files_below(&out), arrived);
+    assert!(!scratch.path(r"src\all").exists());
+    assert!(!scratch.path(r"src\part\deep").exists());
+    assert!(kept.exists());
+
+    // Not selected, so it stays although it is empty.
+    let scratch = Scratch::new("retry-move-file");
+    let source = scratch.file(r"src\a.txt");
+    let out = scratch.path("out");
+    let request = Request::Move {
+        sources: vec![source.clone()],
+        destination: Destination::Folder(out.clone()),
+        policy: Policy::default(),
+        left_out: Vec::new(),
+    };
+    let listed = vec![row(&source, held, &out)];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+    assert_eq!(retried(&watched, id, Retry::Again), []);
+    assert!(scratch.path("src").exists());
+}
+
+/// The retry of a file of a Mirror copies that file. It must not delete the
+/// extras, which the person approved for the folders as they were.
+#[test]
+fn a_retried_mirror_copies_and_deletes_nothing() {
+    let scratch = Scratch::new("retry-mirror");
+    let (source, out) = (scratch.path("src"), scratch.path("out"));
+    let file = scratch.write(r"src\sub\a.txt", b"new");
+    let extra = scratch.file(r"out\sub\extra.txt");
+    let request = Request::Synchronize {
+        source,
+        destination: out.clone(),
+        mirror: true,
+    };
+    let held = Reason::Failed(ERROR_SHARING_VIOLATION);
+    let listed = vec![row(&file, held, &out.join("sub"))];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+
+    assert_eq!(retried(&watched, id, Retry::Again), []);
+
+    assert_eq!(fs::read(out.join(r"sub\a.txt")).expect("the copy"), b"new");
+    assert!(extra.exists());
+}
+
+/// The list is the only record of what was not copied. Clear and Cancel
+/// while a retry prepares, and while a second one waits behind it, must
+/// leave every file of them listed.
+#[test]
+fn clear_and_cancel_keep_the_files_that_a_retry_has() {
+    let scratch = Scratch::new("retry-cancel");
+    let out = scratch.path("out");
+    scratch.file(r"src\tree\a.txt");
+    let (tree, file) = (scratch.path(r"src\tree"), scratch.file(r"src\b.txt"));
+    let request = copy_to(&out, Policy::default(), vec![tree.clone(), file.clone()]);
+    let held = Reason::Failed(ERROR_SHARING_VIOLATION);
+    let listed = vec![row(&tree, held, &out), row(&file, held, &out)];
+    // The totals of the folder hold the first retry in its prepare.
+    let (release, answer) = mpsc::channel();
+    let index = Box::new(Held(Mutex::new(answer)));
+    let (watched, id) = loaded(&scratch, (&request, listed.clone()), index, None);
+    let press = |entry: &Listed| {
+        let chosen = HashSet::from([entry.clone()]);
+        watched.queue.retry(id, &chosen, Retry::Again)
+    };
+    let first = press(&listed[0]).expect("a retry");
+    assert_eq!(press(&listed[0]), None, "the first one has it");
+    press(&listed[1]).expect("a second retry");
+    let operation = watched.queue.operation(id).expect("it is there");
+    assert_eq!(operation.retries[0].id, first);
+    assert!(
+        matches!(&operation.retries[1].state, State::Waiting { on, .. } if on[..] == [id]),
+        "{:?}",
+        operation.retries
+    );
+
+    watched.queue.remove(id);
+    watched.queue.cancel(id);
+    drop(release);
+
+    assert_eq!(settled(&watched, id), listed);
+    assert!(!out.exists());
+}
+
+/// A crash leaves an unfinished file with a recent date. Continue finishes
+/// it. After Dismiss the next Retry must do so too, instead of keeping it as
+/// the person's newer file.
+#[test]
+fn a_retry_that_a_crash_cut_loses_neither_the_list_nor_the_file() {
+    for dismissed in [false, true] {
+        let scratch = Scratch::new("retry-crash");
+        let out = scratch.path("out");
+        let source = scratch.write(r"src\a.txt", b"the whole file");
+        set_modified(&source, SystemTime::now() - Duration::from_secs(3600));
+        let started = system_time();
+        let copy = scratch.write(r"out\a.txt", b"the wh");
+        let request = copy_to(&out, Policy::default(), vec![source.clone()]);
+        let listed = vec![row(&source, Reason::Failed(ERROR_SHARING_VIOLATION), &out)];
+        let ended = (&request, listed.clone());
+        let (watched, id) = loaded(&scratch, ended, Box::new(NoIndex), Some(started));
+        let operation = watched.queue.operation(id).expect("it is loaded");
+        assert!(matches!(operation.retries[0].state, State::Interrupted));
+
+        if dismissed {
+            watched.queue.dismiss(id).expect("interrupted");
+            assert_eq!(rows(&settled(&watched, id)), rows(&listed));
+            drop(watched);
+            let watched = Watched::new(&scratch.saved());
+            let id = watched.queue.operations()[0].id;
+            assert_eq!(retried(&watched, id, Retry::Again), []);
+        } else {
+            watched.queue.resume(id).expect("interrupted");
+            assert_eq!(settled(&watched, id), []);
+        }
+        let whole = fs::read(&copy).expect("the copy");
+        assert_eq!(whole, b"the whole file", "dismissed: {dismissed}");
+    }
+}
+
+/// A version that does not know retries must not find one among the
+/// operations, because it would copy the files into the destination itself,
+/// and a damaged one must cost only itself.
+#[test]
+fn a_damaged_retry_leaves_the_list_whole() {
+    let scratch = Scratch::new("retry-damaged");
+    let out = scratch.path("out");
+    let source = scratch.file(r"src\a.txt");
+    let request = copy_to(&out, Policy::default(), vec![source.clone()]);
+    let listed = vec![row(&source, Reason::NoSpace, &out)];
+    drop(loaded(
+        &scratch,
+        (&request, listed.clone()),
+        Box::new(NoIndex),
+        Some(1),
+    ));
+    let text = fs::read(scratch.saved()).expect("the saved file");
+    let mut file: serde_json::Value = serde_json::from_slice(&text).expect("JSON");
+    assert_eq!(file["operations"], serde_json::json!([]));
+    file["retries"][0]["files"]["folders"] = serde_json::json!([]);
+    fs::write(scratch.saved(), file.to_string()).expect("damage the retry");
+
+    let watched = Watched::new(&scratch.saved());
+    let operations = watched.queue.operations();
+    assert!(operations[0].retries.is_empty());
+    assert_eq!(settled(&watched, operations[0].id), listed);
+}
+
+/// The report files of the scratch folder's queues.
+fn reports(scratch: &Scratch) -> Vec<PathBuf> {
+    (fs::read_dir(scratch.path("")).expect("the test folder"))
+        .map(|entry| entry.expect("an entry").path())
+        .filter(|path| path.to_string_lossy().contains("operations-report-"))
+        .collect()
+}
+
+/// A crash or an edit can damage the report. The window still starts, and
+/// the operation shows, so the person can clear it.
+#[test]
+fn a_damaged_report_loads_as_an_operation_without_files() {
+    let scratch = Scratch::new("damaged-report");
+    let copy = Request::Copy {
+        policy: Policy::default(),
+        sources: vec![scratch.path("gone.txt")],
+        destination: Destination::Folder(scratch.path("out")),
+        left_out: Vec::new(),
+    };
+    Watched::new(&scratch.saved()).run(copy, None);
+    let [report] = &reports(&scratch)[..] else {
+        panic!("one report");
+    };
+    fs::write(report, b"{").expect("damage the report");
+    let operations = Watched::new(&scratch.saved()).queue.operations();
+    let [operation] = &operations[..] else {
+        panic!("one operation: {operations:?}");
+    };
+    assert!(matches!(&*operation.request, Request::Copy { sources, .. } if sources.is_empty()));
+    assert!(matches!(&operation.state, State::Ended(outcome) if outcome.listed.is_empty()));
+}
+
+/// A refused operation copied nothing, and only its list says what. A paste
+/// whose files are gone has no entries, so it is listed itself. The typed
+/// destination that prepare did not decide is still there after a restart.
+#[test]
+fn a_refused_operation_lists_its_entries_or_itself() {
+    let scratch = Scratch::new("refused");
+    let folder = scratch.path("folder");
+    fs::create_dir(&folder).expect("a source");
+    let copy = |sources, destination| Request::Copy {
+        policy: Policy::default(),
+        sources,
+        destination,
+        left_out: Vec::new(),
+    };
+    let typed = copy(
+        vec![folder.clone()],
+        Destination::Typed(folder.join("inside")),
+    );
+    let out = scratch.path("out");
+    let paste = copy(Vec::new(), Destination::Folder(out.clone()));
+
+    let watched = Watched::new(&scratch.saved());
+    let refused = watched
+        .queue
+        .prepare(typed.clone(), SpeedSettings::automatic());
+    let intake = watched
+        .queue
+        .accept(paste.clone(), SpeedSettings::automatic());
+    watched.queue.fail_intake(intake);
+    let inside = Reason::Refused(Refusal::DestinationInsideSource);
+    let unavailable = Reason::Refused(Refusal::SourceUnavailable);
+    let expected = [
+        vec![Listed::new(folder, inside)],
+        vec![Listed::new(out, unavailable)],
+    ];
+    for (id, expected) in [refused, intake].into_iter().zip(&expected) {
+        assert_eq!(&watched.ended(id).listed, expected);
+    }
+    drop(watched);
+
+    let operations = Watched::new(&scratch.saved()).queue.operations();
+    let requests: Vec<&Request> = (operations.iter())
+        .map(|operation| &*operation.request)
+        .collect();
+    assert_eq!(requests, [&typed, &paste]);
+}
+
+/// The window says how many files failed while a copy runs, which can be for
+/// hours. A file that the person's choice left alone is not one of them.
+#[test]
+fn a_run_counts_only_its_failures() {
+    let scratch = Scratch::new("failed-count");
+    let sources = [scratch.file(r"src\kept.txt"), scratch.file(r"src\clash")];
+    scratch.file(r"out\kept.txt");
+    fs::create_dir(scratch.path(r"out\clash")).expect("a folder of the file's name");
+    let (cancel, progress) = (AtomicBool::new(false), Progress::default());
+    let copying = Copying {
+        plan: CopyPlan::new(
+            VolumeClass::Ssd,
+            &SpeedSettings::automatic(),
+            Layout::OneDisk,
+        ),
+        rule: first_run(Some(Policy::Skip)),
+        moving: false,
+        target: NTFS,
+        cancel: &cancel,
+        closing: &AtomicBool::new(false),
+        pause: &Pause::default(),
+        reach: &Reach::default(),
+        progress: &progress,
+        io: &IoThreads::default(),
+        index: &NoIndex,
+    };
+    let listed = copy_with(&sources, &scratch.path("out"), &copying).listed;
+    assert_eq!((listed.len(), progress.failed()), (2, 1));
 }
 
 /// A delete takes its source from the lists while it prepares and asks,
@@ -916,7 +1769,10 @@ fn a_held_file_fails_alone() {
     let outcome = delete(std::slice::from_ref(&tree));
     drop(handle);
     assert_eq!(outcome.end, End::Complete);
-    assert_eq!(outcome.listed, [failed(&held, ERROR_SHARING_VIOLATION)]);
+    assert_eq!(
+        rows(&outcome.listed),
+        [failed(&held, ERROR_SHARING_VIOLATION)]
+    );
     assert!(held.exists());
     assert!(!tree.join(r"sub\other.txt").exists());
     assert!(!tree.join("beside").exists());
@@ -969,7 +1825,7 @@ fn many_entries_of_one_folder_are_read_from_its_listing() {
         .collect();
     sources.push(sources[0].with_file_name("FILE 00.TXT"));
     let gone = scratch.path(r"many\gone.txt");
-    sources.push(gone.clone());
+    sources.push(gone);
     let cancel = AtomicBool::new(false);
     let paths: Vec<Vec<u16>> = (sources.iter())
         .map(|source| source.as_os_str().encode_wide().collect())
@@ -988,8 +1844,7 @@ fn many_entries_of_one_folder_are_read_from_its_listing() {
 
     let (received, _) = receive(&sources, None, &cancel, None).expect("no destination");
     assert_eq!(received.entries.len(), 20);
-    let gone: Vec<u16> = gone.as_os_str().encode_wide().collect();
-    assert_eq!(received.missing, [gone]);
+    assert_eq!(received.missing, [21]);
 }
 
 /// Each method copies a whole tree: the plans of a share, a hard disk, USB
@@ -1125,6 +1980,7 @@ fn each_choice_applies_to_its_conflicts() {
             policy: choice,
             sources: vec![same.clone(), clash.clone()],
             destination: Destination::Folder(out.clone()),
+            left_out: Vec::new(),
         });
 
         watched.queue.submit(id).expect("prepared");
@@ -1135,16 +1991,16 @@ fn each_choice_applies_to_its_conflicts() {
         assert_eq!(read(r"clash\inside.txt").as_deref(), Some(&b"old"[..]));
         match choice {
             Policy::Replace | Policy::UpdateChanged | Policy::UpdateNewer => {
-                assert_eq!(outcome.listed, [refused]);
+                assert_eq!(rows(&outcome.listed), [refused]);
                 assert_eq!(read("same.txt").as_deref(), Some(&b"new"[..]));
             }
             Policy::Skip => {
                 assert_eq!(outcome.listed.len(), 2);
-                assert!(outcome.listed.contains(&skipped(&same)));
+                assert!(rows(&outcome.listed).contains(&skipped(&same)));
                 assert_eq!(read("same.txt").as_deref(), Some(&b"old"[..]));
             }
             Policy::KeepBoth => {
-                assert_eq!(outcome.listed, [refused]);
+                assert_eq!(rows(&outcome.listed), [refused]);
                 assert_eq!(read("same.txt").as_deref(), Some(&b"old"[..]));
                 assert_eq!(read("same (2).txt").as_deref(), Some(&b"new"[..]));
             }
@@ -1152,7 +2008,8 @@ fn each_choice_applies_to_its_conflicts() {
     }
 }
 
-/// The accepted default also governs files that appear after preparation.
+/// The accepted default also governs files that appear after preparation: a
+/// newer one stays.
 #[test]
 fn a_conflict_after_prepare_uses_the_accepted_policy() {
     let scratch = Scratch::new("late");
@@ -1164,13 +2021,15 @@ fn a_conflict_after_prepare_uses_the_accepted_policy() {
         policy: crate::Policy::default(),
         sources: vec![source.clone()],
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     });
 
     scratch.write(r"out\a.txt", b"someone's");
     watched.queue.submit(id).expect("prepared");
     let outcome = watched.ended(id);
-    assert!(outcome.listed.is_empty());
-    assert_eq!(fs::read(out.join("a.txt")).expect("updated"), b"new");
+    let newer = Reason::Skipped(Skipped::Newer);
+    assert_eq!(rows(&outcome.listed), [(source, newer)]);
+    assert_eq!(fs::read(out.join("a.txt")).expect("kept"), b"someone's");
 }
 
 #[test]
@@ -1184,6 +2043,7 @@ fn unchanged_files_complete_a_repeated_copy_and_keep_move_sources() {
         sources: vec![source.clone()],
         destination: Destination::Folder(destination.clone()),
         policy: Policy::UpdateChanged,
+        left_out: Vec::new(),
     };
     assert!(watched.run(request(), None).succeeded);
     // Same length with changed contents deliberately demonstrates metadata selection.
@@ -1202,14 +2062,11 @@ fn unchanged_files_complete_a_repeated_copy_and_keep_move_sources() {
             sources: vec![source.clone()],
             destination: Destination::Folder(destination.clone()),
             policy: Policy::UpdateChanged,
+            left_out: Vec::new(),
         },
         None,
     );
-    let kept = Listed {
-        path: source.clone(),
-        reason: Reason::SourceKept,
-    };
-    assert_eq!(moved.listed, [kept]);
+    assert_eq!(rows(&moved.listed), [(source.clone(), Reason::SourceKept)]);
     assert_eq!(fs::read(source).unwrap(), b"edited");
 }
 
@@ -1254,6 +2111,7 @@ fn gozlerds_totals_count_and_refuse_too_little_space() {
         policy: crate::Policy::default(),
         sources,
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     };
     {
         let below = Total {
@@ -1273,11 +2131,157 @@ fn gozlerds_totals_count_and_refuse_too_little_space() {
         bytes: u64::MAX / 2,
     };
     let watched = Watched::with_index(&scratch.saved(), Box::new(Answers(huge)));
-    let id = (watched.queue).prepare(copy(vec![folder]), SpeedSettings::automatic());
-    match watched.ended(id).end {
+    match watched.run(copy(vec![folder]), None).end {
         End::Refused(Refusal::TooLittleSpace { .. }) => {}
         end => panic!("not refused: {end:?}"),
     }
+}
+
+/// One item that is too large must not stop the others, must not be missing
+/// without a word, and must count as a failure only when no dialog told the
+/// person about it.
+#[test]
+fn an_item_without_room_is_listed_and_the_others_are_copied() {
+    let scratch = Scratch::new("no-room");
+    let folder = scratch.path(r"src\folder");
+    scratch.file(r"src\folder\a.txt");
+    let small = scratch.write(r"src\small.txt", b"small");
+    let out = scratch.path("out");
+    let huge = Total {
+        items: 1,
+        bytes: u64::MAX / 2,
+    };
+    let unticked = LeftOut {
+        path: scratch.path(r"src\unticked"),
+        size: Some(7),
+        cause: NoFit::NoSpace,
+    };
+    let watched = Watched::with_index(&scratch.saved(), Box::new(Answers(huge)));
+    let outcome = watched.run(
+        Request::Copy {
+            sources: vec![folder.clone(), small],
+            destination: Destination::Folder(out.clone()),
+            policy: Policy::default(),
+            left_out: vec![unticked.clone()],
+        },
+        None,
+    );
+    assert_eq!(outcome.end, End::Complete);
+    assert!(!outcome.succeeded);
+    assert_eq!(fs::read(out.join("small.txt")).expect("copied"), b"small");
+    assert!(!out.join("folder").exists());
+    let left_out = Reason::LeftOut(NoFit::NoSpace);
+    assert_eq!(
+        rows(&outcome.listed),
+        [(unticked.path, left_out), (folder, Reason::NoSpace)]
+    );
+    assert!(Reason::NoSpace.is_failure() && !left_out.is_failure());
+}
+
+/// A folder that merges into one at the destination must not fill the disk
+/// before anybody learns that it does not fit.
+#[test]
+fn a_merging_folder_without_room_is_refused() {
+    let scratch = Scratch::new("merge-no-room");
+    scratch.file(r"src\folder\a.txt");
+    fs::create_dir_all(scratch.path(r"out\folder")).expect("a folder to merge into");
+    let compared = Compared {
+        missing: ClassTotals {
+            files: 1,
+            bytes: u64::MAX / 2,
+            ..ClassTotals::default()
+        },
+        complete: true,
+        ..Compared::default()
+    };
+    let index = Compares(compared, Arc::default());
+    let watched = Watched::with_index(&scratch.saved(), Box::new(index));
+    let request = Request::Copy {
+        sources: vec![scratch.path(r"src\folder")],
+        destination: Destination::Folder(scratch.path("out")),
+        policy: Policy::default(),
+        left_out: Vec::new(),
+    };
+    match watched.run(request, None).end {
+        End::Refused(Refusal::TooLittleSpace { .. }) => {}
+        end => panic!("not refused: {end:?}"),
+    }
+}
+
+/// The dialog must say how many files each rule replaces and what the drive
+/// loses, for the folder that a typed junction leads to; a wrong number here
+/// is a file that the person did not know would be overwritten.
+#[test]
+fn the_facts_count_what_each_rule_replaces_and_uses() {
+    let scratch = Scratch::new("facts");
+    let file = scratch.write(r"src\a.txt", b"1234567");
+    let folder = scratch.path(r"src\folder");
+    scratch.file(r"src\folder\b.txt");
+    let there = scratch.write(r"out\A.TXT", b"1234");
+    let hour = Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(&there)
+        .and_then(|there| there.set_modified(SystemTime::now() - hour))
+        .expect("make the file there older");
+    fs::create_dir_all(scratch.path(r"out\folder")).expect("a folder to merge into");
+    let link = scratch.path("link");
+    junction(&link, &scratch.path("out"));
+    let class = |files, bytes, there_bytes| ClassTotals {
+        files,
+        bytes,
+        there_bytes,
+        largest: bytes,
+    };
+    let compared = Compared {
+        missing: class(1, 1000, 0),
+        older: class(2, 100, 90),
+        newer: class(3, 10, 30),
+        complete: true,
+        ..Compared::default()
+    };
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let index = Compares(compared, Arc::clone(&asked));
+    let watched = Watched::with_index(&scratch.saved(), Box::new(index));
+    let request = Request::Copy {
+        sources: vec![file, folder],
+        destination: Destination::Folder(link),
+        policy: Policy::default(),
+        left_out: Vec::new(),
+    };
+    let facts = watched.queue.facts(&request, None, &Arc::default());
+    let used = |policy| {
+        let used: crate::Amount = facts.entries.iter().map(|entry| entry.uses(policy)).sum();
+        used.exact()
+    };
+    let replaced = |policy| {
+        let replaced: crate::Classes =
+            (facts.entries.iter().map(|entry| entry.replaces(policy))).sum();
+        [replaced.older.exact(), replaced.newer.exact()]
+    };
+    assert_eq!(replaced(Policy::UpdateNewer), [Some(3), Some(0)]);
+    assert_eq!(replaced(Policy::UpdateChanged), [Some(3), Some(3)]);
+    assert_eq!(used(Policy::UpdateNewer), Some(7 - 4 + 1000 + 100 - 90));
+    assert_eq!(used(Policy::KeepBoth), Some(7 + 1000 + 100 + 10));
+    assert_eq!(used(Policy::Skip), Some(1000));
+
+    let out = open_entry(
+        &verbatim(&units(&scratch.path("out"))),
+        Access::Inspect,
+        Reparse::Follow,
+    );
+    let out = out.and_then(|out| out.identity()).expect("the target");
+    let asked = asked.lock().expect("no test thread panics");
+    assert!(matches!(
+        &asked[..],
+        [CompareRequest { into: gozler_core::proto::Destination::Folder { file_id, .. }, .. }]
+            if file_id.0 == out.file_id
+    ));
+
+    let unknown = Watched::with_index(&scratch.path("other.json"), Box::new(NoIndex));
+    let facts = unknown.queue.facts(&request, None, &Arc::default());
+    assert_eq!(facts.entries[1].uses(Policy::UpdateNewer).most, None);
+    assert_eq!(facts.entries[0].uses(Policy::UpdateNewer).exact(), Some(3));
 }
 
 /// A hidden, read-only file can take the final name after listing. The accepted
@@ -1292,10 +2296,10 @@ fn a_file_that_takes_the_final_name_gets_the_choice() {
     let ring = CopyPlan::new(VolumeClass::HardDisk, &ring_settings(), Layout::TwoDisks);
     for (engine, plan) in [("windows", windows), ("ring", ring)] {
         for choice in [
-            None,
-            Some(Policy::Skip),
-            Some(Policy::KeepBoth),
-            Some(Policy::Replace),
+            Policy::UpdateChanged,
+            Policy::Skip,
+            Policy::KeepBoth,
+            Policy::Replace,
         ] {
             let case = format!("{engine} {choice:?}");
             let scratch = Scratch::new("final");
@@ -1309,20 +2313,24 @@ fn a_file_that_takes_the_final_name_gets_the_choice() {
                 .status()
                 .expect("attrib");
             assert!(status.success());
-            let listed =
-                copy_unlisted(std::slice::from_ref(&source), &out, plan, first_run(choice));
+            let listed = copy_unlisted(
+                std::slice::from_ref(&source),
+                &out,
+                plan,
+                first_run(Some(choice)),
+            );
             let read = |name: &str| fs::read(out.join(name)).ok();
             match choice {
-                Some(Policy::Skip) => {
-                    assert_eq!(listed, [skipped(&source)], "{case}");
+                Policy::Skip => {
+                    assert_eq!(rows(&listed), [skipped(&source)], "{case}");
                     assert_eq!(read("a.txt").as_deref(), Some(&b"theirs"[..]), "{case}");
                 }
-                Some(Policy::KeepBoth) => {
+                Policy::KeepBoth => {
                     assert_eq!(listed, [], "{case}");
                     assert_eq!(read("a.txt").as_deref(), Some(&b"theirs"[..]), "{case}");
                     assert_eq!(read("a (2).txt").as_deref(), Some(&b"ours"[..]), "{case}");
                 }
-                None | Some(Policy::Replace | Policy::UpdateChanged | Policy::UpdateNewer) => {
+                Policy::Replace | Policy::UpdateChanged | Policy::UpdateNewer => {
                     assert_eq!(listed, [], "{case}");
                     assert_eq!(read("a.txt").as_deref(), Some(&b"ours"[..]), "{case}");
                 }
@@ -1344,7 +2352,7 @@ fn a_link_at_the_destination_is_never_written_through() {
     );
     let ring = CopyPlan::new(VolumeClass::HardDisk, &ring_settings(), Layout::TwoDisks);
     let continued = Rule {
-        choice: None,
+        choice: Some(Policy::UpdateChanged),
         run: Run::Continue {
             started: Some(system_time() - 10_000_000),
         },
@@ -1380,7 +2388,7 @@ fn a_link_at_the_destination_is_never_written_through() {
             assert!(!fs::symlink_metadata(&link).expect("a copy").is_symlink());
             assert!(fs::read(&link).expect("the copy") == fs::read(&source).expect("source"));
         } else {
-            assert_eq!(listed, [skipped(&source)], "{case}");
+            assert_eq!(rows(&listed), [skipped(&source)], "{case}");
             assert!(fs::symlink_metadata(&link).expect("the link").is_symlink());
         }
     }
@@ -1505,6 +2513,7 @@ fn files_of_two_merged_folders_never_replace_each_other() {
         policy: Policy::Replace,
         sources: vec![scratch.path(r"one\a"), scratch.path(r"two\a")],
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     });
     watched.queue.submit(id).expect("prepared");
     let outcome = watched.ended(id);
@@ -1528,6 +2537,7 @@ fn a_cancelled_copy_leaves_no_partial_file() {
         policy: crate::Policy::default(),
         sources: vec![source],
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     });
     watched.queue.submit(id).expect("prepared");
     // Progress wakes nothing, so this reads it until it moves.
@@ -1741,8 +2751,15 @@ fn a_paused_delete_waits_between_entries() {
         let (listed, (left, items)) = pause_at_first_report(
             &progress,
             |pause| {
-                let io = IoThreads::default();
-                crate::delete::walk::delete(received.entries, 1, &cancel, pause, &progress, &io)
+                let deleting = Deleting {
+                    workers: 1,
+                    cancel: &cancel,
+                    closing: &AtomicBool::new(false),
+                    pause,
+                    progress: &progress,
+                    io: &IoThreads::default(),
+                };
+                crate::delete::walk::delete(received.entries, &deleting)
             },
             |pause| {
                 let read = (files_below(&tree).len(), progress.items());
@@ -1801,7 +2818,13 @@ fn save(scratch: &Scratch, request: &Request, choice: Option<Policy>, started: i
     } else {
         saved
     };
-    saved::write(&scratch.saved(), std::iter::once(&saved)).expect("write the saved file");
+    saved::write(
+        &scratch.saved(),
+        std::iter::once(&saved),
+        std::iter::empty(),
+        std::iter::empty(),
+    )
+    .expect("write the saved file");
 }
 
 /// Continues the one interrupted operation of the saved file.
@@ -1839,6 +2862,7 @@ fn continue_copies_only_what_is_not_done() {
         policy: crate::Policy::default(),
         sources: vec![unfinished, done, kept],
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     };
     save(&scratch, &request, Some(Policy::KeepBoth), started);
 
@@ -1850,7 +2874,7 @@ fn continue_copies_only_what_is_not_done() {
     assert_eq!(read("b.txt").as_deref(), Some(&b"ZZZZZZZZ"[..]));
     assert_eq!(read("report (2).pdf").as_deref(), Some(&b"REPORT"[..]));
     assert_eq!(read("report (3).pdf"), None);
-    assert!(!scratch.saved().exists() || saved::read(&scratch.saved()).is_empty());
+    assert!(!scratch.saved().exists() || saved::read(&scratch.saved()).interrupted.is_empty());
 }
 
 /// Continue counts the bytes of a file it finds done apart from the bytes
@@ -1952,6 +2976,7 @@ fn continue_resumes_every_unfinished_file() {
         policy: crate::Policy::default(),
         sources,
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     };
     save(&scratch, &request, None, started);
 
@@ -1988,6 +3013,7 @@ fn continue_never_writes_over_a_copy_of_another_source_of_its_name() {
         policy: crate::Policy::default(),
         sources: vec![first_source, second_source],
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     };
     save(&scratch, &request, Some(Policy::KeepBoth), started);
 
@@ -2015,6 +3041,7 @@ fn a_resumed_file_with_another_stream_is_copied_again() {
         policy: crate::Policy::default(),
         sources: vec![source],
         destination: Destination::Folder(scratch.path("out")),
+        left_out: Vec::new(),
     };
     save(&scratch, &request, None, started);
 
@@ -2028,7 +3055,8 @@ fn a_resumed_file_with_another_stream_is_copied_again() {
 /// An unfinished file is resumed whatever the choice, because it is the
 /// operation's own file, while a file of its name created before the
 /// operation started gets the choice, also when the person edited it during
-/// the interruption. Skip keeps that file; a missing legacy policy uses the default.
+/// the interruption. Skip keeps that file; an entry saved without a choice
+/// replaces it.
 #[test]
 fn an_unfinished_file_is_resumed_whatever_the_choice() {
     for choice in [None, Some(Policy::Skip)] {
@@ -2044,6 +3072,7 @@ fn an_unfinished_file_is_resumed_whatever_the_choice() {
             policy: crate::Policy::default(),
             sources: vec![old.clone(), new],
             destination: Destination::Folder(scratch.path("out")),
+            left_out: Vec::new(),
         };
         save(&scratch, &request, choice, started);
 
@@ -2053,7 +3082,7 @@ fn an_unfinished_file_is_resumed_whatever_the_choice() {
         } else {
             vec![]
         };
-        assert_eq!(outcome.listed, expected, "{choice:?}");
+        assert_eq!(rows(&outcome.listed), expected, "{choice:?}");
         let read = |name: &str| fs::read(scratch.path("out").join(name)).expect("a file");
         assert_eq!(read("new.txt"), b"new source", "{choice:?}");
         let expected: &[u8] = if choice == Some(Policy::Skip) {
@@ -2102,7 +3131,7 @@ fn a_continued_move_resumes_then_deletes_its_source() {
         drop(holder);
         if locked {
             assert!(
-                matches!(&listed[..], [Listed { path, reason: Reason::Failed(_) }] if *path == source),
+                matches!(&listed[..], [Listed { path, reason: Reason::Failed(_), .. }] if *path == source),
                 "{listed:?}"
             );
             assert!(fs::read(&source).expect("the source stays") == bytes);
@@ -2135,11 +3164,7 @@ fn a_continued_move_keeps_a_source_it_guesses_is_done() {
         },
     };
     let listed = copy_directly(std::slice::from_ref(&source), &out, plan, rule, true);
-    let kept = Listed {
-        path: source.clone(),
-        reason: Reason::SourceKept,
-    };
-    assert_eq!(listed, [kept]);
+    assert_eq!(rows(&listed), [(source.clone(), Reason::SourceKept)]);
     assert!(source.exists());
 }
 
@@ -2161,7 +3186,7 @@ fn a_move_does_not_copy_a_file_it_cannot_delete() {
         let plan = CopyPlan::new(VolumeClass::HardDisk, &settings, Layout::TwoDisks);
         let sources = std::slice::from_ref(&source);
         let listed = copy_directly(sources, &out, plan, first_run(None), true);
-        assert_eq!(listed, [failed(&source, ERROR_SHARING_VIOLATION)]);
+        assert_eq!(rows(&listed), [failed(&source, ERROR_SHARING_VIOLATION)]);
         assert!(fs::read_dir(&out).expect("list").next().is_none());
 
         drop(holder);
@@ -2207,7 +3232,7 @@ fn a_refused_move_keeps_the_file_it_would_replace() {
         let listed = copy_directly(sources, &scratch.path("out"), plan, rule, true);
         // Before the asserts, so the scratch folder can always be deleted.
         icacls(&scratch.path("src"), &["/reset", "/t"]);
-        assert_eq!(listed, [failed(&source, ERROR_ACCESS_DENIED)]);
+        assert_eq!(rows(&listed), [failed(&source, ERROR_ACCESS_DENIED)]);
         assert_eq!(fs::read(&theirs).expect("theirs stays"), b"old one");
     }
 }
@@ -2248,7 +3273,7 @@ fn a_move_takes_back_the_copy_of_a_source_it_cannot_delete() {
             let listed = copy_with(std::slice::from_ref(&source), &out, &copying).listed;
             // Before the asserts, so the scratch folder can always be deleted.
             icacls(&scratch.path("src"), &["/reset", "/t"]);
-            assert_eq!(listed, [failed(&source, ERROR_ACCESS_DENIED)]);
+            assert_eq!(rows(&listed), [failed(&source, ERROR_ACCESS_DENIED)]);
             assert_eq!(fs::read(&source).expect("the source stays"), b"new");
             assert_eq!(fs::read(&copy).ok(), replaces.then(|| b"new".to_vec()));
         }
@@ -2300,11 +3325,7 @@ fn a_move_keeps_a_source_that_changes_during_its_copy() {
     let listed = copy_with(std::slice::from_ref(&source), &out, &copying).listed;
     let ran = progress.at_first_report.lock().expect("no hook").is_none();
     assert!(ran, "the copy reported no bytes");
-    let kept = Listed {
-        path: source.clone(),
-        reason: Reason::SourceChanged,
-    };
-    assert_eq!(listed, [kept]);
+    assert_eq!(rows(&listed), [(source.clone(), Reason::SourceChanged)]);
     assert!(source.exists() && out.join("big.bin").exists());
 }
 
@@ -2323,6 +3344,7 @@ fn continue_counts_what_already_moved() {
         policy: crate::Policy::default(),
         sources: vec![first, second.clone()],
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     };
     save(&scratch, &request, None, system_time());
     let outcome = resume(&scratch);
@@ -2354,11 +3376,12 @@ fn continue_counts_what_already_moved() {
         policy: crate::Policy::default(),
         sources: vec![lost.clone()],
         destination: Destination::Folder(out),
+        left_out: Vec::new(),
     });
     fs::remove_file(&lost).expect("another program deletes it");
     watched.queue.submit(id).expect("prepared");
     assert_eq!(
-        watched.ended(id).listed,
+        rows(&watched.ended(id).listed),
         [failed(&lost, ERROR_FILE_NOT_FOUND)]
     );
 }
@@ -2388,11 +3411,12 @@ fn a_move_on_one_volume_renames_and_merges() {
             policy: Policy::Skip,
             sources: vec![file, folder.clone()],
             destination: Destination::Folder(out.clone()),
+            left_out: Vec::new(),
         },
         None,
     );
     assert_eq!(identity(&out.join("a.txt")), before);
-    assert_eq!(outcome.listed, [skipped(&folder.join("clash.txt"))]);
+    assert_eq!(rows(&outcome.listed), [skipped(&folder.join("clash.txt"))]);
     assert_eq!(fs::read(out.join(r"f\clash.txt")).expect("kept"), b"old");
     assert_eq!(fs::read(out.join(r"f\only.txt")).expect("moved"), b"only");
     assert!(folder.join("clash.txt").exists() && !folder.join("only.txt").exists());
@@ -2418,7 +3442,7 @@ fn an_unfinished_operation_is_offered_again() {
     let id = operations[0].id;
     watched.queue.dismiss(id).expect("interrupted");
     drop(watched);
-    assert!(saved::read(&scratch.saved()).is_empty());
+    assert!(saved::read(&scratch.saved()).interrupted.is_empty());
 
     // A held source makes the copy retry for 200 ms, while it runs.
     let held = scratch.file(r"src\held.txt");
@@ -2433,6 +3457,7 @@ fn an_unfinished_operation_is_offered_again() {
         policy: crate::Policy::default(),
         sources: vec![held],
         destination: Destination::Folder(out),
+        left_out: Vec::new(),
     };
     for cancelled in [false, true] {
         let watched = Watched::new(&scratch.saved());
@@ -2447,10 +3472,10 @@ fn an_unfinished_operation_is_offered_again() {
                 .recv_timeout(Duration::from_secs(30))
                 .expect("Exit flush finishes")
                 .expect("recovery saved");
-            assert!(saved::read(&scratch.saved()).is_empty());
+            assert!(saved::read(&scratch.saved()).interrupted.is_empty());
         }
         drop(watched);
-        let offered = saved::read(&scratch.saved()).len();
+        let offered = saved::read(&scratch.saved()).interrupted.len();
         assert_eq!(offered, usize::from(!cancelled), "cancelled: {cancelled}");
         let _ = fs::remove_file(scratch.saved());
     }
@@ -2470,6 +3495,7 @@ fn cancel_all_covers_intake_and_delete_cannot_revive_it() {
         policy: crate::Policy::default(),
         sources: Vec::new(),
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     };
     let id = watched.queue.accept(request, SpeedSettings::automatic());
     watched.queue.cancel_all();
@@ -2484,12 +3510,13 @@ fn cancel_all_covers_intake_and_delete_cannot_revive_it() {
             policy: crate::Policy::default(),
             sources: vec![source],
             destination: Destination::Folder(out.clone()),
+            left_out: Vec::new(),
         }
     ));
     watched.queue.fail_intake(id);
     assert_eq!(watched.ended(id).end, End::Cancelled);
     drop(watched);
-    assert!(saved::read(&scratch.saved()).is_empty());
+    assert!(saved::read(&scratch.saved()).interrupted.is_empty());
     assert!(!out.join("a.txt").exists());
 }
 
@@ -2504,6 +3531,7 @@ fn policy_is_captured_before_delayed_source_intake() {
         sources,
         destination: Destination::Folder(out.clone()),
         policy,
+        left_out: Vec::new(),
     };
     let id = watched.queue.accept(
         request(Vec::new(), Policy::Skip),
@@ -2516,7 +3544,7 @@ fn policy_is_captured_before_delayed_source_intake() {
     );
     watched.wait(id, |state| matches!(state, State::Prepared(_)));
     watched.queue.submit(id).unwrap();
-    assert_eq!(watched.ended(id).listed, [skipped(&source)]);
+    assert_eq!(rows(&watched.ended(id).listed), [skipped(&source)]);
     assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"keep this");
 }
 
@@ -2533,6 +3561,7 @@ fn an_unwritable_recovery_file_prevents_the_first_mutation() {
         policy: crate::Policy::default(),
         sources: vec![source],
         destination: Destination::Folder(out.clone()),
+        left_out: Vec::new(),
     });
     watched.queue.submit(id).expect("prepared copy");
     assert!(matches!(
@@ -2555,13 +3584,17 @@ fn a_missing_source_does_not_erase_a_successful_copys_count() {
             policy: crate::Policy::default(),
             sources: vec![missing.clone(), source],
             destination: Destination::Folder(out.clone()),
+            left_out: Vec::new(),
         },
         None,
     );
     assert_eq!(fs::read(out.join("a.txt")).expect("copied"), b"gozler");
     assert_eq!(outcome.completed, 1);
     assert!(!outcome.succeeded);
-    assert_eq!(outcome.listed, [failed(&missing, ERROR_FILE_NOT_FOUND)]);
+    assert_eq!(
+        rows(&outcome.listed),
+        [failed(&missing, ERROR_FILE_NOT_FOUND)]
+    );
 }
 
 /// Each operation's folder is worked out on a queue thread, by prepare for
@@ -2599,7 +3632,7 @@ fn the_queue_works_out_each_operations_folder() {
 /// Ring settings small enough that a test's files are larger than the
 /// buffer and cross its end: blocks of 1 MiB, 4 in flight, and a 16 MiB
 /// buffer; between SSDs, the ring from 1 MiB.
-fn ring_settings() -> SpeedSettings {
+pub(super) fn ring_settings() -> SpeedSettings {
     let block = RingBlock::from_bytes(1024 * 1024).expect("in range");
     let in_flight = Count::new(4).expect("in range");
     SpeedSettings {
@@ -2648,7 +3681,7 @@ fn pattern(seed: u64, len: usize) -> Vec<u8> {
 
 /// Writes a sparse file of `size` bytes that holds `data` at each offset
 /// and holes elsewhere.
-fn write_sparse(path: &Path, size: u64, data: &[(u64, Vec<u8>)]) {
+pub(super) fn write_sparse(path: &Path, size: u64, data: &[(u64, Vec<u8>)]) {
     use std::io::{Seek, SeekFrom, Write};
     let open = RingOpen {
         unbuffered: false,
@@ -2782,7 +3815,10 @@ fn the_ring_refuses_a_file_being_written() {
     fs::create_dir(&out).expect("a destination");
     let plan = CopyPlan::new(VolumeClass::HardDisk, &ring_settings(), Layout::TwoDisks);
     let copied = copy_ring(std::slice::from_ref(&log), &out, plan);
-    assert_eq!(copied.listed, [failed(&log, ERROR_SHARING_VIOLATION)]);
+    assert_eq!(
+        rows(&copied.listed),
+        [failed(&log, ERROR_SHARING_VIOLATION)]
+    );
     assert_eq!(copied.shortfalls, Shortfalls::default());
     assert!(fs::read_dir(&out).expect("list").next().is_none());
     drop(writer);
@@ -2839,6 +3875,7 @@ fn a_typed_destination_is_a_folder_or_a_new_name() {
         policy: crate::Policy::default(),
         sources: sources.iter().map(|&source| source.clone()).collect(),
         destination,
+        left_out: Vec::new(),
     };
     let watched = Watched::new(&scratch.saved());
     let outcome = watched.run(copy(&[&a], Destination::Typed(out.clone())), None);
@@ -2857,7 +3894,10 @@ fn a_typed_destination_is_a_folder_or_a_new_name() {
     let outcome = watched.run(copy(&[&a], Destination::Typed(renamed.clone())), None);
     assert_eq!(outcome.end, End::Complete);
     assert_eq!(fs::read(&renamed).expect("under the new name"), b"a");
-    let outcome = watched.run(copy(&[&b], Destination::Typed(renamed.clone())), None);
+    let outcome = watched.run(
+        copy(&[&b], Destination::Typed(renamed.clone())),
+        Some(Policy::UpdateChanged),
+    );
     assert_eq!(outcome.end, End::Complete);
     assert_eq!(fs::read(renamed).expect("updated named destination"), b"bb");
 }
@@ -2875,6 +3915,7 @@ fn a_move_that_changes_only_the_case_renames() {
         policy: crate::Policy::default(),
         sources: vec![photos],
         destination: Destination::Typed(scratch.path(r"src\photos")),
+        left_out: Vec::new(),
     });
     // The window words the queued move from its decided destination.
     let queued = (watched.queue.operations().into_iter())
@@ -2905,6 +3946,7 @@ fn two_copies_into_one_new_folder_both_run() {
         policy: crate::Policy::default(),
         sources: vec![source.clone()],
         destination: Destination::Folder(new.clone()),
+        left_out: Vec::new(),
     };
     let (first, _) = watched.prepared(copy(&a));
     let (second, _) = watched.prepared(copy(&b));
@@ -2930,6 +3972,7 @@ fn a_destination_without_a_folder_above_is_refused() {
             policy: crate::Policy::default(),
             sources: vec![a],
             destination: Destination::Folder(gone),
+            left_out: Vec::new(),
         },
         SpeedSettings::automatic(),
     );
@@ -3050,7 +4093,10 @@ fn a_name_in_use_is_numbered_or_fails_undo() {
     let undo = renaming(&scratch, &[("b (2)", "b")], InUse::Fail);
     let outcome = watched.run(undo, None);
     let numbered = scratch.path("b (2)");
-    assert_eq!(outcome.listed, [failed(&numbered, ERROR_ALREADY_EXISTS)]);
+    assert_eq!(
+        rows(&outcome.listed),
+        [failed(&numbered, ERROR_ALREADY_EXISTS)]
+    );
     assert_eq!(read_text(&scratch, "b (2)").as_deref(), Some("a"));
 }
 
@@ -3074,6 +4120,7 @@ fn a_cancel_inside_a_cycle_finishes_the_cycle() {
         index: &NoIndex,
         cancel: &cancel,
         pause: None,
+        retry: None,
     };
     let mut ready = crate::renames::windows::prepare(&entries, in_use, &preparing).expect("ready");
     let Some((_, Work::Renames(batch))) = ready.work.pop() else {

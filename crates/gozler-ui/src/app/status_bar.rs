@@ -20,11 +20,12 @@ use crate::core::layout::{
     COMPACT_GAP, Dip, JOB_TEXT_MIN_WIDTH, Px, Rect, RightWidth, StatusLayout, TRANSFER_MIN_WIDTH,
     TextForm,
 };
-use crate::core::status_transfer::Click;
+use crate::core::status_bar::Held;
+use crate::core::status_transfer::{Caption, Click, Warning};
 use crate::win::controls::{self, Label, Tooltip};
 use crate::win::gdi::{Font, TextMeter, severity_color};
 use crate::win::notify::{ControlEvent, Notification, PartPress};
-use crate::win::status_transfer::Transfer;
+use crate::win::status_transfer::{Transfer, WarningEntry};
 use crate::win::toolbar::{Tool, Toolbar};
 use crate::win::{self, Hwnd};
 use gozler_core::alarm::Severity;
@@ -44,7 +45,8 @@ const FILES_TOTAL: usize = MEMORY + MEMORY_FIGURES;
 const ACTIVITY_TEXT: usize = FILES_TOTAL + 1;
 const VIEW_TEXT: usize = ACTIVITY_TEXT + 1;
 const TRANSFER: usize = VIEW_TEXT + 1;
-const TIP_AREAS: usize = TRANSFER + 1;
+const WARNING: usize = TRANSFER + 1;
+const TIP_AREAS: usize = WARNING + 1;
 
 #[derive(Clone, Copy)]
 pub(super) enum Slot {
@@ -63,11 +65,24 @@ pub(super) enum Entry<'a> {
     Text(&'a str),
     Indexing(&'a IndexingCaption),
     Work(WorkId, &'a JobCaption),
-    Transfer(&'a crate::core::status_transfer::Caption),
+    Transfer(QueueCaptions<'a>),
     Values {
         parts: &'a [ValuePart],
         memory: Option<&'a MemoryCaptions>,
     },
+}
+
+/// What the bar says of the file operations.
+#[derive(Clone, Copy, Default)]
+pub(super) struct QueueCaptions<'a> {
+    pub(super) transfer: Option<&'a Caption>,
+    pub(super) warning: Option<&'a Warning>,
+}
+
+impl QueueCaptions<'_> {
+    fn entries(self) -> usize {
+        usize::from(self.transfer.is_some()) + usize::from(self.warning.is_some())
+    }
 }
 
 pub(super) struct StatusBar {
@@ -80,6 +95,10 @@ pub(super) struct StatusBar {
     /// The tooltips of the main window's memory figures and files total.
     part_tips: Option<Tooltip>,
     transfer: Option<Transfer>,
+    warning: Option<WarningEntry>,
+    /// The width that the warning holds, and where it stands while it shows.
+    warning_held: Cell<Held>,
+    warning_place: Cell<Option<Rect>>,
     split: Cell<Option<Px>>,
     work_width: Cell<Px>,
 }
@@ -90,6 +109,7 @@ impl StatusBar {
     pub(super) fn for_window(parent: Hwnd) -> windows::core::Result<StatusBar> {
         let mut status = StatusBar::create(parent)?;
         status.transfer = Some(Transfer::create(status.bar.hwnd())?);
+        status.warning = Some(WarningEntry::create(status.bar.hwnd())?);
         let id = ControlId::StatusShowDetails.id();
         let show = Toolbar::create(
             status.bar.hwnd(),
@@ -127,6 +147,9 @@ impl StatusBar {
             show_details: None,
             part_tips: Some(Tooltip::create_areas(bar.hwnd(), TIP_AREAS)?),
             transfer: None,
+            warning: None,
+            warning_held: Cell::new(Held::default()),
+            warning_place: Cell::new(None),
             split: Cell::new(None),
             work_width: Cell::new(Px(0)),
         };
@@ -157,6 +180,7 @@ impl StatusBar {
                     .flat_map(Indexing::text_controls),
             )
             .chain(self.transfer.into_iter().flat_map(Transfer::text_controls))
+            .chain(self.warning.map(WarningEntry::text_control))
             .collect()
     }
 
@@ -255,7 +279,7 @@ impl StatusBar {
         let mut view = Vec::new();
         let mut activity = Vec::new();
         let mut work = Vec::new();
-        let mut transfer_caption = None;
+        let mut queue = None;
         let mut right = Vec::new();
         let mut memory = None;
         for (slot, entry) in contents {
@@ -263,9 +287,9 @@ impl StatusBar {
                 (Slot::Left, Entry::Text(text)) => view.push(*text),
                 (Slot::Center, Entry::Indexing(caption)) => activity.push(*caption),
                 (Slot::Center, Entry::Work(id, caption)) => work.push((*id, *caption)),
-                (Slot::Center, Entry::Transfer(caption)) => {
+                (Slot::Center, Entry::Transfer(captions)) => {
                     assert!(
-                        transfer_caption.replace(*caption).is_none(),
+                        queue.replace(*captions).is_none(),
                         "the transfer queue has one owner"
                     );
                 }
@@ -287,6 +311,7 @@ impl StatusBar {
                 _ => unreachable!("each entry declares the slot of its presentation"),
             }
         }
+        let queue: QueueCaptions = queue.unwrap_or_default();
         self.show_view(&view.join(" · "));
         let Some(layout) = layout else { return false };
         let dpi = self.bar.hwnd().dpi();
@@ -304,11 +329,8 @@ impl StatusBar {
                 } else {
                     Px(0)
                 }
-        }) + if transfer_caption.is_some() {
-            TRANSFER_MIN_WIDTH.to_px(dpi)
-        } else {
-            Px(0)
-        } + Dip(COMPACT_GAP.0 * (work.len() as i32 + 2)).to_px(dpi);
+        }) + Dip(TRANSFER_MIN_WIDTH.0 * queue.entries() as i32).to_px(dpi)
+            + Dip(COMPACT_GAP.0 * (work.len() as i32 + 2)).to_px(dpi);
         self.work_width.set(minimum);
         let layout = if self.transfer.is_some() {
             self.show_window_end(layout, &right, memory)
@@ -316,8 +338,7 @@ impl StatusBar {
             self.place(layout);
             *layout
         };
-        let (transfer_rect, lost) =
-            self.place_activity(&layout, &work, &activity, transfer_caption);
+        let (transfer_rect, lost) = self.place_activity(&layout, &work, &activity, queue);
         if let Some(transfer) = self.transfer {
             self.split.set(
                 transfer_rect
@@ -325,7 +346,7 @@ impl StatusBar {
                     .map(|rect| rect.x),
             );
             self.show_window_end(&layout, &right, memory);
-            match (transfer_caption, transfer_rect) {
+            match (queue.transfer, transfer_rect) {
                 (Some(caption), Some(rect)) => transfer.show(caption, rect),
                 _ => transfer.hide(),
             }
@@ -333,8 +354,11 @@ impl StatusBar {
                 tips.place_area(TRANSFER, transfer.entry().unwrap_or_default());
                 tips.set_area(
                     TRANSFER,
-                    transfer_caption.map_or("", |caption| caption.summary_tip.as_str()),
+                    (queue.transfer).map_or("", |caption| caption.summary_tip.as_str()),
                 );
+                tips.place_area(WARNING, self.warning_place.get().unwrap_or_default());
+                let tip = queue.warning.map_or("", |warning| warning.tip.as_str());
+                tips.set_area(WARNING, tip);
             }
         }
         lost
@@ -345,7 +369,7 @@ impl StatusBar {
         layout: &StatusLayout,
         jobs: &[(WorkId, &JobCaption)],
         activity: &[&IndexingCaption],
-        transfer: Option<&crate::core::status_transfer::Caption>,
+        queue: QueueCaptions,
     ) -> (Option<Rect>, bool) {
         let mut content = *layout;
         let inset = self.content_inset();
@@ -384,7 +408,7 @@ impl StatusBar {
             .iter()
             .fold(Px(0), |sum, width| sum + *width)
             + Px(gap.0 * activity.len().saturating_sub(1) as i32);
-        let entries = jobs.len() + usize::from(transfer.is_some());
+        let entries = jobs.len() + queue.entries();
         let activity_reserved = activity_wanted
             .min(Dip(150).to_px(dpi))
             .max(indexing_minimum)
@@ -404,9 +428,18 @@ impl StatusBar {
             wanted.push(meter.plain_width(&job.text).min(layout.running_text) + padding + controls);
             minimum.push(JOB_TEXT_MIN_WIDTH.to_px(dpi) + controls);
         }
-        if let Some((caption, control)) = transfer.zip(self.transfer) {
+        if let Some((caption, control)) = queue.transfer.zip(self.transfer) {
             wanted.push(control.width(caption, layout.middle));
             minimum.push(TRANSFER_MIN_WIDTH.to_px(dpi));
+        }
+        // After the transfer, so a count that changes moves nothing beside it.
+        let warning = queue.warning.zip(self.warning);
+        if let Some((warning, control)) = warning {
+            let mut held = self.warning_held.get();
+            let width = held.fit(control.width(warning, &meter), Instant::now());
+            self.warning_held.set(held);
+            wanted.push(width + padding);
+            minimum.push((width + padding).min(TRANSFER_MIN_WIDTH.to_px(dpi)));
         }
         let room = (layout.middle.width
             - activity_reserved
@@ -440,7 +473,19 @@ impl StatusBar {
                 lost |= control.hide();
             }
         }
-        let transfer_rect = transfer.and_then(|_| placed.get(jobs.len()).copied());
+        let transfer_rect = (queue.transfer).and_then(|_| placed.get(jobs.len()).copied());
+        let warning_rect =
+            warning.and_then(|_| placed.get(jobs.len() + queue.entries() - 1).copied());
+        self.warning_place.set(warning_rect);
+        match (warning, warning_rect) {
+            (Some((warning, control)), Some(rect)) => control.show(warning, rect, &meter),
+            _ => {
+                self.warning_held.set(Held::default());
+                if let Some(control) = self.warning {
+                    control.hide();
+                }
+            }
+        }
         let activity_rect = if activity_width > Px(0) {
             *placed.last().expect("visible indexing has an entry width")
         } else {
@@ -669,20 +714,26 @@ impl StatusBar {
     /// a press on any of them reaches the bar.
     pub(super) fn transfer_click(&self, notification: &Notification) -> Option<Click> {
         let (press, point) = self.bar.pressed_at(notification)?;
+        let warns = (self.warning_place.get()).is_some_and(|place| place.contains(point));
+        if warns && press != PartPress::RightClick {
+            return Some(Click::Warning);
+        }
         self.transfer?
             .entry()?
             .contains(point)
             .then_some(match press {
-                PartPress::Click => Click::Open,
-                PartPress::DoubleClick => Click::Maximize,
+                PartPress::Click | PartPress::DoubleClick => Click::Open,
                 PartPress::RightClick => Click::Menu,
             })
     }
 
-    /// How long until the transfer entry needs another render to give back
+    /// How long until the transfer entry or the warning needs another render to give back
     /// room that its texts no longer need.
     pub(super) fn transfer_remaining(&self, now: Instant) -> Option<Duration> {
-        self.transfer?.remaining(now)
+        let warning =
+            (self.warning_place.get()).and_then(|_| self.warning_held.get().remaining(now));
+        let transfer = self.transfer.and_then(|transfer| transfer.remaining(now));
+        transfer.into_iter().chain(warning).min()
     }
 
     fn right_group(&self) -> usize {

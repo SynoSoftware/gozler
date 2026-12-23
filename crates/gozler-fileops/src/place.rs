@@ -5,21 +5,39 @@
 //! deleted (D13).
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use gozler_winfs::{Access, Existing, Reparse, open_entry, path_attributes, set_path_attributes};
+use gozler_winfs::{
+    Access, Existing, HeldFolder, Reparse, create_folder, open_entry, path_attributes,
+    set_path_attributes,
+};
 
 use crate::conflicts::Policy;
+use crate::copy::is_folder_path;
 use crate::delete::{Disposition, remove};
-use crate::listing::join;
-use crate::names::Names;
-use crate::names::fold;
-use crate::operation::{Initialization, Pause};
+use crate::listing::{is_folder, join, read_names};
+use crate::names::{Found, Holder, Kind, Names, fold};
+use crate::operation::{Initialization, Left, Pause, Skipped};
+use crate::receive::{left, plain};
+use crate::retry::retry_also;
 use crate::win32::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_PATH_NOT_FOUND,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
 };
+
+/// The folder of the destination tree that an entry goes into, shared by the
+/// entries that go there.
+#[derive(Debug)]
+pub(crate) struct Below {
+    /// As the person writes it, which the listed entries share.
+    pub(crate) folder: Arc<Path>,
+    /// The folders from the destination down to it; empty for the
+    /// destination itself.
+    pub(crate) names: Vec<Vec<u16>>,
+}
 
 /// A destination folder.
 #[derive(Debug)]
@@ -31,6 +49,12 @@ pub(crate) struct Target {
     /// This operation created it.
     pub(crate) made: bool,
     children: Mutex<HashMap<Vec<u16>, Arc<Child>>>,
+    /// Its path as the person writes it, which the listed entries share;
+    /// set when the first of them needs it.
+    folder: OnceLock<Arc<Path>>,
+    /// Set in a process with administrator rights, for this folder and all
+    /// below it.
+    held: Option<HeldFolder>,
 }
 
 type Child = Initialization<Result<Arc<Target>, u32>>;
@@ -42,7 +66,120 @@ impl Target {
             names: Mutex::new(names),
             made,
             children: Mutex::default(),
+            folder: OnceLock::new(),
+            held: None,
         }
+    }
+
+    /// Keeps other programs from leading what is written here elsewhere.
+    pub(crate) fn hold(mut self) -> Result<Self, u32> {
+        let held = HeldFolder::new(&self.verbatim).map_err(|error| error.code)?;
+        self.held = Some(held);
+        Ok(self)
+    }
+
+    /// Whether other programs must not lead what is written here elsewhere.
+    pub(crate) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    pub(crate) fn folder(&self) -> &Arc<Path> {
+        (self.folder).get_or_init(|| plain(&self.verbatim).into())
+    }
+
+    /// [`left`] with this folder.
+    pub(crate) fn left(&self, path: &[u16], name: &[u16], size: Option<u64>) -> Left {
+        left(self.folder(), path, name, size)
+    }
+
+    /// The folder at `verbatim`, which exists, with its names. Refuses a link
+    /// that took the name since, because writing through it would write
+    /// outside the destination.
+    pub(crate) fn existing(
+        verbatim: Vec<u16>,
+        page: &mut [u64],
+        stopped: impl Fn() -> bool,
+    ) -> Result<Self, u32> {
+        let opened = open_entry(&verbatim, Access::List, Reparse::Open)
+            .and_then(|folder| Ok((folder.attribute_tag()?, folder)));
+        let (tag, folder) = opened.map_err(|error| error.code)?;
+        if !is_folder(tag.attributes, tag.reparse_tag) {
+            return Err(ERROR_ALREADY_EXISTS);
+        }
+        let names = read_names(&folder, page, stopped)?;
+        Ok(Self::new(verbatim, names, false))
+    }
+
+    /// Creates the folder at `to` in this one, with the attributes of the
+    /// folder `template`. Returns whether it did: `false` when another program
+    /// made it after the listing, so the caller merges into it, as the listing
+    /// would have.
+    pub(crate) fn create(
+        &self,
+        to: &[u16],
+        template: Option<&[u16]>,
+        cancel: &AtomicBool,
+    ) -> Result<bool, u32> {
+        // A folder this operation made can briefly answer that it does not
+        // exist below it, as folders on a file server did for AngelCOPY,
+        // whose subtrees were then lost.
+        let created = retry_also(
+            cancel,
+            |code| self.made && code == ERROR_PATH_NOT_FOUND,
+            || create_folder(to, template).map_err(|error| error.code),
+        );
+        match created {
+            Ok(()) => Ok(true),
+            Err(ERROR_ALREADY_EXISTS) if is_folder_path(to) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The folder that `names` lead to from this one, for an entry that goes
+    /// there without a walk of the folders above it. It is the same
+    /// [`Target`] that a walk of a shared folder gets. A missing folder is
+    /// created, and a file or a link in the place of one is refused, as a
+    /// walk refuses it.
+    pub(crate) fn below(
+        self: &Arc<Self>,
+        names: &[Vec<u16>],
+        pause: &Pause,
+        cancel: &AtomicBool,
+        page: &mut [u64],
+    ) -> Result<Arc<Target>, u32> {
+        let mut folder = Arc::clone(self);
+        for name in names {
+            let to = join(&folder.verbatim, name);
+            let child = folder.child(&to, true, pause, cancel, || {
+                let holder = folder.names.lock().expect("no worker panics").get(name);
+                let made = match holder {
+                    Some(Holder::Found(found)) if found.kind == Kind::Folder => false,
+                    Some(Holder::Found(_)) => return Err(ERROR_ALREADY_EXISTS),
+                    // A walk that took the name may not have made the folder
+                    // yet.
+                    Some(Holder::Ours) | None => folder.create(&to, None, cancel)?,
+                };
+                if holder.is_none() {
+                    // A selected folder of this name merges into it.
+                    let standing = Holder::Found(Found {
+                        kind: Kind::Folder,
+                        size: 0,
+                        created: 0,
+                        last_write: 0,
+                        reparse_point: false,
+                    });
+                    let mut names = folder.names.lock().expect("no worker panics");
+                    names.insert(name, standing);
+                }
+                if made {
+                    Ok(Target::new(to.clone(), Names::default(), true))
+                } else {
+                    Target::existing(to.clone(), page, || cancel.load(Ordering::Relaxed))
+                }
+            })?;
+            folder = child;
+        }
+        Ok(folder)
     }
 
     /// One name authority for every source merged into this child folder.
@@ -54,6 +191,10 @@ impl Target {
         cancel: &AtomicBool,
         initialize: impl FnOnce() -> Result<Target, u32>,
     ) -> Result<Arc<Target>, u32> {
+        let initialize = || match initialize() {
+            Ok(child) if self.held.is_some() => child.hold(),
+            child => child,
+        };
         if !shared {
             return initialize().map(Arc::new);
         }
@@ -75,7 +216,7 @@ pub(crate) enum Placed<T> {
     /// write returned.
     Named(T),
     /// The accepted policy keeps the destination. Nothing was written.
-    Skipped,
+    Skipped(Skipped),
     /// With Windows' error.
     Failed(u32),
 }
@@ -137,7 +278,7 @@ pub(crate) fn place<T>(
                 Ok((_, found))
                     if !policy.replaces(size, last_write, found.size, found.last_write) =>
                 {
-                    return Placed::Skipped;
+                    return Placed::Skipped(policy.leaves(last_write, found.last_write));
                 }
                 Ok(_) => {}
                 Err(error) if crate::win32::is_gone(error.code) => {}
@@ -188,7 +329,7 @@ pub(crate) fn place<T>(
                 let mut names = target.names.lock().expect("no worker panics");
                 name = names.keep_both(base, is_folder);
             }
-            Policy::Skip => return Placed::Skipped,
+            Policy::Skip => return Placed::Skipped(Skipped::Exists),
         }
     }
 }

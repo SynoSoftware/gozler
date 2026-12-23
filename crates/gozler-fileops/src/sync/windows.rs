@@ -14,11 +14,12 @@ use gozler_winfs::{Access, Entry, FileIdentity, Reparse, WinError, open_entry};
 
 use super::{Comparison, ComparisonEntry, ComparisonSummary, SyncAction};
 use crate::delete::{Disposition, remove};
+use crate::fit::{Claim, signed};
 use crate::identity::{Identity, PathTrie};
 use crate::listing::{self, BACKSLASH, LISTING_WORDS, join};
 use crate::location::Location;
 use crate::names::fold;
-use crate::operation::{Destination, End, Listed, Pause, Reason, Refusal, Request, Total};
+use crate::operation::{self, Destination, End, Listed, Pause, Reason, Refusal, Request, Total};
 use crate::receive::{plain, verbatim};
 use crate::totals::Index;
 use crate::tree::same_entry;
@@ -52,6 +53,9 @@ pub(crate) struct Review {
     extras: Vec<Candidate>,
     total: Total,
     totals: HashMap<Identity, Total>,
+    /// What the destination's drive loses: the bytes copied less those of the
+    /// files they replace.
+    net: i64,
 }
 
 struct Node {
@@ -82,6 +86,26 @@ impl Review {
         self.total
     }
 
+    /// `None` when the drive loses nothing.
+    pub(crate) fn claim(&self) -> Option<Claim> {
+        let net = u64::try_from(self.net).ok().filter(|&net| net > 0)?;
+        let Root { path, resolved, .. } = &self.roots.destination;
+        let shown: Vec<u16> = plain(path).as_os_str().encode_wide().collect();
+        Some(Claim {
+            volume: resolved.volume().to_vec(),
+            drive: Location::new(
+                &shown,
+                resolved.volume(),
+                Vec::new(),
+                operation::Access::Write,
+            )
+            .name,
+            folder: path.clone(),
+            net,
+            gross: self.total.bytes,
+        })
+    }
+
     pub(crate) fn copy_request(&self, cancel: &AtomicBool, pause: &Pause) -> Result<Request, End> {
         let mut sources = Vec::new();
         for node in &self.source {
@@ -94,6 +118,7 @@ impl Review {
             policy: crate::Policy::UpdateChanged,
             sources,
             destination: Destination::Folder(plain(&self.roots.destination.path)),
+            left_out: Vec::new(),
         })
     }
 
@@ -206,7 +231,12 @@ impl Review {
                     } else {
                         Reason::Failed(code)
                     };
-                listed.push(Listed { path, reason });
+                let size = (!candidate.node.folder).then_some(candidate.node.size);
+                let failed = Listed {
+                    size,
+                    ..Listed::new(path, reason)
+                };
+                progress.list(&mut listed, failed);
             }
         }
         let end = if cancel.load(Ordering::Relaxed) {
@@ -306,12 +336,13 @@ impl Roots {
             return Err(Refusal::SynchronizationRootsOverlap);
         }
         let locations = [
-            (source_path, source.resolved.volume()),
-            (destination_path, destination.resolved.volume()),
+            (source_path, &source, operation::Access::Read),
+            (destination_path, &destination, operation::Access::Write),
         ]
-        .map(|(path, volume)| {
+        .map(|(path, root, access)| {
+            let volume = root.resolved.volume();
             let path: Vec<u16> = path.as_os_str().encode_wide().collect();
-            Location::new(&path, volume, read_volume(volume).disks)
+            Location::new(&path, volume, read_volume(volume).disks, access)
         });
         Ok((
             Plan::of(locations.into()),
@@ -337,6 +368,7 @@ impl Roots {
             let mut summary = ComparisonSummary::default();
             let mut required = Vec::with_capacity(source.len());
             let mut extras = Vec::new();
+            let mut net = 0i64;
             let mut source = source.into_iter().peekable();
             let mut destination = destination.into_iter().peekable();
             loop {
@@ -353,6 +385,7 @@ impl Roots {
                     let action = match destination.next_if(|_| order.is_eq()) {
                         None => {
                             summary.additions += 1;
+                            net = net.saturating_add(signed(node.size));
                             SyncAction::Add
                         }
                         Some((_, other)) if node.folder != other.folder => {
@@ -363,8 +396,10 @@ impl Roots {
                             summary.unchanged += 1;
                             SyncAction::Unchanged
                         }
-                        Some(_) => {
+                        Some((_, other)) => {
                             summary.replacements += 1;
+                            net = (net.saturating_add(signed(node.size)))
+                                .saturating_sub(signed(other.size));
                             SyncAction::Replace
                         }
                     };
@@ -398,9 +433,9 @@ impl Roots {
                 }
             }
             self.current()?;
-            Ok::<_, u32>((entries, summary, required, extras))
+            Ok::<_, u32>((entries, summary, required, extras, net))
         };
-        let (entries, summary, source, extras) = compare().map_err(|code| {
+        let (entries, summary, source, extras, net) = compare().map_err(|code| {
             if cancel.load(Ordering::Relaxed) {
                 End::Cancelled
             } else {
@@ -436,6 +471,7 @@ impl Roots {
             extras,
             total,
             totals,
+            net,
         })
     }
 }

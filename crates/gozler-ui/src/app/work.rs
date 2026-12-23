@@ -16,6 +16,7 @@ use std::time::Instant;
 
 mod clipboard;
 pub(super) mod compare;
+pub(super) mod drives;
 pub(super) mod drops;
 pub(super) mod elevated;
 pub(super) mod fixes;
@@ -31,8 +32,10 @@ pub(super) mod paste;
 pub(super) mod programs;
 mod queue;
 pub(super) mod requests;
+pub(super) mod retry;
 mod settings;
 mod shell;
+pub(super) mod transfer;
 pub(super) mod tray;
 pub(super) mod unlock;
 pub(super) mod viewers;
@@ -42,14 +45,12 @@ pub(super) use clipboard::{CopyFailure, CopyNotice};
 pub(super) use operations::{Chosen, PathAction, PathPurpose, PreparedPaths};
 pub(super) use panels::{Load, LoadFailure, Loaded, Save, Source};
 pub(super) use queue::{
-    Accepted as QueueAccepted, CheckPurpose, Client as QueueClient, Ready as QueueReady,
+    Accepted as QueueAccepted, CheckPurpose, Client as QueueClient, Engine as QueueEngine,
+    Ready as QueueReady,
 };
 pub(crate) use settings::write_settings;
 pub(super) use settings::{RegistryAnswer, RegistryRead, Transparency, load_settings};
-pub(super) use shell::{
-    AdministratorStart, DeleteAgain, OpenTarget, Opened, ShellPurpose, ShellTarget, push_data_dir,
-    read_delete_list,
-};
+pub(super) use shell::{OpenTarget, Opened, ShellPurpose, ShellTarget};
 
 pub(super) use unlock::free_as_administrator;
 
@@ -92,7 +93,7 @@ pub(super) enum Awaited {
     Pairing,
     Settings,
     Recovery,
-    /// The Unlock command's search for who uses the selection.
+    /// The search for who uses the selection, or the files of a Retry.
     Holders,
     Listing(Side),
     /// Save selection to file… or a Load selection command of the panel.
@@ -117,6 +118,7 @@ pub(super) struct Poll {
 }
 
 pub(super) struct Work {
+    pub(super) drives: drives::Work,
     pub(super) drops: drops::Work,
     pub(super) requests: requests::Requests,
     pub(super) programs: programs::Checks,
@@ -136,6 +138,8 @@ pub(super) struct Work {
     pub(super) operations: operations::Work,
     pub(super) queue: queue::Work,
     pub(super) unlock: unlock::Work,
+    pub(super) retry: retry::Work,
+    pub(super) transfer: transfer::Work,
     pub(super) wear: wear::Watch,
     releases: [Task<ReleasePurpose, ReleaseAnswer>; 2],
     retiring: Option<Task<Retirement, ()>>,
@@ -156,6 +160,7 @@ impl Work {
             (monitor, endpoint)
         });
         Self {
+            drives: drives::Work::new(waker.clone()),
             drops: drops::Work::new(waker.clone()),
             requests: requests::Requests::new(waker.clone(), error_log),
             programs: programs::Checks::new(waker.clone()),
@@ -175,6 +180,8 @@ impl Work {
             operations: operations::Work::new(waker.clone()),
             queue: queue::Work::new(waker.clone()),
             unlock: unlock::Work::new(waker.clone()),
+            retry: retry::Work::new(waker.clone()),
+            transfer: transfer::Work::new(waker.clone()),
             wear: wear::Watch::new(waker.clone()),
             releases: [
                 Task::new(waker.clone(), Replacement::Cancel, check_release).background(),
@@ -222,6 +229,7 @@ impl Work {
         active |= icons.is_some_and(|waiting| waiting != Waiting::Expired);
         active |= self.links.tick(now);
         active |= self.unlock.tick(now);
+        active |= self.retry.tick(now);
         for task in &mut self.releases {
             active |= task.tick(now).is_some();
         }
@@ -366,6 +374,7 @@ impl Work {
             let _ = task.take();
             retired.append(task.take_retired());
         }
+        retired.append(self.drives.take_retired());
         retired.append(self.drops.take_retired());
         retired.append(self.paste.take_retired());
         if let Some(tray) = &mut self.tray {
@@ -386,6 +395,8 @@ impl Work {
         retired.append(self.icons.take_retired());
         retired.append(self.links.take_retired());
         retired.append(self.unlock.take_retired());
+        retired.append(self.retry.take_retired());
+        retired.append(self.transfer.take_retired());
         self.retire(retired);
     }
 
@@ -414,6 +425,7 @@ impl Work {
             let _ = source_finished.try_send(());
         });
         let mut retired = self.programs.close();
+        retired.append(self.drives.close());
         retired.append(self.folders.close());
         retired.append(self.indexed.close());
         retired.append(self.icons.close());
@@ -424,6 +436,8 @@ impl Work {
         retired.append(self.shell.close());
         retired.append(self.operations.close());
         retired.append(self.unlock.close());
+        retired.append(self.retry.close());
+        retired.append(self.transfer.close());
         let (settings_retired, settings) = self.settings.close();
         retired.append(settings_retired);
         let (queue_retired, queue) = self.queue.close();

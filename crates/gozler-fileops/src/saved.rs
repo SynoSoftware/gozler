@@ -5,22 +5,45 @@
 //! Synchronization saves only its roots and Mirror intent; Continue requires
 //! a fresh comparison and explicit commitment, never stale deletion approval.
 //!
+//! An operation that ended and still lists entries stays saved under a key of
+//! its own, `ended`, so a version without reports ignores it instead of
+//! offering it as interrupted. Its sources and its list are in a [`report`]
+//! file of its own beside the saved file, because the saved file is written
+//! whole each time any operation starts or ends, and 100,000 failed files in
+//! it would delay every later copy.
+//!
+//! A retry of listed entries has the key `retries`, for the same reason: an
+//! older version would copy its files into the destination itself. It names
+//! its operation by the report, and its files are a second copy, so a damaged
+//! retry never costs the operation its list.
+//!
 //! The keys are a saved format: an older entry that lacks a key keeps its
 //! old meaning, as `AGENTS.md` asks of the wire, so a new key gets
 //! `#[serde(default)]` with that meaning.
 
+#[cfg(windows)]
+pub(crate) mod orders;
+mod report;
+
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::again::{self, Rerun, Retry};
 use crate::conflicts::Policy;
-use crate::operation::{Destination, Found, Rename, Request};
+use crate::fit::NoFit;
+use crate::operation::{
+    Destination, End, Found, LeftOut, Listed, NoRoom, Outcome, Refusal, Rename, Request, Shortfalls,
+};
 use crate::renames::InUse;
 use crate::settings::{
     CopyWorkers, Count, DeleteWorkers, Engine, LargeFileLimit, RingBlock, RingBuffer, RingHardDisk,
     RingSsd, SettingError, SpeedSettings,
 };
+
+pub(crate) use report::name as report_name;
 
 /// One saved operation, as the file holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,9 +58,17 @@ pub(crate) struct Saved {
     /// operation out instead of continuing it under the entry's old name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     named: Option<SavedNamed>,
-    /// Legacy entries without a choice use the current default after recovery checks.
+    /// The destination as the person typed it, instead of the two above, of
+    /// an operation that was refused before prepare decided it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    typed: Option<SavedPath>,
+    /// An entry saved before the choice was recorded has none; see
+    /// [`Self::policy`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     choice: Option<SavedChoice>,
+    /// What the dialog left out of a copy or a move.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    left_out: Vec<SavedLeftOut>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mirror: Option<bool>,
     /// When the operation first ran, as a `FILETIME`, kept across Continue.
@@ -68,6 +99,15 @@ struct SavedRename {
     temporary: Option<SavedPath>,
 }
 
+/// [`LeftOut`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct SavedLeftOut {
+    path: SavedPath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    size: Option<u64>,
+    cause: NoFit,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum SavedInUse {
@@ -85,113 +125,149 @@ pub(crate) struct Restored {
 
 impl Saved {
     /// `None` for a new folder, which is one call, so nothing of it is left
-    /// to continue, and for a typed destination, which prepare decides
-    /// before any run. A rename is a move to a named destination, and is
-    /// saved.
+    /// to continue. A rename is a move to a named destination, and is saved.
     pub(crate) fn new(request: &Request, started: i64, settings: &SpeedSettings) -> Option<Saved> {
-        let paths = |paths: &[PathBuf]| paths.iter().map(|path| SavedPath::new(path)).collect();
-        let (kind, sources, destination) = match request {
+        let mut saved = Saved::without_entries(request, settings)?;
+        saved.started = Some(started);
+        match request {
+            Request::Copy {
+                sources, left_out, ..
+            }
+            | Request::Move {
+                sources, left_out, ..
+            } => {
+                saved.sources = saved_paths(sources);
+                saved.left_out = (left_out.iter())
+                    .map(|entry| SavedLeftOut {
+                        path: SavedPath::new(&entry.path),
+                        size: entry.size,
+                        cause: entry.cause,
+                    })
+                    .collect();
+            }
+            Request::Delete { sources } => saved.sources = saved_paths(sources),
+            Request::Rename { entries, .. } => {
+                saved.renames = (entries.iter())
+                    .filter_map(|entry| {
+                        let found = entry.found.as_ref()?;
+                        Some(SavedRename {
+                            path: SavedPath::new(&entry.path),
+                            name: SavedPath::new(&entry.name),
+                            volume: found.volume,
+                            file: format!("{:032x}", found.file),
+                            temporary: (found.temporary.as_ref())
+                                .map(|name| SavedPath::new(Path::new(name))),
+                        })
+                    })
+                    .collect();
+            }
+            Request::Synchronize { .. } | Request::NewFolder { .. } => {}
+        }
+        Some(saved)
+    }
+
+    /// What an operation is without its start and its selected entries, left
+    /// out or not, of which it can have 100,000; only a synchronization,
+    /// which has one, has it here. `None` for a new folder.
+    fn without_entries(request: &Request, settings: &SpeedSettings) -> Option<Saved> {
+        let kind = match request {
+            Request::Copy { .. } => Kind::Copy,
+            Request::Move { .. } => Kind::Move,
+            Request::Delete { .. } => Kind::Delete,
+            Request::Synchronize { .. } => Kind::Synchronize,
+            Request::Rename { .. } => Kind::Rename,
+            Request::NewFolder { .. } => return None,
+        };
+        let mut saved = Saved {
+            kind,
+            sources: Vec::new(),
+            destination: None,
+            named: None,
+            typed: None,
+            choice: None,
+            left_out: Vec::new(),
+            mirror: None,
+            started: None,
+            renames: Vec::new(),
+            in_use: None,
+            settings: SavedSettings::from(settings),
+        };
+        match request {
+            Request::Copy {
+                destination,
+                policy,
+                ..
+            }
+            | Request::Move {
+                destination,
+                policy,
+                ..
+            } => {
+                saved.choice = Some(SavedChoice::from(*policy));
+                match destination {
+                    Destination::Folder(folder) => {
+                        saved.destination = Some(SavedPath::new(folder));
+                    }
+                    Destination::Named { folder, name } => {
+                        saved.named = Some(SavedNamed {
+                            folder: SavedPath::new(folder),
+                            name: SavedPath::new(Path::new(name)),
+                        });
+                    }
+                    Destination::Typed(path) => saved.typed = Some(SavedPath::new(path)),
+                }
+            }
             Request::Synchronize {
                 source,
                 destination,
                 mirror,
             } => {
-                return Some(Saved {
-                    kind: Kind::Synchronize,
-                    sources: vec![SavedPath::new(source)],
-                    destination: Some(SavedPath::new(destination)),
-                    named: None,
-                    choice: None,
-                    mirror: Some(*mirror),
-                    started: Some(started),
-                    renames: Vec::new(),
-                    in_use: None,
-                    settings: SavedSettings::from(settings),
+                saved.sources = vec![SavedPath::new(source)];
+                saved.destination = Some(SavedPath::new(destination));
+                saved.mirror = Some(*mirror);
+            }
+            Request::Rename { in_use, .. } => {
+                saved.in_use = Some(match in_use {
+                    InUse::Number => SavedInUse::Number,
+                    InUse::Fail => SavedInUse::Fail,
                 });
             }
-            Request::Rename { entries, in_use } => {
-                return Some(Saved {
-                    kind: Kind::Rename,
-                    sources: Vec::new(),
-                    destination: None,
-                    named: None,
-                    choice: None,
-                    mirror: None,
-                    started: Some(started),
-                    renames: entries
-                        .iter()
-                        .filter_map(|entry| {
-                            let found = entry.found.as_ref()?;
-                            Some(SavedRename {
-                                path: SavedPath::new(&entry.path),
-                                name: SavedPath::new(&entry.name),
-                                volume: found.volume,
-                                file: format!("{:032x}", found.file),
-                                temporary: (found.temporary.as_ref())
-                                    .map(|name| SavedPath::new(Path::new(name))),
-                            })
-                        })
-                        .collect(),
-                    in_use: Some(match in_use {
-                        InUse::Number => SavedInUse::Number,
-                        InUse::Fail => SavedInUse::Fail,
-                    }),
-                    settings: SavedSettings::from(settings),
-                });
-            }
-            Request::Copy {
-                sources,
-                destination,
-                ..
-            } => (Kind::Copy, paths(sources), Some(destination)),
-            Request::Move {
-                sources,
-                destination,
-                ..
-            } => (Kind::Move, paths(sources), Some(destination)),
-            Request::Delete { sources } => (Kind::Delete, paths(sources), None),
-            Request::NewFolder { .. } => return None,
-        };
-        let (destination, named) = match destination {
-            Some(Destination::Folder(folder)) => (Some(SavedPath::new(folder)), None),
-            Some(Destination::Named { folder, name }) => (
-                None,
-                Some(SavedNamed {
-                    folder: SavedPath::new(folder),
-                    name: SavedPath::new(Path::new(name)),
-                }),
-            ),
-            Some(Destination::Typed(_)) => return None,
-            None => (None, None),
-        };
-        Some(Saved {
-            kind,
-            sources,
-            destination,
-            named,
-            choice: request.policy().map(SavedChoice::from),
-            mirror: None,
-            started: Some(started),
-            renames: Vec::new(),
-            in_use: None,
-            settings: SavedSettings::from(settings),
-        })
+            Request::Delete { .. } | Request::NewFolder { .. } => {}
+        }
+        Some(saved)
+    }
+
+    /// The rule that Continue uses. An entry without one gets Update changed
+    /// files, whatever the default is now, so a later default never leaves
+    /// out files that the operation was to replace.
+    fn policy(&self) -> Policy {
+        self.choice.map_or(Policy::UpdateChanged, Policy::from)
     }
 
     /// `None` when the settings are out of their ranges, as a hand-edited
-    /// file can make them, a copy or move has no destination, or a new name
-    /// is not for exactly one copied or moved entry.
+    /// file can make them, a copy or move has no destination or more than
+    /// one, or a new name is for several copied or moved entries.
     pub(crate) fn restore(&self) -> Option<Restored> {
         let settings = SpeedSettings::try_from(&self.settings).ok()?;
         let sources: Vec<PathBuf> = self.sources.iter().map(SavedPath::path).collect();
-        let destination = match (&self.destination, &self.named) {
-            (Some(folder), None) => Some(Destination::Folder(folder.path())),
-            (None, Some(named)) if sources.len() == 1 => Some(Destination::Named {
+        let destination = match (&self.destination, &self.named, &self.typed) {
+            (Some(folder), None, None) => Some(Destination::Folder(folder.path())),
+            (None, Some(named), None) if sources.len() <= 1 => Some(Destination::Named {
                 folder: named.folder.path(),
                 name: named.name.path().into_os_string(),
             }),
-            (Some(_), Some(_)) | (None, Some(_)) => return None,
-            (None, None) => None,
+            (None, None, Some(path)) => Some(Destination::Typed(path.path())),
+            (None, None, None) => None,
+            _ => return None,
+        };
+        let left_out = || {
+            (self.left_out.iter())
+                .map(|entry| LeftOut {
+                    path: entry.path.path(),
+                    size: entry.size,
+                    cause: entry.cause,
+                })
+                .collect()
         };
         let request = match (self.kind, destination) {
             (Kind::Synchronize, Some(Destination::Folder(destination))) if sources.len() == 1 => {
@@ -224,16 +300,18 @@ impl Saved {
             },
             (Kind::Rename, _) => return None,
             (Kind::Copy, Some(destination)) => Request::Copy {
-                policy: self.choice.map(Policy::from).unwrap_or_default(),
+                policy: self.policy(),
                 sources,
                 destination,
+                left_out: left_out(),
             },
             (Kind::Move, Some(destination)) => Request::Move {
-                policy: self.choice.map(Policy::from).unwrap_or_default(),
+                policy: self.policy(),
                 sources,
                 destination,
+                left_out: left_out(),
             },
-            (Kind::Delete, _) if self.named.is_some() => return None,
+            (Kind::Delete, Some(Destination::Named { .. } | Destination::Typed(_))) => return None,
             (Kind::Delete, _) => Request::Delete { sources },
             (Kind::Copy | Kind::Move, None) => return None,
         };
@@ -303,6 +381,10 @@ struct SavedNamed {
 enum SavedPath {
     Text(String),
     Units { utf16: Vec<u16> },
+}
+
+fn saved_paths(paths: &[PathBuf]) -> Vec<SavedPath> {
+    paths.iter().map(|path| SavedPath::new(path)).collect()
 }
 
 impl SavedPath {
@@ -437,41 +519,265 @@ impl TryFrom<&SavedSettings> for SpeedSettings {
     }
 }
 
+/// An operation that ended and still lists entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ended {
+    /// The name of its report file.
+    pub(crate) report: String,
+    pub(crate) request: Arc<Request>,
+    pub(crate) settings: SpeedSettings,
+    pub(crate) outcome: Arc<Outcome>,
+}
+
+/// The part of [`Ended`] that the saved file holds, whose size does not
+/// depend on the operation's.
 #[derive(Serialize, Deserialize)]
-struct SavedFile<T> {
+struct SavedEnded {
+    operation: Saved,
+    end: SavedEnd,
+    items: u64,
+    completed: u64,
+    bytes: u64,
+    /// The name of the [`report`] file, in the folder of the saved file.
+    report: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum SavedEnd {
+    Complete,
+    Cancelled,
+    DiskFull {
+        path: SavedPath,
+        size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        free: Option<u64>,
+    },
+    Refused(Refusal),
+}
+
+impl From<&End> for SavedEnd {
+    fn from(end: &End) -> Self {
+        match end {
+            End::Complete => SavedEnd::Complete,
+            End::Cancelled => SavedEnd::Cancelled,
+            End::DiskFull(NoRoom { path, size, free }) => SavedEnd::DiskFull {
+                path: SavedPath::new(path),
+                size: *size,
+                free: *free,
+            },
+            End::Refused(refusal) => SavedEnd::Refused(*refusal),
+        }
+    }
+}
+
+impl From<SavedEnd> for End {
+    fn from(end: SavedEnd) -> Self {
+        match end {
+            SavedEnd::Complete => End::Complete,
+            SavedEnd::Cancelled => End::Cancelled,
+            SavedEnd::DiskFull { path, size, free } => End::DiskFull(NoRoom {
+                path: path.path(),
+                size,
+                free,
+            }),
+            SavedEnd::Refused(refusal) => End::Refused(refusal),
+        }
+    }
+}
+
+impl SavedEnded {
+    /// `None` for a new folder.
+    fn new(ended: &Ended) -> Option<SavedEnded> {
+        let outcome = &ended.outcome;
+        Some(SavedEnded {
+            operation: Saved::without_entries(&ended.request, &ended.settings)?,
+            end: SavedEnd::from(&outcome.end),
+            items: outcome.items,
+            completed: outcome.completed,
+            bytes: outcome.bytes,
+            report: ended.report.clone(),
+        })
+    }
+
+    /// Reads its report from `folder`. Without one that can be read, the
+    /// operation has no entries and lists nothing. `None` when the operation
+    /// does not restore, or when `report` is not the name of a report.
+    fn restore(self, folder: &Path) -> Option<Ended> {
+        if !report::is_name(&self.report) {
+            return None;
+        }
+        let Restored {
+            mut request,
+            settings,
+            ..
+        } = self.operation.restore()?;
+        let report = report::read(&folder.join(&self.report), report::LIMIT).unwrap_or_default();
+        let listed = report.restore(&mut request);
+        Some(Ended {
+            report: self.report,
+            request: Arc::new(request),
+            settings,
+            outcome: Arc::new(Outcome {
+                end: self.end.into(),
+                items: self.items,
+                completed: self.completed,
+                succeeded: false,
+                bytes: self.bytes,
+                listed,
+                shortfalls: Shortfalls::default(),
+                renamed: Vec::new(),
+            }),
+        })
+    }
+}
+
+/// A retry that did not end.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SavedRetry {
+    /// The report of the operation that lists its files.
+    report: String,
+    how: Retry,
+    /// [`Rerun::as_administrator`]. A version that does not know it runs the
+    /// files without administrator rights, and Windows denies them again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    as_administrator: bool,
+    /// Without its entries.
+    operation: Saved,
+    files: report::SavedList,
+}
+
+/// What a [`SavedRetry`] restores to.
+pub(crate) struct RestoredRetry {
+    pub(crate) report: String,
+    pub(crate) how: Retry,
+    pub(crate) as_administrator: bool,
+    pub(crate) files: Vec<Listed>,
+    pub(crate) started: i64,
+    pub(crate) restored: Restored,
+}
+
+impl SavedRetry {
+    /// `retry`, whose files `report` lists and which runs as `request`.
+    pub(crate) fn new(
+        report: &str,
+        retry: &Rerun,
+        request: &Request,
+        (started, settings): (i64, &SpeedSettings),
+    ) -> Option<SavedRetry> {
+        let mut operation = Saved::without_entries(request, settings)?;
+        operation.started = Some(started);
+        Some(SavedRetry {
+            report: report.to_owned(),
+            how: retry.how,
+            as_administrator: retry.as_administrator,
+            operation,
+            files: report::SavedList::new(&retry.files),
+        })
+    }
+
+    fn restore(self) -> Option<RestoredRetry> {
+        let restored = self.operation.restore()?;
+        let files = self.files.restore()?;
+        Some(RestoredRetry {
+            report: self.report,
+            how: self.how,
+            as_administrator: self.as_administrator,
+            started: restored.started?,
+            restored: Restored {
+                request: again::request(&restored.request, &files, self.how)?,
+                ..restored
+            },
+            files,
+        })
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedFile<T, E, R> {
     #[serde(default)]
     operations: Vec<T>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ended: Vec<E>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retries: Vec<R>,
 }
 
-/// Reads the saved file. A missing file holds nothing, and an entry that
-/// does not parse or restore is left out, so one damaged entry does not
-/// lose the others.
-pub(crate) fn read(path: &Path) -> Vec<(Saved, Restored)> {
+/// What the saved file holds, each in the order it was written.
+#[derive(Default)]
+pub(crate) struct Loaded {
+    pub(crate) interrupted: Vec<(Saved, Restored)>,
+    pub(crate) ended: Vec<Ended>,
+    pub(crate) retries: Vec<RestoredRetry>,
+}
+
+/// Reads the saved file and the reports it names. A missing file holds
+/// nothing, and an entry that does not parse or restore is left out, so one
+/// damaged entry does not lose the others.
+pub(crate) fn read(path: &Path) -> Loaded {
     let Ok(text) = std::fs::read(path) else {
-        return Vec::new();
+        return Loaded::default();
     };
-    let Ok(file) = serde_json::from_slice::<SavedFile<serde_json::Value>>(&text) else {
-        return Vec::new();
+    type Values = SavedFile<serde_json::Value, serde_json::Value, serde_json::Value>;
+    let Ok(file) = serde_json::from_slice::<Values>(&text) else {
+        return Loaded::default();
     };
-    (file.operations.into_iter())
-        .filter_map(|value| serde_json::from_value::<Saved>(value).ok())
-        .filter_map(|saved| {
-            let restored = saved.restore()?;
-            Some((saved, restored))
-        })
-        .collect()
+    let folder = folder(path);
+    Loaded {
+        interrupted: (file.operations.into_iter())
+            .filter_map(|value| serde_json::from_value::<Saved>(value).ok())
+            .filter_map(|saved| {
+                let restored = saved.restore()?;
+                Some((saved, restored))
+            })
+            .collect(),
+        ended: (file.ended.into_iter())
+            .filter_map(|value| serde_json::from_value::<SavedEnded>(value).ok())
+            .filter_map(|ended| ended.restore(folder))
+            .collect(),
+        retries: (file.retries.into_iter())
+            .filter_map(|value| serde_json::from_value::<SavedRetry>(value).ok())
+            .filter_map(SavedRetry::restore)
+            .collect(),
+    }
 }
 
-/// Writes `operations` to a temporary file, then renames it over the saved
-/// file, so a crash leaves the old file or the new one, never a part.
+/// The folder of the saved file, which also holds the reports.
+fn folder(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new(""))
+}
+
 pub(crate) fn write<'a>(
     path: &Path,
     operations: impl Iterator<Item = &'a Saved>,
+    ended: impl Iterator<Item = &'a Ended>,
+    retries: impl Iterator<Item = &'a SavedRetry>,
 ) -> io::Result<()> {
     let file = SavedFile {
         operations: operations.collect(),
+        ended: ended.filter_map(SavedEnded::new).collect(),
+        retries: retries.collect(),
     };
     let text = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
+    replace(path, &text)
+}
+
+/// Writes the report of `ended`, beside the saved file at `path`.
+pub(crate) fn write_report(path: &Path, ended: &Ended) -> io::Result<()> {
+    let text = report::text(&ended.request, &ended.outcome.listed)?;
+    replace(&folder(path).join(&ended.report), &text)
+}
+
+/// Deletes the report file `report`, beside the saved file at `path`. One
+/// that cannot be deleted stays without a use, because no saved operation
+/// names it.
+pub(crate) fn remove_report(path: &Path, report: &str) {
+    let _ = std::fs::remove_file(folder(path).join(report));
+}
+
+/// Writes `text` to a temporary file, then renames it over `path`, so a
+/// crash leaves the old file or the new one, never a part.
+fn replace(path: &Path, text: &[u8]) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     std::fs::write(&temporary, text)?;
@@ -483,9 +789,10 @@ mod tests {
     use super::*;
 
     /// A saved operation reads back with the settings and the start it ran
-    /// with, so Continue runs with the same ones; a value out of range is
-    /// refused, and an entry saved before the start was recorded still
-    /// loads.
+    /// with, so Continue runs with the same ones, and with what the dialog
+    /// left out, which nothing else names; a value out of range is refused,
+    /// and an entry saved before the start and the left out entries were
+    /// recorded still loads.
     #[test]
     fn a_saved_operation_keeps_its_settings() {
         let mut settings = SpeedSettings::automatic();
@@ -497,6 +804,11 @@ mod tests {
             policy: Policy::KeepBoth,
             sources: vec![PathBuf::from(r"C:\a"), PathBuf::from(r"C:\b c")],
             destination: Destination::Folder(PathBuf::from(r"D:\out")),
+            left_out: vec![LeftOut {
+                path: PathBuf::from(r"C:\d"),
+                size: Some(9),
+                cause: NoFit::NoSpace,
+            }],
         };
         const STARTED: i64 = 134_000_000_000_000_000;
         let saved = Saved::new(&request, STARTED, &settings).expect("saved");
@@ -512,10 +824,15 @@ mod tests {
         damaged.settings.workers_ssd = 0;
         assert_eq!(damaged.restore(), None);
 
-        let older = text.replace(&format!(r#""started":{STARTED},"#), "");
-        assert_ne!(older, text);
-        let older: Saved = serde_json::from_str(&older).expect("parse the older entry");
-        assert_eq!(older.restore().expect("restore").started, None);
+        let mut older = serde_json::to_value(&saved).expect("serialize");
+        let keys = older.as_object_mut().expect("an entry is an object");
+        for newer in ["started", "left_out"] {
+            assert!(keys.remove(newer).is_some(), "{newer}");
+        }
+        let older: Saved = serde_json::from_value(older).expect("parse the older entry");
+        let older = older.restore().expect("restore");
+        assert_eq!(older.started, None);
+        assert!(matches!(older.request, Request::Move { left_out, .. } if left_out.is_empty()));
     }
 
     #[test]
@@ -525,6 +842,7 @@ mod tests {
             sources: vec![PathBuf::from(r"C:\a.txt")],
             destination: Destination::Folder(PathBuf::from(r"D:\out")),
             policy: Policy::UpdateChanged,
+            left_out: Vec::new(),
         };
         let saved = Saved::new(&request, 1, &settings).unwrap();
         let value = serde_json::to_value(saved).unwrap();
@@ -559,6 +877,7 @@ mod tests {
                 folder: PathBuf::from(r"D:\out"),
                 name: "report-old.pdf".into(),
             },
+            left_out: Vec::new(),
         };
         let saved = Saved::new(&request, 1, &settings).expect("saved");
         let text = serde_json::to_string(&saved).expect("serialize");

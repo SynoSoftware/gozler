@@ -254,10 +254,8 @@ impl DialogProc for Showing<'_> {
             if let Some(font) = &font {
                 button.hwnd().set_font(font);
             }
-            if message.shield && id == choice_id(0) {
-                button.set_icon(Some(ButtonIcon::Shield));
-            }
         }
+        self.show_shield(dialog);
         let focus = message.default_button();
         set_default_button(dialog, focus);
         fonts.extend(font);
@@ -277,6 +275,10 @@ impl DialogProc for Showing<'_> {
         self.chosen.set(Some(index));
         end(dialog, DialogEnd::Ok);
         true
+    }
+
+    fn colors_changed(&self, dialog: Hwnd) {
+        self.show_shield(dialog);
     }
 
     fn later_captions(&self) -> Vec<(String, bool)> {
@@ -468,6 +470,16 @@ impl DialogProc for Showing<'_> {
 }
 
 impl Showing<'_> {
+    /// Gives the first choice the administrator shield, when it asks Windows
+    /// for permission.
+    fn show_shield(&self, dialog: Hwnd) {
+        if self.message.shield
+            && let Some(button) = Button::of_dialog(dialog, choice_id(0))
+        {
+            button.set_icon(Some(ButtonIcon::Shield));
+        }
+    }
+
     /// Shows Windows' icon `name`, `side` pixels square, in the static
     /// control `id`, or removes the control for `None`, so it takes no room.
     fn show_icon(&self, dialog: Hwnd, id: ControlId, name: Option<PCWSTR>, side: Px) {
@@ -483,7 +495,7 @@ impl Showing<'_> {
         });
         match icon {
             Some(icon) => {
-                label.show_icon(&icon);
+                label.show_icon(Some(&icon));
                 self.icons.borrow_mut().push(icon);
             }
             None => label.hwnd().destroy(),

@@ -1,13 +1,14 @@
 use super::controls::{GlyphLabel, Label, ProgressBar};
 use super::file_operations::GapBar;
-use super::gdi::{Font, TextMeter, icons_shown, system_color};
+use super::gdi::{Font, TextMeter, icons_shown, severity_color, system_color};
 use super::{Hwnd, move_children};
 use crate::core::captions::JobProgress;
 use crate::core::glyph::Glyph;
 use crate::core::ids::ControlId;
 use crate::core::layout::{Dpi, Px, Rect, icon};
 use crate::core::status_bar::Held;
-use crate::core::status_transfer::{Caption, Layout, Widths};
+use crate::core::status_transfer::{Caption, Layout, Warning, Widths};
+use gozler_core::alarm::Severity;
 use gozler_fileops::OperationId;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -33,9 +34,9 @@ struct Applied {
     glyph: Option<Glyph>,
 }
 
-/// The columns that hold their width: the activity, the percent, the byte
-/// rate and the file rate.
-const HELD: usize = 4;
+/// The columns that hold their width: the activity, the percent, the time
+/// left, the byte rate and the file rate.
+const HELD: usize = 5;
 
 struct State {
     id: Cell<Option<OperationId>>,
@@ -60,6 +61,7 @@ pub(crate) struct Transfer {
     gap: GapBar,
     progress: ProgressBar,
     percent: Label,
+    left: Label,
     byte_rate: Label,
     file_rate: Label,
 }
@@ -102,6 +104,7 @@ impl Transfer {
             gap,
             progress,
             percent: Label::create_right_line(parent, ControlId::StatusTransferPercent.id())?,
+            left: Label::create_right_line(parent, ControlId::StatusTransferLeft.id())?,
             byte_rate: Label::create_right_line(parent, ControlId::StatusTransferByteRate.id())?,
             file_rate: Label::create_right_line(parent, ControlId::StatusTransferFileRate.id())?,
         };
@@ -109,17 +112,18 @@ impl Transfer {
         Ok(transfer)
     }
 
-    pub(crate) fn text_controls(self) -> [Hwnd; 5] {
+    pub(crate) fn text_controls(self) -> [Hwnd; 6] {
         [
             self.name.hwnd(),
             self.activity.hwnd(),
             self.percent.hwnd(),
+            self.left.hwnd(),
             self.byte_rate.hwnd(),
             self.file_rate.hwnd(),
         ]
     }
 
-    fn controls(self) -> [Hwnd; 8] {
+    fn controls(self) -> [Hwnd; 9] {
         [
             self.icon.hwnd(),
             self.name.hwnd(),
@@ -127,6 +131,7 @@ impl Transfer {
             self.gap.hwnd(),
             self.progress.hwnd(),
             self.percent.hwnd(),
+            self.left.hwnd(),
             self.byte_rate.hwnd(),
             self.file_rate.hwnd(),
         ]
@@ -209,8 +214,9 @@ impl Transfer {
                         .max(meter.plain_width(&caption.percent))
                 },
             ),
-            byte_rate: hold(2, meter.plain_width(&caption.byte_rate)),
-            file_rate: hold(3, meter.plain_width(&caption.file_rate)),
+            left: hold(2, meter.plain_width(&caption.left)),
+            byte_rate: hold(3, meter.plain_width(&caption.byte_rate)),
+            file_rate: hold(4, meter.plain_width(&caption.file_rate)),
             bar: caption.progress != JobProgress::None,
             line: meter.height(),
         };
@@ -253,6 +259,7 @@ impl Transfer {
             (self.name.hwnd(), caption.name.as_str()),
             (self.activity.hwnd(), caption.status.as_str()),
             (self.percent.hwnd(), caption.percent.as_str()),
+            (self.left.hwnd(), caption.left.as_str()),
             (self.byte_rate.hwnd(), caption.byte_rate.as_str()),
             (self.file_rate.hwnd(), caption.file_rate.as_str()),
         ] {
@@ -272,6 +279,7 @@ impl Transfer {
                 (self.icon.hwnd(), layout.icon),
                 (self.progress.hwnd(), layout.progress),
                 (self.percent.hwnd(), layout.percent),
+                (self.left.hwnd(), layout.left),
                 (self.byte_rate.hwnd(), layout.byte_rate),
                 (self.file_rate.hwnd(), layout.file_rate),
             ];
@@ -287,6 +295,7 @@ impl Transfer {
         self.icon.hwnd().set_visible(applied.glyph.is_some());
         self.progress.hwnd().set_visible(layout.progress.is_some());
         self.percent.hwnd().set_visible(layout.percent.is_some());
+        self.left.hwnd().set_visible(layout.left.is_some());
         self.byte_rate
             .hwnd()
             .set_visible(layout.byte_rate.is_some());
@@ -302,6 +311,73 @@ impl Transfer {
         }
         super::file_operations::show_paused(self.progress, caption.paused);
         self.gap.show(layout.progress, caption.gap);
+    }
+}
+
+/// The status bar's warning: an icon and a line, which let the mouse through
+/// as the transfer entry does.
+#[derive(Clone, Copy)]
+pub(crate) struct WarningEntry {
+    icon: GlyphLabel,
+    text: Label,
+}
+
+impl WarningEntry {
+    pub(crate) fn create(parent: Hwnd) -> windows::core::Result<WarningEntry> {
+        let entry = WarningEntry {
+            icon: GlyphLabel::create(parent, ControlId::StatusWarningIcon.id())?,
+            text: Label::create_line(parent, ControlId::StatusWarning.id())?,
+        };
+        entry.hide();
+        Ok(entry)
+    }
+
+    pub(crate) fn text_control(self) -> Hwnd {
+        self.text.hwnd()
+    }
+
+    pub(crate) fn hide(self) {
+        self.icon.hwnd().set_visible(false);
+        self.text.hwnd().set_visible(false);
+    }
+
+    fn icon_width(self) -> Px {
+        if icons_shown() {
+            let dpi = self.text.hwnd().dpi();
+            icon::TEXT_HEIGHT.to_px(dpi) + icon::GAP.to_px(dpi)
+        } else {
+            Px(0)
+        }
+    }
+
+    /// How wide `warning` is, measured in the status bar's font.
+    pub(crate) fn width(self, warning: &Warning, meter: &TextMeter) -> Px {
+        self.icon_width() + meter.plain_width(&warning.text)
+    }
+
+    pub(crate) fn show(self, warning: &Warning, place: Rect, meter: &TextMeter) {
+        let side = icon::TEXT_HEIGHT.to_px(self.text.hwnd().dpi());
+        let before = self.icon_width();
+        let line = |x: Px, width: Px, height: Px| Rect {
+            x,
+            y: place.y + Px((place.height - height).0 / 2),
+            width,
+            height,
+        };
+        set_text(self.text.hwnd(), &warning.text);
+        if before > Px(0) {
+            (self.icon).show_colored(Glyph::Warning, side, severity_color(Severity::Elevated));
+        }
+        let room = (place.width - before).max(Px(0));
+        move_children(&[
+            (self.icon.hwnd(), line(place.x, side, side)),
+            (
+                self.text.hwnd(),
+                line(place.x + before, room, meter.height()),
+            ),
+        ]);
+        self.icon.hwnd().set_visible(before > Px(0));
+        self.text.hwnd().set_visible(true);
     }
 }
 

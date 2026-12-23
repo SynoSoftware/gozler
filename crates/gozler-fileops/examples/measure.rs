@@ -271,7 +271,7 @@ mod measure {
             else {
                 unreachable!("waited for the end");
             };
-            self.queue.remove(id);
+            self.queue.release(id);
             assert!(
                 outcome.end == End::Complete && outcome.listed.is_empty(),
                 "the operation did not complete: {outcome:?}"
@@ -299,6 +299,7 @@ mod measure {
                     policy: gozler_fileops::Policy::default(),
                     sources: sources.to_vec(),
                     destination: Destination::Folder(destination.to_owned()),
+                    left_out: Vec::new(),
                 },
                 settings,
             );
@@ -886,6 +887,7 @@ mod measure {
             policy: gozler_fileops::Policy::default(),
             sources: vec![source.to_owned()],
             destination: Destination::Folder(out.to_owned()),
+            left_out: Vec::new(),
         };
         let id = engine.queue.prepare(request, SpeedSettings::automatic());
         engine.wait(id, |state| !matches!(state, State::Preparing));

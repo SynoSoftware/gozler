@@ -42,7 +42,8 @@ pub(crate) fn max_file_size(file_system: &str) -> Option<u64> {
 
 /// A physical device counted once in a transfer's admission.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum Disk {
+pub enum Disk {
+    /// As in `\\.\PhysicalDrive0`.
     Number(u32),
     /// A share counts as one disk, named by its server, folded.
     Server(Vec<u16>),

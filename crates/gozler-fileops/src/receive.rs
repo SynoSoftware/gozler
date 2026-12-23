@@ -3,16 +3,18 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gozler_winfs::{Access, AttributeTag, Entry, EntryStat, Reparse, open_entry};
 
 use crate::identity::{Identity, PathTrie, outermost};
-use crate::listing::{BACKSLASH, LISTING_WORDS, list, read_names};
-use crate::names::Names;
-use crate::operation::{Listed, Pause, Reason, Refusal};
+use crate::listing::{BACKSLASH, LISTING_WORDS, file_size, list, read_names};
+use crate::names::{Names, fold};
+use crate::operation::{Left, Listed, Pause, Place, Reason, Refusal};
 use crate::win32::{FILE_ATTRIBUTE_DIRECTORY, is_gone};
 
 /// Windows' "The directory name is invalid", for a destination that is a
@@ -31,6 +33,8 @@ const LISTED_PER_NAME: usize = 32;
 /// A selected entry that exists and whose identity was read.
 #[derive(Debug)]
 pub(crate) struct Selected {
+    /// Its index in the sources that [`receive`] got.
+    pub(crate) index: usize,
     /// The path as the window gave it, for the result.
     pub(crate) path: Vec<u16>,
     /// The path to open: with the `\\?\` or `\\?\UNC\` prefix.
@@ -45,6 +49,17 @@ pub(crate) struct Selected {
 impl Selected {
     pub(crate) fn folder(&self) -> bool {
         self.tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+    }
+
+    pub(crate) fn size(&self) -> Option<u64> {
+        file_size(self.tag.attributes, self.stat.size)
+    }
+
+    /// Whether it would go into its own folder under its own name, when it
+    /// is to go into `folder` and `folded` is the name it is to get there,
+    /// folded. Under a new name it is a copy or a rename beside itself.
+    pub(crate) fn stays_in(&self, folder: &Identity, folded: &[u16]) -> bool {
+        self.identity.parent().as_ref() == Some(folder) && folded == fold(self.identity.name())
     }
 }
 
@@ -84,11 +99,11 @@ impl Destination {
 pub(crate) struct Received {
     /// The outermost selected entries, in selection order.
     pub(crate) entries: Vec<Selected>,
-    /// Selected entries that no longer exist, as the window gave them.
-    pub(crate) missing: Vec<Vec<u16>>,
-    /// Selected entries whose identity cannot be read. The operation does
-    /// not touch them.
-    pub(crate) failures: Vec<Listed>,
+    /// The indices of the sources that no longer exist.
+    pub(crate) missing: Vec<usize>,
+    /// The indices of the sources whose identity cannot be read, with
+    /// Windows' error. The operation does not touch them.
+    pub(crate) failures: Vec<(usize, u32)>,
 }
 
 /// Reads each selected entry and the destination. An entry below another
@@ -96,18 +111,18 @@ pub(crate) struct Received {
 /// inside a selected folder is refused, as File Explorer refuses it. Stops
 /// early, with what it has read, when `cancel` is set.
 pub(crate) fn receive(
-    sources: &[PathBuf],
+    sources: &[impl AsRef<Path>],
     destination: Option<&Path>,
     cancel: &AtomicBool,
     pause: Option<&Pause>,
 ) -> Result<(Received, Option<Destination>), Refusal> {
     let mut received = Received::default();
     let paths: Vec<Vec<u16>> = (sources.iter())
-        .map(|source| source.as_os_str().encode_wide().collect())
+        .map(|source| source.as_ref().as_os_str().encode_wide().collect())
         .collect();
     let mut listed = read_listed(&paths, cancel, pause);
     let mut selected = Vec::new();
-    for (path, from_listing) in paths.into_iter().zip(&mut listed) {
+    for (index, (path, from_listing)) in paths.into_iter().zip(&mut listed).enumerate() {
         if let Some(pause) = pause {
             pause.wait(cancel);
         }
@@ -123,14 +138,15 @@ pub(crate) fn receive(
             .and_then(|entry| Ok((entry.final_path()?, entry.attribute_tag()?, entry.stat()?)));
         match read {
             Ok((identity, tag, stat)) => selected.push(Selected {
+                index,
                 path,
                 verbatim,
                 identity: Identity::new(identity),
                 tag,
                 stat,
             }),
-            Err(error) if is_gone(error.code) => received.missing.push(path),
-            Err(error) => received.failures.push(failure(&path, error.code)),
+            Err(error) if is_gone(error.code) => received.missing.push(index),
+            Err(error) => received.failures.push((index, error.code)),
         }
     }
     let identities: Vec<Identity> = selected.iter().map(|s| s.identity.clone()).collect();
@@ -211,6 +227,7 @@ pub(crate) fn read_listed(
             left.set(left.get() - 1);
             for index in indices {
                 read[index] = Some(Selected {
+                    index,
                     path: paths[index].clone(),
                     verbatim: verbatim(&paths[index]),
                     identity: identity.child(&listed.name),
@@ -340,16 +357,24 @@ pub(crate) fn plain(path: &[u16]) -> PathBuf {
             .unwrap_or(path)
             .to_vec()
     };
-    PathBuf::from(std::ffi::OsString::from_wide(&plain))
+    PathBuf::from(OsString::from_wide(&plain))
 }
 
-pub(crate) fn listed(path: &[u16], reason: Reason) -> Listed {
-    Listed {
-        path: PathBuf::from(std::ffi::OsString::from_wide(path)),
-        reason,
+/// The entry at `path`, as the window gave it, which was to go into
+/// `folder` as `name`.
+pub(crate) fn left(folder: &Arc<Path>, path: &[u16], name: &[u16], size: Option<u64>) -> Left {
+    let path = PathBuf::from(OsString::from_wide(path));
+    let to = Place::new(folder, &path, &OsString::from_wide(name));
+    Left {
+        path,
+        size,
+        to: Some(to),
+        stayed: None,
     }
 }
 
+/// An entry that failed and was to go nowhere, as for a delete.
 pub(crate) fn failure(path: &[u16], error: u32) -> Listed {
-    listed(path, Reason::Failed(error))
+    let path = PathBuf::from(OsString::from_wide(path));
+    Listed::new(path, Reason::Failed(error))
 }

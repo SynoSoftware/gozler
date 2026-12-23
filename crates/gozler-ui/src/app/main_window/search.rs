@@ -1,16 +1,15 @@
 use super::{
-    Button, ButtonIcon, Cell, Changed, Column, ColumnFit, ColumnSizing, CommandId, ControlId,
-    CustomDraw, DispInfo, Dpi, DrawAnswer, DrawStage, DropDownList, Edit, Entries, Hwnd, LRESULT,
-    Label, Layout, List, ListButton, ListCaption, ListNotify, ListView, MainWindow, MatchMode,
-    Matching, MeasuredColumn, MenuItem, Px, Range, Rect, RefCell, SELECTION_LIMIT, Selected,
-    SortDir, Tool, Toolbar, Tooltip, captions, clear_glyph, layout, measure_fits, win,
+    Button, Cell, Changed, Column, ColumnFit, ColumnSizing, CommandId, ControlId, CustomDraw,
+    DispInfo, Dpi, DrawAnswer, DrawStage, DropDownList, Edit, Entries, Hwnd, LRESULT, Label,
+    Layout, List, ListButton, ListCaption, ListNotify, ListView, MainWindow, MatchMode, Matching,
+    MeasuredColumn, MenuItem, Px, Range, Rect, RefCell, SELECTION_LIMIT, Selected, SortDir, Tool,
+    Toolbar, Tooltip, captions, clear_glyph, layout, measure_fits, win,
 };
 
 pub(super) struct Search {
     pub(super) row: SearchRow,
     pub(super) message: Label,
     pub(super) message_buttons: [Button; 2],
-    message_shields: [Cell<bool>; 2],
     pub(super) message_tips: Tooltip,
     pub(super) list: ListView,
     pub(super) select_on_click: Cell<bool>,
@@ -30,7 +29,6 @@ impl Search {
             row,
             message: Label::create_message(parent, ControlId::Message.id())?,
             message_buttons,
-            message_shields: [Cell::new(false), Cell::new(false)],
             message_tips: Tooltip::create(parent, &message_buttons.map(Button::hwnd))?,
             list: ListView::create(parent, ControlId::List.id())?,
             select_on_click: Cell::new(false),
@@ -125,11 +123,8 @@ impl Search {
         moves: &mut Vec<(Hwnd, Rect)>,
         shown: &mut Vec<(Hwnd, bool)>,
     ) -> bool {
-        let panes = window.model.borrow().panes();
-        let maximized = panes.inspector
-            && panes.maximized
-            && panes.content == crate::core::layout::InspectorContent::Transfers;
-        let message = message.filter(|_| !maximized);
+        let covered = window.model.borrow().panes().page;
+        let message = message.filter(|_| !covered);
         let controls = window.controls();
         let (text, buttons) = match message {
             Some(message) => (message.text.as_str(), message.buttons.as_slice()),
@@ -144,16 +139,7 @@ impl Search {
             button
                 .hwnd()
                 .set_text(shown.map_or("", |shown| shown.label.as_str()));
-            let icon = shown.and_then(|shown| shown.icon);
-            let shield = icon == Some(ButtonIcon::Shield);
-            if self.message_shields[index].replace(shield) != shield {
-                button.set_icon(icon);
-            } else if !shield {
-                button.set_glyph(match icon {
-                    Some(ButtonIcon::Glyph(glyph)) => Some(glyph),
-                    Some(ButtonIcon::Shield) | None => None,
-                });
-            }
+            button.set_icon(shown.and_then(|shown| shown.icon));
             button
                 .hwnd()
                 .set_enabled(shown.is_none_or(|shown| shown.enabled));

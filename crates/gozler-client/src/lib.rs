@@ -186,6 +186,13 @@ impl From<Arc<AtomicBool>> for CancelToken {
     }
 }
 
+/// The flag of `token`, for work that takes a bare one.
+impl From<CancelToken> for Arc<AtomicBool> {
+    fn from(token: CancelToken) -> Self {
+        token.0
+    }
+}
+
 /// Whether the scope folder `folder` does not exist, so a search scoped to
 /// it is invalid input: an empty answer would read as "no such file"
 /// instead of "wrong folder". Only a folder that the operating system

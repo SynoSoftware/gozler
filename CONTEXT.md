@@ -403,8 +403,8 @@ one destination volume. An operation can contain several transfers.
 
 **Copy policy**:
 The rule chosen before a copy or move for files whose names already exist at
-the destination: update changed files, update only newer files, keep both or
-skip existing files. A metadata match does not verify equal contents.
+the destination: replace older files, update changed files, keep both or skip
+existing files. A metadata match does not verify equal contents.
 
 **Numbered name**:
 The first free name of the form `report (2).pdf`, or `photos (2)` for a
@@ -496,9 +496,9 @@ its older view of the disk.
 An ended delete or move whose entries a list still treats as taken while it
 shows its older view of the disk.
 
-**Transfer pane**:
-The pane that shows copies, moves, synchronizations, their queue and reports
-in the window.
+**File operations page**:
+The page over the whole window that shows the queue, its progress and the
+files that were not done.
 _Avoid_: File operations window
 
 **Color token**:

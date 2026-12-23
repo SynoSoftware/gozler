@@ -3,14 +3,17 @@
 //! [`decide`] also reserves the chosen name for the operation.
 
 use crate::names::{Found, Holder, Kind, Names};
+use crate::operation::Skipped;
 
 /// The file conflict rule captured when a copy or move is accepted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Policy {
+    /// "Replace older files": a file replaces one that was last written
+    /// before it.
     #[default]
-    UpdateChanged,
     UpdateNewer,
+    UpdateChanged,
     /// Unconditional replacement retained for legacy interrupted operations.
     Replace,
     /// A file at the destination stays, and the source is not copied or
@@ -22,8 +25,8 @@ pub enum Policy {
 
 impl Policy {
     pub const ALL: [Policy; 4] = [
-        Self::UpdateChanged,
         Self::UpdateNewer,
+        Self::UpdateChanged,
         Self::KeepBoth,
         Self::Skip,
     ];
@@ -34,6 +37,17 @@ impl Policy {
             Self::UpdateNewer => source_time > time,
             Self::Replace => true,
             Self::Skip | Self::KeepBoth => false,
+        }
+    }
+
+    /// Why this policy leaves a source last written at `source_time` alone,
+    /// when the entry it keeps at the destination was last written at
+    /// `time`.
+    pub(crate) fn leaves(self, source_time: i64, time: i64) -> Skipped {
+        if self == Self::UpdateNewer && time > source_time {
+            Skipped::Newer
+        } else {
+            Skipped::Exists
         }
     }
 }
@@ -66,6 +80,28 @@ pub(crate) enum Run {
     },
 }
 
+impl Run {
+    pub(crate) fn started(self) -> Option<i64> {
+        let (Run::First { started } | Run::Continue { started }) = self;
+        started
+    }
+}
+
+/// What earlier runs may have left at the destination of an entry that runs
+/// again after its operation ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Before {
+    /// Files of it that are whole, because the disk was full before the entry
+    /// was complete.
+    pub(crate) arrived: bool,
+    /// An unfinished file that was created between these `FILETIME`s: a retry
+    /// was cut in that time and not continued. The end keeps a file that the
+    /// person makes there later from passing for the unfinished one.
+    pub(crate) unfinished: Option<(i64, i64)>,
+    /// The rule kept the file at its name, which Keep both keeps too.
+    pub(crate) kept: bool,
+}
+
 /// The source entry that wants a name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Wanted {
@@ -85,6 +121,8 @@ pub(crate) struct Wanted {
     /// the order its workers meet the entries, so a file at its name that
     /// the run may have written may be the other entry's copy.
     pub(crate) shared: bool,
+    /// Only for a retry, whose operation may have written any file there.
+    pub(crate) before: Option<Before>,
 }
 
 /// What prepare sees for one name.
@@ -95,7 +133,8 @@ pub(crate) enum Clash {
     OwnFolder,
     /// A file, or a link, that the destination holds.
     Conflict,
-    Skipped,
+    /// An update keeps the file there.
+    Skipped(Skipped),
     /// Another selected entry already took the name.
     SameName,
     /// A folder into a folder of its name: they merge, as in File Explorer.
@@ -118,9 +157,9 @@ pub(crate) enum Clash {
 
 pub(crate) fn classify(names: &Names, name: &[u16], wanted: Wanted, rule: Rule) -> Clash {
     let is_folder = wanted.kind != Kind::File;
-    if let Run::Continue { started } = rule.run
-        && wanted.kind == Kind::File
-    {
+    let continued = matches!(rule.run, Run::Continue { .. });
+    let before = wanted.before.unwrap_or_default();
+    if wanted.kind == Kind::File && (continued || before != Before::default()) {
         // Keep both, and a copy into its own folder, wrote a numbered name.
         let numbered = wanted.own_folder || rule.choice == Some(Policy::KeepBoth);
         let mut written = Vec::new();
@@ -138,7 +177,20 @@ pub(crate) fn classify(names: &Names, name: &[u16], wanted: Wanted, rule: Rule) 
                 _ => None,
             })
             .collect();
-        if let Some((name, _)) = files.iter().find(|&&(_, found)| is_done(found, wanted)) {
+        // A retry gets files that failed, or that the rule kept because of
+        // the file there, so a time that is only close proves nothing about
+        // them, and with Keep both the file at the plain name is the one to
+        // keep.
+        let done = files.iter().find(|(at, found)| {
+            if wanted.before.is_none_or(|before| before.arrived) {
+                is_done(*found, wanted)
+            } else {
+                continued
+                    && (found.size, found.last_write) == (wanted.size, wanted.last_write)
+                    && !(rule.choice == Some(Policy::KeepBoth) && at[..] == *name)
+            }
+        });
+        if let Some((name, _)) = done {
             return Clash::Done { name: name.clone() };
         }
         // Both engines set the source's times last, so the interrupted run's
@@ -147,11 +199,20 @@ pub(crate) fn classify(names: &Names, name: &[u16], wanted: Wanted, rule: Rule) 
         // interruption, which its last write time would not show. Neither
         // engine writes a reparse point for a file it copies, and writing
         // into one would write wherever it points.
-        if let Some(started) = started
-            && wanted.copied
+        let started = rule.run.started().filter(|_| continued);
+        let is_kept =
+            |at: &[u16]| before.kept && rule.choice == Some(Policy::KeepBoth) && *at == *name;
+        let is_unfinished = |found: &Found| {
+            let created = found.created;
+            let since = |time: i64| created >= time - FAT_TOLERANCE;
+            started.is_some_and(since)
+                || (before.unfinished)
+                    .is_some_and(|(from, to)| since(from) && created <= to + FAT_TOLERANCE)
+        };
+        if wanted.copied
             && !wanted.shared
             && let Some((name, found)) = (files.into_iter())
-                .find(|(_, found)| !found.reparse_point && found.created >= started - FAT_TOLERANCE)
+                .find(|(at, found)| !found.reparse_point && !is_kept(at) && is_unfinished(found))
         {
             return Clash::Unfinished {
                 name,
@@ -162,15 +223,14 @@ pub(crate) fn classify(names: &Names, name: &[u16], wanted: Wanted, rule: Rule) 
     if wanted.own_folder {
         return Clash::OwnFolder;
     }
-    // Whether this operation may have written `found`: at Continue any file,
-    // and in a first run one created since it started, which a folder that
-    // two selected folders merge into lists when the other one's walk has
-    // already copied there.
-    let maybe_ours = |found: Found| match rule.run {
-        Run::Continue { .. } => true,
-        Run::First { started } => {
-            started.is_some_and(|started| found.created >= started - FAT_TOLERANCE)
-        }
+    // Whether this operation may have written `found`: at Continue and in a
+    // retry any file, and in a first run one created since it started, which
+    // a folder that two selected folders merge into lists when the other
+    // one's walk has already copied there.
+    let maybe_ours = |found: Found| {
+        continued
+            || wanted.before.is_some()
+            || (rule.run.started()).is_some_and(|started| found.created >= started - FAT_TOLERANCE)
     };
     match names.get(name) {
         None => Clash::Free,
@@ -201,7 +261,7 @@ pub(crate) fn classify(names: &Names, name: &[u16], wanted: Wanted, rule: Rule) 
                             name: name.to_vec(),
                         }
                     } else {
-                        Clash::Skipped
+                        Clash::Skipped(policy.leaves(wanted.last_write, found.last_write))
                     }
                 } else {
                     Clash::Conflict
@@ -230,7 +290,7 @@ pub(crate) enum Decision {
         name: Vec<u16>,
     },
     /// Listed in the result as skipped.
-    Skip,
+    Skip(Skipped),
     /// Listed as a failure with `ERROR_ALREADY_EXISTS`.
     Mismatch,
 }
@@ -259,11 +319,11 @@ pub(crate) fn decide(names: &mut Names, name: &[u16], wanted: Wanted, rule: Rule
             Policy::Replace | Policy::UpdateChanged | Policy::UpdateNewer | Policy::KeepBoth => {
                 numbered(names)
             }
-            Policy::Skip => Decision::Skip,
+            Policy::Skip => Decision::Skip(Skipped::Exists),
         },
-        Clash::Skipped => {
+        Clash::Skipped(skipped) => {
             names.insert(name, Holder::Ours);
-            Decision::Skip
+            Decision::Skip(skipped)
         }
         Clash::Conflict => match rule.choice.unwrap_or_default() {
             Policy::Replace | Policy::UpdateChanged | Policy::UpdateNewer => {
@@ -274,7 +334,7 @@ pub(crate) fn decide(names: &mut Names, name: &[u16], wanted: Wanted, rule: Rule
                 }
             }
             Policy::KeepBoth => numbered(names),
-            Policy::Skip => Decision::Skip,
+            Policy::Skip => Decision::Skip(Skipped::Exists),
         },
         Clash::Merge => Decision::Merge,
         // So no later entry of this name takes the copy for its own.
@@ -341,6 +401,7 @@ mod tests {
         own_folder: false,
         copied: true,
         shared: false,
+        before: None,
     };
 
     /// When the interrupted run of `continue_finds_what_is_done` started.
@@ -357,6 +418,75 @@ mod tests {
         })
     }
 
+    /// A retry gets files that failed or that a rule kept, so what stands at
+    /// the name counts as its copy only when nothing else can explain it:
+    /// otherwise the file leaves the list without having been copied, or the
+    /// person's file is written over.
+    #[test]
+    fn a_retry_takes_no_other_file_for_its_copy() {
+        let created = STARTED + 60 * SECOND;
+        let there = |last_write| {
+            let mut names = Names::default();
+            let found = Found {
+                kind: Kind::File,
+                size: 10,
+                created,
+                last_write,
+                reparse_point: false,
+            };
+            names.insert(&utf16("a.txt"), Holder::Found(found));
+            names
+        };
+        let asked = |before, names: &Names, choice, run| {
+            let wanted = Wanted {
+                before: Some(before),
+                ..FILE
+            };
+            classify(names, &utf16("a.txt"), wanted, Rule { choice, run })
+        };
+        let first = Run::First { started: None };
+        let later = Run::Continue {
+            started: Some(created + 60 * SECOND),
+        };
+        let done = Clash::Done {
+            name: utf16("a.txt"),
+        };
+        let (equal, close) = (there(FILE.last_write), there(FILE.last_write + SECOND));
+        let skip = Some(Policy::Skip);
+        let failed = Before::default();
+        let full = Before {
+            arrived: true,
+            ..failed
+        };
+        assert_eq!(asked(full, &close, skip, first), done);
+        assert_eq!(asked(failed, &close, skip, first), Clash::Conflict);
+        assert_eq!(asked(failed, &close, skip, later), Clash::Conflict);
+        assert_eq!(asked(failed, &equal, skip, later), done);
+        let keep_both = Some(Policy::KeepBoth);
+        assert_eq!(asked(failed, &equal, keep_both, later), Clash::Conflict);
+
+        // Only a file from the time of the cut retry is the unfinished one.
+        let cut = |from, to| Before {
+            unfinished: Some((from, to)),
+            ..failed
+        };
+        let unfinished = Clash::Unfinished {
+            name: utf16("a.txt"),
+            size: 10,
+        };
+        let during = cut(STARTED, created);
+        assert_eq!(asked(during, &close, skip, first), unfinished);
+        // Another program can make the file that Keep both keeps anew while
+        // its retry is interrupted.
+        let kept = Before {
+            kept: true,
+            ..during
+        };
+        assert_eq!(asked(kept, &close, keep_both, later), Clash::Conflict);
+        let earlier = cut(STARTED, STARTED + SECOND);
+        assert_eq!(asked(earlier, &close, skip, first), Clash::Conflict);
+    }
+
     /// Two selected entries with one name never replace each other: the
     /// second gets a number, or is skipped with Skip; and a copy into its
     /// own folder gets a number without a question. The real-folder tests
@@ -369,7 +499,7 @@ mod tests {
         };
         for (choice, second) in [
             (Some(Policy::Replace), write("C (2).TXT")),
-            (Some(Policy::Skip), Decision::Skip),
+            (Some(Policy::Skip), Decision::Skip(Skipped::Exists)),
             (None, write("C (2).TXT")),
         ] {
             let rule = Rule {
@@ -400,9 +530,9 @@ mod tests {
     }
 
     #[test]
-    fn the_default_updates_changed_files_without_replacing_metadata_matches() {
+    fn update_changed_replaces_every_file_that_differs() {
         let rule = Rule {
-            choice: None,
+            choice: Some(Policy::UpdateChanged),
             run: Run::First { started: None },
         };
         let mut names = Names::default();
@@ -433,9 +563,9 @@ mod tests {
     }
 
     #[test]
-    fn update_newer_never_replaces_an_equal_or_newer_destination() {
+    fn the_default_never_replaces_an_equal_or_newer_destination() {
         let rule = Rule {
-            choice: Some(Policy::UpdateNewer),
+            choice: Some(Policy::default()),
             run: Run::First { started: None },
         };
         let mut names = Names::default();
@@ -455,11 +585,11 @@ mod tests {
         );
         assert_eq!(
             decide(&mut names, &utf16("equal.txt"), FILE, rule),
-            Decision::Skip
+            Decision::Skip(Skipped::Exists)
         );
         assert_eq!(
             decide(&mut names, &utf16("newer.txt"), FILE, rule),
-            Decision::Skip
+            Decision::Skip(Skipped::Newer)
         );
         assert_eq!(
             decide(&mut names, &utf16("older.txt"), FILE, rule),
@@ -482,6 +612,7 @@ mod tests {
     #[test]
     fn continue_finds_what_is_done() {
         const HOUR: i64 = 3600 * 10_000_000;
+        const CHANGED: Option<Policy> = Some(Policy::UpdateChanged);
         let mut names = Names::default();
         names.insert(
             &utf16("same.txt"),
@@ -540,10 +671,10 @@ mod tests {
         let clash =
             |name: &str, wanted, choice| classify(&names, &utf16(name), wanted, rule(choice));
         let done = |name: &str| Clash::Done { name: utf16(name) };
-        assert_eq!(clash("same.txt", FILE, None), done("same.txt"));
-        assert_eq!(clash("dst.txt", FILE, None), done("dst.txt"));
-        assert_eq!(clash("other.txt", FILE, None), Clash::Conflict);
-        assert_eq!(clash("late.txt", FILE, None), Clash::Conflict);
+        assert_eq!(clash("same.txt", FILE, CHANGED), done("same.txt"));
+        assert_eq!(clash("dst.txt", FILE, CHANGED), done("dst.txt"));
+        assert_eq!(clash("other.txt", FILE, CHANGED), Clash::Conflict);
+        assert_eq!(clash("late.txt", FILE, CHANGED), Clash::Conflict);
         assert_eq!(
             clash("kept.txt", FILE, Some(Policy::KeepBoth)),
             done("kept (2).txt")
@@ -553,16 +684,16 @@ mod tests {
             own_folder: true,
             ..FILE
         };
-        assert_eq!(clash("same.txt", own, None), Clash::OwnFolder);
-        assert_eq!(clash("kept.txt", own, None), done("kept (2).txt"));
+        assert_eq!(clash("same.txt", own, CHANGED), Clash::OwnFolder);
+        assert_eq!(clash("kept.txt", own, CHANGED), done("kept (2).txt"));
 
         let unfinished = |name: &str| Clash::Unfinished {
             name: utf16(name),
             size: 4,
         };
-        assert_eq!(clash("half.txt", FILE, None), unfinished("half.txt"));
-        assert_eq!(clash("theirs.txt", FILE, None), Clash::Conflict);
-        assert_eq!(clash("edited.txt", FILE, None), Clash::Conflict);
+        assert_eq!(clash("half.txt", FILE, CHANGED), unfinished("half.txt"));
+        assert_eq!(clash("theirs.txt", FILE, CHANGED), Clash::Conflict);
+        assert_eq!(clash("edited.txt", FILE, CHANGED), Clash::Conflict);
         assert_eq!(
             clash("theirs.txt", FILE, Some(Policy::KeepBoth)),
             unfinished("theirs (2).txt")
@@ -571,8 +702,8 @@ mod tests {
             copied: false,
             ..FILE
         };
-        assert_eq!(clash("half.txt", renamed, None), Clash::Conflict);
-        assert_eq!(clash("link.txt", FILE, None), Clash::Conflict);
+        assert_eq!(clash("half.txt", renamed, CHANGED), Clash::Conflict);
+        assert_eq!(clash("link.txt", FILE, CHANGED), Clash::Conflict);
         let shared = Wanted {
             shared: true,
             ..FILE
@@ -593,7 +724,7 @@ mod tests {
         assert_eq!(first_clash("half.txt"), Clash::SameName);
         assert_eq!(first_clash("theirs.txt"), Clash::Conflict);
         let unsaved = Rule {
-            choice: None,
+            choice: CHANGED,
             run: Run::Continue { started: None },
         };
         assert_eq!(

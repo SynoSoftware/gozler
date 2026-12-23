@@ -262,6 +262,14 @@ impl VolumeState {
         self.rules.lock().rules.clone()
     }
 
+    /// Whether the index leaves out no entry of the volume for the Include
+    /// settings. New rules that it does not apply yet may keep an entry that
+    /// it left out, so until then the answer is no.
+    pub(crate) fn keeps_everything(&self) -> bool {
+        let slot = self.rules.lock();
+        slot.next != Owed::Rules && slot.rules.keeps_everything()
+    }
+
     /// Gives the volume new Include rules, which its tail applies at its next
     /// turn. Rules that keep and leave out the same entries as the current
     /// ones change nothing, so the tail does not check the index for them.

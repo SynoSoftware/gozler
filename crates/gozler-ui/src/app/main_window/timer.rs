@@ -30,6 +30,8 @@ pub(super) enum Timer {
     WearRetry,
     /// Search's results sorted by writes refresh (DESIGN.md: Results list).
     Live,
+    /// Failed files wait until the person can be shown them.
+    Failures,
 }
 
 const IDS: &[(Timer, usize)] = &[
@@ -66,6 +68,7 @@ const IDS: &[(Timer, usize)] = &[
     (Timer::Calculating, 33),
     (Timer::WearRetry, 34),
     (Timer::Live, 35),
+    (Timer::Failures, 36),
 ];
 
 impl Timer {

@@ -23,8 +23,9 @@ use gozler_winfs::{
 use super::streams::{finish_streams, has_other_streams};
 use super::{Handed, Made, Snapshot, Walk, Write};
 use crate::listing::join;
-use crate::operation::{CurrentFile, Reason};
+use crate::operation::{CurrentFile, Listed, Reason};
 use crate::place::{Placed, place};
+use crate::receive::plain;
 use crate::retry::retry;
 use crate::ring_plan::{
     OVERLAPPED_FROM, RingPlan, Space, blocks, clone_ranges, destination_unbuffered, round_up,
@@ -62,7 +63,7 @@ struct Shared {
     /// Read and written, for a thread to close.
     written: VecDeque<Job>,
     /// Given up by the loop, for a thread to copy with the Windows engine.
-    to_windows: VecDeque<Handed>,
+    to_windows: VecDeque<(Handed, u32)>,
     /// Files held open, from their open to their close.
     open: usize,
     input_closed: bool,
@@ -109,7 +110,7 @@ struct Chunk {
 
 enum Task {
     Close(Box<Job>),
-    Windows(Handed),
+    Windows(Handed, u32),
     Open(Handed),
     Discard(Vec<Handed>),
 }
@@ -158,8 +159,8 @@ impl Ring {
                     if let Some(job) = shared.written.pop_front() {
                         break Task::Close(Box::new(job));
                     }
-                    if let Some(handed) = shared.to_windows.pop_front() {
-                        break Task::Windows(handed);
+                    if let Some((handed, error)) = shared.to_windows.pop_front() {
+                        break Task::Windows(handed, error);
                     }
                     if walk.stopped() && !shared.handed.is_empty() {
                         let dropped: Vec<_> = shared.handed.drain(..).collect();
@@ -185,8 +186,8 @@ impl Ring {
                     self.shared().open -= 1;
                     self.changed.notify_all();
                 }
-                Task::Windows(handed) => {
-                    self.windows(walk, handed);
+                Task::Windows(handed, error) => {
+                    self.windows(walk, handed, error);
                 }
                 Task::Discard(dropped) => {
                     for handed in dropped {
@@ -220,7 +221,7 @@ impl Ring {
             return None;
         }
         if let Some(error) = walk.held(file, folder) {
-            walk.list_entry(&file.path, Reason::Failed(error), file.size, folder);
+            walk.list_entry(file.listed(Reason::Failed(error)), folder);
             release(walk, handed);
             return None;
         }
@@ -236,7 +237,7 @@ impl Ring {
         let source = match opened {
             Ok(source) => source,
             Err(error @ (ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)) => {
-                walk.list_entry(&file.path, Reason::Failed(error), file.size, folder);
+                walk.list_entry(file.listed(Reason::Failed(error)), folder);
                 release(walk, handed);
                 return None;
             }
@@ -251,7 +252,7 @@ impl Ring {
                 return None;
             }
             // Such as an unbuffered open that a file system filter refuses.
-            Err(_) => return self.windows(walk, handed),
+            Err(error) => return self.windows(walk, handed, error),
         };
         let read = || -> Result<_, WinError> {
             let stat = source.stat()?;
@@ -259,14 +260,15 @@ impl Ring {
             let sector = source.sector_size()?;
             Ok((stat.size, basic, sector))
         };
-        let Ok((size, basic, sector)) = read() else {
-            return self.windows(walk, handed);
+        let (size, basic, sector) = match read() {
+            Ok(read) => read,
+            Err(error) => return self.windows(walk, handed, error.code),
         };
         // For a move, the source as the ring reads it.
         let before = if walk.copying.moving {
             match Snapshot::of(&source) {
                 Ok(before) => Some(before),
-                Err(_) => return self.windows(walk, handed),
+                Err(error) => return self.windows(walk, handed, error),
             }
         } else {
             None
@@ -292,12 +294,12 @@ impl Ring {
                 // The operation's own file is deleted, so whatever holds the
                 // name when the copy creates it is another program's.
                 Ok(InPlace::Streams(destination)) => {
-                    if walk.destination.delete_entry(&destination).is_err() {
-                        return self.windows(walk, handed);
+                    if let Err(error) = walk.destination.delete_entry(&destination) {
+                        return self.windows(walk, handed, error);
                     }
                     placing.replace = false;
                 }
-                Err(_) => return self.windows(walk, handed),
+                Err(error) => return self.windows(walk, handed, error),
             }
         }
         let created = match resumed {
@@ -337,8 +339,8 @@ impl Ring {
         };
         let (destination, compare, made) = match created {
             Placed::Named(named) => named,
-            Placed::Skipped => {
-                walk.list_entry(&file.path, Reason::Skipped, file.size, folder);
+            Placed::Skipped(skipped) => {
+                walk.list_entry(file.listed(Reason::Skipped(skipped)), folder);
                 release(walk, handed);
                 return None;
             }
@@ -350,7 +352,7 @@ impl Ring {
                 release(walk, handed);
                 return None;
             }
-            Placed::Failed(_) => return self.windows(walk, handed),
+            Placed::Failed(error) => return self.windows(walk, handed, error),
         };
         let sparse = basic.attributes & FILE_ATTRIBUTE_SPARSE_FILE != 0;
         let mut job = Job {
@@ -440,7 +442,7 @@ impl Ring {
                     ..
                 } = job;
                 let given_up = self.give_up(walk, handed, source, destination, 0, error.code);
-                given_up.and_then(|handed| self.windows(walk, handed))
+                given_up.and_then(|handed| self.windows(walk, handed, error.code))
             }
         }
     }
@@ -538,8 +540,16 @@ impl Ring {
         Ok(true)
     }
 
-    /// Copies a handed file with the Windows engine now, and counts it.
-    fn windows(&self, walk: &Walk, handed: Handed) -> Option<Job> {
+    /// Copies a handed file with the Windows engine now, and counts it, because
+    /// the ring failed with `error`. In a process with administrator rights the
+    /// file failed, because `CopyFile2` follows a link that takes its name.
+    fn windows(&self, walk: &Walk, handed: Handed, error: u32) -> Option<Job> {
+        if handed.file.target.is_held() {
+            let failed = handed.file.listed(Reason::Failed(error));
+            walk.list_entry(failed, handed.folder.as_deref());
+            release(walk, handed);
+            return None;
+        }
         walk.to_windows.fetch_add(1, Ordering::Relaxed);
         walk.copy_file(&handed.file, handed.folder.as_ref());
         release(walk, handed);
@@ -564,16 +574,8 @@ impl Ring {
         if !walk.copying.closing.load(Ordering::Relaxed)
             && let Err(error) = walk.destination.delete_entry(&destination)
         {
-            walk.listed
-                .lock()
-                .expect("no worker panics")
-                .push(crate::operation::Listed {
-                    path: crate::receive::plain(&join(
-                        &handed.file.target.verbatim,
-                        &handed.file.final_name,
-                    )),
-                    reason: Reason::CleanupFailed(error),
-                });
+            let path = join(&handed.file.target.verbatim, &handed.file.final_name);
+            walk.add(Listed::new(plain(&path), Reason::CleanupFailed(error)));
         }
         // The name leaves when the handles close, before the Windows engine
         // writes it again.
@@ -608,7 +610,7 @@ impl Ring {
         if let Err(error) = finish_streams(&source, &destination, size, basic) {
             let given_up = self.give_up(walk, handed, source, destination, written, error);
             if let Some(handed) = given_up {
-                self.windows(walk, handed);
+                self.windows(walk, handed, error);
             }
             return;
         }
@@ -1046,7 +1048,7 @@ impl Loop<'_, '_> {
         let mut shared = self.ring.shared();
         shared.open -= 1;
         if let Some(handed) = given_up {
-            shared.to_windows.push_back(handed);
+            shared.to_windows.push_back((handed, error));
         }
         drop(shared);
         self.ring.changed.notify_all();

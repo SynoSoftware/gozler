@@ -51,6 +51,12 @@ pub(crate) fn is_folder(attributes: u32, reparse_tag: u32) -> bool {
     attributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !is_name_surrogate(reparse_tag)
 }
 
+/// The bytes the result shows for an entry of `size` bytes; `None` for a
+/// folder and a link to one.
+pub(crate) fn file_size(attributes: u32, size: u64) -> Option<u64> {
+    (attributes & FILE_ATTRIBUTE_DIRECTORY == 0).then_some(size)
+}
+
 /// What an entry is for the conflict rules.
 pub(crate) fn kind(attributes: u32, reparse_tag: u32) -> Kind {
     match (
@@ -84,6 +90,13 @@ pub(crate) fn read_names(
         }
     })?;
     Ok(names)
+}
+
+/// The last name of `path`.
+pub(crate) fn name_of(path: &[u16]) -> &[u16] {
+    path.rsplit(|&unit| unit == BACKSLASH)
+        .next()
+        .unwrap_or(path)
 }
 
 pub(crate) fn join(folder: &[u16], name: &[u16]) -> Vec<u16> {

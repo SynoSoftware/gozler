@@ -3635,11 +3635,9 @@ pub(crate) mod tests {
             sources: sources.to_vec(),
             destination: Destination::Folder(r"D:\x".into()),
             policy: Policy::Skip,
+            left_out: Vec::new(),
         });
-        let failed = |path: &str| Listed {
-            path: path.into(),
-            reason: Reason::Failed(5),
-        };
+        let failed = |path: &str| Listed::new(path.into(), Reason::Failed(5));
         let mut unfinished = |end| {
             let listed = vec![failed(r"C:\d\Photos\2024\x.jpg"), failed(r"C:\d\b.txt")];
             let outcome = Arc::new(Outcome::new(end, 3, 0, listed, Shortfalls::default()));

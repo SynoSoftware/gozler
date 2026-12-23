@@ -1,8 +1,6 @@
-use super::{Answer, Asker, Search};
+use super::{Answer, Search};
 use crate::core::text::name_of;
-use crate::core::unlock::{
-    Asked, Cause, Found, Item, Kind, Lock, Process, Program, Unchecked, Use,
-};
+use crate::core::unlock::{Asked, Cause, Found, Kind, Lock, Process, Program, Unchecked, Use};
 use crate::win::folder::verbatim_wide;
 use crate::win::programs;
 use crate::win::work::OffThread;
@@ -16,17 +14,12 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 const BACKSLASH: u16 = b'\\' as u16;
 
 /// Windows' own process, which holds mounted disks and what another PC has
 /// open.
 const SYSTEM: u32 = 4;
-
-/// How long the report of a stopped delete or move waits for the search. It
-/// then shows what is found so far.
-const OPERATION_WAIT: Duration = Duration::from_secs(10);
 
 /// The most items asked about one by one, at some 40 ms each. Only a program
 /// that nothing else can look into needs this question.
@@ -62,7 +55,7 @@ struct Roots {
 
 impl Roots {
     /// The items that open, and what the others leave unchecked.
-    fn of(items: &[Item], stopped: &dyn Fn() -> bool) -> (Roots, Unchecked) {
+    fn of(items: &[PathBuf], stopped: &dyn Fn() -> bool) -> (Roots, Unchecked) {
         let mut roots: Vec<Root> = Vec::new();
         let mut unchecked = Unchecked::default();
         for (item, asked) in items.iter().enumerate() {
@@ -70,7 +63,7 @@ impl Roots {
                 unchecked.late = true;
                 break;
             }
-            let path: Vec<u16> = asked.path.as_os_str().encode_wide().collect();
+            let path: Vec<u16> = asked.as_os_str().encode_wide().collect();
             let seen = opened(&path).and_then(|entry| {
                 let is_folder = entry.attribute_tag()?.attributes & 0x10 != 0;
                 Ok((entry.device_path()?, is_folder))
@@ -212,14 +205,8 @@ fn stronger(one: Use, other: Use) -> Use {
 }
 
 pub(super) fn find(search: Search, _worker: &OffThread, cancel: &CancelToken) -> Answer {
-    let started = Instant::now();
-    let waits = matches!(search.asker, Asker::Operation(_));
-    let stopped = || cancel.is_cancelled() || waits && started.elapsed() > OPERATION_WAIT;
-    let Search {
-        asker,
-        purpose,
-        asked,
-    } = search;
+    let stopped = || cancel.is_cancelled();
+    let Search { purpose, asked, .. } = search;
     let items = asked.items();
     let (roots, mut unchecked) = Roots::of(&items, &stopped);
     let roots = Arc::new(roots);
@@ -230,8 +217,7 @@ pub(super) fn find(search: Search, _worker: &OffThread, cancel: &CancelToken) ->
         unchecked.late |= searched.late;
     }
     let programs = programs(uses);
-    let again = asked.again(&items);
-    let found = if matches!(asked, Asked::Stopped { .. }) {
+    let found = if matches!(asked, Asked::Retry(_)) {
         Found {
             programs,
             items,
@@ -241,11 +227,9 @@ pub(super) fn find(search: Search, _worker: &OffThread, cancel: &CancelToken) ->
         by_use(programs, unchecked)
     };
     Answer {
-        asker,
         purpose,
         asked,
         found,
-        again,
     }
 }
 
@@ -545,10 +529,7 @@ fn by_use(mut programs: Vec<Program>, unchecked: Unchecked) -> Found {
     let mut known: HashMap<Vec<u16>, usize> = HashMap::new();
     for lock in programs.iter_mut().flat_map(|program| &mut program.locks) {
         lock.item = *(known.entry(fold_path(&lock.device_path))).or_insert_with(|| {
-            items.push(Item {
-                path: lock.path.clone(),
-                reason: None,
-            });
+            items.push(lock.path.clone());
             items.len() - 1
         });
     }

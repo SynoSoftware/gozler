@@ -1176,7 +1176,7 @@ fn copy_picture(main: Hwnd, top: POINT, width: i32, height: i32) -> Option<HBITM
 
 #[cfg(test)]
 mod tests {
-    use super::super::window::{self, Background, Message, WindowProc};
+    use super::super::window::{self, Message, WindowProc};
     use super::*;
     use std::rc::Rc;
     use windows::Win32::Foundation::LRESULT;
@@ -1196,7 +1196,7 @@ mod tests {
     #[test]
     fn cover_keeps_native_background_in_a_white_window() {
         let class = "gozler.test.cover-colours";
-        window::register_class::<WhiteWindow>(class, 0, Background::Window).unwrap();
+        window::register_class::<WhiteWindow>(class, 0).unwrap();
         let main = window::create_window(class, Rc::new(WhiteWindow), None).unwrap();
         set_main_window(main);
         let cover = MAIN.get().unwrap().cover.unwrap();

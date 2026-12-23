@@ -154,8 +154,7 @@ impl Inspector {
     }
 
     pub(super) fn show_inspector(&self, window: &MainWindow, captions: InspectorCaptions) {
-        if window.model.borrow().panes().content == crate::core::layout::InspectorContent::Transfers
-        {
+        if window.model.borrow().panes().page {
             return;
         }
         let inspector = self;
@@ -182,7 +181,7 @@ impl Inspector {
         }
         let current = {
             let model = window.model.borrow();
-            model.panes().content == crate::core::layout::InspectorContent::Selection
+            !model.panes().page
                 && InspectorCaptions::new(&model, &*window.numbers.borrow()) == captions
         };
         if !current {
@@ -219,8 +218,7 @@ impl Inspector {
     /// Fits the inspector's texts to their lines in the shown layout
     /// ([`Self::inspector_fit`]), when they change apart from a layout.
     pub(super) fn fit_inspector(&self, window: &MainWindow) {
-        if window.model.borrow().panes().content == crate::core::layout::InspectorContent::Transfers
-        {
+        if window.model.borrow().panes().page {
             return;
         }
         let placed = (window.created().layout.borrow().as_ref())

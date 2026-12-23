@@ -116,14 +116,15 @@ const DESTINATION_ACCESS: u32 = FILE_READ_ATTRIBUTES
 const DESTINATION_SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
 /// Creates the file `path`, which must not exist, to write it. The handle
-/// can also delete it.
+/// can also delete it. A link at `path` counts as existing, also one whose
+/// target does not exist, which Windows would otherwise create.
 pub fn create_ring_destination(path: &[u16], open: RingOpen) -> Result<Entry, WinError> {
     create(
         path,
         DESTINATION_ACCESS,
         DESTINATION_SHARE,
         CREATE_NEW,
-        open.flags(),
+        open.flags() | FILE_FLAG_OPEN_REPARSE_POINT,
     )
 }
 

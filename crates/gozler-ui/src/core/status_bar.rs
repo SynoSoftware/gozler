@@ -347,6 +347,7 @@ mod tests {
             gap: None,
             paused: false,
             percent: String::new(),
+            left: String::new(),
             byte_rate: String::new(),
             file_rate: String::new(),
             pause: running.then_some(QueueAction::Pause),

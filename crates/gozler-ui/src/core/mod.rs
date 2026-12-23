@@ -14,6 +14,7 @@ pub(crate) mod commands;
 pub(crate) mod compare;
 pub(crate) mod compare_window;
 pub(crate) mod dates;
+pub(crate) mod drives;
 pub(crate) mod drop_target;
 pub(crate) mod favorites;
 pub(crate) mod fetch;

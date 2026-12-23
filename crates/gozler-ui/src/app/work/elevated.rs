@@ -1,14 +1,18 @@
 //! Accepted service-setting and rebuild writes run to completion without owning a UI HWND.
 
 use crate::app::include::{Elevated, NotSaved};
-use crate::core::startup::{REBUILD_ARGUMENT, SAVE_ARGUMENT};
+use crate::core::startup::{REBUILD_ARGUMENT, RETRY_ARGUMENT, SAVE_ARGUMENT};
 use crate::core::work::{Replacement, Retirement, Waiting};
 use crate::win;
 use crate::win::wake::OpenWaker;
 use crate::win::work::{OffThread, Task};
 use gozler_client::CancelToken;
 use std::io;
+use std::os::windows::io::OwnedHandle;
 use std::time::Instant;
+
+/// Windows' `ERROR_GEN_FAILURE`, for an error without a code of its own.
+const ERROR_GEN_FAILURE: u32 = 31;
 
 /// How long the wait for a copy goes on before it looks for a cancel again.
 const CANCEL_MS: u32 = 100;
@@ -122,6 +126,25 @@ pub(super) fn run_copy(
         });
     let _ = std::fs::remove_file(&file);
     ran
+}
+
+/// Starts the process that runs the files of a retry as administrator, once
+/// the person allowed it, and gives it `key`. The queue calls this on a thread
+/// of its own, and Windows' question needs a shell session, so another thread
+/// asks it.
+pub(super) fn start_retry(key: &str) -> Result<OwnedHandle, u32> {
+    let arguments = format!("{RETRY_ARGUMENT} {key}");
+    let started = win::work::spawn(move |worker| {
+        let program = std::env::current_exe()?;
+        win::shell::Session::new(worker)
+            .start_as_administrator(&program.display().to_string(), &arguments)
+    })
+    .join()
+    .unwrap_or_else(|_| Err(io::Error::other("the thread that asks Windows ended")));
+    started.map(OwnedHandle::from).map_err(|error| {
+        let code = error.raw_os_error().map(|code| code as u32);
+        code.unwrap_or(ERROR_GEN_FAILURE)
+    })
 }
 
 fn run_and_wait(session: &crate::win::shell::Session, arguments: &str) -> io::Result<u32> {
