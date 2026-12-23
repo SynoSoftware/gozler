@@ -27,6 +27,14 @@ Ryzen 7 7800X3D (8C/16T), 31 GB RAM, Windows 11 Pro 26200, NVMe SSD. 4 live NTFS
 
 `query_window_1M` sends the window's first-chunk request: Start of words, ordered terms, wildcards on names, sort by name, 16,384 rows and the sums. It searches about a million files in which about 30% of the names are unique, the other files repeat the names of a pool (a few of them very often), and each name's files lie in unrelated folders, as a real volume has them. The cases are the empty search (every entry), `report`, `doc rep`, `report` with Match case, `ext:txt`, and two filters with no name, as `size:>1gb` and `dm:today` are on a real volume: `size:>9mb`, which about 5 % of the files pass, because the files' sizes lie below 10 MB, and `dm:1h`, which about 3 % pass, because their dates lie in the first 30 hours of 1601 and the bench's query starts at the end of the 24th. The bench prints the index's size and unique names and the matches of each case, and asserts that each case finds files. `doc rep` can find fewer files than a first chunk holds.
 
+## Comparing two versions
+
+`pwsh ./build.ps1 -Bench <name filter> -Against <commit>` builds the benches of that commit in a copy and those of the working tree, runs them in turn 6 times each, and calls each case faster, slower or mixed. One source's medians differ by up to 2 times between runs on the owner's laptop, so a run against an older row of the results file cannot show a regression.
+
+`pwsh ./build.ps1 -Bench <name filter>` alone keeps the medians of each source it measures in `crates/gozler-core/benches/results.csv`, keyed by a hash of the measured files, committed or not. When the file lacks any case that the filter selects, it runs and records every selected case again; the file shows where the time goes.
+
+`build.ps1 -Timing optimizations` checks that each shortcut still beats the work it replaces. On Windows the benches count the bench thread's CPU cycles, not wall time, so time the thread waits for a CPU does not count.
+
 ## Memory footprint
 
 The original goz v0.2.0, on the same box, each index warm at ~3.97M entries.
