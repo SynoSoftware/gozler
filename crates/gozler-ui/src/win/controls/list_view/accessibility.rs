@@ -237,7 +237,7 @@ mod tests {
     use crate::core::layout::{Px, Rect};
     use crate::win::controls::ListColumn;
     use crate::win::notify::ListNotify;
-    use crate::win::window::{self, Background, Message, WindowProc};
+    use crate::win::window::{self, Message, WindowProc};
     use std::io::{BufRead, BufReader, Write};
     use std::process::{Child, Command, Stdio};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
@@ -279,7 +279,7 @@ mod tests {
         crate::win::shell::initialize_com();
         crate::win::controls::initialize();
         let class = "gozler.test.accessibility";
-        window::register_class::<Fixture>(class, 0, Background::Window).unwrap();
+        window::register_class::<Fixture>(class, 0).unwrap();
         let fixture = Rc::new(Fixture {
             list: Cell::new(None),
         });

@@ -11,6 +11,50 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::win32::{ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED};
 
+/// What a retry needs to know of an entry that a delete left. A delete cannot
+/// be undone, and another entry can have the name by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Stayed {
+    /// The volume serial number and the file ID of the entry.
+    pub(crate) volume: u64,
+    pub(crate) file: u128,
+    /// When a run first left it, as a `FILETIME`. What a folder got since then
+    /// is nothing that the person chose to delete.
+    pub(crate) at: i64,
+    /// It is a folder that a run emptied, so whatever it holds came later.
+    pub(crate) emptied: bool,
+}
+
+#[cfg(windows)]
+impl Stayed {
+    /// Of the open `entry`, left `at` that time or else now. `None` on a file
+    /// system without file IDs, such as FAT, where nothing tells the entry
+    /// from a later one of its name.
+    pub(crate) fn of(entry: &gozler_winfs::Entry, at: Option<i64>) -> Option<Stayed> {
+        let identity = entry.identity().ok()?;
+        // The two values that Windows gives for "no ID".
+        if matches!(identity.file_id, 0 | u128::MAX) {
+            return None;
+        }
+        Some(Stayed {
+            volume: identity.volume_serial,
+            file: identity.file_id,
+            at: at.unwrap_or_else(gozler_winfs::system_time),
+            emptied: false,
+        })
+    }
+
+    /// Whether the open `entry` is the one that stayed. On another volume it
+    /// is an error, because the volume can come back, as a USB stick does.
+    pub(crate) fn is(&self, entry: &gozler_winfs::Entry) -> Result<bool, u32> {
+        let identity = entry.identity().map_err(|error| error.code)?;
+        if identity.volume_serial != self.volume {
+            return Err(crate::win32::ERROR_FILE_NOT_FOUND);
+        }
+        Ok(identity.file_id == self.file)
+    }
+}
+
 /// How one volume deletes (D1): with POSIX semantics, which also deletes a
 /// read-only file in one call, until the volume refuses them once; then
 /// with the classic delete for the rest of the operation. Support depends

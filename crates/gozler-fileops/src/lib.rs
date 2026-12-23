@@ -32,6 +32,10 @@
 //! replaced outside the accepted policy. An interrupted copy leaves its file
 //! there unfinished, and Continue resumes it.
 //!
+//! An ended operation keeps the list of what was not done, and Retry runs
+//! files of it again (`again`) as an operation of its own, which the window
+//! reads inside the one that lists them.
+//!
 //! The decisions (names, conflicts, identities, the waits between
 //! operations, taken entries, retries, the saved file, the speed settings
 //! and the ring's plan) build and are tested on every OS. The disk work is
@@ -47,10 +51,14 @@
 // The docs link the Windows-only queue and walks, which Windows' docs check.
 #![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
 
+mod again;
 mod conflicts;
 #[cfg(windows)]
 mod copy;
 mod delete;
+#[cfg(windows)]
+mod facts;
+mod fit;
 mod identity;
 #[cfg(windows)]
 mod io_threads;
@@ -86,14 +94,22 @@ mod volumes;
 mod waits;
 mod win32;
 
+pub use again::Retry;
 pub use conflicts::Policy;
+#[cfg(windows)]
+pub use facts::{Amount, Classes, Drive, EntryFacts, Facts, Sharing};
+pub use fit::NoFit;
 pub use operation::{
-    Current, Destination, End, Listed, Lookup, NoRoom, Operation, OperationId, OrderRefused,
-    Outcome, Prepared, Reason, Refusal, Rename, Renamed, Request, Running, RunningPhase,
-    Shortfalls, SourcesFolder, State, Total, Wait,
+    Access, Current, Destination, Device, End, Hold, LeftOut, Listed, Lookup, NoRoom, Operation,
+    OperationId, OrderRefused, Outcome, Place, Prepared, Reason, Refusal, Rename, Renamed, Request,
+    Retried, Retrying, Running, RunningPhase, Shortfalls, Skipped, SourcesFolder, State, Total,
+    Wait,
 };
 #[cfg(windows)]
-pub use queue::{NotCompared, NotInterrupted, NotPrepared, Queue, ReservedId};
+pub use queue::{
+    Elevate, NotCompared, NotEditable, NotInterrupted, NotPrepared, Queue, ReservedId,
+    run_as_administrator,
+};
 pub use renames::InUse;
 pub use settings::{
     CopyWorkers, Count, DeleteWorkers, Engine, LargeFileLimit, Preset, RingBlock, RingBuffer,
@@ -103,6 +119,7 @@ pub use settings::{
 pub use survey::{Measured, measure};
 pub use sync::{Comparison, ComparisonEntry, ComparisonSummary, SyncAction};
 pub use taken::{Taken, TakenFolder};
+pub use volumes::Disk;
 
 #[cfg(all(test, windows))]
 mod tests;

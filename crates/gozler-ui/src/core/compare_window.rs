@@ -785,7 +785,7 @@ pub(crate) fn compare_layout(
         let height = ((bottom - top - gap) / 2).max(0);
         [
             rect(0, top, width, height),
-            rect(0, top + height + gap, width, height),
+            rect(0, top + height + gap, width, bottom - top - height - gap),
         ]
     } else {
         let side = ((width - gap) / 2).max(0);

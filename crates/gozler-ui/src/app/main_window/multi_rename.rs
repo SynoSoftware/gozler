@@ -1905,26 +1905,11 @@ impl MultiRename<'_> {
     /// `Shift+Delete` in the open list of a box with a history removes the
     /// highlighted text from it.
     fn forget_text(&self, dialog: Hwnd, target: Hwnd) -> bool {
-        for id in HISTORIES {
-            let Some(combo) = ComboBox::of_dialog(dialog, id.id()) else {
-                continue;
-            };
-            if target.parent() != combo.hwnd() || !combo.is_open() {
-                continue;
-            }
-            let Some(index) = combo.highlighted() else {
-                return true;
-            };
-            let mut kept = self.kept.borrow_mut();
-            let texts = history_mut(&mut kept.history, id);
-            if index < texts.len() {
-                texts.remove(index);
-                drop(kept);
-                combo.remove(index);
-            }
-            return true;
-        }
-        false
+        let mut kept = self.kept.borrow_mut();
+        HISTORIES.into_iter().any(|id| {
+            ComboBox::of_dialog(dialog, id.id())
+                .is_some_and(|combo| combo.forget(target, history_mut(&mut kept.history, id)))
+        })
     }
 
     /// A key pressed in the dialog, before the control has it.

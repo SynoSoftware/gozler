@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
+use crate::operation::{Access, Device, Hold};
 use crate::volumes::Disk;
 
 /// A volume or share that a transfer needs.
@@ -14,13 +15,15 @@ pub(crate) struct Location {
     pub(crate) disks: Vec<Disk>,
     /// As the person knows it, such as `E:` or `\\nas\media`.
     pub(crate) name: PathBuf,
+    /// What the transfer does there.
+    pub(crate) access: Access,
 }
 
 impl Location {
     /// `path` is one of the paths there, as the window gave it, and `volume`
     /// the volume part of its identity.
     #[cfg(windows)]
-    pub(crate) fn new(path: &[u16], volume: &[u16], disks: Vec<Disk>) -> Location {
+    pub(crate) fn new(path: &[u16], volume: &[u16], disks: Vec<Disk>, access: Access) -> Location {
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         use std::path::{Component, Path};
@@ -44,7 +47,23 @@ impl Location {
         };
         let mut root = volume.to_vec();
         root.push(u16::from(b'\\'));
-        Location { root, disks, name }
+        Location {
+            root,
+            disks,
+            name,
+            access,
+        }
+    }
+
+    /// Its disks as the window reads them, each blocking nothing yet.
+    pub(crate) fn devices(&self, hold: Hold) -> impl Iterator<Item = Device> {
+        self.disks.iter().map(move |disk| Device {
+            disk: disk.clone(),
+            name: self.name.clone(),
+            access: self.access,
+            hold,
+            blocks: false,
+        })
     }
 
     /// Whether its root opens. This waits as long as Windows does.

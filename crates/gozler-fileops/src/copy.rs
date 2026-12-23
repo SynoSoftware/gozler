@@ -16,7 +16,7 @@ mod streams;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -25,29 +25,29 @@ use gozler_core::layout::FolderEntry;
 use gozler_core::links::{ReparseTarget, parse_reparse_data};
 use gozler_winfs::{
     Access, CopyAction, CopyOptions, CopySource, CopyState, Entry, EntryStat, Existing,
-    FileIdentity, Reparse, WinError, copy_file, create_folder, create_symlink, free_space,
-    open_entry, path_attributes, windows_build,
+    FileIdentity, Reparse, WinError, copy_file, create_symlink, free_space, open_entry,
+    path_attributes, windows_build,
 };
 
-use crate::conflicts::{Decision, Rule, Run, Wanted, decide, interrupted_replace};
+use crate::conflicts::{Before, Decision, Rule, Run, Wanted, decide, interrupted_replace};
 use crate::delete::{Disposition, remove};
 use crate::identity::Identity;
 use crate::io_threads::IoThreads;
 use crate::listing::{
-    BACKSLASH, FILES_PER_ITEM, LISTING_WORDS, is_folder, join, kind, list, read_names,
+    BACKSLASH, FILES_PER_ITEM, LISTING_WORDS, file_size, is_folder, join, kind, list, name_of,
 };
 use crate::location::Reach;
 use crate::names::{Kind, Names, fold_into};
-use crate::operation::{Listed, Lookup, NoRoom, Pause, Progress, Reason, Shortfalls};
-use crate::place::{Placed, Placing, Target, place, remove_replaced};
+use crate::operation::{End, Left, Listed, Lookup, NoRoom, Pause, Progress, Reason, Shortfalls};
+use crate::place::{Below, Placed, Placing, Target, place, remove_replaced};
 use crate::pool::{Lane, Pool};
-use crate::receive::{Selected, listed};
+use crate::receive::{Selected, left, plain};
 use crate::retry::{retry, retry_also};
 use crate::totals::Index;
 use crate::volumes::CopyPlan;
 use crate::win32::{
     COPY_FILE_22H2_BUILD, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE,
-    ERROR_HANDLE_DISK_FULL, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND,
+    ERROR_HANDLE_DISK_FULL, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED,
     ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
     IO_DESIRED_SIZE, IO_REPARSE_TAG_SYMLINK, MAX_PATH, is_gone, is_name_surrogate,
@@ -119,20 +119,44 @@ impl TargetVolume {
 pub(crate) struct Copied {
     /// In the order they happened.
     pub(crate) listed: Vec<Listed>,
-    /// The destination disk filled, which stopped the copy.
-    pub(crate) disk_full: Option<NoRoom>,
+    /// The selected entries that it did not complete and does not list,
+    /// because `end` or a location that went away stopped it. One that ended
+    /// as the copy stopped can be among them; a later copy finds it done.
+    pub(crate) left: Vec<Left>,
+    /// The files of a retry that ended, whatever became of them: what failed
+    /// in them is listed. A file that failed before its copy began can be
+    /// only listed.
+    pub(crate) reached: Vec<PathBuf>,
+    /// How the copy ended, unless it did all it could or a cancel or a lost
+    /// location stopped it, which the caller sees.
+    pub(crate) end: Option<End>,
     pub(crate) shortfalls: Shortfalls,
 }
 
-/// A selected entry, the name it takes in the destination, and whether it
-/// is copied into its own folder under its own name.
+/// A selected entry, where it goes in the destination, and whether it is
+/// copied into its own folder under its own name.
 pub(crate) struct Source {
     pub(crate) selected: Selected,
-    /// Its own name, or the new name of a [`crate::Destination::Named`].
+    /// Its own name, or the one of its [`crate::Place`].
     pub(crate) name: Vec<u16>,
+    pub(crate) below: Arc<Below>,
     pub(crate) own_folder: bool,
     /// Another selected entry has its name ([`Wanted::shared`]).
     pub(crate) shared: bool,
+    /// [`Wanted::before`].
+    pub(crate) before: Option<Before>,
+}
+
+impl Source {
+    pub(crate) fn left(&self) -> Left {
+        self.left_as(&self.name)
+    }
+
+    /// [`Source::left`] for an entry that got `name`.
+    fn left_as(&self, name: &[u16]) -> Left {
+        let selected = &self.selected;
+        left(&self.below.folder, &selected.path, name, selected.size())
+    }
 }
 
 /// Copies `sources` into `destination`, whose names it holds.
@@ -154,14 +178,13 @@ pub(crate) fn copy(
         })
         .collect();
     let mut volumes: HashMap<Vec<u16>, Arc<Disposition>> = HashMap::new();
-    let items = sources
-        .into_iter()
-        .map(|source| {
+    let items = (sources.iter().enumerate())
+        .map(|(index, source)| {
             let disposition = volumes
                 .entry(source.selected.identity.volume().to_vec())
                 .or_default()
                 .clone();
-            Work::Selected(source, Arc::clone(&destination), disposition)
+            Work::Selected(index, Arc::clone(&destination), disposition)
         })
         .collect();
     let full = OnceLock::new();
@@ -171,8 +194,11 @@ pub(crate) fn copy(
     // The buffer exists only while the copy runs, and only when the ring has
     // files to copy, so a first run that the settings give the Windows
     // engine allocates nothing.
+    let resumes = !matches!(copying.rule.run, Run::First { .. })
+        || (sources.iter().filter_map(|source| source.before))
+            .any(|before| before.unfinished.is_some());
     let ring = (copying.plan.ring)
-        .filter(|plan| plan.from.is_some() || !matches!(copying.rule.run, Run::First { .. }))
+        .filter(|plan| plan.from.is_some() || resumes)
         .and_then(Ring::new);
     let (ring, io) = match ring {
         Some((ring, io)) => (Some(ring), Some(io)),
@@ -180,6 +206,9 @@ pub(crate) fn copy(
     };
     let walk = Walk {
         copying,
+        sources: &sources,
+        reached: sources.iter().map(|_| AtomicBool::new(false)).collect(),
+        numbered: Mutex::default(),
         full: &full,
         listed: Mutex::default(),
         pool: Pool::new(items, &stopped),
@@ -221,12 +250,35 @@ pub(crate) fn copy(
         lookup_over.store(true, Ordering::Relaxed);
     });
     let _active = copying.pause.enter(copying.cancel);
+    let listed = walk.listed.into_inner().expect("no worker panics");
+    let reached = (sources.iter().zip(&walk.reached))
+        .filter(|(source, reached)| source.before.is_some() && reached.load(Ordering::Relaxed))
+        .map(|(source, _)| source.left().path)
+        .collect();
+    let left = if full.get().is_some() || copying.reach.is_lost() {
+        let known: HashSet<&Path> = listed.iter().map(|entry| entry.path.as_path()).collect();
+        let numbered = walk.numbered.into_inner().expect("no worker panics");
+        (sources.iter().zip(&walk.reached).enumerate())
+            .filter(|(_, (_, reached))| !reached.load(Ordering::Relaxed))
+            .map(|(index, (source, _))| match numbered.get(&index) {
+                Some(name) => source.left_as(name),
+                None => source.left(),
+            })
+            .filter(|entry| !known.contains(entry.path.as_path()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     Copied {
-        listed: walk.listed.into_inner().expect("no worker panics"),
+        listed,
+        left,
+        reached,
         // Read when every file the copy gave up is deleted.
-        disk_full: full.get().map(|no_room| NoRoom {
-            free: free_space(&destination.verbatim).ok(),
-            ..no_room.clone()
+        end: full.get().map(|no_room| {
+            End::DiskFull(NoRoom {
+                free: free_space(&destination.verbatim).ok(),
+                ..no_room.clone()
+            })
         }),
         shortfalls: Shortfalls {
             to_windows: walk.to_windows.into_inner(),
@@ -294,14 +346,29 @@ impl Hints {
 struct Walking {
     verbatim: Vec<u16>,
     target: Arc<Target>,
+    /// The destination folder that holds `target`.
+    within: Arc<Target>,
+    /// The index of the selected folder that it is, or is in.
+    selected: usize,
     /// The selected folder it is in shares its name ([`Wanted::shared`]).
     shared: bool,
+    /// [`Wanted::before`], of the selected folder.
+    before: Option<Before>,
+}
+
+impl Walking {
+    /// The source folder at `path`, as the window gave it, with the place it
+    /// got.
+    fn left(&self, path: &[u16]) -> Left {
+        (self.within).left(path, name_of(&self.target.verbatim), None)
+    }
 }
 
 type Folder = crate::tree::Folder<Walking>;
 
 enum Work {
-    Selected(Source, Arc<Target>, Arc<Disposition>),
+    /// The selected entry of this index.
+    Selected(usize, Arc<Target>, Arc<Disposition>),
     List(Arc<Folder>),
     Files(Arc<Folder>, Vec<File>),
     /// A large file, with its source folder; `None` for a selected file.
@@ -325,6 +392,8 @@ struct File {
     reparse_tag: u32,
     /// [`Wanted::shared`].
     shared: bool,
+    /// Its index when the person selected the file itself.
+    selected: Option<usize>,
     /// How its source volume deletes, for a move.
     disposition: Arc<Disposition>,
 }
@@ -374,6 +443,11 @@ fn is_running(file: &File, folder: Option<&Folder>) -> bool {
 }
 
 impl File {
+    fn listed(&self, reason: Reason) -> Listed {
+        let size = file_size(self.attributes, self.size);
+        (self.target.left(&self.path, &self.name, size)).listed(reason)
+    }
+
     /// Its final name, written over the file there for Replace and Resume.
     fn placing(&self) -> Placing<'_> {
         Placing {
@@ -401,6 +475,14 @@ struct Handed {
 
 struct Walk<'a> {
     copying: &'a Copying<'a>,
+    sources: &'a [Source],
+    /// For each of `sources`, whether the walk ended it before the copy
+    /// stopped, whatever became of it.
+    reached: Vec<AtomicBool>,
+    /// The number that a selected folder got in its name, by its index in
+    /// `sources`. What the folder still lacks belongs in the folder of that
+    /// name.
+    numbered: Mutex<HashMap<usize, Vec<u16>>>,
     /// The file that found the destination disk full, which stops the walk.
     full: &'a OnceLock<NoRoom>,
     listed: Mutex<Vec<Listed>>,
@@ -456,7 +538,9 @@ impl Walk<'_> {
             return false;
         };
         match work {
-            Work::Selected(source, ..) => hints.contains(&source.selected.verbatim, key),
+            Work::Selected(index, ..) => {
+                hints.contains(&self.sources[*index].selected.verbatim, key)
+            }
             Work::List(folder) => hints.contains(&folder.walk.verbatim, key),
             Work::Files(..) | Work::Large(..) => false,
         }
@@ -478,8 +562,8 @@ impl Walk<'_> {
             let _active = self.copying.pause.enter(self.copying.cancel);
             self.copying.pause.wait(self.copying.cancel);
             match work {
-                Work::Selected(source, target, disposition) => {
-                    self.selected(source, &target, disposition, &mut page);
+                Work::Selected(index, target, disposition) => {
+                    self.selected(index, &target, disposition, &mut page);
                 }
                 Work::List(folder) => self.list(folder, &mut page),
                 Work::Files(folder, files) => {
@@ -527,54 +611,75 @@ impl Walk<'_> {
         });
     }
 
-    /// Counts an entry that is not copied, with the `bytes` of its file
-    /// ([`Progress::pass`]), and lists it with `reason`. It keeps its source
-    /// folder, because a move must not delete it.
-    fn list_entry(&self, path: &[u16], reason: Reason, bytes: u64, folder: Option<&Folder>) {
+    /// Marks the selected entry `index` as ended.
+    fn reach(&self, index: usize) {
+        self.reached[index].store(true, Ordering::Relaxed);
+    }
+
+    fn add(&self, entry: Listed) {
+        let mut entries = self.listed.lock().expect("no worker panics");
+        self.copying.progress.list(&mut entries, entry);
+    }
+
+    /// Counts an entry that is not copied, with the bytes of its file
+    /// ([`Progress::pass`]), and lists it. It keeps its source folder,
+    /// because a move must not delete it.
+    fn list_entry(&self, entry: Listed, folder: Option<&Folder>) {
         if let Some(folder) = folder {
             folder.keep();
         }
-        if let Reason::Failed(error) = reason
+        if let Reason::Failed(error) = entry.reason
             && (self.stopped() || self.copying.reach.loses(error))
         {
             return;
         }
-        self.copying.progress.pass(bytes);
-        let mut entries = self.listed.lock().expect("no worker panics");
-        entries.push(listed(path, reason));
+        self.copying.progress.pass(entry.size.unwrap_or(0));
+        self.add(entry);
     }
 
-    /// Lists a folder that failed, or an entry the run could not read, with
-    /// no bytes.
-    fn fail(&self, path: &[u16], error: u32, folder: Option<&Folder>) {
-        self.list_entry(path, Reason::Failed(error), 0, folder);
+    fn fail(&self, entry: Left, error: u32, folder: Option<&Folder>) {
+        self.list_entry(entry.listed(Reason::Failed(error)), folder);
     }
 
     /// Reads what a selected entry is on its own handle, as the delete does,
     /// then copies it into the destination.
     fn selected(
         &self,
-        source: Source,
-        target: &Arc<Target>,
+        index: usize,
+        destination: &Arc<Target>,
         disposition: Arc<Disposition>,
         page: &mut [u64],
     ) {
+        let source = &self.sources[index];
         let Source {
             selected,
             name,
+            below,
             own_folder,
             shared,
+            before,
         } = source;
+        let (own_folder, shared, before) = (*own_folder, *shared, *before);
         let opened = open_entry(&selected.verbatim, Access::Inspect, Reparse::Open)
             .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
         let (tag, entry) = match opened {
             Ok(opened) => opened,
-            Err(error) => return self.fail(&selected.path, error.code, None),
+            Err(error) => return self.fail(source.left(), error.code, None),
         };
+        let (pause, cancel) = (self.copying.pause, self.copying.cancel);
+        let target = match destination.below(&below.names, pause, cancel, page) {
+            Ok(target) => target,
+            Err(error) => return self.fail(source.left(), error, None),
+        };
+        let target = &target;
+        // A stop leaves the names of the folder read in part.
+        if self.stopped() {
+            return;
+        }
         if !is_folder(tag.attributes, tag.reparse_tag) {
             let stat = match entry.stat() {
                 Ok(stat) => stat,
-                Err(error) => return self.fail(&selected.path, error.code, None),
+                Err(error) => return self.fail(source.left(), error.code, None),
             };
             drop(entry);
             let wanted = Wanted {
@@ -584,9 +689,10 @@ impl Walk<'_> {
                 own_folder,
                 copied: true,
                 shared,
+                before,
             };
             let entry = FolderEntry {
-                name,
+                name: name.clone(),
                 attributes: tag.attributes,
                 size: stat.size,
                 created: stat.created,
@@ -603,7 +709,17 @@ impl Walk<'_> {
                 &disposition,
                 None,
             );
-            let Some(file) = decided.and_then(|file| self.hand_to_ring(file, None)) else {
+            let Some(file) = decided else {
+                if !self.stopped() {
+                    self.reach(index);
+                }
+                return;
+            };
+            let file = File {
+                selected: Some(index),
+                ..file
+            };
+            let Some(file) = self.hand_to_ring(file, None) else {
                 return;
             };
             if self.is_large(file.size) && self.copying.plan.lane_beside {
@@ -621,12 +737,20 @@ impl Walk<'_> {
             own_folder,
             copied: true,
             shared,
+            before,
         };
         let path = &selected.path;
-        let into = self.folder_target(target, &name, &selected.verbatim, wanted, path, None, page);
+        let into = self.folder_target(target, name, &selected.verbatim, wanted, path, None, page);
         let Some(into) = into else {
             return;
         };
+        let made = Arc::clone(&into);
+        let got = name_of(&made.verbatim);
+        if got != &name[..] {
+            let mut numbered = self.numbered.lock().expect("no worker panics");
+            numbered.insert(index, got.to_vec());
+        }
+        let left = || target.left(path, got, None);
         let folder = entry.reopen(Access::List).and_then(|entry| {
             let view = if tag.reparse_tag == 0 {
                 None
@@ -641,12 +765,15 @@ impl Walk<'_> {
         });
         let (entry, view) = match folder {
             Ok(folder) => folder,
-            Err(error) => return self.fail(path, error.code, None),
+            Err(error) => return self.fail(left(), error.code, None),
         };
         let walking = Walking {
             verbatim: selected.verbatim.clone(),
             target: into,
+            within: Arc::clone(target),
+            selected: index,
             shared,
+            before,
         };
         match Folder::new(
             entry,
@@ -658,7 +785,7 @@ impl Walk<'_> {
             walking,
         ) {
             Ok(folder) => self.queue_list(folder),
-            Err(error) => self.fail(path, error, None),
+            Err(error) => self.fail(left(), error, None),
         }
     }
 
@@ -680,11 +807,11 @@ impl Walk<'_> {
                     large.push(entry);
                 }
                 Ok(entry) => files.push(entry),
-                Err(error) => self.fail(&folder.path, error, Some(&folder)),
+                Err(error) => self.fail(folder.walk.left(&folder.path), error, Some(&folder)),
             },
         );
         if let Err(error) = listed_all {
-            self.fail(&folder.path, error, Some(&folder));
+            self.fail(folder.walk.left(&folder.path), error, Some(&folder));
         }
         // Feed the separate large-file lane while this worker opens and
         // creates the subfolders, rather than leaving that lane idle.
@@ -716,6 +843,7 @@ impl Walk<'_> {
                 own_folder: false,
                 copied: true,
                 shared: folder.walk.shared,
+                before: folder.walk.before,
             };
             let target = &folder.walk.target;
             let disposition = &folder.disposition;
@@ -767,12 +895,15 @@ impl Walk<'_> {
             .children()
             .open_child(&listed.name, Access::List, Reparse::Open)
             .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
+        let target = &parent.walk.target;
         let (tag, entry) = match opened {
             Ok(opened) => opened,
             Err(error) if self.is_gone(error.code) => return self.copying.progress.add_items(1),
-            Err(error) => return self.fail(&path, error.code, Some(parent)),
+            Err(error) => {
+                let left = target.left(&path, &listed.name, None);
+                return self.fail(left, error.code, Some(parent));
+            }
         };
-        let target = &parent.walk.target;
         if !is_folder(tag.attributes, tag.reparse_tag) {
             let entry = FolderEntry {
                 reparse_tag: Some(tag.reparse_tag),
@@ -786,6 +917,7 @@ impl Walk<'_> {
                 own_folder: false,
                 copied: true,
                 shared: parent.walk.shared,
+                before: parent.walk.before,
             };
             let disposition = &parent.disposition;
             let decided = self.decide_file(
@@ -809,6 +941,7 @@ impl Walk<'_> {
             own_folder: false,
             copied: true,
             shared: parent.walk.shared,
+            before: parent.walk.before,
         };
         let into = self.folder_target(
             target,
@@ -822,6 +955,8 @@ impl Walk<'_> {
         let Some(into) = into else {
             return;
         };
+        let made = Arc::clone(&into);
+        let left = || target.left(&path, name_of(&made.verbatim), None);
         let view = if tag.reparse_tag == 0 {
             Ok(None)
         } else {
@@ -831,12 +966,15 @@ impl Walk<'_> {
         };
         let view = match view {
             Ok(view) => view,
-            Err(error) => return self.fail(&path, error.code, Some(parent)),
+            Err(error) => return self.fail(left(), error.code, Some(parent)),
         };
         let walking = Walking {
             verbatim: from,
             target: into,
+            within: Arc::clone(target),
+            selected: parent.walk.selected,
             shared: parent.walk.shared,
+            before: parent.walk.before,
         };
         let above = Some(Arc::clone(parent));
         let disposition = Arc::clone(&parent.disposition);
@@ -850,7 +988,7 @@ impl Walk<'_> {
             walking,
         ) {
             Ok(folder) => self.queue_list(folder),
-            Err(error) => self.fail(&path, error, Some(parent)),
+            Err(error) => self.fail(left(), error, Some(parent)),
         }
     }
 
@@ -874,6 +1012,10 @@ impl Walk<'_> {
             let decision = decide(&mut names, &entry.name, wanted, self.copying.rule);
             (decision, interrupted_replace(holder, self.copying.rule))
         };
+        let listed = |reason| {
+            let size = file_size(entry.attributes, entry.size);
+            target.left(path, &entry.name, size).listed(reason)
+        };
         let (final_name, write) = match decision {
             Decision::Write {
                 name,
@@ -887,21 +1029,23 @@ impl Walk<'_> {
             Decision::Done if self.copying.moving => {
                 // Equal size and time are a guess, and no hash checks it, so
                 // a move never deletes a source on it.
-                self.list_entry(path, Reason::SourceKept, entry.size, folder);
+                self.list_entry(listed(Reason::SourceKept), folder);
                 return None;
             }
             Decision::Done => {
                 self.copying.progress.pass(entry.size);
+                if wanted.before.is_some_and(|before| before.arrived) {
+                    self.copying.progress.know();
+                }
                 return None;
             }
-            Decision::Skip => {
-                self.list_entry(path, Reason::Skipped, entry.size, folder);
+            Decision::Skip(skipped) => {
+                self.list_entry(listed(Reason::Skipped(skipped)), folder);
                 return None;
             }
             // Only a folder merges.
             Decision::Mismatch | Decision::Merge => {
-                let failed = Reason::Failed(ERROR_ALREADY_EXISTS);
-                self.list_entry(path, failed, entry.size, folder);
+                self.list_entry(listed(Reason::Failed(ERROR_ALREADY_EXISTS)), folder);
                 return None;
             }
         };
@@ -912,7 +1056,7 @@ impl Walk<'_> {
             .target
             .refuses(entry.size, entry.reparse_tag.unwrap_or(0))
         {
-            self.list_entry(path, Reason::Failed(error), entry.size, folder);
+            self.list_entry(listed(Reason::Failed(error)), folder);
             return None;
         }
         Some(File {
@@ -926,6 +1070,7 @@ impl Walk<'_> {
             attributes: entry.attributes,
             reparse_tag: entry.reparse_tag.unwrap_or(0),
             shared: wanted.shared,
+            selected: None,
             disposition: Arc::clone(disposition),
             name: entry.name,
         })
@@ -950,15 +1095,16 @@ impl Walk<'_> {
             let mut names = target.names.lock().expect("no worker panics");
             decide(&mut names, name, wanted, self.copying.rule)
         };
+        let left = || target.left(path, name, None);
         let (to, merge) = match decision {
             Decision::Write { name, .. } => (join(&target.verbatim, &name), false),
             Decision::Merge => (join(&target.verbatim, name), true),
-            Decision::Skip => {
-                self.list_entry(path, Reason::Skipped, 0, folder);
+            Decision::Skip(skipped) => {
+                self.list_entry(left().listed(Reason::Skipped(skipped)), folder);
                 return None;
             }
             Decision::Mismatch | Decision::Done => {
-                self.fail(path, ERROR_ALREADY_EXISTS, folder);
+                self.fail(left(), ERROR_ALREADY_EXISTS, folder);
                 return None;
             }
             Decision::Resume { .. } => unreachable!("only a file is unfinished"),
@@ -969,45 +1115,23 @@ impl Walk<'_> {
             self.copying.pause,
             self.copying.cancel,
             || {
-                let made = !merge && {
-                    // A folder this operation made can briefly answer that it does
-                    // not exist below it, as folders on a file server did for
-                    // AngelCOPY, whose subtrees were then lost.
-                    let retry_missing = target.made;
-                    let created = retry_also(
-                        self.copying.cancel,
-                        |code| retry_missing && code == ERROR_PATH_NOT_FOUND,
-                        || create_folder(&to, Some(from)).map_err(|error| error.code),
-                    );
-                    match created {
-                        Ok(()) => true,
-                        // Another program made it after the listing: merge, as the
-                        // listing would have.
-                        Err(ERROR_ALREADY_EXISTS) if is_folder_path(&to) => false,
-                        Err(error) => return Err(error),
-                    }
-                };
-                let names = if made {
-                    Names::default()
+                if !merge && target.create(&to, Some(from), self.copying.cancel)? {
+                    Ok(Target::new(to.clone(), Names::default(), true))
                 } else {
-                    let names = open_entry(&to, Access::List, Reparse::Open)
-                        .map_err(|error| error.code)
-                        .and_then(|entry| read_names(&entry, page, || self.stopped()));
-                    match names {
-                        Ok(names) => names,
-                        Err(error) => return Err(error),
-                    }
-                };
-                Ok(Target::new(to.clone(), names, made))
+                    Target::existing(to.clone(), page, || self.stopped())
+                }
             },
         );
         match into {
             Ok(into) => {
                 self.copying.progress.add_items(1);
+                if merge && wanted.before.is_some_and(|before| before.arrived) {
+                    self.copying.progress.know();
+                }
                 Some(into)
             }
             Err(error) => {
-                self.fail(path, error, folder);
+                self.fail(left(), error, folder);
                 None
             }
         }
@@ -1041,6 +1165,11 @@ impl Walk<'_> {
         }
         let Some(ring) = &self.ring else {
             // The ring's buffer could not be allocated.
+            if file.target.is_held() {
+                let failed = file.listed(Reason::Failed(ERROR_NOT_ENOUGH_MEMORY));
+                self.list_entry(failed, folder.map(|folder| &**folder));
+                return None;
+            }
             self.to_windows.fetch_add(1, Ordering::Relaxed);
             return Some(file);
         };
@@ -1073,7 +1202,7 @@ impl Walk<'_> {
             }
         };
         if let Some(error) = self.held(file, folder_ref) {
-            return self.list_entry(&file.path, Reason::Failed(error), file.size, folder_ref);
+            return self.list_entry(file.listed(Reason::Failed(error)), folder_ref);
         }
         let unbuffered = self.is_large(file.size);
         let progress = self.copying.progress;
@@ -1144,10 +1273,7 @@ impl Walk<'_> {
                                     .map_err(|error| error.code)
                                     .and_then(|entry| self.destination.delete_entry(&entry));
                                 if let Err(error) = removed {
-                                    self.listed.lock().expect("no worker panics").push(Listed {
-                                        path: crate::receive::plain(to),
-                                        reason: Reason::CleanupFailed(error),
-                                    });
+                                    self.add(Listed::new(plain(to), Reason::CleanupFailed(error)));
                                 }
                                 return Err(ERROR_REQUEST_ABORTED);
                             }
@@ -1188,8 +1314,8 @@ impl Walk<'_> {
         }
         let error = match place(&file.target, placing, self.copying.rule.choice, copy_to) {
             Placed::Named(made) => return self.finish(file, folder, before, &made),
-            Placed::Skipped => {
-                return self.list_entry(&file.path, Reason::Skipped, file.size, folder_ref);
+            Placed::Skipped(skipped) => {
+                return self.list_entry(file.listed(Reason::Skipped(skipped)), folder_ref);
             }
             Placed::Failed(error) => error,
         };
@@ -1206,7 +1332,7 @@ impl Walk<'_> {
             }
             // A file the walk listed that is gone since.
             error if folder.is_some() && self.is_gone(error) => progress.pass(file.size),
-            error => self.list_entry(&file.path, Reason::Failed(error), file.size, folder_ref),
+            error => self.list_entry(file.listed(Reason::Failed(error)), folder_ref),
         }
     }
 
@@ -1242,17 +1368,15 @@ impl Walk<'_> {
     /// link's name. Removes it; the caller calls this only where the name
     /// was free before the copy.
     fn remove_residue(&self, to: &[u16]) {
-        let plain = path_attributes(to).is_ok_and(|attributes| {
+        let is_plain = path_attributes(to).is_ok_and(|attributes| {
             attributes.is_some_and(|attributes| {
                 attributes & FILE_ATTRIBUTE_DIRECTORY != 0
                     && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
             })
         });
-        if plain && let Err(error) = remove_replaced(self.copying.cancel, &self.destination, to) {
-            self.listed.lock().expect("no worker panics").push(Listed {
-                path: crate::receive::plain(to),
-                reason: Reason::CleanupFailed(error),
-            });
+        if is_plain && let Err(error) = remove_replaced(self.copying.cancel, &self.destination, to)
+        {
+            self.add(Listed::new(plain(to), Reason::CleanupFailed(error)));
         }
     }
 
@@ -1266,7 +1390,6 @@ impl Walk<'_> {
         made: &Made,
     ) {
         let folder_ref = folder.map(|folder| &**folder);
-        let progress = self.copying.progress;
         if let Some(before) = before {
             // No cancel between the end of the copy and the source's delete,
             // so a cancel leaves each file in one place: the cancel's
@@ -1304,13 +1427,13 @@ impl Walk<'_> {
                 if let Some(folder) = folder_ref {
                     folder.keep();
                 }
-                progress.add_items(1);
-                let mut entries = self.listed.lock().expect("no worker panics");
-                entries.push(listed(&file.path, reason));
-                return;
+                self.add(file.listed(reason));
             }
         }
-        progress.add_items(1);
+        self.copying.progress.add_items(1);
+        if let Some(index) = file.selected {
+            self.reach(index);
+        }
     }
 
     /// Deletes the copy at `to` of a source that a move could not delete. A
@@ -1336,34 +1459,33 @@ impl Walk<'_> {
         if let Err(error) = removed
             && !is_gone(error)
         {
-            self.listed.lock().expect("no worker panics").push(Listed {
-                path: crate::receive::plain(to),
-                reason: Reason::CleanupFailed(error),
-            });
+            self.add(Listed::new(plain(to), Reason::CleanupFailed(error)));
         }
     }
 
     /// Gives up one count of `folder`; for a move, each source folder that
-    /// it empties is deleted.
+    /// it empties is deleted. The last count below a selected folder ends
+    /// that entry, unless the copy stopped, which can leave a part of it.
     fn release(&self, folder: Arc<Folder>) {
-        if !self.copying.moving {
-            return;
-        }
-        Folder::release(
+        let index = folder.walk.selected;
+        let ended = Folder::release(
             folder,
-            || self.stopped(),
+            || !self.copying.moving || self.stopped(),
             |folder| {
                 let never = AtomicBool::new(false);
                 let reopen = || folder.entry.reopen(Access::delete(folder.attributes));
                 match remove(&never, &folder.disposition, reopen) {
                     Ok(()) => true,
                     Err(error) => {
-                        self.fail(&folder.path, error, None);
+                        self.fail(folder.walk.left(&folder.path), error, None);
                         false
                     }
                 }
             },
         );
+        if ended && !self.stopped() {
+            self.reach(index);
+        }
     }
 }
 

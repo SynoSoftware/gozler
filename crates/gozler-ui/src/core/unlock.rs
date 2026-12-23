@@ -4,12 +4,12 @@
 //! decides.
 
 use super::captions::{Guard, Question, QuestionBody};
-use super::file_operations::reason_text;
+use super::file_operations::retries::Retrial;
 use super::glyph::Glyph;
 use super::model::Column;
 use super::text::{Numbers, Strings, name_of, path_part};
 use gozler_core::alarm::Severity;
-use gozler_fileops::{End, Outcome, Reason, Request};
+use gozler_fileops::{Reason, Request};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -28,55 +28,35 @@ const MOST_NAMED: usize = 1000;
 /// What the dialog is open for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Purpose {
-    /// A delete of `total` items stopped at some of them.
-    Delete { total: u64 },
-    /// As above, for a move.
-    Move { total: u64 },
+    /// The person tries listed files again, and programs hold some of them.
+    Retry(Arc<Retrial>),
     /// The person asked who uses the selection: `one` when it is one item.
     Unlock { one: Option<String> },
 }
 
 impl Purpose {
-    /// What a delete or a move that ended as `outcome` opens the dialog
-    /// for, or `None` when no program can be what stopped it.
-    pub(crate) fn of(request: &Request, outcome: &Outcome) -> Option<Purpose> {
-        let held = outcome.end == End::Complete
-            && (outcome.listed.iter()).any(|entry| may_be_held(entry.reason));
-        if !held {
-            return None;
-        }
-        let total = outcome.items.max(outcome.listed.len() as u64);
-        match request {
-            Request::Delete { .. } => Some(Purpose::Delete { total }),
-            Request::Move { .. } => Some(Purpose::Move { total }),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn is_operation(&self) -> bool {
-        !matches!(self, Purpose::Unlock { .. })
+    pub(crate) fn is_retry(&self) -> bool {
+        matches!(self, Purpose::Retry(_))
     }
 
     /// The caption key of the main button, which is also the dialog's title.
     pub(crate) fn command(&self) -> &'static str {
         match self {
-            Purpose::Delete { .. } => "file_operations.delete",
-            Purpose::Move { .. } => "file_operations.move",
+            Purpose::Retry(_) => "operations_page.retry",
             Purpose::Unlock { .. } => "unlock.title",
         }
     }
 
     pub(crate) fn glyph(&self) -> Glyph {
         match self {
-            Purpose::Delete { .. } => Glyph::Delete,
-            Purpose::Move { .. } => Glyph::MoveToFolder,
+            Purpose::Retry(_) => Glyph::Refresh,
             Purpose::Unlock { .. } => Glyph::Unlock,
         }
     }
 
     /// The caption key of the button that leaves the dialog.
     pub(crate) fn dismiss(&self) -> &'static str {
-        if self.is_operation() {
+        if self.is_retry() {
             "button.cancel"
         } else {
             "button.close"
@@ -84,17 +64,15 @@ impl Purpose {
     }
 
     pub(crate) fn dismiss_tip(&self) -> &'static str {
-        if self.is_operation() {
-            "unlock.tip_cancel"
-        } else {
-            "unlock.tip_close"
+        match self {
+            Purpose::Retry(_) => "unlock.tip_cancel_retry",
+            Purpose::Unlock { .. } => "unlock.tip_close",
         }
     }
 
     pub(crate) fn main_tip(&self) -> &'static str {
         match self {
-            Purpose::Delete { .. } => "unlock.tip_delete",
-            Purpose::Move { .. } => "unlock.tip_move",
+            Purpose::Retry(_) => "unlock.tip_retry",
             Purpose::Unlock { .. } => "unlock.tip_unlock",
         }
     }
@@ -104,25 +82,22 @@ impl Purpose {
 /// Windows answers "access denied" both for a missing permission and for a
 /// program that runs or a folder with an open file in it.
 fn may_be_held(reason: Reason) -> bool {
-    matches!(
-        reason,
-        Reason::Failed(ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION | USER_MAPPED_FILE)
-    )
+    matches!(reason, Reason::Failed(code) if code == ACCESS_DENIED || is_held(code))
 }
 
-/// The `sources` of a delete or a move that still hold one of `failed`: the
-/// others are done, and a move that names them again fails.
-fn remaining(sources: &[PathBuf], failed: &[&Path]) -> Vec<PathBuf> {
-    let failed: Vec<String> = failed.iter().map(|path| text_of(path)).collect();
-    let above: HashSet<&str> = (failed.iter())
-        .flat_map(|path| {
-            (path.match_indices('\\').map(|(end, _)| &path[..end])).chain([path.as_str()])
-        })
-        .collect();
-    (sources.iter())
-        .filter(|source| above.contains(text_of(source).as_str()))
-        .cloned()
-        .collect()
+/// Whether a program can be why an operation for `request` lists a file with
+/// `reason`. A copy reads its files, which a program that runs from one does
+/// not hinder, so "access denied" is a missing permission there.
+pub(super) fn may_hold(request: &Request, reason: Reason) -> bool {
+    match request {
+        Request::Copy { .. } => matches!(reason, Reason::Failed(code) if is_held(code)),
+        _ => may_be_held(reason),
+    }
+}
+
+/// Whether Windows' error `code` says that a program uses the item.
+pub(super) fn is_held(code: u32) -> bool {
+    matches!(code, SHARING_VIOLATION | LOCK_VIOLATION | USER_MAPPED_FILE)
 }
 
 /// What a search is about.
@@ -130,11 +105,8 @@ fn remaining(sources: &[PathBuf], failed: &[&Path]) -> Vec<PathBuf> {
 pub(crate) enum Asked {
     /// The selection.
     Selection(Arc<Vec<PathBuf>>),
-    /// A delete or a move that left some of its items.
-    Stopped {
-        request: Arc<Request>,
-        outcome: Arc<Outcome>,
-    },
+    /// The files of a Retry that a program can hold.
+    Retry(Arc<Retrial>),
 }
 
 impl Asked {
@@ -142,63 +114,17 @@ impl Asked {
     pub(crate) fn size(&self) -> usize {
         match self {
             Asked::Selection(paths) => paths.len(),
-            Asked::Stopped { outcome, .. } => outcome.listed.len(),
+            Asked::Retry(retrial) => usize::try_from(retrial.count()).unwrap_or(usize::MAX),
         }
     }
 
-    pub(crate) fn items(&self) -> Vec<Item> {
+    pub(crate) fn items(&self) -> Vec<PathBuf> {
         match self {
-            Asked::Selection(paths) => (paths.iter())
-                .map(|path| Item {
-                    path: path.clone(),
-                    reason: None,
-                })
-                .collect(),
-            Asked::Stopped { outcome, .. } => (outcome.listed.iter())
-                .filter(|entry| is_left(entry.reason))
-                .map(|entry| Item {
-                    path: entry.path.clone(),
-                    reason: Some(entry.reason),
-                })
-                .collect(),
+            Asked::Selection(paths) => paths.to_vec(),
+            // One that no program holds any more is tried again like the rest.
+            Asked::Retry(retrial) => retrial.held().cloned().collect(),
         }
     }
-
-    /// The delete or move again, for the sources that still hold one of
-    /// `items`.
-    pub(crate) fn again(&self, items: &[Item]) -> Option<Request> {
-        let Asked::Stopped { request, .. } = self else {
-            return None;
-        };
-        let failed: Vec<&Path> = items.iter().map(|item| item.path.as_path()).collect();
-        match &**request {
-            Request::Delete { sources } => Some(Request::Delete {
-                sources: remaining(sources, &failed),
-            }),
-            Request::Move {
-                sources,
-                destination,
-                policy,
-            } => Some(Request::Move {
-                sources: remaining(sources, &failed),
-                destination: destination.clone(),
-                policy: *policy,
-            }),
-            _ => None,
-        }
-    }
-}
-
-/// Whether a delete or a move that ran to its end left an item that it was
-/// asked to do.
-pub(crate) fn left_any(outcome: &Outcome) -> bool {
-    outcome.listed.iter().any(|entry| is_left(entry.reason))
-}
-
-/// Whether an item stayed against the person's wish. One that they chose to
-/// skip is done.
-fn is_left(reason: Reason) -> bool {
-    reason != Reason::Skipped
 }
 
 /// How a program uses an item.
@@ -295,19 +221,12 @@ pub(crate) struct Program {
     pub(crate) locks: Vec<Lock>,
 }
 
-/// An item asked about: one that a stopped delete or move left in place,
-/// with the reason, or one that some program uses.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Item {
-    pub(crate) path: PathBuf,
-    pub(crate) reason: Option<Reason>,
-}
-
 /// Who uses what.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Found {
     pub(crate) programs: Vec<Program>,
-    pub(crate) items: Vec<Item>,
+    /// The items asked about, or those of them that some program uses.
+    pub(crate) items: Vec<PathBuf>,
     pub(crate) unchecked: Unchecked,
 }
 
@@ -535,12 +454,6 @@ pub(crate) struct Step {
     pub(crate) locks: Vec<usize>,
 }
 
-/// Items that stayed for a reason other than a program.
-struct Stuck {
-    reason: Reason,
-    items: Vec<usize>,
-}
-
 /// A row of either list: the cells, each with the icon before it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
@@ -577,11 +490,11 @@ pub(crate) struct Words<'a> {
 }
 
 impl Words<'_> {
-    fn text(&self, key: &str) -> String {
+    pub(crate) fn text(&self, key: &str) -> String {
         self.strings.text(key).to_owned()
     }
 
-    fn count(&self, key: &str, count: u64, args: &[&str]) -> String {
+    pub(crate) fn count(&self, key: &str, count: u64, args: &[&str]) -> String {
         self.strings.count(key, count, self.numbers, args)
     }
 
@@ -594,8 +507,7 @@ impl Words<'_> {
 pub(crate) struct Proposal {
     purpose: Purpose,
     holders: Vec<Holder>,
-    items: Vec<Item>,
-    stuck: Vec<Stuck>,
+    items: Vec<PathBuf>,
     unchecked: Unchecked,
     /// The row at work, once that has taken long enough to say so.
     working: Option<usize>,
@@ -607,7 +519,6 @@ impl Proposal {
             purpose,
             holders: Vec::new(),
             items: Vec::new(),
-            stuck: Vec::new(),
             unchecked: Unchecked::default(),
             working: None,
         };
@@ -621,23 +532,6 @@ impl Proposal {
     pub(crate) fn accept(&mut self, mut found: Found) {
         if found.unchecked.may_miss() {
             self.keep_unseen(&mut found);
-        }
-        let mut held = vec![false; found.items.len()];
-        for lock in found.programs.iter().flat_map(|program| &program.locks) {
-            held[lock.item] = true;
-        }
-        self.stuck.clear();
-        for (index, item) in found.items.iter().enumerate() {
-            let Some(reason) = item.reason.filter(|_| !held[index]) else {
-                continue;
-            };
-            match (self.stuck.iter_mut()).find(|stuck| stuck.reason == reason) {
-                Some(stuck) => stuck.items.push(index),
-                None => self.stuck.push(Stuck {
-                    reason,
-                    items: vec![index],
-                }),
-            }
         }
         self.items = found.items;
         self.unchecked = found.unchecked;
@@ -682,8 +576,8 @@ impl Proposal {
             };
             // The person who only asks who uses an item has not asked for
             // anything to close.
-            let leaves = !self.purpose.is_operation()
-                && holder.gentlest(self.deletes()) != Some(Way::Unlock);
+            let leaves =
+                !self.purpose.is_retry() && holder.gentlest(self.deletes()) != Some(Way::Unlock);
             if leaves || !holder.program.kind.can_free() {
                 holder.set(Hold::Leave);
             }
@@ -695,7 +589,7 @@ impl Proposal {
     /// next check of [`Proposal::watched`] tells what of it is free.
     fn keep_unseen(&self, found: &mut Found) {
         let mut items: HashMap<PathBuf, usize> = (found.items.iter().enumerate())
-            .map(|(index, item)| (item.path.clone(), index))
+            .map(|(index, item)| (item.clone(), index))
             .collect();
         for holder in &self.holders {
             let again = (found.programs.iter())
@@ -706,14 +600,12 @@ impl Proposal {
                     (found.programs[index].locks.iter()).any(|seen| seen.path == lock.path)
                 });
                 let item = &self.items[lock.item];
-                let index = match items.get(&item.path) {
+                let index = match items.get(item) {
                     _ if is_seen => continue,
                     Some(index) => *index,
-                    // The delete or move has done it.
-                    None if self.purpose.is_operation() => continue,
                     None => {
                         found.items.push(item.clone());
-                        items.insert(item.path.clone(), found.items.len() - 1);
+                        items.insert(item.clone(), found.items.len() - 1);
                         found.items.len() - 1
                     }
                 };
@@ -761,8 +653,9 @@ impl Proposal {
             .collect()
     }
 
+    /// Whether everything goes on to be deleted, so no program has to save it.
     fn deletes(&self) -> bool {
-        matches!(self.purpose, Purpose::Delete { .. })
+        matches!(&self.purpose, Purpose::Retry(retrial) if retrial.only_deletes())
     }
 
     pub(crate) fn purpose(&self) -> &Purpose {
@@ -862,14 +755,13 @@ impl Proposal {
             .filter_map(|(index, hold)| (*hold != Hold::Gone).then_some(index))
     }
 
-    /// What a press acts on. A stopped delete or move leaves a program alone
-    /// when each of its items stays in use by another one, because closing
-    /// it would gain nothing.
+    /// What a press acts on. For a Retry, a program is left alone when each of its items stays in use by another one, because
+    /// closing it would gain nothing.
     fn plan(&self) -> Plan {
         let mut plan = Plan {
             on: self.holders.iter().map(Holder::takes_any).collect(),
         };
-        while self.purpose.is_operation() {
+        while self.purpose.is_retry() {
             let stays = self.stays(&plan);
             let on: Vec<bool> = (self.holders.iter().zip(&plan.on))
                 .map(|(holder, on)| *on && holder.taken().any(|lock| !stays[lock.item]))
@@ -885,9 +777,6 @@ impl Proposal {
     /// For each item, whether it stays after a press.
     fn stays(&self, plan: &Plan) -> Vec<bool> {
         let mut stays = vec![false; self.items.len()];
-        for &item in self.stuck.iter().flat_map(|stuck| &stuck.items) {
-            stays[item] = true;
-        }
         for (holder, on) in self.holders.iter().zip(&plan.on) {
             for (hold, lock) in holder.locks() {
                 if hold == Hold::Leave || hold == Hold::Take && !on {
@@ -898,15 +787,29 @@ impl Proposal {
         stays
     }
 
-    /// How many items a press does and how many it leaves.
-    fn outcome(&self, plan: &Plan) -> (usize, usize) {
-        let stay = self.stays(plan).into_iter().filter(|stays| *stays).count();
-        let all = if self.purpose.is_operation() {
-            self.items.len()
-        } else {
-            self.items_in_use().len()
+    /// How many items a press does and how many it leaves. A Retry counts a
+    /// file for each operation that tries it again, and also the files that no
+    /// program can hold.
+    fn outcome(&self, plan: &Plan) -> (u64, u64) {
+        let stays = self.stays(plan);
+        let count = |weight: &dyn Fn(&Path) -> u64| -> u64 {
+            (self.items.iter().zip(&stays))
+                .filter(|(_, stays)| **stays)
+                .map(|(item, _)| weight(item))
+                .sum()
         };
-        (all - stay, stay)
+        let (all, stay) = match &self.purpose {
+            Purpose::Unlock { .. } => (self.in_use(), count(&|_| 1)),
+            Purpose::Retry(retrial) => (retrial.count(), count(&|item| retrial.times(item))),
+        };
+        (all.saturating_sub(stay), stay)
+    }
+
+    /// The files that a program still holds, which a Retry leaves alone.
+    pub(crate) fn kept(&self) -> HashSet<PathBuf> {
+        (self.items_in_use().into_iter())
+            .map(|item| self.items[item].clone())
+            .collect()
     }
 
     fn items_in_use(&self) -> HashSet<usize> {
@@ -949,8 +852,11 @@ impl Proposal {
         self.can_press() && !self.acted_on().any(|row| self.is_risky(row))
     }
 
+    /// Whether Windows asks the person after a press: to free a program, or to
+    /// run denied files again.
     pub(crate) fn needs_administrator(&self) -> bool {
-        (self.acted_on()).any(|row| self.holders[row].program.needs_administrator)
+        matches!(&self.purpose, Purpose::Retry(retrial) if retrial.needs_administrator())
+            || (self.acted_on()).any(|row| self.holders[row].program.needs_administrator)
     }
 
     /// The steps of a press, in their order.
@@ -1064,32 +970,26 @@ impl Proposal {
         self.items_in_use().len() as u64
     }
 
-    /// The rows of the programs, then one for each reason that is no
-    /// program's.
+    /// The rows of the programs.
     pub(crate) fn rows(&self) -> usize {
-        self.holders.len() + self.stuck.len()
+        self.holders.len()
     }
 
     /// The first row that still keeps an item in place.
     pub(crate) fn first_held(&self) -> usize {
         (self.holders.iter())
             .position(Holder::holds_any)
-            .unwrap_or(if self.stuck.is_empty() {
-                0
-            } else {
-                self.holders.len()
-            })
+            .unwrap_or(0)
     }
 
     pub(crate) fn row_holds(&self, row: usize) -> bool {
-        self.holders.get(row).is_none_or(Holder::holds_any)
+        self.holders.get(row).is_some_and(Holder::holds_any)
     }
 
     /// The most rows that the lower list shows for any one row.
     pub(crate) fn most_items(&self) -> usize {
         (self.holders.iter())
             .map(|holder| holder.holds.len())
-            .chain(self.stuck.iter().map(|stuck| stuck.items.len()))
             .max()
             .unwrap_or(0)
     }
@@ -1127,17 +1027,19 @@ fn folder_of(path: &Path) -> String {
 /// The texts.
 impl Proposal {
     pub(crate) fn heading(&self, words: &Words) -> String {
-        let (total, counted, named) = match &self.purpose {
-            Purpose::Delete { total } => (*total, "unlock.not_deleted", "unlock.not_deleted_name"),
-            Purpose::Move { total } => (*total, "unlock.not_moved", "unlock.not_moved_name"),
-            Purpose::Unlock { one } => return self.usage_heading(words, one.as_deref()),
+        let one = match &self.purpose {
+            Purpose::Retry(_) => None,
+            Purpose::Unlock { one } => one.as_deref(),
         };
-        match self.items.as_slice() {
-            [item] if total == 1 => (words.strings).format(named, &[&file_name(&item.path)]),
-            items => {
-                let left = words.numbers.integer(items.len() as u64);
-                words.count(counted, total, &[&left])
+        let in_use = self.items_in_use();
+        let count = self.in_use();
+        match (in_use.iter().next(), one) {
+            (None, _) => words.text("unlock.nothing_in_use"),
+            (Some(&item), _) if count == 1 => {
+                (words.strings).format("unlock.in_use_name", &[&file_name(&self.items[item])])
             }
+            (_, Some(one)) => words.count("unlock.in_use_in", count, &[one]),
+            (_, None) => words.count("unlock.in_use", count, &[]),
         }
     }
 
@@ -1146,32 +1048,14 @@ impl Proposal {
         self.unchecked.lines(words).into_iter().next()
     }
 
-    fn usage_heading(&self, words: &Words, one: Option<&str>) -> String {
-        let in_use = self.items_in_use();
-        let count = self.in_use();
-        match (in_use.iter().next(), one) {
-            (None, _) => words.text("unlock.nothing_in_use"),
-            (Some(&item), _) if count == 1 => {
-                (words.strings).format("unlock.in_use_name", &[&file_name(&self.items[item].path)])
-            }
-            (_, Some(one)) => words.count("unlock.in_use_in", count, &[one]),
-            (_, None) => words.count("unlock.in_use", count, &[]),
-        }
-    }
-
     /// The line that says what a press leads to.
     pub(crate) fn result(&self, words: &Words) -> String {
         let (done, stay) = self.outcome(&self.plan());
-        let [all, some, stays] = match self.purpose {
-            Purpose::Delete { .. } => ["unlock.all_deleted", "unlock.some_deleted", "unlock.stay"],
-            Purpose::Move { .. } => ["unlock.all_moved", "unlock.some_moved", "unlock.stay"],
-            Purpose::Unlock { .. } => [
-                "unlock.all_unlocked",
-                "unlock.some_unlocked",
-                "unlock.stay_in_use",
-            ],
+        let [all, some] = match self.purpose {
+            Purpose::Retry(_) => ["unlock.all_retried", "unlock.some_retried"],
+            Purpose::Unlock { .. } => ["unlock.all_unlocked", "unlock.some_unlocked"],
         };
-        match (done as u64, stay as u64) {
+        match (done, stay) {
             (0, _) => {
                 let can_tick = (self.holders.iter()).any(|holder| {
                     holder.holds_any() && !holder.takes_any() && !holder.ways().is_empty()
@@ -1187,7 +1071,7 @@ impl Proposal {
                 "unlock.some_and_stay",
                 &[
                     &words.count(some, done, &[]),
-                    &words.count(stays, stay, &[]),
+                    &words.count("unlock.stay_in_use", stay, &[]),
                 ],
             ),
         }
@@ -1195,23 +1079,21 @@ impl Proposal {
 
     /// The label of the lower list while `row` is selected.
     pub(crate) fn uses_label(&self, words: &Words, row: usize) -> String {
-        match self.holders.get(row) {
-            None => words.text("unlock.refused_label"),
-            Some(holder) => {
-                let key = if holder.holds_any() {
-                    "unlock.uses"
-                } else {
-                    "unlock.uses_nothing"
-                };
-                (words.strings).format(key, &[&holder.program.name])
-            }
-        }
+        let Some(holder) = self.holders.get(row) else {
+            return String::new();
+        };
+        let key = if holder.holds_any() {
+            "unlock.uses"
+        } else {
+            "unlock.uses_nothing"
+        };
+        (words.strings).format(key, &[&holder.program.name])
     }
 
     pub(crate) fn program_rows(&self, words: &Words) -> Vec<Row> {
         let plan = self.plan();
         let stays = self.stays(&plan);
-        let holders = self.holders.iter().enumerate().map(|(row, holder)| {
+        let rows = self.holders.iter().enumerate().map(|(row, holder)| {
             let program = &holder.program;
             let name = match &program.user {
                 Some(user) => format!("{} ({user})", program.name),
@@ -1235,28 +1117,7 @@ impl Proposal {
                     .then(|| holder.takes_any() || !holder.holds_any()),
             }
         });
-        let stuck = self.stuck.iter().map(|stuck| {
-            let items = match stuck.items.as_slice() {
-                &[item] => file_name(&self.items[item].path),
-                items => words.items(items.len()),
-            };
-            let text = match stuck.reason {
-                Reason::Failed(ACCESS_DENIED) => words.text("unlock.no_permission_fix"),
-                reason => reason_text(words.strings, reason, words.windows),
-            };
-            Row {
-                cells: [
-                    (
-                        Some((Glyph::Lock, Severity::Normal)),
-                        words.text("unlock.no_program"),
-                    ),
-                    (None, items),
-                    (Some((Glyph::Warning, Severity::Elevated)), text),
-                ],
-                checked: None,
-            }
-        });
-        holders.chain(stuck).collect()
+        rows.collect()
     }
 
     /// What happens to the program in `row`, or what did.
@@ -1360,65 +1221,42 @@ impl Proposal {
 
     /// The lower list's rows while `row` is selected.
     pub(crate) fn item_rows(&self, words: &Words, row: usize) -> Vec<Row> {
-        let cells = |path: &Path, icon: Glyph, usage: String| {
-            [
-                (Some((icon, Severity::Normal)), file_name(path)),
-                (None, folder_of(path)),
-                (None, usage),
-            ]
-        };
-        let more = |count: usize| {
-            let more = count.saturating_sub(MOST_NAMED) as u64;
-            (more > 0).then(|| Row {
-                cells: [
-                    (None, words.count("unlock.more", more, &[])),
-                    (None, String::new()),
-                    (None, String::new()),
-                ],
-                checked: None,
-            })
-        };
-        if let Some(holder) = self.holders.get(row) {
-            return (self.shown_locks(row).take(MOST_NAMED))
-                .map(|index| {
-                    let lock = &holder.program.locks[index];
-                    let icon = if lock.is_folder {
-                        Glyph::Folder
-                    } else {
-                        Glyph::Page
-                    };
-                    Row {
-                        cells: cells(&lock.path, icon, words.text(lock.usage.label())),
-                        checked: (holder.program.kind.can_free())
-                            .then(|| holder.holds[index] == Hold::Take),
-                    }
-                })
-                .chain(more(holder.held().count()))
-                .collect();
-        }
-        let Some(stuck) = self.stuck.get(row - self.holders.len()) else {
+        let Some(holder) = self.holders.get(row) else {
             return Vec::new();
         };
-        let usage = match stuck.reason {
-            Reason::Failed(ACCESS_DENIED) => words.text("unlock.use_no_permission"),
-            _ => String::new(),
-        };
-        (stuck.items.iter().take(MOST_NAMED))
-            .map(|&item| Row {
-                cells: cells(&self.items[item].path, Glyph::Page, usage.clone()),
-                checked: None,
+        let more = holder.held().count().saturating_sub(MOST_NAMED) as u64;
+        let more = (more > 0).then(|| Row {
+            cells: [
+                (None, words.count("unlock.more", more, &[])),
+                (None, String::new()),
+                (None, String::new()),
+            ],
+            checked: None,
+        });
+        (self.shown_locks(row).take(MOST_NAMED))
+            .map(|index| {
+                let lock = &holder.program.locks[index];
+                let icon = if lock.is_folder {
+                    Glyph::Folder
+                } else {
+                    Glyph::Page
+                };
+                Row {
+                    cells: [
+                        (Some((icon, Severity::Normal)), file_name(&lock.path)),
+                        (None, folder_of(&lock.path)),
+                        (None, words.text(lock.usage.label())),
+                    ],
+                    checked: (holder.program.kind.can_free())
+                        .then(|| holder.holds[index] == Hold::Take),
+                }
             })
-            .chain(more(stuck.items.len()))
+            .chain(more)
             .collect()
     }
 
     pub(crate) fn program_tip(&self, words: &Words, row: usize) -> Option<String> {
-        let Some(holder) = self.holders.get(row) else {
-            let stuck = self.stuck.get(row - self.holders.len())?;
-            return (stuck.reason == Reason::Failed(ACCESS_DENIED))
-                .then(|| words.text("unlock.tip_no_permission"));
-        };
-        let program = &holder.program;
+        let program = &self.holders.get(row)?.program;
         let path = program.path.as_ref().unwrap_or(&program.name);
         let id = program.process.id.to_string();
         Some(match &program.user {
@@ -1429,14 +1267,8 @@ impl Proposal {
 
     /// The full path of the item in row `item` while `row` is selected.
     pub(crate) fn item_tip(&self, row: usize, item: usize) -> Option<String> {
-        let path = match self.holders.get(row) {
-            Some(holder) => &holder.program.locks[self.shown_locks(row).nth(item)?].path,
-            None => {
-                let stuck = self.stuck.get(row - self.holders.len())?;
-                &self.items[*stuck.items.get(item)?].path
-            }
-        };
-        Some(text_of(path))
+        let lock = self.shown_locks(row).nth(item)?;
+        Some(text_of(&self.holders.get(row)?.program.locks[lock].path))
     }
 }
 
@@ -1458,6 +1290,7 @@ fn items_text(words: &Words, holder: &Holder) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::file_operations::retries::tests::in_use;
     use super::super::text::tests::{English, english};
     use super::*;
 
@@ -1489,19 +1322,22 @@ mod tests {
         }
     }
 
+    fn paths(items: usize) -> Vec<PathBuf> {
+        (0..items)
+            .map(|item| PathBuf::from(format!(r"C:\work\{item}.txt")))
+            .collect()
+    }
+
+    fn retry(items: usize) -> Purpose {
+        Purpose::Retry(Arc::new(in_use(&paths(items))))
+    }
+
     fn proposal(purpose: Purpose, items: usize, programs: Vec<Program>) -> Proposal {
-        let stopped = purpose.is_operation();
-        let items = (0..items)
-            .map(|item| Item {
-                path: PathBuf::from(format!(r"C:\work\{item}.txt")),
-                reason: stopped.then_some(Reason::Failed(SHARING_VIOLATION)),
-            })
-            .collect();
         Proposal::new(
             purpose,
             Found {
                 programs,
-                items,
+                items: paths(items),
                 unchecked: Unchecked::default(),
             },
         )
@@ -1527,20 +1363,23 @@ mod tests {
     }
 
     /// Closing a program for an item that another program keeps in place
-    /// would cost the person that program and still not delete the item.
+    /// would cost the person that program and still not free the item.
     #[test]
     fn a_program_whose_only_item_stays_in_use_is_left_alone() {
         let programs = vec![
             program(1, true, &[(0, Use::Loaded)]),
             program(2, true, &[(0, READS), (1, READS)]),
         ];
-        let mut proposal = proposal(Purpose::Delete { total: 9 }, 2, programs);
+        let mut proposal = proposal(retry(2), 2, programs);
         assert_eq!(acted_on(&proposal), [(0, Way::Close), (1, Way::Unlock)]);
-        assert_eq!(result(&proposal), "Then all 2 items are deleted.");
+        assert_eq!(result(&proposal), "Then 2 files are tried again.");
 
         proposal.tick_item(1, 0, false);
         assert_eq!(acted_on(&proposal), [(1, Way::Unlock)]);
-        assert_eq!(result(&proposal), "Then 1 item is deleted, and 1 stays.");
+        assert_eq!(
+            result(&proposal),
+            "Then 1 file is tried again, and 1 stays in use."
+        );
     }
 
     /// A program that writes the file loses the person's work without it, so
@@ -1561,8 +1400,8 @@ mod tests {
         proposal.choose(0, Way::End);
         assert!(proposal.can_press() && !proposal.is_safe());
 
-        let deletes = self::proposal(Purpose::Delete { total: 1 }, 1, programs());
-        assert_eq!(acted_on(&deletes), [(0, Way::Unlock)]);
+        // A file that is deleted next needs no save.
+        assert_eq!(proposal.holders[0].gentlest(true), Some(Way::Unlock));
     }
 
     /// The taskbar and the desktop end with File Explorer, and closing its
@@ -1571,7 +1410,7 @@ mod tests {
     fn the_taskbar_never_ends_by_reflex() {
         let mut shell = program(1, true, &[(0, Use::Loaded)]);
         shell.kind = Kind::Shell;
-        let proposal = proposal(Purpose::Delete { total: 1 }, 1, vec![shell]);
+        let proposal = proposal(retry(1), 1, vec![shell]);
         assert_eq!(acted_on(&proposal), [(0, Way::End)]);
         assert!(proposal.can_press() && !proposal.is_safe());
     }
@@ -1620,16 +1459,5 @@ mod tests {
         );
         proposal.tick_item(0, 2, false);
         assert_eq!(proposal.steps()[0].locks, [1]);
-    }
-
-    /// A move that names a source it has moved already fails with "not
-    /// found".
-    #[test]
-    fn a_move_goes_on_with_the_sources_that_still_hold_something() {
-        let paths = |paths: &[&str]| paths.iter().map(PathBuf::from).collect::<Vec<_>>();
-        let sources = paths(&[r"C:\a", r"C:\ab", r"C:\b.txt", r"C:\c.txt"]);
-        let failed = paths(&[r"C:\a\sub\x.txt", r"C:\c.txt"]);
-        let failed: Vec<&Path> = failed.iter().map(PathBuf::as_path).collect();
-        assert_eq!(remaining(&sources, &failed), paths(&[r"C:\a", r"C:\c.txt"]));
     }
 }

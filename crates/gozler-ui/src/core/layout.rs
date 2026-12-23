@@ -200,23 +200,14 @@ pub(crate) const PROGRESS_HEIGHT: Dip = Dip(12);
 /// in an ellipsis instead of moving the parts (DESIGN.md: Look).
 pub(crate) const WIDEST_TOTAL: u64 = 9_999_999;
 
-/// The mutually exclusive contents of the shared inspector.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum InspectorContent {
-    #[default]
-    Selection,
-    Transfers,
-}
-
 /// Which panes the window shows, and the inspector's requested size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Panes {
     pub(crate) filters: bool,
     pub(crate) inspector: bool,
     pub(crate) inspector_height: Dip,
-    pub(crate) content: InspectorContent,
-    pub(crate) maximized: bool,
-    pub(crate) flipped: bool,
+    /// Whether the File operations page covers the window.
+    pub(crate) page: bool,
     /// Commander mode's key bar (Settings > General).
     pub(crate) key_bar: bool,
     /// The row of the panels' tabs, which both panels have while one of them
@@ -234,9 +225,7 @@ impl Default for Panes {
             filters: true,
             inspector: true,
             inspector_height: Dip(132),
-            content: InspectorContent::Selection,
-            maximized: false,
-            flipped: true,
+            page: false,
             key_bar: true,
             tabs: false,
             filtering: [false; 2],
@@ -285,8 +274,6 @@ impl ToolHeights {
 /// the window measures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CaptionWidths {
-    /// The transfer pane's own measured minimum, while it is open.
-    pub(crate) transfers_height: Px,
     match_label: Px,
     match_modes: Px,
     search_tools: Px,
@@ -442,7 +429,6 @@ impl CaptionWidths {
                 (&captions.choose_drive, captions.icons),
             ]);
         CaptionWidths {
-            transfers_height: Px(0),
             match_label: measure(&captions.match_label),
             match_modes: widest(&captions.match_modes),
             search_tools: controls.search_tools,
@@ -1297,6 +1283,9 @@ pub(crate) struct Layout {
     pub(crate) dividers: Vec<Rect>,
     pub(crate) status: StatusLayout,
     pub(crate) min_client: Size,
+    /// The File operations page, which covers everything, while it shows. The
+    /// controls behind it keep their places, so closing it moves nothing.
+    pub(crate) page: Option<Rect>,
 }
 
 /// The controls of the mode that shows.
@@ -1391,45 +1380,11 @@ impl Layout {
         if fitted != client {
             layout = compute(fitted);
         }
-        let client = fitted;
-        if panes.inspector
-            && panes.content == InspectorContent::Transfers
-            && let Some(placed) = &layout.inspector
-        {
-            let area = if panes.maximized {
-                Rect {
-                    width: client.width,
-                    height: client.height,
-                    ..Rect::default()
-                }
-            } else {
-                Rect {
-                    x: Px(0),
-                    width: client.width,
-                    ..placed.area
-                }
-            };
-            let mut inspector =
-                InspectorLayout::compute(area, placed.max_height, dpi, font_height, captions);
-            inspector.min_height = captions.transfers_height;
-            inspector.max_height = inspector.max_height.max(inspector.min_height);
-            if panes.maximized {
-                inspector.splitter = Rect::default();
-            }
-            if let Body::Search(search) = &mut layout.body
-                && let Some(filters) = &mut search.filters
-            {
-                filters.pane.height = (inspector.splitter.y - filters.pane.y).max(Px(0));
-                for divider in layout
-                    .dividers
-                    .iter_mut()
-                    .filter(|line| line.width == Px(1))
-                {
-                    divider.height = (inspector.splitter.y - divider.y).max(Px(0));
-                }
-            }
-            layout.inspector = Some(inspector);
-        }
+        layout.page = panes.page.then_some(Rect {
+            width: fitted.width,
+            height: fitted.height,
+            ..Rect::default()
+        });
         layout
     }
 
@@ -1441,7 +1396,7 @@ impl Layout {
         }
     }
 
-    /// The shared inspector's controls, while its current content shows.
+    /// The inspector's controls, while it shows.
     pub(crate) fn inspector(&self) -> Option<&InspectorLayout> {
         self.inspector.as_ref()
     }
@@ -1460,7 +1415,6 @@ impl Layout {
     ) -> Layout {
         let px = |dip: Dip| dip.to_px(dpi);
         let (margin, related) = (px(MARGIN), px(RELATED));
-        let show_inspector = panes.inspector && panes.content == InspectorContent::Transfers;
         let control_height = box_height(font_height, dpi);
         let line_height = font_height + px(ROW_PADDING);
         let list_min_width = LIST_MIN_WIDTH.to_px(dpi);
@@ -1542,11 +1496,6 @@ impl Layout {
                 .bottom()
                 + margin,
         );
-        let inspector_min = if show_inspector {
-            captions.transfers_height + px(GROUP)
-        } else {
-            Px(0)
-        };
         let min_client = Size {
             width: (panel_min_width + Px(1) + panel_min_width)
                 .max(status.min_width(dpi))
@@ -1556,8 +1505,7 @@ impl Layout {
                 + filter_room
                 + status_line
                 + key_row
-                + status_height
-                + inspector_min,
+                + status_height,
         };
         let width = client.width.max(min_client.width);
         let height = client.height.max(min_client.height);
@@ -1568,28 +1516,12 @@ impl Layout {
             dpi,
         );
         let key_top = height - status_height - key_row;
-        let inspector = show_inspector.then(|| {
-            let room = key_top - path_row - list_min_height - filter_room - status_line - px(GROUP);
-            let pane_height = panes
-                .inspector_height
-                .to_px(dpi)
-                .max(captions.transfers_height)
-                .min(room);
-            let area = Rect {
-                x: margin,
-                y: key_top - pane_height,
-                width: width - margin - margin,
-                height: pane_height,
-            };
-            InspectorLayout::compute(area, room, dpi, font_height, captions)
-        });
-        let panel_bottom = inspector.as_ref().map_or(key_top, |i| i.splitter.y);
         let half = Px((width.0 - 1) / 2);
         let mut dividers = vec![Rect {
             x: half,
             y: Px(0),
             width: Px(1),
-            height: panel_bottom,
+            height: key_top,
         }];
         if panes.key_bar {
             dividers.push(Rect {
@@ -1634,7 +1566,7 @@ impl Layout {
                 width: (look_in_label.x - related - path_x).max(Px(0)),
                 ..path
             };
-            let line_top = panel_bottom - status_line;
+            let line_top = key_top - status_line;
             let list = Rect {
                 x,
                 y: path_row,
@@ -1738,7 +1670,8 @@ impl Layout {
             })
         });
         Layout {
-            inspector,
+            inspector: None,
+            page: None,
             body: Body::Commander {
                 panels: Box::new(panels),
                 key_bar,
@@ -1827,11 +1760,6 @@ impl Layout {
             let room = bottom - top - list_min_height - group;
             (
                 px(panes.inspector_height)
-                    .max(if panes.content == InspectorContent::Transfers {
-                        captions.transfers_height
-                    } else {
-                        Px(0)
-                    })
                     .min(room)
                     .max(InspectorLayout::min_height(dpi, font_height)),
                 room,
@@ -1868,7 +1796,7 @@ impl Layout {
                 width: client.width,
                 memory: captions.memory,
                 icons: captions.icons,
-                show_details: !panes.inspector && panes.content != InspectorContent::Transfers,
+                show_details: !panes.inspector,
             }),
         );
         status.give_middle_the_rest(
@@ -1883,12 +1811,7 @@ impl Layout {
                 px(LIST_MIN_WIDTH)
             } + margin;
         let inspector_min = if panes.inspector {
-            group
-                + if panes.content == InspectorContent::Transfers {
-                    captions.transfers_height
-                } else {
-                    InspectorLayout::min_height(dpi, font_height)
-                }
+            group + InspectorLayout::min_height(dpi, font_height)
         } else {
             Px(0)
         };
@@ -1904,6 +1827,7 @@ impl Layout {
         };
         Layout {
             inspector,
+            page: None,
             body: Body::Search(Box::new(SearchLayout {
                 show_filters,
                 search,
@@ -2501,80 +2425,11 @@ mod tests {
             },
             location_row: Dip(19).to_px(dpi),
         };
-        let mut widths = CaptionWidths::measure(&captions, &measure, controls);
-        widths.transfers_height = Dip(300).to_px(dpi);
-        widths
+        CaptionWidths::measure(&captions, &measure, controls)
     }
 
     fn overlaps(a: Rect, b: Rect) -> bool {
         a.x < b.right() && b.x < a.right() && a.y < b.bottom() && b.y < a.bottom()
-    }
-
-    /// Restoring the shared pane must preserve its requested height in either
-    /// browsing mode, while maximize covers the workspace below the menu.
-    #[test]
-    fn transfer_inspector_restores_the_same_height_in_both_modes() {
-        let dpi = Dpi::new(96).expect("96 is not zero");
-        let captions = captions(dpi, 1.0, false);
-        let client = Size {
-            width: Px(1400),
-            height: Px(900),
-        };
-        let mut panes = Panes {
-            content: InspectorContent::Transfers,
-            inspector_height: Dip(340),
-            ..Panes::default()
-        };
-        for mode in [Mode::Search, Mode::Commander] {
-            let normal = Layout::compute(client, dpi, Px(16), Px(28), &captions, mode, &panes);
-            let inspector = normal.inspector().expect("the transfer pane is open");
-            assert_eq!(inspector.area.height, Px(340));
-            assert_eq!(inspector.area.width, Px(1400));
-            panes.maximized = true;
-            let full = Layout::compute(client, dpi, Px(16), Px(28), &captions, mode, &panes);
-            assert_eq!(
-                full.inspector().expect("the transfer pane is open").area,
-                Rect {
-                    width: client.width,
-                    height: client.height,
-                    ..Rect::default()
-                }
-            );
-            panes.maximized = false;
-            assert_eq!(
-                Layout::compute(client, dpi, Px(16), Px(28), &captions, mode, &panes)
-                    .inspector()
-                    .expect("the transfer pane is open")
-                    .area,
-                inspector.area
-            );
-        }
-    }
-
-    /// Opening transfers can raise the minimum above a saved window's size;
-    /// dragging the splitter must not panic on reversed clamp bounds.
-    #[test]
-    fn opening_transfers_in_a_short_window_keeps_the_splitter_bounds_valid() {
-        let dpi = Dpi::new(96).expect("96 is not zero");
-        let mut captions = captions(dpi, 1.0, false);
-        captions.transfers_height = Px(335);
-        let layout = Layout::compute(
-            Size {
-                width: Px(1400),
-                height: Px(400),
-            },
-            dpi,
-            Px(20),
-            Px(28),
-            &captions,
-            Mode::Search,
-            &Panes {
-                content: InspectorContent::Transfers,
-                ..Panes::default()
-            },
-        );
-        let inspector = layout.inspector().expect("the transfer pane is open");
-        assert_eq!(inspector.dragged(inspector.height(), Px(1000)), Dip(335));
     }
 
     /// Asserts that every control of `placed` lies in `client` above the

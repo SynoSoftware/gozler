@@ -1,5 +1,6 @@
-//! Preparation obtains the total from gozlerd's index and the bytes the destination
-//! needs. Prepare reads one folder, the destination, and walks none (D5).
+//! Preparation obtains each entry's total from gozlerd's index and the bytes
+//! it takes of the destination's drive. Prepare reads one folder, the
+//! destination, and walks none (D5).
 //! Measure, which counts a folder outside the queue, is the one walk that
 //! counts.
 //!
@@ -15,24 +16,38 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use gozler_winfs::{Access, Entry, Reparse, allocated_size, open_entry};
 
-use crate::conflicts::{Clash, Policy, Rule, Wanted, classify};
+use crate::conflicts::{Clash, Policy, Rule, Run, Wanted, classify};
 use crate::copy::Source;
+use crate::facts::{Asking, compare, uses};
+use crate::fit::{Need, signed};
 use crate::listing::{LISTING_WORDS, is_folder, join, kind, list};
-use crate::names::Holder;
+use crate::names::{Holder, Names};
 use crate::operation::{Pause, Total};
 use crate::receive::{Destination, Selected, verbatim};
 use crate::totals::{Index, totals};
 use crate::tree::same_entry;
 use crate::win32::FILE_ATTRIBUTE_SPARSE_FILE;
 
-/// What prepare counts.
+/// How long the comparison of merging folders may count, in milliseconds.
+/// gozlerd's totals, which the same prepare waits for, may take a search's
+/// whole time.
+const COMPARE_MS: u32 = 500;
+
+/// The most merging folders that prepare compares, because it opens each for
+/// its file ID, which takes about 0.2 ms.
+const COMPARED_FOLDERS: usize = 256;
+
+/// What prepare counts of one selected entry.
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Surveyed {
+    /// `None` when gozlerd cannot tell, and for an entry that a cancel left.
     pub(crate) total: Option<Total>,
-    /// The bytes the destination needs; `None` without a total, and when a
-    /// selected folder merges into one whose files may already be there. A
-    /// sparse file that stays sparse needs its allocated size, because one
-    /// copied where it cannot stay sparse takes its full size.
-    pub(crate) needed: Option<u64>,
+    /// What it takes of the destination's drive. The bytes are not known
+    /// without a total, and when a selected folder merges into one with which
+    /// gozlerd does not compare it. A sparse file that stays sparse needs its
+    /// allocated size, because one copied where it cannot stay sparse takes
+    /// its full size.
+    pub(crate) need: Need,
 }
 
 /// How prepare counts.
@@ -44,14 +59,15 @@ pub(crate) struct Surveying<'a> {
     pub(crate) pause: Option<&'a Pause>,
 }
 
-/// Counts `sources` against the names of `destination`. Each source says
-/// whether its bytes are copied, as for a copy or a move across volumes; a
-/// move by rename moves only its entries.
+/// Counts each of `sources`, in their order, against the names of
+/// `destination`, or against none when it goes into a folder below it. Each
+/// source says whether its bytes are copied, as for a copy or a move across
+/// volumes; a move by rename moves only its entries.
 pub(crate) fn survey(
     sources: &[(&Source, bool)],
     destination: &Destination,
     surveying: &Surveying<'_>,
-) -> Result<Surveyed, u32> {
+) -> Result<Vec<Surveyed>, u32> {
     let mut names = destination.names(&mut vec![0u64; LISTING_WORDS], || {
         if let Some(pause) = surveying.pause {
             pause.wait(surveying.cancel);
@@ -62,9 +78,9 @@ pub(crate) fn survey(
         .filter(|(_, copies)| *copies)
         .map(|(source, _)| &source.selected)
         .collect();
-    let mut copied_totals = totals(&copied, surveying.index, surveying.cancel).map(Vec::into_iter);
-    let mut total = Some(Total::default());
-    let mut needed = Some(0);
+    let mut copied_totals = totals(&copied, surveying.index, surveying.cancel).into_iter();
+    let mut surveyed: Vec<Surveyed> = Vec::with_capacity(sources.len());
+    let mut merging = Vec::new();
     for &(source, copies) in sources {
         if let Some(pause) = surveying.pause {
             pause.wait(surveying.cancel);
@@ -73,24 +89,33 @@ pub(crate) fn survey(
             break;
         }
         let selected = &source.selected;
-        let entry_total = if copies {
-            (copied_totals.as_mut())
-                .map(|each| each.next().expect("one total for each copied entry"))
+        let is_file = copies && !selected.folder();
+        let total = if copies {
+            (copied_totals.next()).expect("one answer for each copied entry")
         } else {
             Some(Total { items: 1, bytes: 0 })
         };
-        total = total.zip(entry_total).map(|(sum, entry)| sum + entry);
+        // Its bytes are not known without the names of its folder, and to list
+        // the folders of 5,000 files takes minutes on a share.
+        if !source.below.names.is_empty() {
+            let need = Need {
+                bytes: None,
+                file: is_file.then_some(selected.stat.size),
+            };
+            surveyed.push(Surveyed { total, need });
+            continue;
+        }
         // What it needs when it is written under its name or a new one.
-        let sparse = copies
-            && surveying.sparse_stays
-            && !selected.folder()
+        let sparse = surveying.sparse_stays
+            && is_file
             && selected.tag.attributes & FILE_ATTRIBUTE_SPARSE_FILE != 0;
         let written = || {
-            if sparse {
+            let bytes = if sparse {
                 Some(allocated_size(&selected.verbatim).unwrap_or(selected.stat.size))
             } else {
-                entry_total.map(|entry| entry.bytes)
-            }
+                total.map(|total| total.bytes)
+            };
+            bytes.map(signed)
         };
         let name = &source.name[..];
         let wanted = Wanted {
@@ -100,14 +125,15 @@ pub(crate) fn survey(
             own_folder: source.own_folder,
             copied: copies,
             shared: source.shared,
+            before: source.before,
         };
         let clash = classify(&names, name, wanted, surveying.rule);
-        let entry_needs = match clash {
+        let bytes = match clash {
             Clash::Done { name } => {
                 names.insert(&name, Holder::Ours);
                 Some(0)
             }
-            Clash::Skipped => {
+            Clash::Skipped(_) => {
                 names.insert(name, Holder::Ours);
                 Some(0)
             }
@@ -115,14 +141,15 @@ pub(crate) fn survey(
             // Its bytes at the destination already take their space.
             Clash::Unfinished { name, size } => {
                 names.insert(&name, Holder::Ours);
-                Some(selected.stat.size.saturating_sub(size))
+                Some(signed(selected.stat.size.saturating_sub(size)))
             }
             Clash::Merge => {
-                if copies {
-                    None
-                } else {
-                    Some(0)
+                // The comparison would count what arrived of it once more.
+                let arrived = source.before.is_some_and(|before| before.arrived);
+                if copies && !arrived {
+                    merging.push(surveyed.len());
                 }
+                (!copies).then_some(0)
             }
             // The name becomes the operation's, as the run takes it, so a
             // second selected entry of this name counts as one with the same
@@ -132,11 +159,12 @@ pub(crate) fn survey(
                 written()
             }
             Clash::Conflict => {
+                let replaced = replaced_size(&names, name, surveying.rule);
                 names.insert(name, Holder::Ours);
                 if surveying.rule.choice == Some(Policy::Skip) {
                     Some(0)
                 } else {
-                    written()
+                    written().map(|bytes| bytes.saturating_sub(signed(replaced)))
                 }
             }
             Clash::SameName => {
@@ -148,9 +176,43 @@ pub(crate) fn survey(
             }
             Clash::OwnFolder => written(),
         };
-        needed = needed.zip(entry_needs).map(|(sum, entry)| sum + entry);
+        // One that is not written meets no limit for a file.
+        let file = (is_file && bytes != Some(0)).then_some(selected.stat.size);
+        surveyed.push(Surveyed {
+            total,
+            need: Need { bytes, file },
+        });
     }
-    Ok(Surveyed { total, needed })
+    // What a cancel left out is not used.
+    surveyed.resize(sources.len(), Surveyed::default());
+    // The comparison knows no file that an interrupted run wrote, so Continue
+    // does not ask for it.
+    if let (Run::First { .. }, Some(policy)) = (surveying.rule.run, surveying.rule.choice)
+        && merging.len() <= COMPARED_FOLDERS
+    {
+        let folders: Vec<(&Selected, &[u16])> = (merging.iter())
+            .map(|&at| (&sources[at].0.selected, &sources[at].0.name[..]))
+            .collect();
+        let asking = Asking {
+            index: surveying.index,
+            cancel: surveying.cancel,
+            limit_ms: COMPARE_MS,
+        };
+        let compared = compare(&folders, Some(destination), &asking);
+        for (at, compared) in merging.into_iter().zip(compared) {
+            surveyed[at].need.bytes = compared.and_then(|compared| uses(&compared, policy).exact());
+        }
+    }
+    Ok(surveyed)
+}
+
+/// The bytes of the file `name` that `rule` replaces; none when it gets
+/// another name.
+fn replaced_size(names: &Names, name: &[u16], rule: Rule) -> u64 {
+    match names.get(name) {
+        Some(Holder::Found(found)) if rule.choice != Some(Policy::KeepBoth) => found.size,
+        _ => 0,
+    }
 }
 
 /// What Measure counts.

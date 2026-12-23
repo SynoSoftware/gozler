@@ -246,6 +246,11 @@ fn allowed(file: &str, function: &str) -> bool {
             matches!(function, "procedure" | "paint" | "choice" | "group")
         }
         "win/controls/status_bar.rs" => matches!(function, "status_bar_procedure" | "paint"),
+        // The arrows of the drive cards on the File operations page, drawn once
+        // into a picture that a static control shows, because the thin arrows
+        // of the icon font lose their colour. The owner approved them on
+        // 2026-12-22.
+        "win/drive_arrow.rs" => function == "picture",
         _ => false,
     }
 }
@@ -328,7 +333,7 @@ fn presents(call: &str, file: &str, function: &str) -> bool {
                         | "select"
                         | "select_none"
                         | "show_file_icon"
-                        | "show_glyph"
+                        | "show_colored"
                         | "show_icon"
                         | "set_checked"
                         | "set_moving"
@@ -356,10 +361,7 @@ fn presents(call: &str, file: &str, function: &str) -> bool {
                 | ("win/toolbar.rs", "set_checked" | "set_enabled")
                 | ("win/pane.rs", "set_vertical_scroll")
                 | ("win/present.rs", "send_image")
-                | (
-                    "win/file_operations.rs",
-                    "show_paused" | "ensure_visible" | "scroll_toward"
-                )
+                | ("win/file_operations.rs", "show_paused")
                 | ("win/viewer.rs", "area_procedure" | "set_area_scroll")
         ),
     }

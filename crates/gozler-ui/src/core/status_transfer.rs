@@ -16,12 +16,24 @@ pub(crate) struct Caption {
     pub(crate) gap: Option<Gap>,
     pub(crate) paused: bool,
     pub(crate) percent: String,
+    /// "9 min left", or empty while nothing moves or no total is known.
+    pub(crate) left: String,
     pub(crate) byte_rate: String,
     pub(crate) file_rate: String,
     pub(crate) pause: Option<QueueAction>,
     pub(crate) cancel: Option<QueueAction>,
     pub(crate) report: Option<QueueAction>,
     pub(crate) summary_tip: String,
+}
+
+/// What the person still has to look at: files that failed and operations that
+/// were interrupted (DESIGN.md: Status bar).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Warning {
+    pub(crate) text: String,
+    pub(crate) tip: String,
+    /// What a click opens the File operations page on.
+    pub(crate) operations: Vec<OperationId>,
 }
 
 impl Caption {
@@ -49,23 +61,22 @@ impl Caption {
 /// What the person did to the transfer entry of the status bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Click {
-    /// A click: shows File transfers. A click never hides it, so the first
-    /// click of a double click never closes the pane that the second opens
-    /// full screen.
+    /// A click: opens the File operations page.
     Open,
-    /// A double click: shows File transfers full screen.
-    Maximize,
+    /// A click on the warning: opens the page on what it warns of.
+    Warning,
     /// A right click: the menu of what the transfer can do.
     Menu,
 }
 
-/// What the entry needs, in pixels. The activity, the percent and the rates
-/// hold their widths (`Held`), so the entry does not move while they change.
+/// What the entry needs, in pixels. The activity, the percent, the time
+/// left and the rates hold their widths (`Held`), so the entry does not move while they change.
 pub(crate) struct Widths {
     pub(crate) icon: Px,
     pub(crate) name: Px,
     pub(crate) activity: Px,
     pub(crate) percent: Px,
+    pub(crate) left: Px,
     pub(crate) byte_rate: Px,
     pub(crate) file_rate: Px,
     /// Whether the entry shows a progress bar.
@@ -76,7 +87,7 @@ pub(crate) struct Widths {
 
 /// Where the parts of the entry stand. A part that has no room is `None`,
 /// and every part after it too, so the entry loses its rates first, then
-/// its percent and its bar.
+/// its time left, its percent and its bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
     /// The whole entry, which the clicks and the tooltip belong to.
@@ -86,6 +97,7 @@ pub(crate) struct Layout {
     pub(crate) activity: Rect,
     pub(crate) progress: Option<Rect>,
     pub(crate) percent: Option<Rect>,
+    pub(crate) left: Option<Rect>,
     pub(crate) byte_rate: Option<Rect>,
     pub(crate) file_rate: Option<Rect>,
 }
@@ -134,10 +146,15 @@ impl Layout {
         };
         // The bar takes the room that the parts after it leave, so it is long
         // enough to show its pieces and never costs a rate its place.
-        let after = [widths.percent, widths.byte_rate, widths.file_rate]
-            .into_iter()
-            .filter(|width| *width > Px(0))
-            .fold(Px(0), |sum, width| sum + width + gap);
+        let after = [
+            widths.percent,
+            widths.left,
+            widths.byte_rate,
+            widths.file_rate,
+        ]
+        .into_iter()
+        .filter(|width| *width > Px(0))
+        .fold(Px(0), |sum, width| sum + width + gap);
         let bar = (end - activity.right() - gap - after).clamp(px(Dip(64)), px(Dip(220)));
         let progress = widths
             .bar
@@ -151,9 +168,10 @@ impl Layout {
             })
             .flatten();
         let percent = place(widths.percent, &line);
+        let left = place(widths.left, &line);
         let byte_rate = place(widths.byte_rate, &line);
         let file_rate = place(widths.file_rate, &line);
-        let last = [file_rate, byte_rate, percent, progress]
+        let last = [file_rate, byte_rate, left, percent, progress]
             .into_iter()
             .flatten()
             .next()
@@ -168,6 +186,7 @@ impl Layout {
             activity,
             progress,
             percent,
+            left,
             byte_rate,
             file_rate,
         }
@@ -184,6 +203,7 @@ mod tests {
             name: Px(30),
             activity: Px(60),
             percent: Px(30),
+            left: Px(0),
             byte_rate: Px(60),
             file_rate: Px(70),
             bar,
@@ -249,6 +269,7 @@ mod tests {
             gap: None,
             paused: false,
             percent: String::new(),
+            left: String::new(),
             byte_rate: String::new(),
             file_rate: String::new(),
             pause: Some(QueueAction::Pause),

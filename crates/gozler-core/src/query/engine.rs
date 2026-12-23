@@ -3784,7 +3784,7 @@ struct Scan<'q, 'i> {
 /// would hold them for minutes. Past it, the search tests no more entries
 /// and answers with the matches it found, marked incomplete
 /// ([`Matches::is_partial`]). Upstream goz chose 10 s for the same limit.
-const SCAN_TIME_LIMIT: Duration = Duration::from_secs(10);
+pub(super) const SCAN_TIME_LIMIT: Duration = Duration::from_secs(10);
 
 /// How many candidates a scan tests between two reads of the clock, which
 /// costs more than a candidate that a filter turns away. A scan passes

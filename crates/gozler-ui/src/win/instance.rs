@@ -165,6 +165,14 @@ pub(crate) fn may_run_as_administrator() -> bool {
     elevation_type == Some(TokenElevationTypeLimited)
 }
 
+/// Whether Retry can run denied files as administrator: the process that does
+/// it ends before Windows 10 22H2, which has no rule against the links of
+/// other programs ([`gozler_winfs::refuse_new_links`]).
+pub(crate) fn may_retry_as_administrator() -> bool {
+    const WINDOWS_10_22H2: u32 = 19045;
+    may_run_as_administrator() && gozler_winfs::windows_build() >= WINDOWS_10_22H2
+}
+
 /// The answer to `class` about the token of `process`; `None` when Windows
 /// refuses the token or the question.
 ///

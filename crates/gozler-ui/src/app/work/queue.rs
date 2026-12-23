@@ -2,13 +2,17 @@
 //! snapshots and reserves ids; only the session worker calls engine decisions.
 
 use crate::core::file_operations::ExitCounts;
+use crate::core::file_operations::cost::Cost;
+use crate::core::file_operations::retries::{Chosen, LocalDrives, Retrial};
+use crate::core::file_operations::transfer::offered;
 use crate::core::work::{INLINE_ITEMS, Replacement, Retirement, Waiting};
+use crate::win::instance;
 use crate::win::wake::OpenWaker;
 use crate::win::work::{OffThread, Task};
 use gozler_client::CancelToken;
 use gozler_fileops::{
-    Comparison, Operation, OperationId, OrderRefused, Queue, Request, ReservedId, SpeedSettings,
-    Taken, TransferLimit,
+    Comparison, Operation, OperationId, OrderRefused, Outcome, Queue, Request, ReservedId, Retry,
+    SpeedSettings, State, Taken, TransferLimit,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -153,18 +157,24 @@ enum Command {
     ),
     Accept(ReservedId, Request, SpeedSettings),
     Resolve(OperationId, Request),
+    Edit(OperationId),
+    EndEdit(OperationId),
+    Save(OperationId, Request, Option<Box<Cost>>),
     FailIntake(OperationId),
     Submit(OperationId),
     Synchronize(OperationId),
     Cancel(OperationId),
-    CancelAll,
+    Release(OperationId),
     Remove(OperationId),
+    Clear(Chosen),
+    /// Without the files that a program still holds.
+    Retry(Arc<Retrial>, HashSet<PathBuf>),
     Pause(OperationId, bool),
     Continue(OperationId),
     Dismiss(OperationId),
     Move(OperationId, Option<OperationId>),
     Limit(TransferLimit),
-    Release(Arc<Comparison>),
+    ReleaseComparison(Arc<Comparison>),
     Check(CheckPurpose),
     Refresh,
     Close(Sender<io::Result<()>>),
@@ -172,8 +182,16 @@ enum Command {
 
 pub(in crate::app) enum Accepted {
     Resolved(OperationId, bool),
-    Submitted(OperationId, bool),
+    /// The queue answered. One that is prepared again meanwhile was refused,
+    /// and is submitted again.
+    Submitted(OperationId),
     Moved(OperationId, bool),
+    /// The queue holds the operation for Edit, whose dialog lists these
+    /// entries; `None` when it can no longer be changed.
+    Editing(OperationId, Option<Vec<PathBuf>>),
+    /// Whether Edit's new request took the place of the old one, and its
+    /// cost, which comes with the snapshot that has the request.
+    Saved(OperationId, bool, Option<Box<Cost>>),
 }
 
 enum Reply {
@@ -193,10 +211,11 @@ struct Snapshot {
     by_id: HashMap<OperationId, usize>,
     taken: Arc<Taken>,
     exit: ExitCounts,
+    local: Arc<LocalDrives>,
 }
 
 impl Snapshot {
-    fn read(queue: &Queue) -> Self {
+    fn read(queue: &Queue, rights: &mut Rights) -> Self {
         // Taken precedes operations, matching its established observation contract.
         let taken = queue.taken();
         let operations: Arc<[Operation]> = queue.operations().into();
@@ -207,10 +226,52 @@ impl Snapshot {
             .collect();
         Self {
             exit: ExitCounts::of(&operations),
+            local: rights.local(&operations),
             operations,
             by_id,
             taken,
         }
+    }
+}
+
+/// What Retry can do as administrator.
+struct Rights {
+    /// Windows can give the rights to a second process.
+    available: bool,
+    /// The lists that `local` is about.
+    lists: Vec<Arc<Outcome>>,
+    local: Arc<LocalDrives>,
+}
+
+impl Rights {
+    fn new() -> Self {
+        Self {
+            available: instance::may_retry_as_administrator(),
+            lists: Vec::new(),
+            local: Arc::default(),
+        }
+    }
+
+    /// The local drives with denied files. Asks Windows about each drive once
+    /// for each change of the lists.
+    fn local(&mut self, operations: &[Operation]) -> Arc<LocalDrives> {
+        if self.available {
+            let ended = || {
+                (operations.iter()).filter_map(|operation| match &operation.state {
+                    State::Ended(outcome) => Some((&*operation.request, outcome)),
+                    _ => None,
+                })
+            };
+            let is_known = ended().count() == self.lists.len()
+                && (ended().zip(&self.lists)).all(|((_, new), old)| Arc::ptr_eq(new, old));
+            if !is_known {
+                self.lists = ended().map(|(_, outcome)| Arc::clone(outcome)).collect();
+                let lists = ended().map(|(request, outcome)| (request, &**outcome));
+                let is_local = |letter| matches!(gozler_winfs::mapped_share(letter), Ok(None));
+                self.local = Arc::new(LocalDrives::of(lists, is_local));
+            }
+        }
+        Arc::clone(&self.local)
     }
 }
 
@@ -238,6 +299,7 @@ pub(in crate::app) struct Session {
     checks: [Receiver<Check>; 3],
     replies: SyncSender<Update>,
     waker: OpenWaker,
+    rights: Rights,
 }
 
 pub(in crate::app) fn restore(path: PathBuf, waker: OpenWaker, _worker: &OffThread) -> Ready {
@@ -248,7 +310,9 @@ pub(in crate::app) fn restore(path: PathBuf, waker: OpenWaker, _worker: &OffThre
     let queue = Arc::new(ManuallyDrop::new(Queue::new(path, move || {
         request_refresh(&wake_sender, &wake_refresh);
     })));
-    let snapshot = Arc::new(Snapshot::read(&queue));
+    queue.elevate_with(Box::new(super::elevated::start_retry));
+    let mut rights = Rights::new();
+    let snapshot = Arc::new(Snapshot::read(&queue, &mut rights));
     let (replies, incoming) = sync_channel(1);
     let [(up, up_read), (down, down_read), (drag, drag_read)] =
         std::array::from_fn(|_| sync_channel(1));
@@ -269,6 +333,7 @@ pub(in crate::app) fn restore(path: PathBuf, waker: OpenWaker, _worker: &OffThre
             checks: [up_read, down_read, drag_read],
             replies,
             waker,
+            rights,
         },
     }
 }
@@ -280,13 +345,14 @@ fn request_refresh(sender: &Sender<Command>, pending: &AtomicBool) {
 }
 
 impl Session {
-    pub(in crate::app) fn run(self, _worker: &OffThread) {
+    pub(in crate::app) fn run(mut self, _worker: &OffThread) {
         while let Ok(first) = self.commands.recv() {
             let mut command = first;
             let mut publish = false;
             let mut replies = Vec::new();
             for index in 0..BATCH {
-                let refresh_snapshot = !matches!(&command, Command::Release(_) | Command::Check(_));
+                let refresh_snapshot =
+                    !matches!(&command, Command::ReleaseComparison(_) | Command::Check(_));
                 match command {
                     Command::Close(saved) => {
                         let result = self.queue.close().recv().unwrap_or_else(|_| {
@@ -317,18 +383,46 @@ impl Session {
                         let accepted = self.queue.resolve(id, request);
                         replies.push(Reply::Accepted(Accepted::Resolved(id, accepted)));
                     }
+                    Command::Edit(id) => {
+                        // The copy of a long list stays off the window's thread.
+                        let entries = (self.queue.edit(id).ok())
+                            .and_then(|()| self.queue.operation(id))
+                            .map(|operation| offered(&operation.request));
+                        replies.push(Reply::Accepted(Accepted::Editing(id, entries)));
+                    }
+                    Command::EndEdit(id) => self.queue.end_edit(id),
+                    Command::Save(id, request, cost) => {
+                        let accepted = self.queue.resolve(id, request);
+                        replies.push(Reply::Accepted(Accepted::Saved(id, accepted, cost)));
+                    }
                     Command::FailIntake(id) => self.queue.fail_intake(id),
                     Command::Submit(id) => {
-                        let accepted = self.queue.submit(id).is_ok();
-                        replies.push(Reply::Accepted(Accepted::Submitted(id, accepted)));
+                        let _ = self.queue.submit(id);
+                        replies.push(Reply::Accepted(Accepted::Submitted(id)));
                     }
                     Command::Synchronize(id) => {
                         let accepted = self.queue.synchronize(id).is_ok();
                         replies.push(Reply::Synchronized(id, accepted));
                     }
                     Command::Cancel(id) => self.queue.cancel(id),
-                    Command::CancelAll => self.queue.cancel_all(),
+                    Command::Release(id) => self.queue.release(id),
                     Command::Remove(id) => self.queue.remove(id),
+                    Command::Clear(files) => {
+                        for (id, entries) in files.entries() {
+                            self.queue.clear(id, &entries);
+                        }
+                    }
+                    Command::Retry(retrial, kept) => {
+                        let elevates = self.rights.available && retrial.how() == Retry::Again;
+                        for (id, entries) in retrial.without(&kept) {
+                            if elevates {
+                                let _ = self.queue.retry_as_administrator(id, &entries);
+                            }
+                            // Nothing runs when Clear or an earlier retry
+                            // has the files by now.
+                            let _ = self.queue.retry(id, &entries, retrial.how());
+                        }
+                    }
                     Command::Pause(id, paused) => self.queue.set_paused(id, paused),
                     Command::Continue(id) => {
                         let _ = self.queue.resume(id);
@@ -341,7 +435,7 @@ impl Session {
                         replies.push(Reply::Accepted(Accepted::Moved(id, accepted)));
                     }
                     Command::Limit(limit) => self.queue.set_transfer_limit(limit),
-                    Command::Release(comparison) => {
+                    Command::ReleaseComparison(comparison) => {
                         drop(comparison);
                     }
                     Command::Check(purpose) => {
@@ -364,7 +458,8 @@ impl Session {
                 }
             }
             if publish || !replies.is_empty() {
-                let snapshot = publish.then(|| Arc::new(Snapshot::read(&self.queue)));
+                let snapshot =
+                    publish.then(|| Arc::new(Snapshot::read(&self.queue, &mut self.rights)));
                 let _ = self.replies.send(Update { snapshot, replies });
                 self.waker.deliver(|| true);
             }
@@ -386,6 +481,9 @@ struct Cache {
     synchronized: HashMap<OperationId, Option<bool>>,
     retired: Retirement,
 }
+
+/// The queue itself, for a question that takes long, which a worker asks.
+pub(in crate::app) type Engine = Arc<ManuallyDrop<Queue>>;
 
 #[derive(Clone)]
 pub(in crate::app) struct Client {
@@ -433,6 +531,10 @@ impl Ready {
 }
 
 impl Client {
+    pub(in crate::app) fn engine(&self) -> Engine {
+        Arc::clone(&self.queue)
+    }
+
     fn send(&self, command: Command) {
         if !self.closed.get() {
             self.sender
@@ -489,6 +591,9 @@ impl Client {
     }
     pub(in crate::app) fn taken(&self) -> Arc<Taken> {
         Arc::clone(&self.cache.borrow().snapshot.taken)
+    }
+    pub(in crate::app) fn local_drives(&self) -> Arc<LocalDrives> {
+        Arc::clone(&self.cache.borrow().snapshot.local)
     }
     pub(in crate::app) fn exit_counts(&self) -> ExitCounts {
         let cache = self.cache.borrow();
@@ -548,6 +653,17 @@ impl Client {
     pub(in crate::app) fn resolve(&self, id: OperationId, request: Request) {
         self.send(Command::Resolve(id, request));
     }
+    pub(in crate::app) fn edit(&self, id: OperationId) {
+        self.send(Command::Edit(id));
+    }
+    pub(in crate::app) fn end_edit(&self, id: OperationId) {
+        self.send(Command::EndEdit(id));
+    }
+    /// Gives an operation under [`Self::edit`] its new request, which costs
+    /// `cost`.
+    pub(in crate::app) fn save(&self, id: OperationId, request: Request, cost: Option<Box<Cost>>) {
+        self.send(Command::Save(id, request, cost));
+    }
     pub(in crate::app) fn fail_intake(&self, id: OperationId) {
         self.send(Command::FailIntake(id));
     }
@@ -568,12 +684,20 @@ impl Client {
         self.cache.borrow_mut().synchronized.remove(&id);
         self.send(Command::Cancel(id));
     }
-    pub(in crate::app) fn cancel_all(&self) {
-        self.send(Command::CancelAll);
+    pub(in crate::app) fn release(&self, id: OperationId) {
+        self.cache.borrow_mut().synchronized.remove(&id);
+        self.send(Command::Release(id));
     }
     pub(in crate::app) fn remove(&self, id: OperationId) {
-        self.cache.borrow_mut().synchronized.remove(&id);
         self.send(Command::Remove(id));
+    }
+    /// Takes files off the lists of their operations.
+    pub(in crate::app) fn clear(&self, files: Chosen) {
+        self.send(Command::Clear(files));
+    }
+    /// Runs the files of `retrial` again, except those at `kept`.
+    pub(in crate::app) fn retry(&self, retrial: Arc<Retrial>, kept: HashSet<PathBuf>) {
+        self.send(Command::Retry(retrial, kept));
     }
     pub(in crate::app) fn set_paused(&self, id: OperationId, paused: bool) {
         self.send(Command::Pause(id, paused));
@@ -591,7 +715,7 @@ impl Client {
         self.send(Command::Limit(limit));
     }
     pub(in crate::app) fn release_comparison(&self, comparison: Arc<Comparison>) {
-        self.send(Command::Release(comparison));
+        self.send(Command::ReleaseComparison(comparison));
     }
 
     pub(in crate::app) fn check_move(
@@ -643,6 +767,7 @@ impl Client {
             by_id: HashMap::new(),
             taken: Arc::default(),
             exit: ExitCounts::default(),
+            local: Arc::default(),
         });
         let snapshot = std::mem::replace(&mut cache.snapshot, empty);
         cache.retired.push(snapshot, INLINE_ITEMS + 1);
@@ -661,13 +786,16 @@ impl Client {
 mod tests {
     use super::*;
     use crate::win::work;
-    use gozler_fileops::{End, Refusal, State};
+    use gozler_fileops::{End, Refusal};
     use std::time::Duration;
 
     #[test]
     fn terminal_close_drains_accepted_commands_with_a_full_delivery_slot() {
+        let folder = std::env::temp_dir().join(format!("gozler-ui-close-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let saved_path = folder.join("operations.json");
         let waker = OpenWaker::closed();
-        let ready = work::spawn(move |worker| restore(PathBuf::new(), waker, worker))
+        let ready = work::spawn(move |worker| restore(saved_path, waker, worker))
             .join()
             .unwrap();
         let (client, session) = ready.adopt();
@@ -711,5 +839,6 @@ mod tests {
             .ok()
             .expect("the session released its engine reference");
         drop(ManuallyDrop::into_inner(queue));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

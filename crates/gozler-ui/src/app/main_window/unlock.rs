@@ -1,27 +1,23 @@
-//! Unlock (DESIGN.md: Unlock): shows who uses the selection, or what a
-//! delete or a move left, frees it as the person ticks, and then finishes
-//! that delete or move.
+//! Unlock (DESIGN.md: Unlock): shows who uses the selection or the files of a
+//! Retry, frees it as the person ticks, and then tries the files again.
 
 use super::{MainWindow, ModalStep};
 use crate::app::work::unlock::{Answer, Asker, Job, Search};
 use crate::core::captions::{ButtonIcon, DialogCaptions, DialogItem};
 use crate::core::commands::{Mark, MenuNode};
-use crate::core::file_operations::QueueAction;
 use crate::core::ids::{ControlId, DialogId};
 use crate::core::layout::Px;
 use crate::core::status_bar::Notice;
 use crate::core::text::{Strings, name_of};
-use crate::core::unlock::{Asked, Proposal, Purpose, Refusal, Step, Words, left_any};
+use crate::core::unlock::{Asked, Proposal, Purpose, Refusal, Step, Words};
 use crate::core::work::{BUSY, Retirement, SLOW};
 use crate::win::controls::{Button, CheckList, Tooltip};
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
-use crate::win::file_operations::QUEUE_CHANGED;
 use crate::win::gdi::Font;
 use crate::win::menu::Menu;
 use crate::win::{self, Hwnd, instance};
-use gozler_fileops::{End, OperationId, Request, State};
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -34,7 +30,7 @@ const POLL_MS: u32 = 100;
 /// the items.
 const WATCH_POLLS: u32 = 10;
 
-/// The Delete, Move or Unlock button, and Cancel or Close.
+/// The Retry or Unlock button, and Cancel or Close.
 const MAIN: u16 = DialogItem::Ok.id();
 const DISMISS: u16 = DialogItem::Cancel.id();
 
@@ -53,69 +49,26 @@ impl MainWindow {
         });
     }
 
-    /// Whether the ended delete or move `id` left items that a program may
-    /// use. It then looks for those programs, and [`MainWindow::unlock`]
-    /// goes on from the answer.
-    pub(super) fn search_holders(&self, id: OperationId) -> bool {
-        // The dialog showed what this one left.
-        if self.unlocking.get() == Some(id) {
-            return false;
-        }
-        let Some(operation) = self.model.borrow().operation_report(id) else {
-            return false;
-        };
-        let State::Ended(outcome) = operation.state else {
-            return false;
-        };
-        let Some(purpose) = Purpose::of(&operation.request, &outcome) else {
-            return false;
-        };
-        self.created().work.borrow_mut().unlock.search(Search {
-            asker: Asker::Operation(id),
-            purpose,
-            asked: Asked::Stopped {
-                request: operation.request,
-                outcome,
-            },
-        });
-        true
-    }
-
-    /// Shows who uses the items of `answer`. Without anyone, a delete shows
-    /// its report, and the answer is whether that is being prepared.
-    pub(super) fn unlock(&self, hwnd: Hwnd, answer: Answer) -> bool {
-        let operation = match answer.asker {
-            Asker::Operation(id) => Some(id),
-            Asker::Command | Asker::Dialog => None,
-        };
-        // The person cleared the report in the meantime.
-        if let Some(id) = operation
-            && self.model.borrow().operation_report(id).is_none()
-        {
-            self.administrator_delete_ended(hwnd, id);
-            return false;
-        }
+    /// Shows who uses the items of `answer`.
+    pub(super) fn unlock(&self, hwnd: Hwnd, answer: Answer) {
         if answer.found.programs.is_empty() {
-            return match (operation, &answer.purpose) {
-                (Some(id), Purpose::Delete { .. }) => self.report_failure(id),
-                (Some(_), _) => false,
-                (None, _) => {
-                    self.show_nothing_used(hwnd, &answer);
-                    false
-                }
-            };
+            match &answer.purpose {
+                Purpose::Retry(retrial) => self.run_retry(Arc::clone(retrial), HashSet::new()),
+                Purpose::Unlock { one } => self.show_nothing_used(hwnd, one.as_ref(), &answer),
+            }
+            let items = answer.asked.size();
+            let mut retired = Retirement::default();
+            retired.push(answer, items);
+            return self.created().work.borrow_mut().retire(retired);
         }
-        let deletes = matches!(answer.purpose, Purpose::Delete { .. });
         let strings = self.model.borrow().strings().clone();
         let captions = DialogCaptions::unlock(&strings, &answer.purpose);
         let state = Unlock {
             main: self,
             strings,
             asked: RefCell::new(answer.asked),
-            again: RefCell::new(answer.again),
             proposal: RefCell::new(Proposal::new(answer.purpose, answer.found)),
             stage: RefCell::new(Stage::Deciding),
-            operation: Cell::new(operation),
             row: Cell::new(0),
             painting: Cell::new(false),
             replies: Cell::new(false),
@@ -123,7 +76,7 @@ impl MainWindow {
             in_use: Cell::new(0),
             elevates: instance::may_run_as_administrator(),
             shield: Cell::new(None),
-            finished_some: Cell::new(false),
+            retries: Cell::new(false),
             has_unchecked: Cell::new(false),
             lists: OnceCell::new(),
             tips: OnceCell::new(),
@@ -131,33 +84,21 @@ impl MainWindow {
         if let Err(error) = dialog::run_modal(hwnd, DialogId::Unlock, &captions, &state) {
             self.log_error(format!("The Unlock dialog did not open: {error}"));
         }
-        // A delete has no other place for its report, and a move keeps its
-        // own in the transfer pane.
-        if deletes
-            && let Some(last) = state.operation.get()
-            && self.shutdown.borrow().is_none()
-        {
-            self.model.borrow_mut().operation_reported(last);
-            self.start_list_passes();
-            hwnd.post(QUEUE_CHANGED);
-        }
-        if let Some(id) = operation {
-            self.administrator_delete_ended(hwnd, id);
+        if state.retries.get() && self.shutdown.borrow().is_none() {
+            let proposal = state.proposal.borrow();
+            if let Purpose::Retry(retrial) = proposal.purpose() {
+                self.run_retry(Arc::clone(retrial), proposal.kept());
+            }
         }
         let asked = state.asked.into_inner();
         let items = asked.size();
         let mut retired = Retirement::default();
-        retired.push((asked, state.again, state.proposal), items);
+        retired.push((asked, state.proposal), items);
         self.created().work.borrow_mut().retire(retired);
-        false
     }
 
-    fn show_nothing_used(&self, hwnd: Hwnd, answer: &Answer) {
+    fn show_nothing_used(&self, hwnd: Hwnd, one: Option<&String>, answer: &Answer) {
         let strings = self.model.borrow().strings().clone();
-        let one = match &answer.purpose {
-            Purpose::Unlock { one } => one.as_ref(),
-            Purpose::Delete { .. } | Purpose::Move { .. } => None,
-        };
         let unchecked = answer.found.unchecked.lines(&Words {
             strings: &strings,
             numbers: &*self.numbers.borrow(),
@@ -209,8 +150,6 @@ enum Stage {
         left: VecDeque<Step>,
         since: Instant,
     },
-    /// The delete or move runs again.
-    Finishing { id: OperationId, since: Instant },
     /// Looks who uses what a press left.
     Searching { since: Instant },
 }
@@ -219,9 +158,7 @@ impl Stage {
     fn since(&self) -> Option<Instant> {
         match self {
             Stage::Deciding => None,
-            Stage::Freeing { since, .. }
-            | Stage::Finishing { since, .. }
-            | Stage::Searching { since } => Some(*since),
+            Stage::Freeing { since, .. } | Stage::Searching { since } => Some(*since),
         }
     }
 }
@@ -230,13 +167,8 @@ struct Unlock<'a> {
     main: &'a MainWindow,
     strings: Strings,
     asked: RefCell<Asked>,
-    /// The delete or move that a press starts once the programs let go.
-    again: RefCell<Option<Request>>,
     proposal: RefCell<Proposal>,
     stage: RefCell<Stage>,
-    /// The delete or move whose items the dialog shows: the one that opened
-    /// it, or the last that a press started.
-    operation: Cell<Option<OperationId>>,
     /// The selected row of the programs.
     row: Cell<usize>,
     /// Whether the dialog itself changes the lists, whose notifications then
@@ -253,9 +185,9 @@ struct Unlock<'a> {
     /// Whether the main button shows the administrator shield; `None` before
     /// it shows an icon.
     shield: Cell<Option<bool>>,
-    /// Whether a delete or move ran again, so Cancel has nothing to take
-    /// back.
-    finished_some: Cell<bool>,
+    /// The press on Retry freed what it could, so the files run again once
+    /// the dialog closed.
+    retries: Cell<bool>,
     /// Whether the dialog has made room for the line that says what could
     /// not be checked.
     has_unchecked: Cell<bool>,
@@ -353,14 +285,6 @@ impl Unlock<'_> {
                 ButtonIcon::Glyph(self.proposal.borrow().purpose().glyph())
             }));
         }
-        if self.finished_some.get()
-            && let Some(button) = dialog::item(dialog, DISMISS)
-        {
-            button.set_text(self.strings.text("button.close"));
-            if let Some(tips) = self.tips.get() {
-                tips.set(button, self.strings.text("unlock.tip_close"));
-            }
-        }
     }
 
     /// Paints once the messages of this click have all come.
@@ -428,8 +352,8 @@ impl Unlock<'_> {
         }
     }
 
-    /// The main button: frees what is ticked, then finishes the delete or
-    /// move.
+    /// The main button: frees what is ticked, and then a Retry tries the files
+    /// again.
     fn press(&self, dialog: Hwnd) {
         if !self.is_deciding() || !self.proposal.borrow().can_press() {
             return;
@@ -485,19 +409,15 @@ impl Unlock<'_> {
 
     /// Every program of the press has answered.
     fn finish(&self, dialog: Hwnd) {
-        if self.proposal.borrow().purpose().is_operation() {
-            // It has no request only when nothing is left to do.
-            let again = self.again.take();
-            let id = again.and_then(|request| self.main.start_operation(request, None));
-            let Some(id) = id else {
-                return dialog::end(dialog, DialogEnd::Ok);
-            };
-            self.main.unlocking.set(Some(id));
-            self.stage.replace(Stage::Finishing {
-                id,
-                since: Instant::now(),
-            });
+        let retries = self.proposal.borrow().purpose().is_retry();
+        if retries && self.proposal.borrow().has_refusal() {
+            // The row says why the program did not let go, and the person
+            // clears it or tries another way.
+            self.stage.replace(Stage::Deciding);
             self.paint(dialog);
+        } else if retries {
+            self.retries.set(true);
+            dialog::end(dialog, DialogEnd::Ok);
         } else if self.proposal.borrow().has_refusal() {
             self.search(dialog);
         } else {
@@ -552,10 +472,6 @@ impl Unlock<'_> {
                     self.free(dialog, Vec::new(), left);
                 }
             }
-            Stage::Finishing { id, since } => {
-                self.stage.replace(Stage::Finishing { id, since });
-                self.poll_operation(dialog, id);
-            }
             Stage::Searching { since } => {
                 let answer = self.main.created().work.borrow_mut().unlock.take_again();
                 let Some(answer) = answer else {
@@ -568,53 +484,14 @@ impl Unlock<'_> {
         }
     }
 
-    fn poll_operation(&self, dialog: Hwnd, id: OperationId) {
-        let Some(operations) = self.main.file_operations.get() else {
-            return;
-        };
-        operations.request_refresh();
-        let operation =
-            (operations.operation(id)).or_else(|| self.main.model.borrow().operation_report(id));
-        let Some(operation) = operation else {
-            // One that did everything leaves the queue without a report.
-            if !operations.is_pending(id) {
-                dialog::end(dialog, DialogEnd::Ok);
-            }
-            return;
-        };
-        let State::Ended(outcome) = operation.state else {
-            self.paint_buttons(dialog);
-            return;
-        };
-        if let Some(earlier) = self.operation.replace(Some(id)) {
-            self.main.model.borrow_mut().operation_reported(earlier);
-        }
-        if outcome.end != End::Complete {
-            // Such as Cancel in the transfer pane, or a full disk, which
-            // nothing here can solve: the operation's own report says it.
-            self.operation.set(None);
-            dialog::end(dialog, DialogEnd::Cancel);
-        } else if left_any(&outcome) {
-            self.asked.replace(Asked::Stopped {
-                request: operation.request,
-                outcome,
-            });
-            self.finished_some.set(true);
-            self.search(dialog);
-        } else {
-            dialog::end(dialog, DialogEnd::Ok);
-        }
-    }
-
     fn accept(&self, dialog: Hwnd, answer: Answer) {
         self.asked.replace(answer.asked);
-        self.again.replace(answer.again);
         let (is_done, row) = {
             let mut proposal = self.proposal.borrow_mut();
             proposal.accept(answer.found);
-            let is_done = !proposal.purpose().is_operation() && !proposal.is_held();
+            let is_done = !proposal.is_held();
             let kept = self.row.get();
-            let row = if kept < proposal.rows() && proposal.row_holds(kept) {
+            let row = if proposal.row_holds(kept) {
                 kept
             } else {
                 proposal.first_held()
@@ -644,18 +521,6 @@ impl Unlock<'_> {
             if !watched.is_empty() {
                 self.main.created().work.borrow_mut().unlock.watch(watched);
             }
-        }
-    }
-
-    /// Cancel or Close. The program at work finishes its own step, and the
-    /// rest stays as it is.
-    fn dismiss(&self) {
-        let finishing = match *self.stage.borrow() {
-            Stage::Finishing { id, .. } => Some(id),
-            _ => None,
-        };
-        if let Some(id) = finishing {
-            self.main.act_operation(id, QueueAction::Cancel);
         }
     }
 
@@ -762,10 +627,6 @@ impl DialogProc for Unlock<'_> {
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
         match message {
             DialogMessage::Command { id } if id == MAIN => self.press(dialog),
-            DialogMessage::Command { id } if id == DISMISS => {
-                self.dismiss();
-                return false;
-            }
             DialogMessage::Command { id } if id == ControlId::UnlockChange.id() => {
                 self.change(dialog, None);
             }
@@ -811,10 +672,7 @@ impl DialogProc for Unlock<'_> {
 
     fn later_captions(&self) -> Vec<(String, bool)> {
         let main = self.proposal.borrow().purpose().command();
-        vec![
-            (self.strings.text(main).to_owned(), true),
-            (self.strings.text("button.close").to_owned(), false),
-        ]
+        vec![(self.strings.text(main).to_owned(), true)]
     }
 
     fn buttons_sized(&self, dialog: Hwnd, _width: Px) {

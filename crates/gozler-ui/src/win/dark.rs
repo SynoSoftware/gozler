@@ -19,7 +19,6 @@ mod button;
 use super::Hwnd;
 use super::gdi::{draw_text, glyph_icon};
 use super::menu::bar_icon_side;
-use super::window::Background;
 use crate::core::glyph::Glyph;
 use crate::core::layout::{Dpi, Px};
 use crate::core::theme::SystemTheme;
@@ -412,9 +411,9 @@ thread_local! {
     /// still hold one after the palette changes, so none is ever deleted;
     /// the palette has a few colours.
     static BRUSHES: RefCell<HashMap<u32, HBRUSH>> = RefCell::new(HashMap::new());
-    /// The window classes that Gozler registered, by atom, with their
-    /// ground, whose brush [`keep_class_brush`] keeps.
-    static CLASSES: RefCell<Vec<(u16, Background)>> = const { RefCell::new(Vec::new()) };
+    /// The window classes that Gozler registered, by atom, whose
+    /// brush [`keep_class_brush`] keeps.
+    static CLASSES: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
     /// A flip to light left lists with system colours set by
     /// [`control`], which a high contrast change must set again.
     static SET_LIGHT: Cell<bool> = const { Cell::new(false) };
@@ -536,47 +535,35 @@ fn framed_edit(control: Hwnd) -> bool {
     (style.contains(WS_BORDER) || extended.contains(WS_EX_CLIENTEDGE)) && control.is_class("Edit")
 }
 
-/// Registers `class` with the ground `background`, in the palette's colour
-/// while dark, and records it, so a flip keeps the class brush right.
+/// Registers `class` with the window colour as its ground, in the palette's
+/// colour while dark, and records it, so a flip keeps the class brush right.
 ///
 /// # Errors
 /// When Windows refuses the class.
-pub(crate) fn register_class(
-    mut class: WNDCLASSEXW,
-    background: Background,
-) -> windows::core::Result<()> {
-    class.hbrBackground = class_brush(background);
+pub(crate) fn register_class(mut class: WNDCLASSEXW) -> windows::core::Result<()> {
+    class.hbrBackground = class_brush();
     // SAFETY: the caller's class is complete, and RegisterClassExW copies
     // its name.
     let atom = unsafe { RegisterClassExW(&class) };
     if atom == 0 {
         return Err(windows::core::Error::from_thread());
     }
-    CLASSES.with_borrow_mut(|classes| classes.push((atom, background)));
+    CLASSES.with_borrow_mut(|classes| classes.push(atom));
     Ok(())
 }
 
-fn class_brush(background: Background) -> HBRUSH {
-    let index = match background {
-        Background::Window => COLOR_WINDOW,
-        Background::Dialog => COLOR_BTNFACE,
-    };
-    match color(index) {
+fn class_brush() -> HBRUSH {
+    match color(COLOR_WINDOW) {
         Some(color) => brush(color),
         // The documented way to name a system colour as a class brush.
-        None => HBRUSH((index.0 + 1) as isize as *mut _),
+        None => HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
     }
 }
 
-fn registered(window: Hwnd) -> Option<Background> {
+fn is_registered(window: Hwnd) -> bool {
     // SAFETY: plain values; a stale handle gives 0.
     let atom = unsafe { GetClassLongPtrW(window.0, GCW_ATOM) } as u16;
-    CLASSES.with_borrow(|classes| {
-        classes
-            .iter()
-            .find(|(registered, _)| *registered == atom)
-            .map(|(_, background)| *background)
-    })
+    CLASSES.with_borrow(|classes| classes.contains(&atom))
 }
 
 /// Gives the class of `window`, if Gozler registered it, the brush of the
@@ -584,10 +571,10 @@ fn registered(window: Hwnd) -> Option<Background> {
 /// open window keeps the old brush until its next window is themed, before
 /// that window shows.
 fn keep_class_brush(window: Hwnd) {
-    let Some(background) = registered(window) else {
+    if !is_registered(window) {
         return;
-    };
-    let wanted = class_brush(background).0 as isize;
+    }
+    let wanted = class_brush().0 as isize;
     // SAFETY: plain values; the brush lives as long as the thread, or names
     // a system colour.
     unsafe {
@@ -698,7 +685,7 @@ pub(crate) fn control(control: Hwnd) {
 /// because `DarkMode_DarkTheme` draws a light line inside each column's
 /// right edge, which also cuts the cell's text short.
 fn dark_family(control: Hwnd, class: &str, record: usize) -> Option<PCWSTR> {
-    if record & EXPLORER != 0 || registered(control).is_some() {
+    if record & EXPLORER != 0 || is_registered(control) {
         return Some(w!("DarkMode_Explorer"));
     }
     if partial_palette().is_some() {

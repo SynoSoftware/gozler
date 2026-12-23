@@ -5,10 +5,10 @@
 //! dots and spaces, and a device name such as `CON` is refused. Only the text
 //! decides, so a dialog closes at once.
 
-use super::panel::expand;
+use super::panel::{expand, join, last_name};
 use gozler_core::winpath::{absolute, parent_of};
 use gozler_fileops::Destination;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Why a typed name or path cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +85,22 @@ pub(crate) fn destination(
     }))
 }
 
+/// What the box shows for `destination`: the folder, ending in `\`, and the
+/// one entry's name in it, empty when the entries keep theirs.
+/// [`destination`] reads the two as the same place again.
+pub(crate) fn parts(destination: &Destination) -> (String, String) {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let path = match destination {
+        Destination::Folder(folder) => join(&text(folder), ""),
+        Destination::Typed(path) => text(path),
+        Destination::Named { folder, name } => join(&text(folder), &name.to_string_lossy()),
+    };
+    if path.ends_with('\\') {
+        return (path, String::new());
+    }
+    (join(&parent_of(&path), ""), last_name(&path).to_owned())
+}
+
 /// `path` with each name trimmed, after it was checked: a name that only
 /// dots and spaces made is dropped, as an empty one is. A drive such as
 /// `D:` may start it.
@@ -136,7 +152,16 @@ mod tests {
     use super::*;
 
     fn resolve(typed: &str, one: Option<&str>) -> Result<Option<Destination>, Refusal> {
-        destination(typed, r"C:\Work", r"D:\%BACKUP%\", one, |name| {
+        opened_with(r"D:\%BACKUP%\", typed, one)
+    }
+
+    /// The box opened with the folder `other` and holds `typed` now.
+    fn opened_with(
+        other: &str,
+        typed: &str,
+        one: Option<&str>,
+    ) -> Result<Option<Destination>, Refusal> {
+        destination(typed, r"C:\Work", other, one, |name| {
             (name == "BACKUP").then(|| r"D:\Backup".to_owned())
         })
     }
@@ -203,5 +228,29 @@ mod tests {
             Ok(folder(r"D:\%BACKUP%"))
         );
         assert_eq!(resolve(r"D:\%BACKUP%\", None), Ok(folder(r"D:\%BACKUP%")));
+    }
+
+    /// Edit opens with the place that a waiting copy goes to. Saved as it is,
+    /// a folder read as a name would put the copy beside that folder, and a
+    /// name read as a folder would put it inside a new one.
+    #[test]
+    fn an_edited_destination_saved_as_it_opened_stays_the_same() {
+        let goes_to = |destination: Destination| {
+            let (folder, name) = parts(&destination);
+            let typed = format!("{folder}{name}");
+            opened_with(&folder, &typed, Some("report.pdf"))
+        };
+        let folder = |path: &str| Destination::Folder(path.into());
+        for kept in [r"D:\", r"D:\Backup", r"D:\%BACKUP%", r"\\nas\films\2026"] {
+            assert_eq!(goes_to(folder(kept)), Ok(Some(folder(kept))));
+        }
+        let named = Destination::Named {
+            folder: r"D:\Backup".into(),
+            name: "old.txt".into(),
+        };
+        assert_eq!(
+            goes_to(named),
+            Ok(Some(Destination::Typed(r"D:\Backup\old.txt".into())))
+        );
     }
 }

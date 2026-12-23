@@ -70,7 +70,7 @@ pub(crate) fn register_area() -> windows::core::Result<()> {
         lpszClassName: AREA_CLASS,
         ..Default::default()
     };
-    super::dark::register_class(class, super::window::Background::Window)
+    super::dark::register_class(class)
 }
 
 /// Creates the area in `parent`. `Tab` reaches it, and it keeps the arrow

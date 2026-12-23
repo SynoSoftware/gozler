@@ -4,6 +4,7 @@
 use super::MainWindow;
 use crate::app::file_operations::FileOperations;
 use crate::core::captions::{DialogCaptions, DialogItem};
+use crate::core::file_operations::page::Step;
 use crate::core::file_operations::{self, QueueAction};
 use crate::core::ids::{ControlId as C, DialogId};
 use crate::core::layout::{Dpi, Px, Rect, Size};
@@ -413,7 +414,7 @@ impl DialogProc for Synchronize<'_> {
         if let Some(id) = self.continuing {
             self.preview.replace(Preview::Comparing { id, shown: None });
             self.started.set(Some(Instant::now()));
-            self.operations.act(id, QueueAction::Continue);
+            self.operations.step(Step::Continue(id));
             dialog.set_timer(POLL, 200);
             self.poll(dialog);
         }

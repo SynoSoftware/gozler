@@ -6,15 +6,13 @@
 //! one warm-up.
 
 use crate::core::clipboard::{ClipboardData, ClipboardFormat, Files};
-use crate::core::file_operations;
 use crate::core::model::Column;
 use crate::core::selection::{Sums, wide_path};
 use crate::core::text::{SizeFormat, cell, tests::english};
 use crate::win::locale::WindowsNumbers;
 use gozler_core::proto::ResultItem;
 use gozler_core::query::{MatchedParts, parse_query};
-use gozler_fileops::{Destination, Operation, OperationId, Request, SourcesFolder, State, Taken};
-use std::collections::HashMap;
+use gozler_fileops::{OperationId, Taken};
 use std::hint::black_box;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -192,37 +190,6 @@ fn timing_large_selection_per_reply() {
         }
         .run()
     });
-}
-
-/// Rank 2: when an operation first appears, the File operations window
-/// shows its row, which names its common source folder. The queue works
-/// the folder out on its own thread, so the window only reads it.
-#[test]
-#[ignore = "timing; run in release"]
-fn timing_progress_folder_per_operation() {
-    let strings = english();
-    let numbers = WindowsNumbers::new();
-    let sources: Vec<PathBuf> = (0..100_000)
-        .map(|i| PathBuf::from(format!(r"{}\file{i}.txt", path("Projects", 9))))
-        .collect();
-    let request = Arc::new(Request::Copy {
-        policy: gozler_fileops::Policy::default(),
-        sources,
-        destination: Destination::Folder(PathBuf::from(r"D:\Backup")),
-    });
-    let shared = SourcesFolder::Shared(path("Projects", 9));
-    for (kind, folder) in [("pending", SourcesFolder::Pending), ("known", shared)] {
-        let snapshot = [Operation {
-            id: OperationId::for_tests(1),
-            request: Arc::clone(&request),
-            folder,
-            state: State::Preparing,
-        }];
-        time(
-            &format!("operation row, 100,000 sources, folder {kind}"),
-            || file_operations::view(&strings, &numbers, &snapshot, &HashMap::new(), None),
-        );
-    }
 }
 
 /// Rank 4: Select all clones cached rows, and Copy sizes its data twice

@@ -2,6 +2,10 @@
 //! server's reply wakes the moment its bytes arrive and still ends at a time
 //! the caller chooses. `gozler-client` waits for gozlerd's replies through it.
 
+mod listener;
+
+pub use listener::Listener;
+
 use core::mem::zeroed;
 use core::ptr;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
@@ -24,7 +28,8 @@ use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE};
 use crate::error::{WinError, last_error};
 use crate::util::to_wide_nul;
 
-/// An open client end of a named pipe.
+/// An open end of a named pipe: a client's, or the one that a [`Listener`]
+/// gives.
 pub struct ClientPipe {
     handle: OwnedHandle,
     /// Set when the pending read completes.
@@ -104,7 +109,11 @@ impl ClientPipe {
             return Err(last_error("CreateFileW (pipe)"));
         }
         // SAFETY: a new handle that nothing else owns.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        ClientPipe::over(unsafe { OwnedHandle::from_raw_handle(handle) }, buffer)
+    }
+
+    /// An end of a pipe that `handle` opened overlapped.
+    fn over(handle: OwnedHandle, buffer: usize) -> Result<ClientPipe, WinError> {
         Ok(ClientPipe {
             handle,
             read_done: event()?,

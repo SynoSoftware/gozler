@@ -4,6 +4,7 @@
 //! `win::dark`'s palette while the window is dark.
 
 use super::Hwnd;
+use crate::core::drives::State;
 use crate::core::glyph::Glyph;
 use crate::core::layout::{Dpi, Px};
 use gozler_core::alarm::Severity;
@@ -342,7 +343,6 @@ pub(super) fn system_color(index: SYS_COLOR_INDEX) -> COLORREF {
 /// as the comparison's red is (`compare::palette`). High contrast has no
 /// colour that stands out, so every state keeps the text's colour there.
 pub(crate) fn severity_color(severity: Severity) -> COLORREF {
-    let rgb = |red: u32, green: u32, blue: u32| COLORREF(red | green << 8 | blue << 16);
     let dark = super::dark::is_dark();
     match severity {
         _ if high_contrast() => system_color(COLOR_BTNTEXT),
@@ -351,6 +351,24 @@ pub(crate) fn severity_color(severity: Severity) -> COLORREF {
         Severity::Elevated => rgb(0x9D, 0x5D, 0x00),
         Severity::Critical if dark => rgb(0xFF, 0x99, 0xA4),
         Severity::Critical => rgb(0xC4, 0x2B, 0x1C),
+    }
+}
+
+fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
+    COLORREF(red | green << 8 | blue << 16)
+}
+
+/// The colour of a drive card's arrow, and of the percentage that limits the
+/// drive. Green is WinUI's success colour. In high contrast every state has
+/// the text's colour, and the bold percentage and the word tell them apart.
+pub(crate) fn drive_color(state: State) -> COLORREF {
+    match state {
+        State::Idle | State::Room => system_color(muted_text()),
+        _ if high_contrast() => system_color(COLOR_WINDOWTEXT),
+        State::Full if super::dark::is_dark() => rgb(0x6C, 0xCB, 0x5F),
+        State::Full => rgb(0x0F, 0x7B, 0x0F),
+        State::Overloaded => severity_color(Severity::Critical),
+        State::Silent => severity_color(Severity::Elevated),
     }
 }
 
@@ -376,7 +394,7 @@ pub(super) fn button_images(glyph: Glyph, side: Px) -> Option<HIMAGELIST> {
 }
 
 /// [`button_images`] also while icons are hidden, for a button that shows
-/// only its icon.
+/// only its icon, and for the administrator shield.
 pub(super) fn lone_button_images(glyph: Glyph, side: Px) -> Option<HIMAGELIST> {
     let text = system_color(COLOR_BTNTEXT);
     let gray = system_color(COLOR_GRAYTEXT);
@@ -510,19 +528,7 @@ pub(super) fn glyph_coverage(icons: &mut IconFont, glyph: Glyph, side: Px) -> Op
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
             );
             let _ = GdiFlush();
-            // White on black: each colour channel holds the coverage.
-            let pixels = bitmap.pixels();
-            let (side, large, block) = (side.0 as usize, large.0 as usize, OVERSAMPLE as usize);
-            let covered = |x: usize, y: usize| u32::from((pixels[y * large + x] >> 8) as u8);
-            (0..side * side)
-                .map(|at| {
-                    let (x, y) = (at % side * block, at / side * block);
-                    let sum: u32 = (0..block * block)
-                        .map(|i| covered(x + i % block, y + i / block))
-                        .sum();
-                    (sum / (block * block) as u32) as u8
-                })
-                .collect()
+            averaged(&bitmap, side, OVERSAMPLE)
         });
         SelectObject(dc, previous_font);
         SelectObject(dc, previous_bitmap);
@@ -531,10 +537,29 @@ pub(super) fn glyph_coverage(icons: &mut IconFont, glyph: Glyph, side: Px) -> Op
     }
 }
 
+/// How much of each pixel of a `side`-pixel square is covered by what `large`
+/// shows in white on black at `scale` times the side, from 0 to 255, row by
+/// row.
+pub(super) fn averaged(large: &Bitmap, side: Px, scale: i32) -> Vec<u8> {
+    let pixels = large.pixels();
+    let (side, block) = (side.0 as usize, scale as usize);
+    // Each colour channel holds the coverage.
+    let covered = |x: usize, y: usize| u32::from((pixels[y * side * block + x] >> 8) as u8);
+    (0..side * side)
+        .map(|at| {
+            let (x, y) = (at % side * block, at / side * block);
+            let sum: u32 = (0..block * block)
+                .map(|i| covered(x + i % block, y + i / block))
+                .sum();
+            (sum / (block * block) as u32) as u8
+        })
+        .collect()
+}
+
 /// A 32-bit top-down bitmap whose pixels the program reads and writes,
 /// deleted on drop.
-struct Bitmap {
-    handle: HBITMAP,
+pub(super) struct Bitmap {
+    pub(super) handle: HBITMAP,
     /// Its pixels as 0xAARRGGBB, which live as long as the bitmap.
     bits: *mut u32,
     length: usize,
@@ -542,7 +567,7 @@ struct Bitmap {
 
 impl Bitmap {
     /// A black `side`-pixel square.
-    fn new(side: Px) -> Option<Bitmap> {
+    pub(super) fn new(side: Px) -> Option<Bitmap> {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -984,16 +1009,32 @@ impl StaticColors {
         self.on_window(muted_text())
     }
 
+    /// [`window_background`](Self::window_background) with the text in
+    /// [`drive_color`]'s colour of `state`.
+    pub(crate) fn drive(self, state: State) -> LRESULT {
+        self.colored(drive_color(state))
+    }
+
     /// The brush of a divider between the main window's panes or a
     /// dialog's groups, which fills the whole control.
     pub(crate) fn divider(self) -> LRESULT {
         LRESULT(system_brush(COLOR_3DLIGHT).0 as isize)
     }
 
+    /// The brush of the line that marks where a dragged row goes, which fills
+    /// the whole control as [`Self::divider`] does.
+    pub(crate) fn drop_line(self) -> LRESULT {
+        LRESULT(system_brush(COLOR_WINDOWTEXT).0 as isize)
+    }
+
     fn on_window(self, text: SYS_COLOR_INDEX) -> LRESULT {
+        self.colored(system_color(text))
+    }
+
+    fn colored(self, text: COLORREF) -> LRESULT {
         // SAFETY: a stale DC makes the calls fail.
         unsafe {
-            SetTextColor(self.0, system_color(text));
+            SetTextColor(self.0, text);
             SetBkColor(self.0, system_color(COLOR_WINDOW));
         }
         LRESULT(system_brush(COLOR_WINDOW).0 as isize)

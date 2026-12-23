@@ -2,8 +2,8 @@ use super::*;
 use crate::core::model::may_apply;
 
 struct PaneFocus {
-    maximized: bool,
-    was_maximized: bool,
+    covered: bool,
+    was_covered: bool,
     hidden: bool,
     inspector: bool,
     focused: Option<Hwnd>,
@@ -421,25 +421,18 @@ impl MainWindow {
 
     fn pane_focus(&self) -> PaneFocus {
         let panes = self.model.borrow().panes();
-        let maximized = panes.inspector
-            && panes.maximized
-            && panes.content == crate::core::layout::InspectorContent::Transfers;
-        let was_maximized = self
+        let was_covered = self
             .created()
             .layout
             .borrow()
             .as_ref()
-            .and_then(Layout::inspector)
-            .is_some_and(|placed| placed.splitter.height == Px(0));
+            .is_some_and(|layout| layout.page.is_some());
         let focused = Hwnd::focused();
         let hidden_focus = focused.is_some_and(|focused| {
             !focused.is_visible()
                 || (!panes.filters && self.controls().filters.contains(focused))
-                || ((!panes.inspector
-                    || panes.content != crate::core::layout::InspectorContent::Selection)
-                    && self.controls().inspector.contains(focused))
-                || ((!panes.inspector
-                    || panes.content != crate::core::layout::InspectorContent::Transfers)
+                || ((!panes.inspector || panes.page) && self.controls().inspector.contains(focused))
+                || (!panes.page
                     && self
                         .file_operations
                         .get()
@@ -447,8 +440,8 @@ impl MainWindow {
         });
 
         PaneFocus {
-            maximized,
-            was_maximized,
+            covered: panes.page,
+            was_covered,
             hidden: hidden_focus,
             inspector: panes.inspector,
             focused,
@@ -461,36 +454,38 @@ impl MainWindow {
         let unchanged = before
             .as_ref()
             .is_some_and(|before| before.focused == current.focused);
-        // Unmaximizing restores saved focus when focus has not moved; a newer
+        // Closing the page restores saved focus when focus has not moved; a newer
         // visible focus belongs to the person.
-        let unmaximized =
-            before.is_some_and(|before| before.was_maximized && !current.maximized && unchanged);
-        if visible && !unmaximized && !(home && unchanged) {
+        let uncovered =
+            before.is_some_and(|before| before.was_covered && !current.covered && unchanged);
+        if visible && !uncovered && !(home && unchanged) {
             return;
         }
-        if home && !current.maximized {
+        if home && !current.covered {
+            // The control that had it before the page opened is no longer the
+            // one to go back to.
+            self.controls().inspector.focus.set(None);
             self.home().focus();
         } else {
             current.hidden = !visible;
-            current.was_maximized = unmaximized;
+            current.was_covered = uncovered;
             self.restore_pane_focus(current);
         }
     }
 
     fn restore_pane_focus(&self, focus: PaneFocus) {
-        if focus.maximized {
+        if focus.covered {
             if Hwnd::focused().is_none_or(|focus| {
                 !self
                     .file_operations
                     .get()
                     .is_some_and(|ops| ops.contains(focus))
-            }) && let Some(operations) = self.file_operations.get()
-            {
-                operations.focus();
+            }) {
+                self.home().focus();
             }
-        } else if !focus.inspector || focus.was_maximized || focus.hidden {
+        } else if !focus.inspector || focus.was_covered || focus.hidden {
             let previous = self.controls().inspector.focus.take();
-            if focus.hidden || focus.was_maximized {
+            if focus.hidden || focus.was_covered {
                 previous
                     .filter(|focus| focus.is_visible())
                     .unwrap_or_else(|| self.home())

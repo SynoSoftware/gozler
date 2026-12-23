@@ -1,6 +1,6 @@
 //! Operation follower calculations, report preparation and command paths.
 
-use crate::app::dialogs::TransferStart;
+use crate::app::main_window::TransferStart;
 use crate::core::fetch::List;
 use crate::core::multi_rename::{self, Known, Row};
 use crate::core::open::Entries;

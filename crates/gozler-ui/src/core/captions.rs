@@ -262,6 +262,14 @@ impl ButtonIcon {
             button_glyph(key).map(ButtonIcon::Glyph)
         }
     }
+
+    /// The same icon before a menu item.
+    pub(crate) fn glyph(self) -> Glyph {
+        match self {
+            ButtonIcon::Glyph(glyph) => glyph,
+            ButtonIcon::Shield => Glyph::Shield,
+        }
+    }
 }
 
 /// The catalogue keys of a dialog's title and fixed captions. A text that
@@ -314,12 +322,20 @@ impl CaptionTable {
                 ],
                 plain: &[(Ok, "button.ok"), (Cancel, "button.cancel")],
             },
-            // Move to folder's title and button are the dialog's own.
+            // Move's own are in `DialogCaptions::transfer`.
             DialogId::Transfer => CaptionTable {
                 title: "file_operations.copy_to_title",
-                keyed: &[(Control(C::TransferPolicyLabel), "copy_policy.label")],
+                keyed: &[
+                    (Control(C::TransferPathLabel), "transfer.to"),
+                    (Control(C::TransferPolicyLabel), "transfer.existing"),
+                    (Control(C::TransferRunFirst), "transfer.run_first"),
+                ],
                 plain: &[
-                    (Control(C::TransferPolicyHint), "copy_policy.hint"),
+                    (Control(C::TransferItemsLabel), "transfer.copies"),
+                    (Control(C::TransferReplacesLabel), "transfer.replaces"),
+                    (Control(C::TransferStaysLabel), "transfer.stays"),
+                    (Control(C::TransferUsesLabel), "transfer.uses"),
+                    (Control(C::TransferWaitsLabel), "transfer.waits"),
                     (Control(C::TransferBrowse), "settings_context_menu.browse"),
                     (Control(C::TransferMirror), "transfer.mirror"),
                     (Control(C::TransferSync), "transfer.sync"),
@@ -947,13 +963,7 @@ impl CaptionTable {
             // texts and the list from what failed.
             DialogId::FileOperationsFailed => CaptionTable {
                 title: "file_operations.title",
-                keyed: &[
-                    (
-                        Control(C::FailedKeepAdministrator),
-                        "file_operations.keep_administrator",
-                    ),
-                    (Control(C::FailedRetry), "file_operations.retry"),
-                ],
+                keyed: &[],
                 plain: &[(Cancel, "button.close")],
             },
             // DialogCaptions::command_shortcut fills in the command and the
@@ -966,7 +976,7 @@ impl CaptionTable {
                 )],
                 plain: &[(Ok, "button.ok"), (Cancel, "button.cancel")],
             },
-            // DialogCaptions::unlock names a stopped delete or move.
+            // DialogCaptions::unlock names a Retry.
             DialogId::Unlock => CaptionTable {
                 title: "unlock.title",
                 keyed: &[(Control(C::UnlockChange), "unlock.change")],
@@ -1097,8 +1107,48 @@ impl DialogCaptions {
         captions
     }
 
-    /// The Unlock dialog's, for `purpose`: a stopped delete or move gives the
-    /// title and the main button its name, and leaves with Cancel.
+    /// The Copy dialog's, or the Move dialog's.
+    pub(crate) fn transfer(strings: &Strings, moves: bool) -> DialogCaptions {
+        let mut captions = DialogCaptions::new(DialogId::Transfer, strings);
+        if !moves {
+            return captions;
+        }
+        strings
+            .text("file_operations.move_to_title")
+            .clone_into(&mut captions.title);
+        for (id, text) in &mut captions.items {
+            if *id == DialogItem::Ok.id() {
+                strings.text("file_operations.move").clone_into(text);
+            } else if *id == ControlId::TransferItemsLabel.id() {
+                strings.text("transfer.moves").clone_into(text);
+            }
+        }
+        captions
+    }
+
+    /// The dialog of Edit, for a waiting copy or move.
+    pub(crate) fn edit(strings: &Strings, moves: bool) -> DialogCaptions {
+        let mut captions = DialogCaptions::transfer(strings, moves);
+        let title = if moves {
+            "transfer.edit_move"
+        } else {
+            "transfer.edit_copy"
+        };
+        strings.text(title).clone_into(&mut captions.title);
+        let save = "multi_rename.save_button";
+        for (id, text) in &mut captions.items {
+            if *id == DialogItem::Ok.id() {
+                strings.text(save).clone_into(text);
+            }
+        }
+        captions
+            .glyphs
+            .extend(button_glyph(save).map(|glyph| (DialogItem::Ok.id(), glyph)));
+        captions
+    }
+
+    /// The Unlock dialog's, for `purpose`: a Retry gives the title and the
+    /// main button its name, and leaves with Cancel.
     pub(crate) fn unlock(strings: &Strings, purpose: &unlock::Purpose) -> DialogCaptions {
         let mut captions = DialogCaptions::new(DialogId::Unlock, strings);
         let command = strings.text(purpose.command());

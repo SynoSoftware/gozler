@@ -49,6 +49,15 @@ impl Tray {
                     window.run(hwnd, item);
                 }
             }
+            TrayEvent::NoticeShown | TrayEvent::NoticeClosed => {
+                if let Some(tray) = &mut window.created().work.borrow_mut().tray {
+                    match event {
+                        TrayEvent::NoticeShown => tray.notice_shown(),
+                        _ => tray.notice_closed(),
+                    }
+                }
+            }
+            TrayEvent::NoticeClicked => window.open_notified(hwnd),
             TrayEvent::Show | TrayEvent::Menu { .. } => window.show_mode(hwnd, Mode::Search),
         }
     }

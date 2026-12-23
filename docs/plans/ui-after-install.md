@@ -267,7 +267,7 @@ Closing the architecture implementation did not mark these visual or
 environment checks passed.
 
 - In the normal light/system theme, resize both modes, drag the splitter and
-  open the shared transfer pane: controls leave no cleared or half-drawn areas.
+  open the File operations page: controls leave no cleared or half-drawn areas.
 - The window moves between monitors with different DPI, and the layout, the
   fonts and the icons scale with nothing else changing. The Settings dialog and
   its pages scale too.
@@ -299,25 +299,76 @@ visual style, with Windows' app mode dark:
 ## The transfer summary in the status bar
 
 - Copy a large tree. The summary shows the Copy icon (two pages with an arrow,
-  not the clipboard icon), "Copy", the item count, the bar, the percent and
-  the rates, without a box or a button. Nothing after the rates moves while the
+  not the clipboard icon), "Copy", the item count, the bar, the percent, the
+  time left and the rates, without a box or a button. Nothing after the rates moves while the
   rate changes, and a Delete entry beside it does not move either. A rate that
   drops from "118 MB/s" to "0 bytes/s" shows "  0 bytes/s" with spare room in
   front, and shrinks to "0 bytes/s" after about 3 seconds.
-- Click the summary with the pane hidden: it opens. Click it with the pane
-  open: nothing happens. Double-click it with the pane hidden, open and
-  already full screen: the pane never closes and opens again, and it ends full
-  screen. Click and double-click on the text, the bar and the icon: each
-  works. A click on the indexing entry beside the summary does nothing to the
-  pane.
-- Right-click the summary while a copy runs, is paused, and has ended with
-  errors: Pause or Resume and Cancel, then Report. A copy younger than 3
-  seconds offers no Pause or Cancel yet. Choose each item.
+- Click the summary: the File operations page opens. Click on the text, the
+  bar and the icon: each works. A click on the indexing entry beside the
+  summary does not open the page.
+- Right-click the summary while a copy runs and is paused: Pause or Resume and
+  Cancel. A copy younger than 3 seconds offers no Pause or Cancel yet. Once
+  only kept files are left it offers Report. Choose each item.
 - Narrow the window: the file rate goes first, then the byte rate, the
-  percent and the bar. Do this in light, dark and high contrast, and at
+  time left, the percent and the bar. Do this in light, dark and high contrast, and at
   another DPI.
-- Hover the summary: its tooltip names the activity, and "Show file
-  transfers." while the pane is hidden.
+- Hover the summary: its tooltip names the activity, and "Show File
+  operations."
+
+## The File operations page
+
+- **P1.** Start copies on two pairs of disks, then a third that needs one disk
+  of each pair. The two run at once, and the third names both copies.
+- **P2.** Select two waiting copies to a USB stick and press Run first. Both
+  finish before the copy that they displaced goes on, and it goes on by itself.
+- **P3.** Press `F5`, `Enter` on a large folder at once. The copy starts, and
+  nothing waits for the numbers.
+- **P4.** Copy a film above 4 GB and a small file to a FAT32 stick. The film has
+  no check box and says why, and the small file arrives. Untick and tick the
+  small file with a click and with the space bar.
+- **P5.** Copy a folder over an older backup of it. The replaced and kept counts
+  are what the copy then does, and the drive loses about what Uses said.
+- **P6.** Copy a folder while Excel has a file in it open, then press Retry on
+  the File operations page. Unlock opens, and the file arrives in its own
+  subfolder.
+- **Recent folders.** Copy one file to `D:\Archive`, typed without the last
+  `\`, and another to a second folder. The next `F5` opens with the other
+  panel's folder selected, and the arrow of the To box lists both folders,
+  the second one first. Picking one changes the lines below. `Shift+Delete`
+  in the open list removes a folder, also after a restart. `F6` on one file
+  still opens with only the name selected, without its extension.
+- **P7.** Copy files that only an administrator can read, from two drives that
+  no other operation uses, while a large copy runs on other drives. Retry shows
+  the shield, and its tooltip says that Windows asks. Press it, and leave
+  Windows' question open for a minute: the row says "Waiting for permission",
+  and the large copy goes on. After Yes the files arrive, and the large copy
+  never stopped. Then do it with a large copy that uses one of the same drives:
+  it goes on while the question is open, waits while the files run, and goes on
+  right after them. Answer No once: the row says how many files were not tried,
+  and they stay on the list.
+- **P7, a delete.** Delete a file that only an administrator may delete. No
+  dialog opens: the page opens on Failed by reason, and Retry with the shield
+  deletes the file. Gozler does not restart.
+- **P8.** Open the page in dark mode, in high contrast and at 150%. Nothing is
+  cut, and the arrows and icons are visible. On the drive cards the arrows have
+  smooth edges, the numbers, units and percentages stand in columns, and a
+  change of the theme while a copy runs gives the arrows their new color at
+  once. In high contrast the arrows have the color of the text, and the higher
+  percentage is still bold.
+- **P9.** Let a copy with a locked file end while another program is in front,
+  once with "Keep running in the notification area" on and once with it off.
+  Windows shows a notification, the taskbar button is red, and a click opens
+  Failed by reason on that copy. With the setting off, the icon goes with the
+  notification. Then let a second copy fail before the first notification
+  closed: the new one counts the files of both, and its icon stays while it
+  shows.
+- **P10.** Exit with failed files listed, and start Gozler again. The status bar
+  shows the warning, and the files are listed.
+- **P11.** Retry a locked file while a large copy runs on the same drive. The
+  copy waits, the file arrives, and the copy goes on right after it.
+- **P12.** Copy one large film to a hard disk, then 10,000 small files. The card
+  is green for the film and red for the small files.
 
 ## Slow window tasks
 

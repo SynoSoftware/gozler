@@ -24,29 +24,31 @@ use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::layout::column_sizing;
 use crate::core::layout::{self, Dpi, Px, Size};
-use windows::Win32::Foundation::{E_UNEXPECTED, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, E_UNEXPECTED, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT;
 use windows::Win32::UI::Controls::{
-    BCM_GETIDEALSIZE, BCM_GETIMAGELIST, BCM_SETIMAGELIST, BCM_SETSHIELD, BCM_SETSPLITINFO,
-    BCSIF_STYLE, BCSS_NOSPLIT, BS_SPLITBUTTON, BST_CHECKED, BUTTON_IMAGELIST,
-    BUTTON_IMAGELIST_ALIGN_CENTER, BUTTON_IMAGELIST_ALIGN_LEFT, BUTTON_SPLITINFO, CB_SETCUEBANNER,
-    COMBOBOXINFO, EM_GETCUEBANNER, EM_GETMARGINS, EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL,
-    EM_SETCUEBANNER, EM_SETMODIFY, EM_SETSEL, GetComboBoxInfo, HKM_GETHOTKEY, HKM_SETHOTKEY,
-    HKM_SETRULES, HOTKEYF_ALT, HOTKEYF_CONTROL, HOTKEYF_EXT, HOTKEYF_SHIFT, ICC_BAR_CLASSES,
-    ICC_HOTKEY_CLASS, ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
-    ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT,
-    LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW,
-    LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE,
-    LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_NOCOLUMNHEADER, LVS_REPORT,
-    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSCW_AUTOSIZE, LVSIL_SMALL,
-    PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE, PROGRESS_CLASSW, TOOLTIPS_CLASSW,
-    TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTEXTW,
-    TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW,
-    TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32, WC_LISTVIEWW,
+    BCM_GETIDEALSIZE, BCM_GETIMAGELIST, BCM_SETIMAGELIST, BCM_SETSPLITINFO, BCSIF_STYLE,
+    BCSS_NOSPLIT, BS_SPLITBUTTON, BST_CHECKED, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN_CENTER,
+    BUTTON_IMAGELIST_ALIGN_LEFT, BUTTON_SPLITINFO, CB_SETCUEBANNER, COMBOBOXINFO, EM_GETCUEBANNER,
+    EM_GETMARGINS, EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETMODIFY,
+    EM_SETSEL, GetComboBoxInfo, HKM_GETHOTKEY, HKM_SETHOTKEY, HKM_SETRULES, HOTKEYF_ALT,
+    HOTKEYF_CONTROL, HOTKEYF_EXT, HOTKEYF_SHIFT, ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LINK_CLASS,
+    ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS,
+    INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT,
+    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS,
+    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE,
+    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
+    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
+    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP,
+    LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,
+    PROGRESS_CLASSW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK,
+    TTM_ADDTOOLW, TTM_GETTEXTW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
+    TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32,
+    WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
@@ -569,8 +571,8 @@ impl FileIconLabel {
     }
 }
 
-/// A static control that shows a glyph, such as the File operations card's
-/// kind icon, or an icon that its owner keeps. The glyph's icon is the one
+/// A static control that shows a glyph, such as a warning before its
+/// text, or an icon that its owner keeps. The glyph's icon is the one
 /// [`glyph_icon`] keeps for the thread, so the control never destroys it.
 #[derive(Clone, Copy)]
 pub(crate) struct GlyphLabel(Hwnd);
@@ -594,7 +596,12 @@ impl GlyphLabel {
     /// the owner calls this again when it changes. The same icon is not set
     /// again, which would draw the control again for nothing.
     pub(crate) fn show_glyph(self, glyph: Glyph, side: Px) {
-        let icon = glyph_icon(glyph, side, system_color(COLOR_WINDOWTEXT)).unwrap_or_default();
+        self.show_colored(glyph, side, system_color(COLOR_WINDOWTEXT));
+    }
+
+    /// As [`Self::show_glyph`], in `color`.
+    pub(crate) fn show_colored(self, glyph: Glyph, side: Px, color: COLORREF) {
+        let icon = glyph_icon(glyph, side, color).unwrap_or_default();
         if send(self.0, STM_GETIMAGE, IMAGE_ICON.0 as usize, 0) != icon.0 as isize {
             super::present::mark_after(self.0, || {
                 send(self.0, STM_SETIMAGE, IMAGE_ICON.0 as usize, icon.0 as isize)
@@ -602,17 +609,15 @@ impl GlyphLabel {
         }
     }
 
-    /// Shows `icon`, which the caller keeps until the control is destroyed,
-    /// such as a message box's warning icon.
-    pub(super) fn show_icon(self, icon: &Icon) {
-        super::present::mark_after(self.0, || {
-            send(
-                self.0,
-                STM_SETIMAGE,
-                IMAGE_ICON.0 as usize,
-                icon.0.0 as isize,
-            )
-        });
+    /// Shows `icon`, which the caller keeps until the control shows another or
+    /// is destroyed, such as a message box's warning icon, or `None`.
+    pub(super) fn show_icon(self, icon: Option<&Icon>) {
+        let icon = icon.map_or(0, |icon| icon.0.0 as isize);
+        if send(self.0, STM_GETIMAGE, IMAGE_ICON.0 as usize, 0) != icon {
+            super::present::mark_after(self.0, || {
+                send(self.0, STM_SETIMAGE, IMAGE_ICON.0 as usize, icon)
+            });
+        }
     }
 }
 
@@ -634,35 +639,18 @@ impl Button {
         super::dialog::item(dialog, id).map(Button)
     }
 
-    /// Shows `icon` before the caption: a glyph at the button's DPI, in the
-    /// system colours of now, and only while icons show, so the owner calls
-    /// this again when any of them changes; or the administrator shield,
-    /// which Windows centres together with the caption by itself.
+    /// Shows `icon` directly before the caption, the two centred in the
+    /// button as one group (DESIGN.md: Look), or no image for `None`. A glyph
+    /// shows only while icons do, and the administrator shield always. The
+    /// image is drawn at the button's DPI and in the system colours of now, so
+    /// the owner calls this again when any of them changes.
     pub(crate) fn set_icon(self, icon: Option<ButtonIcon>) {
-        let glyph = match icon {
-            Some(ButtonIcon::Glyph(glyph)) => Some(glyph),
-            Some(ButtonIcon::Shield) | None => None,
-        };
-        // The shield is the button's image too, so each is cleared before
-        // the other is set.
-        let shield = icon == Some(ButtonIcon::Shield);
-        if !shield {
-            send(self.0, BCM_SETSHIELD, 0, 0);
-        }
-        self.set_glyph(glyph);
-        if shield {
-            send(self.0, BCM_SETSHIELD, 0, 1);
-        }
-    }
-
-    /// Shows `glyph` directly before the caption, the two centred in the
-    /// button as one group (DESIGN.md: Look), or no image for `None` and
-    /// while icons are hidden. Does not clear an administrator shield; use
-    /// [`Self::set_icon`] when changing that decoration.
-    pub(crate) fn set_glyph(self, glyph: Option<Glyph>) {
         let dpi = self.0.dpi();
         let side = layout::icon::TEXT_HEIGHT.to_px(dpi);
-        let images = glyph.and_then(|glyph| button_images(glyph, side));
+        let images = icon.and_then(|icon| match icon {
+            ButtonIcon::Glyph(glyph) => button_images(glyph, side),
+            ButtonIcon::Shield => lone_button_images(Glyph::Shield, side),
+        });
         self.set_placement(if images.is_some() { BS_LEFT } else { 0 });
         self.set_images(BUTTON_IMAGELIST {
             himl: images.unwrap_or_default(),
@@ -816,7 +804,7 @@ pub(super) fn has_image(button: Hwnd) -> bool {
     !Button(button).images().himl.is_invalid()
 }
 
-/// [`Button::set_glyph`]'s procedure on the button: the room before the
+/// [`Button::set_icon`]'s procedure on the button: the room before the
 /// glyph depends on the button's width, its caption and its font.
 unsafe extern "system" fn keep_group_centred(
     hwnd: HWND,
@@ -830,8 +818,8 @@ unsafe extern "system" fn keep_group_centred(
     let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     let button = Button(Hwnd(hwnd));
     match msg {
-        // Without `BS_LEFT` the button now shows something else, such as
-        // the shield, which Windows places.
+        // Without `BS_LEFT` the button now shows only its caption or a lone
+        // icon, which Windows places.
         WM_SIZE | WM_SETTEXT | WM_SETFONT if button.style() & BS_LEFT as isize != 0 => {
             button.centre_group();
         }
@@ -1117,6 +1105,15 @@ impl ComboBox {
         }
     }
 
+    /// Selects from `start` to `end` in the box, which takes the focus first,
+    /// because a combo box selects its whole text when it gets the focus.
+    pub(crate) fn focus_selected(self, start: usize, end: usize) {
+        self.0.focus();
+        if let Some(edit) = self.edit() {
+            edit.select(start, end);
+        }
+    }
+
     /// Shows `text` in the box, selected, so that typing replaces it.
     pub(crate) fn set_text_selected(self, text: &str) {
         self.0.set_text(text);
@@ -1142,9 +1139,20 @@ impl ComboBox {
         usize::try_from(send(self.0, CB_GETCURSEL, 0, 0)).ok()
     }
 
-    /// Removes the item at `index` from the list.
-    pub(crate) fn remove(self, index: usize) {
-        send(self.0, CB_DELETESTRING, index, 0);
+    /// `Shift+Delete` in the open list, pressed in `target`: takes the
+    /// highlighted text out of the list and of `texts`, which it shows, as
+    /// Total Commander does. Whether the key was for this list.
+    pub(crate) fn forget(self, target: Hwnd, texts: &mut Vec<String>) -> bool {
+        if target.parent() != self.0 || !self.is_open() {
+            return false;
+        }
+        if let Some(index) = self.highlighted()
+            && index < texts.len()
+        {
+            texts.remove(index);
+            send(self.0, CB_DELETESTRING, index, 0);
+        }
+        true
     }
 }
 
@@ -1639,12 +1647,17 @@ impl Tooltip {
     pub(crate) fn create_areas(parent: Hwnd, areas: usize) -> windows::core::Result<Tooltip> {
         let tooltip = Tooltip::create(parent, &[])?;
         for area in 0..areas {
-            let mut empty = wide("");
-            let tool = tooltip.area_tool(area, RECT::default(), &mut empty);
-            // SAFETY: `tool` and its text outlive the call, which copies them.
-            unsafe { send_pointer(tooltip.tip, TTM_ADDTOOLW, 0, &raw const tool) };
+            tooltip.add_area(area);
         }
         Ok(tooltip)
+    }
+
+    /// Adds the place `area`, whose number is the next one.
+    pub(crate) fn add_area(&self, area: usize) {
+        let mut empty = wide("");
+        let tool = self.area_tool(area, RECT::default(), &mut empty);
+        // SAFETY: `tool` and its text outlive the call, which copies them.
+        unsafe { send_pointer(self.tip, TTM_ADDTOOLW, 0, &raw const tool) };
     }
 
     /// Moves area `area` to `rect`, in its parent's client coordinates.

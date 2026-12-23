@@ -12,7 +12,7 @@ pub(super) use super::work::compare::Source;
 use super::work::compare::{
     Find, Found, Job, Look, Options, Outcome, Progress, Rendering, Saved, Searched, Unsaved, retire,
 };
-use crate::core::captions::{DialogCaptions, button_glyph};
+use crate::core::captions::{ButtonIcon, DialogCaptions};
 use crate::core::clipboard::folder_of;
 use crate::core::compare::rtf::{self, Rtf, Style};
 use crate::core::compare::{self, Chosen, Matching, Needle};
@@ -177,11 +177,7 @@ impl CompareWindows {
         main: Option<Hwnd>,
     ) -> windows::core::Result<()> {
         if !self.registered.get() {
-            window::register_class::<CompareWindow>(
-                WINDOW_CLASS,
-                IconId::Gozler.id(),
-                window::Background::Window,
-            )?;
+            window::register_class::<CompareWindow>(WINDOW_CLASS, IconId::Gozler.id())?;
             self.registered.set(true);
         }
         let state = self.shared.state.get();
@@ -1908,7 +1904,7 @@ impl CompareWindow {
             (c.cancel, "button.cancel"),
         ];
         for (button, key) in buttons {
-            button.set_glyph(button_glyph(key));
+            button.set_icon(ButtonIcon::of(key, false));
         }
     }
 

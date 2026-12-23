@@ -2,12 +2,18 @@
 //! the last immutable presentation while the canonical follower is on a worker.
 
 use super::*;
+use crate::core::drives::{Answer, Card, Wanted};
+use crate::core::file_operations::page::{Change, Tab};
+use crate::core::file_operations::retries::LocalDrives;
+use crate::core::file_operations::unseen::{Moment, Tell, Unseen};
 use crate::core::operations::{
     FollowChange, Followed, Following, Keepers, Operations, Presentation, Release,
 };
 use crate::core::panel::EndReceipt;
 use crate::core::search_list::EndEvidence;
+use crate::core::unlock::Words;
 use crate::core::work::INLINE_ITEMS;
+use gozler_fileops::{End, Request, State};
 use std::collections::LinkedList;
 
 struct Receipt {
@@ -22,17 +28,25 @@ pub(super) struct OperationFollow {
     state: Option<Operations>,
     snapshot: Arc<[Operation]>,
     taken: Arc<Taken>,
+    local: Arc<LocalDrives>,
     changes: LinkedList<FollowChange>,
     receipt: Option<Receipt>,
     presentation: Option<Arc<Presentation>>,
     presentation_version: u64,
+    /// The File operations page is open since the change of this version. A
+    /// presentation from before it can still hold the page of the last time.
+    page: Option<u64>,
     /// What the status bar's transfer summary shows of the presentation.
     transfer: crate::core::status_bar::TransferNotice,
+    unseen: Unseen,
     dirty: bool,
     release_requested: bool,
     release: Option<Release>,
     version: u64,
     reported: std::collections::HashSet<OperationId>,
+    /// Operations of the Copy and Move dialog whose folder is not listed yet,
+    /// because the engine decides whether a typed path is a folder.
+    headed: Vec<OperationId>,
 }
 
 impl OperationFollow {
@@ -41,16 +55,20 @@ impl OperationFollow {
             state: Some(Operations::default()),
             snapshot: Arc::from([]),
             taken: Arc::default(),
+            local: Arc::default(),
             changes: LinkedList::new(),
             receipt: None,
             presentation: None,
             presentation_version: 0,
+            page: None,
             transfer: Default::default(),
+            unseen: Unseen::default(),
             dirty: false,
             release_requested: false,
             release: None,
             version: 0,
             reported: Default::default(),
+            headed: Vec::new(),
         }
     }
 
@@ -61,7 +79,56 @@ impl OperationFollow {
     }
 }
 
+/// The folder that the prepared `operation` goes into; `None` when it was
+/// refused, because a mistyped folder is not worth listing.
+fn decided_folder(operation: &Operation) -> Option<&Path> {
+    if let State::Ended(outcome) = &operation.state
+        && matches!(outcome.end, End::Refused(_))
+    {
+        return None;
+    }
+    match &*operation.request {
+        Request::Copy { destination, .. } | Request::Move { destination, .. } => {
+            Some(destination.folder())
+        }
+        // Its destination is the folder that it makes the same.
+        Request::Synchronize { destination, .. } => destination.parent(),
+        _ => None,
+    }
+}
+
 impl Model {
+    /// Lists the folder of `id` in the Copy and Move dialog, once
+    /// [`Self::note_destinations`] finds it decided.
+    pub(crate) fn expect_destination(&mut self, id: OperationId) {
+        self.following.headed.push(id);
+    }
+
+    /// Lists the folders that the engine decided since. `None` when that
+    /// changed nothing.
+    pub(crate) fn note_destinations(&mut self) -> Option<Accepted> {
+        let snapshot = Arc::clone(&self.following.snapshot);
+        let mut decided = Vec::new();
+        self.following.headed.retain(|id| {
+            let found = snapshot.iter().find(|operation| operation.id == *id);
+            let Some(operation) =
+                found.filter(|operation| !matches!(operation.state, State::Preparing))
+            else {
+                return true;
+            };
+            decided.extend(decided_folder(operation));
+            false
+        });
+        let mut changed = false;
+        for folder in decided {
+            changed |= self.list_destination(folder);
+        }
+        changed.then(|| Accepted {
+            touched: Areas::NONE,
+            effects: vec![Effect::NoteSavedState],
+        })
+    }
+
     pub(crate) fn can_receive_operations(&self) -> bool {
         self.following.state.is_some() && self.following.receipt.is_none()
     }
@@ -80,6 +147,12 @@ impl Model {
             keepers,
             job_moment: self.next_job_moment(),
         }
+    }
+
+    /// The drives that the denied files of the snapshot are on, which comes
+    /// with [`Self::observe_operations`].
+    pub(crate) fn set_local_drives(&mut self, local: Arc<LocalDrives>) {
+        self.following.local = local;
     }
 
     pub(crate) fn observe_operations(
@@ -164,14 +237,10 @@ impl Model {
             operations: self.following.state.take().expect("the follower is ready"),
             snapshot: Arc::clone(&self.following.snapshot),
             taken: Arc::clone(&self.following.taken),
+            local: Arc::clone(&self.following.local),
             received: self.following.receipt.is_some(),
             changes: std::mem::take(&mut self.following.changes),
             prior: self.operation.clone(),
-            prior_view: self
-                .following
-                .presentation
-                .as_ref()
-                .map(|shown| Arc::clone(&shown.view)),
             now: self
                 .following
                 .receipt
@@ -245,6 +314,9 @@ impl Model {
             self.retired.push(old, INLINE_ITEMS + 1);
         }
         self.following.presentation_version = version;
+        self.following.unseen.add(seen.failing);
+        let shown = &self.following.presentation;
+        (self.following.unseen).keep(|id| shown.as_ref().is_some_and(|p| p.report(id).is_some()));
         if let Some(old) = std::mem::replace(&mut self.following.release, release) {
             self.retired.push(old, INLINE_ITEMS + 1);
         }
@@ -338,23 +410,110 @@ impl Model {
         }
         self.following.presentation.as_ref()?.outcome(id)
     }
-    pub(crate) fn operation_view(&self) -> Option<Arc<file_operations::View>> {
-        if self.following.presentation_version != self.following.version {
-            return None;
-        }
-        Some(Arc::clone(&self.following.presentation.as_ref()?.view))
+    /// Opens the File operations page, which shows once the follower has
+    /// prepared it.
+    pub(crate) fn open_page(&mut self) {
+        self.change_page(Change::Open);
+        self.following.page = Some(self.following.version);
     }
-    pub(crate) fn operation_is_transfer(&self, id: OperationId) -> bool {
-        self.following
-            .presentation
-            .as_ref()
-            .is_some_and(|shown| shown.is_transfer(id))
+
+    /// Opens the page, or turns the open one, to what `operations` left.
+    pub(crate) fn attend_page(&mut self, operations: Vec<OperationId>) {
+        self.change_page(Change::Attend(operations));
+        // An open page keeps showing what it has until it turns.
+        self.following.page.get_or_insert(self.following.version);
+    }
+
+    /// What the window does now to tell the person of failed files. `moment`
+    /// takes its last two facts from here.
+    pub(crate) fn tell_failures(&mut self, moment: Moment) -> Tell {
+        let runs = (self.following.presentation.as_ref()).is_some_and(|shown| shown.runs);
+        let page_open = self.page_is_open();
+        self.following.unseen.tell(Moment {
+            runs,
+            page_open,
+            ..moment
+        })
+    }
+
+    /// The operations that the notification stands for, which a click on it
+    /// opens.
+    pub(crate) fn take_notified(&mut self) -> Option<Vec<OperationId>> {
+        let unseen = &mut self.following.unseen;
+        unseen.is_notified().then(|| unseen.take())
+    }
+
+    pub(crate) fn failure_notification(&self, words: &Words) -> [String; 2] {
+        self.following.unseen.notification(words)
+    }
+
+    pub(crate) fn close_page(&mut self) {
+        self.following.page = None;
+        self.change_page(Change::Close);
+    }
+
+    pub(crate) fn change_page(&mut self, change: Change) {
+        self.following.change(FollowChange::Page(change));
+    }
+
+    pub(crate) fn page_is_open(&self) -> bool {
+        self.following.page.is_some()
+    }
+
+    /// Whether the page is open and has something to show.
+    pub(crate) fn page_shown(&self) -> bool {
+        self.page().is_some()
+    }
+
+    /// What the page shows, and whether it follows everything the person did.
+    pub(crate) fn page(&self) -> Option<(Arc<Presentation>, bool)> {
+        let following = &self.following;
+        let shown = following.presentation.as_ref()?;
+        let is_new = following.presentation_version >= following.page?;
+        (is_new && shown.page.is_some()).then(|| {
+            let current = following.presentation_version == following.version;
+            (Arc::clone(shown), current)
+        })
+    }
+
+    /// Follows the drives that the page's operations use, and says what to
+    /// read of them now. Without the page there are no cards.
+    pub(crate) fn follow_drives(&mut self, now: Instant) -> Wanted {
+        let page = self.page();
+        match page.as_ref().and_then(|(shown, _)| shown.page.as_ref()) {
+            Some(sheet) => {
+                let peaks = &mut self.settings.window.drive_peaks;
+                self.drives.follow(&sheet.uses, peaks, now);
+            }
+            None => self.drives.clear(),
+        }
+        self.drives.wanted()
+    }
+
+    /// Takes in what was read of the drives, and says what to read now.
+    pub(crate) fn accept_drives(&mut self, answers: Vec<Answer>) -> Wanted {
+        for answer in answers {
+            let peaks = &mut self.settings.window.drive_peaks;
+            self.drives.accept(answer, peaks);
+        }
+        self.drives.wanted()
+    }
+
+    pub(crate) fn drive_cards(&self) -> Vec<Card> {
+        self.drives.cards(&self.settings.window.drive_peaks)
+    }
+
+    /// Whether the page shows a Failed tab, which has the Find box.
+    pub(crate) fn page_finds(&self) -> bool {
+        self.page().is_some_and(|(shown, _)| {
+            (shown.page.as_ref()).is_some_and(|sheet| sheet.tab != Tab::Queue)
+        })
     }
 
     pub(crate) fn transfer_caption(&self) -> Option<super::super::status_transfer::Caption> {
         let mut caption = self.following.presentation.as_ref()?.caption.clone()?;
-        // A click only shows the pane, so there is nothing to say once it shows.
-        if !self.transfers_shown() {
+        // A click only shows the page, so there is nothing to say once it shows.
+        if !self.page_shown() {
             caption.summary_tip = format!(
                 "{}\r\n{}",
                 caption.activity,
@@ -362,6 +521,11 @@ impl Model {
             );
         }
         self.following.transfer.shown(caption)
+    }
+
+    /// The status bar's warning, which starting work does not hide.
+    pub(crate) fn transfer_warning(&self) -> Option<crate::core::status_transfer::Warning> {
+        self.following.presentation.as_ref()?.warning.clone()
     }
 
     /// Follows the transfer summary as [`Model::refresh_job_notice`] follows
@@ -374,8 +538,12 @@ impl Model {
     }
 
     /// What the taskbar button shows of the operations: their progress once
-    /// the status bar shows one running, so a fast operation never shows it.
+    /// the status bar shows one running, so a fast operation never shows it, and
+    /// red while the notification stands for failed files.
     pub(crate) fn taskbar(&self) -> file_operations::Taskbar {
+        if self.following.unseen.is_notified() {
+            return file_operations::Taskbar::Failed;
+        }
         let shown = self.following.transfer.shows_running()
             || (self.job_runs(Job::Operation) && self.job_notice_visible(Job::Operation));
         match &self.following.presentation {
@@ -398,16 +566,6 @@ impl Model {
             .as_ref()
             .map_or("", |shown| shown.backlog.as_str())
     }
-    pub(crate) fn open_transfer_selection(&mut self, select: Option<OperationId>) {
-        self.following.change(FollowChange::Open(select));
-    }
-    pub(crate) fn select_operation(&mut self, detail: file_operations::Detail) {
-        self.following.change(FollowChange::Select(detail));
-    }
-    pub(crate) fn close_operation_report(&mut self) {
-        self.following.change(FollowChange::CloseReport);
-    }
-
     pub(crate) fn retire_following(&mut self) {
         let old = std::mem::replace(&mut self.following, OperationFollow::new());
         self.retired.push(old, INLINE_ITEMS + 1);

@@ -11,7 +11,18 @@ pub(crate) struct Work {
     idle: Option<Session>,
     desired: Update,
     dirty: bool,
+    /// Gozler keeps running in the notification area, so its icon stays.
+    keeps: bool,
+    /// The notification of failed files that stands, if one does.
+    failures: Option<Standing>,
     waker: OpenWaker,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+    /// Sent, so a close that is heard now is of the one before it.
+    Sent,
+    Shown,
 }
 
 impl Work {
@@ -29,11 +40,21 @@ impl Work {
                 notice: None,
             },
             dirty: false,
+            keeps: false,
+            failures: None,
             waker,
         })
     }
 
-    pub(crate) fn update(&mut self, enabled: bool, tip: &str) {
+    /// Shows the icon while Gozler `keeps` running in the notification area,
+    /// and while a notification of failed files needs one.
+    pub(crate) fn update(&mut self, keeps: bool, tip: &str) {
+        self.keeps = keeps;
+        self.enable(tip);
+    }
+
+    fn enable(&mut self, tip: &str) {
+        let enabled = self.keeps || self.failures.is_some();
         if self.desired.enabled == enabled && self.desired.tip == tip {
             return;
         }
@@ -51,6 +72,38 @@ impl Work {
             self.desired.restart = true;
             self.dirty = true;
             self.start();
+        }
+    }
+
+    /// Notifies of failed files, also without an icon, which then shows for
+    /// this notification only.
+    pub(crate) fn notify_failures(&mut self, title: &str, text: &str) {
+        self.failures = Some(Standing::Sent);
+        self.enable(&self.desired.tip.clone());
+        self.notify(title, text);
+    }
+
+    pub(crate) fn notice_shown(&mut self) {
+        if self.failures.is_some() {
+            self.failures = Some(Standing::Shown);
+        }
+    }
+
+    /// The notification went, so the icon that it needed goes too.
+    pub(crate) fn notice_closed(&mut self) {
+        if self.failures == Some(Standing::Shown) {
+            self.failures = None;
+            self.enable(&self.desired.tip.clone());
+        }
+    }
+
+    /// Takes the notification of failed files away, because the person sees
+    /// the window.
+    pub(crate) fn withdraw_failures(&mut self) {
+        if self.failures.take().is_some() {
+            // Without a text, Windows removes the notification.
+            self.notify("", "");
+            self.enable(&self.desired.tip.clone());
         }
     }
 

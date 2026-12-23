@@ -12,25 +12,23 @@
 //! interrupted areas.
 
 use super::compare::{CompareWindows, Source as CompareSource};
-use super::dialogs::{
-    About, CustomDate, CustomSize, DeleteUnseen, SearchSyntax, Transfer, TransferAction,
-    TransferMode, TransferStart,
-};
-use super::file_operations::{FileOperations, FilesSource};
+use super::dialogs::{About, CustomDate, CustomSize, DeleteUnseen, SearchSyntax};
+use super::file_operations::{FileOperations, FilesSource, PageAction};
 use super::icons::{Changed, Icons};
 use super::include::{Elevated, NotSaved};
 use super::settings::SettingsDialog;
-use super::status_bar::{Entry as StatusEntry, Slot as StatusSlot, StatusBar, WorkId};
+use super::status_bar::{
+    Entry as StatusEntry, QueueCaptions, Slot as StatusSlot, StatusBar, WorkId,
+};
 use super::viewer::{Files as ViewerFiles, Viewers};
 use super::work::{
-    AdministratorStart, Awaited, Chosen, CopyFailure, CopyNotice, DeleteAgain, LoadFailure,
-    OpenTarget, Opened, PathAction, PathPurpose, PreparedPaths, QueueReady, RegistryAnswer,
-    RegistryRead, ReleaseAnswer, ReleasePurpose, ShellPurpose, ShellTarget, Surface,
+    Awaited, Chosen, CopyFailure, CopyNotice, LoadFailure, OpenTarget, Opened, PathAction,
+    PathPurpose, PreparedPaths, QueueReady, RegistryAnswer, RegistryRead, ReleaseAnswer,
+    ReleasePurpose, ShellPurpose, ShellTarget, Surface,
 };
 use crate::core::captions::{
-    self, ButtonIcon, DialogCaptions, DialogItem, FilterCaptions, IndexCaptions, Inspected,
-    InspectorCaptions, JobCaption, ListCaption, MODIFIED_ROW, StatusCaptions, StatusWidest,
-    WindowCaptions,
+    self, ButtonIcon, DialogCaptions, FilterCaptions, IndexCaptions, Inspected, InspectorCaptions,
+    JobCaption, ListCaption, MODIFIED_ROW, Question, StatusCaptions, StatusWidest, WindowCaptions,
 };
 use crate::core::clipboard::ClipboardFormat;
 use crate::core::commands::{
@@ -45,6 +43,8 @@ use crate::core::drop_target::{
 use crate::core::fetch::{
     ChunkAsk, DaemonFailure, Fetch, List, LocalService, Purpose, WriteFailure,
 };
+use crate::core::file_operations::page::{Change, Step};
+use crate::core::file_operations::retries::{self, Retrial};
 use crate::core::file_operations::{QueueAction, delete_question, exit_question, menu_nodes};
 use crate::core::fixer::SetupFix;
 use crate::core::glyph::Glyph;
@@ -80,6 +80,7 @@ use crate::core::shortcuts::{CommandShortcuts, ShowShortcut};
 use crate::core::startup::{REQUEST_TAG, Request as StartupRequest};
 use crate::core::status_transfer::Click;
 use crate::core::text::{LanguageChoice, Numbers, Strings, Text, without_access_key};
+use crate::core::unlock::Words;
 use crate::core::work::{Id, Retirement, Waiting};
 use crate::win::clipboard;
 use crate::win::controls::{
@@ -122,6 +123,7 @@ use windows::Win32::Foundation::LRESULT;
 use windows::Win32::UI::WindowsAndMessaging::{BROADCAST_QUERY_DENY, WM_COPYDATA};
 
 mod drops;
+mod failures;
 mod favorites;
 mod filters;
 mod inspector;
@@ -129,6 +131,7 @@ mod key_bar;
 mod multi_rename;
 mod panels;
 mod rename;
+mod retry;
 mod search;
 mod selection;
 mod settings;
@@ -151,10 +154,13 @@ use search::{Search, SearchRow};
 use settings::SettingsBridge;
 pub(in crate::app) use shortcuts::Prepared as PreparedShortcuts;
 use shortcuts::Shortcuts;
+pub(in crate::app) use transfer::TransferStart;
+use transfer::{Action, Order};
 use tray::Tray;
 use wear::Wear;
 
 mod timer;
+mod transfer;
 mod update;
 
 use timer::Timer;
@@ -418,20 +424,6 @@ enum Ending {
     Running,
     ForSetup,
     ForReset,
-    /// To start again without administrator rights (DESIGN.md: File
-    /// operations).
-    WithoutAdministrator,
-}
-
-/// The delete that a failure report's Retry gave this copy, which runs as
-/// administrator (DESIGN.md: File operations).
-enum AdministratorDelete {
-    None,
-    /// Waits until the queue that this window restores is ready.
-    Waiting(DeleteAgain),
-    /// The delete runs; once it ends, and its report closes, Gozler starts
-    /// again without administrator rights.
-    Returning(OperationId),
 }
 
 enum Reveal {
@@ -502,7 +494,7 @@ pub(crate) struct MainWindow {
     pub(super) settings: SettingsBridge,
     /// A Paste whose thread reads the clipboard.
     pasting: RefCell<HashMap<OperationId, PathBuf>>,
-    /// The file operations' queue and the transfer pane, which
+    /// The file operations' queue and their page, which
     /// only the first window has (DESIGN.md: Interrupted operations).
     file_operations: OnceCell<FileOperations>,
     /// The open Viewers (DESIGN.md: The Viewer).
@@ -523,12 +515,8 @@ pub(crate) struct MainWindow {
     modal_running: Cell<bool>,
     operation_delivery: RefCell<Option<OperationDelivery>>,
     delivering_operations: Cell<bool>,
-    administrator_delete: RefCell<AdministratorDelete>,
     /// Multi-Rename's fields and the batches Undo reverses, until Exit.
     multi_rename: RefCell<multi_rename::Session>,
-    /// The last delete or move that the Unlock dialog started, so what it
-    /// leaves does not open the dialog again.
-    unlocking: Cell<Option<OperationId>>,
     /// What the status bar says of the last Unlock, for a moment.
     unlocked: RefCell<Option<(String, crate::core::status_bar::Notice)>>,
     shutdown: RefCell<Option<win::window::Shutdown>>,
@@ -583,6 +571,11 @@ impl OperationDelivery {
 /// applied, because its loop dispatches the next wakes (DESIGN.md: window
 /// rule 13).
 enum ModalStep {
+    /// What the person asked for on the File operations page, and what it
+    /// asks first.
+    Page(PageAction, Question),
+    /// Asks before files run again.
+    Retry(Arc<Retrial>, Question),
     Request(StartupRequest),
     /// Asks whether to download the setup that the fix found.
     ConfirmSetup,
@@ -608,12 +601,13 @@ enum ModalStep {
     EnterFirst(ChunkAsk),
     /// A file operation's retained failure dialog.
     Operation(OperationDialog),
-    /// Who uses the selection, or what a delete or a move left.
+    /// Who uses the selection, or the files of a Retry.
     Unlock(Box<super::work::unlock::Answer>),
     PreparedFailure(PreparedFailure),
     Synchronize(OperationId),
-    /// The delete that a failure report's Retry asked for has ended.
-    ReturnWithoutAdministrator,
+    /// The dialog of a waiting copy or move, which the queue holds until it
+    /// closes, over these entries.
+    Edit(OperationId, Vec<PathBuf>),
     /// Restore selection, or `command` that loaded a selection, found
     /// `found` of the `named` entries it selects.
     Restored {
@@ -717,9 +711,7 @@ impl MainWindow {
             modal_running: Cell::new(false),
             operation_delivery: RefCell::new(None),
             delivering_operations: Cell::new(false),
-            administrator_delete: RefCell::new(AdministratorDelete::None),
             multi_rename: RefCell::default(),
-            unlocking: Cell::new(None),
             unlocked: RefCell::new(None),
         });
         let hwnd = win::window::create_window(class, Rc::clone(&window), placement)
@@ -1186,6 +1178,12 @@ impl MainWindow {
                 }
             }
         }
+        if let Some(operations) = self.file_operations.get() {
+            let searches = self.slow_global(Surface::Main) == Some(Awaited::Holders);
+            operations.show_waiting(
+                searches.then(|| crate::core::work::waiting(self.model.borrow().strings(), None)),
+            );
+        }
         let waiting = self.main_waiting().map(|awaited| JobCaption {
             text: crate::core::work::waiting(self.model.borrow().strings(), None),
             progress: captions::JobProgress::Unmeasured,
@@ -1242,9 +1240,11 @@ impl MainWindow {
                 .iter()
                 .map(|caption| (StatusSlot::Center, StatusEntry::Indexing(caption))),
         );
-        if let Some(transfer) = &status.transfer {
-            entries.push((StatusSlot::Center, StatusEntry::Transfer(transfer)));
-        }
+        let queue = QueueCaptions {
+            transfer: status.transfer.as_ref(),
+            warning: status.warning.as_ref(),
+        };
+        entries.push((StatusSlot::Center, StatusEntry::Transfer(queue)));
         if controls.status.render(&entries, layout.as_ref()) {
             self.home().focus();
         }
@@ -1407,7 +1407,7 @@ impl MainWindow {
                 .work
                 .borrow_mut()
                 .shell
-                .start_as_administrator(AdministratorStart::Show(entry), self.data_dir.clone());
+                .start_as_administrator(entry, self.data_dir.clone());
             self.poll_work(hwnd);
         }
         true
@@ -1694,20 +1694,12 @@ impl MainWindow {
             let model = self.model.borrow();
             (model.mode(), model.panes())
         };
-        let mut captions = metrics.captions;
-        if panes.inspector && panes.content == crate::core::layout::InspectorContent::Transfers {
-            captions.transfers_height = self
-                .file_operations
-                .get()
-                .and_then(FileOperations::min_height)
-                .unwrap_or_default();
-        }
         let layout = Layout::compute(
             client,
             metrics.dpi,
             metrics.font_height,
             status_height,
-            &captions,
+            &metrics.captions,
             mode,
             &panes,
         );
@@ -1720,10 +1712,9 @@ impl MainWindow {
         let search = layout.search();
         let filters = search.and_then(|search| search.filters.as_ref());
         let show_filters = search.and_then(|search| search.show_filters);
-        let transfers = panes.content == crate::core::layout::InspectorContent::Transfers;
-        let maximized = panes.inspector && transfers && panes.maximized;
+        let covered = layout.page.is_some();
         let placed_inspector = layout.inspector();
-        let selection_inspector = placed_inspector.filter(|_| !transfers);
+        let shown_inspector = placed_inspector.filter(|_| !covered);
         let strip = [
             controls.search.row.input.hwnd(),
             controls.search.row.tools.hwnd(),
@@ -1772,18 +1763,16 @@ impl MainWindow {
             moves.push((pane.show.hwnd(), show));
         }
         let inspector = &controls.inspector;
-        let inspector_moved = created
-            .layout
-            .borrow()
-            .as_ref()
-            .is_none_or(|previous| previous.inspector() != placed_inspector);
+        let inspector_moved = created.layout.borrow().as_ref().is_none_or(|previous| {
+            previous.page.is_some() || previous.inspector() != placed_inspector
+        });
         // The inspector's texts are fitted again only when it moved or its
         // size changed, because fitting them measures each text. Their
         // controls move in this batch with the others (DESIGN.md: Painting).
-        let inspector_fit = selection_inspector
+        let inspector_fit = shown_inspector
             .filter(|_| inspector_moved)
             .map(|placed| self.controls().inspector.inspector_fit(self, placed));
-        if let Some(placed) = selection_inspector {
+        if let Some(placed) = shown_inspector {
             moves.push((inspector.icon.hwnd(), placed.icon));
             moves.push((inspector.hide.hwnd(), placed.hide));
             moves.push((inspector.copy_path.hwnd(), placed.copy_path));
@@ -1809,7 +1798,7 @@ impl MainWindow {
                 .zip(layout.dividers.iter().copied()),
         );
         for control in strip {
-            shown.push((control, search.is_some() && !maximized));
+            shown.push((control, search.is_some() && !covered));
         }
         for side in Side::BOTH {
             let placed = match &layout.body {
@@ -1828,14 +1817,14 @@ impl MainWindow {
             }
         );
         for button in controls.key_bar.buttons {
-            shown.push((button.hwnd(), key_bar_shown && !maximized));
+            shown.push((button.hwnd(), key_bar_shown && !covered));
         }
-        let visible = filters.is_some() && !maximized;
+        let visible = filters.is_some() && !covered;
         for control in [pane.title.hwnd(), pane.tools.hwnd(), pane.pane] {
             shown.push((control, visible));
         }
-        shown.push((pane.show.hwnd(), show_filters.is_some() && !maximized));
-        let visible = selection_inspector.is_some();
+        shown.push((pane.show.hwnd(), show_filters.is_some() && !covered));
+        let visible = shown_inspector.is_some();
         for control in [
             inspector.icon.hwnd(),
             inspector.heading.hwnd(),
@@ -1845,15 +1834,9 @@ impl MainWindow {
             shown.push((control, visible));
         }
         shown.extend(inspector.buttons.map(|button| (button.hwnd(), visible)));
-        inspector.prepare_fields(
-            self,
-            selection_inspector,
-            inspector_fit,
-            &mut moves,
-            &mut shown,
-        );
+        inspector.prepare_fields(self, shown_inspector, inspector_fit, &mut moves, &mut shown);
         for (index, divider) in controls.dividers.iter().enumerate() {
-            shown.push((divider.hwnd(), index < layout.dividers.len() && !maximized));
+            shown.push((divider.hwnd(), index < layout.dividers.len() && !covered));
         }
         let message = self.list_message();
         let message_focus_lost = controls.search.prepare_message(
@@ -1864,15 +1847,7 @@ impl MainWindow {
             &mut shown,
         );
         if let Some(operations) = self.file_operations.get() {
-            let view = self.model.borrow().operation_view();
-            operations.prepare_place(
-                placed_inspector.filter(|_| transfers).map(|i| i.area),
-                panes.flipped,
-                maximized,
-                view,
-                &mut moves,
-                &mut shown,
-            );
+            operations.prepare_place(layout.page, &mut moves, &mut shown);
         }
         let search_width = search.map(|placed| {
             (
@@ -1929,10 +1904,10 @@ impl MainWindow {
         controls
             .status
             .place_in_window(&layout.status, &status.right, status.memory.as_ref());
-        controls.status.set_visible(!maximized);
+        controls.status.set_visible(!covered);
         created.layout.replace(Some(layout));
         if message_focus_lost {
-            controls.search.row.input.hwnd().focus();
+            self.home().focus();
         }
         self.update_status();
         if grow && !hwnd.is_minimized() {
@@ -1998,6 +1973,11 @@ impl MainWindow {
                 text_selected: self.panel(side).filter.has_selected_text(),
             };
         }
+        if let Some(find) = (self.page_find()).filter(|find| control == Some(find.hwnd())) {
+            return Focus::PageFind {
+                text_selected: find.has_selected_text(),
+            };
+        }
         match control {
             Some(control) if control == controls.search.row.input.hwnd() => Focus::SearchBox {
                 text_selected: controls.search.row.input.has_selected_text(),
@@ -2032,6 +2012,10 @@ impl MainWindow {
         self.focus_of(Hwnd::focused())
     }
 
+    fn page_find(&self) -> Option<Edit> {
+        self.file_operations.get()?.find()
+    }
+
     /// The inspector value that has the focus, if one has it.
     fn focused_value(&self) -> Option<Edit> {
         Hwnd::focused().and_then(|focused| self.controls().inspector.value(focused))
@@ -2050,7 +2034,8 @@ impl MainWindow {
     ) -> Vec<(u16, bool, bool)> {
         let focus = context.focus;
         let model = self.model.borrow();
-        let global_cancel = self.main_waiting().is_some_and(Awaited::can_cancel);
+        let global_cancel =
+            !model.page_shown() && self.main_waiting().is_some_and(Awaited::can_cancel);
         let state = State {
             model: &model,
             operations_ready: self.file_operations.get().is_some(),
@@ -2100,6 +2085,10 @@ impl MainWindow {
         if !self.selection_context_current(context) {
             return;
         }
+        // Before the selection of a hidden list is read for the item.
+        if item.is_covered(&self.model.borrow(), context.focus) {
+            return;
+        }
         if self.selection_command_disabled(context.list, item, context.focus) {
             return;
         }
@@ -2137,7 +2126,7 @@ impl MainWindow {
         if !enabled {
             return;
         }
-        if item == MenuItem::Mode(mode) {
+        if item == MenuItem::Mode(mode) && !self.model.borrow().page_is_open() {
             return;
         }
         if mode == Mode::Commander {
@@ -2219,6 +2208,11 @@ impl MainWindow {
                         self.cancel_copy(hwnd);
                         return self.copy_text(hwnd, self.panel(active).filter.selected_text());
                     }
+                    Focus::PageFind { .. } => {
+                        self.cancel_copy(hwnd);
+                        let text = self.page_find().and_then(Edit::selected_text);
+                        return self.copy_text(hwnd, text);
+                    }
                     Focus::List
                     | Focus::RangeFilter
                     | Focus::Panel
@@ -2242,6 +2236,12 @@ impl MainWindow {
                     Focus::PathBox { .. } => return self.panel(active).path.select_all(),
                     Focus::PanelSearch { .. } => return self.panel(active).search.select_all(),
                     Focus::PanelFilter { .. } => return self.panel(active).filter.select_all(),
+                    Focus::PageFind { .. } => {
+                        if let Some(find) = self.page_find() {
+                            find.select_all();
+                        }
+                        return;
+                    }
                     Focus::List
                     | Focus::RangeFilter
                     | Focus::Panel
@@ -2313,6 +2313,10 @@ impl MainWindow {
                         .load_selection(self, hwnd, active, command);
                 }
                 CommandId::Find => {
+                    if let Some(find) = self.page_find() {
+                        find.hwnd().focus();
+                        return find.select_all();
+                    }
                     if mode == Mode::Commander {
                         return self.controls().panels.find_in_panel(self, hwnd, active);
                     }
@@ -2372,7 +2376,7 @@ impl MainWindow {
                 CommandId::CloseTab => return controls.panels.close_tab(self, active, None),
                 CommandId::Cut => return self.copy(hwnd, list, ClipboardFormat::CutFiles),
                 CommandId::Paste => return self.paste(list),
-                CommandId::FileOperations => return self.show_operations(None),
+                CommandId::FileOperations => return self.toggle_page(),
                 CommandId::Commander => {
                     return self.show_mode(hwnd, Mode::Commander);
                 }
@@ -2978,18 +2982,21 @@ impl MainWindow {
                     }
                 }
                 ModalStep::Operation(dialog) => {
-                    if self.operation_dialog(hwnd, dialog) {
+                    let OperationDialog::Report(id) = dialog;
+                    if self.report_failure(id) {
                         break;
                     }
                 }
-                ModalStep::Unlock(answer) => {
-                    if self.unlock(hwnd, *answer) {
-                        break;
-                    }
-                }
+                ModalStep::Unlock(answer) => self.unlock(hwnd, *answer),
                 ModalStep::PreparedFailure(prepared) => self.show_prepared_failure(hwnd, prepared),
                 ModalStep::Synchronize(id) => self.synchronize_folders(hwnd, Some(id)),
-                ModalStep::ReturnWithoutAdministrator => self.return_without_administrator(hwnd),
+                ModalStep::Edit(id, entries) => self.edit_transfer(hwnd, id, entries),
+                ModalStep::Page(action, question) => {
+                    if win::dialog::ask(hwnd, &question) {
+                        self.run_page_action(hwnd, action);
+                    }
+                }
+                ModalStep::Retry(retrial, question) => self.ask_retry(hwnd, retrial, &question),
                 ModalStep::Restored {
                     command,
                     named,
@@ -3295,6 +3302,7 @@ impl MainWindow {
                 self.redraw_icons(&changed);
             }
         }
+        self.accept_drives(hwnd);
         self.accept_told_selections(hwnd);
         if !self.update_live() {
             return;
@@ -3505,7 +3513,9 @@ impl MainWindow {
         for (purpose, id, prepared) in prepared {
             self.defer(hwnd, ModalStep::PreparedPaths(purpose, id, prepared));
         }
+        self.take_retrial(hwnd);
         self.take_unlock_answers(hwnd);
+        self.take_priced();
         let paired = self.created().work.borrow_mut().settings.take_pairing();
         if let Some((id, local, paired)) = paired {
             self.defer(hwnd, ModalStep::Paired(id, local, paired));
@@ -3704,20 +3714,12 @@ impl MainWindow {
     /// A press on the status bar's transfer entry (DESIGN.md: Status bar).
     fn on_transfer_click(&self, hwnd: Hwnd, click: Click) {
         match click {
-            Click::Open => self.open_transfers(),
-            Click::Maximize => {
-                self.open_transfers();
-                let accepted = self.model.borrow_mut().maximize_transfers();
-                self.apply(hwnd, accepted);
+            Click::Open => self.open_page(),
+            Click::Warning => {
+                let warning = self.model.borrow().transfer_warning();
+                self.attend_page(warning.map_or_else(Vec::new, |warning| warning.operations));
             }
             Click::Menu => self.transfer_menu(hwnd),
-        }
-    }
-
-    /// Shows File transfers, which a pane that shows already keeps as it is.
-    fn open_transfers(&self) {
-        if !self.model.borrow().transfers_shown() {
-            self.show_operations(None);
         }
     }
 
@@ -3737,13 +3739,7 @@ impl MainWindow {
         // The menu runs its own message loop, so nothing is borrowed here.
         let chosen = win::menu::Menu::track_popup(hwnd, &nodes, point, &[], None);
         match chosen.and_then(QueueAction::from_id) {
-            Some(QueueAction::Report) => {
-                self.show_operations(Some(id));
-                self.model
-                    .borrow_mut()
-                    .select_operation(crate::core::file_operations::Detail::Report(id));
-                self.refresh_operations();
-            }
+            Some(QueueAction::Report) => self.open_page(),
             Some(action) => self.act_operation(id, action),
             None => {}
         }
@@ -3820,6 +3816,11 @@ impl MainWindow {
     /// A key that the control `target` gives a meaning (DESIGN.md:
     /// window rule 8). Returns whether the window took it.
     fn on_key(&self, hwnd: Hwnd, target: Hwnd, mut keystroke: Keystroke) -> bool {
+        // The File operations page had the key first, and what it covers takes
+        // none.
+        if self.model.borrow().page_shown() {
+            return false;
+        }
         if keystroke == Keystroke::plain(commands::Key::Escape) {
             let active = self.model.borrow().active_list();
             if self.matching_selection_pending(active) {
@@ -3856,20 +3857,7 @@ impl MainWindow {
                 }
             }
         }
-        if self
-            .file_operations
-            .get()
-            .is_some_and(|ops| ops.key(target, keystroke))
-        {
-            return true;
-        }
-        if keystroke.key == commands::Key::Tab
-            && (self
-                .file_operations
-                .get()
-                .is_some_and(|ops| ops.contains(target))
-                || self.controls().status.contains(target))
-        {
+        if keystroke.key == commands::Key::Tab && self.controls().status.contains(target) {
             return false;
         }
         // Shift+Space types a space in the quick search box, as Space does,
@@ -4381,22 +4369,6 @@ impl MainWindow {
         let operations = FileOperations::new(hwnd, queue, strings);
         operations.set_transfer_limit(self.model.borrow().choices().transfers_per_device);
         let _ = self.file_operations.set(operations);
-        let waiting = std::mem::replace(
-            &mut *self.administrator_delete.borrow_mut(),
-            AdministratorDelete::None,
-        );
-        if let AdministratorDelete::Waiting(delete) = waiting {
-            let id = self.start_operation(
-                Request::Delete {
-                    sources: delete.sources,
-                },
-                None,
-            );
-            if let Some(id) = id.filter(|_| !delete.keeps_administrator) {
-                self.administrator_delete
-                    .replace(AdministratorDelete::Returning(id));
-            }
-        }
         self.controls().key_bar.update_key_bar(self);
         // Enrichment may have woken before adoption; explicitly read the restored state.
         hwnd.post(QUEUE_CHANGED);
@@ -4445,7 +4417,7 @@ impl MainWindow {
 
     /// Reads the queue after it changed, and runs what the model decides:
     /// the queue's steps first, then the lists', the dialogs, which wait
-    /// for [`Message::Deferred`], the transfer pane's, and the
+    /// for [`Message::Deferred`], the File operations page's, and the
     /// sources' last, because a drop's source can deliver messages while
     /// it is told.
     fn on_operations(&self, hwnd: Hwnd) {
@@ -4465,32 +4437,32 @@ impl MainWindow {
                             self.model.borrow_mut().file_operation_started(id, source);
                         }
                     }
-                    super::work::QueueAccepted::Submitted(id, true) => {
+                    super::work::QueueAccepted::Submitted(id) => {
                         self.model.borrow_mut().operation_submitted(id);
                     }
-                    super::work::QueueAccepted::Submitted(_, false)
+                    super::work::QueueAccepted::Editing(id, Some(entries)) => {
+                        self.defer(hwnd, ModalStep::Edit(id, entries));
+                    }
+                    super::work::QueueAccepted::Editing(_, None) => operations.edit_refused(),
+                    super::work::QueueAccepted::Saved(id, true, cost) => {
+                        self.show_cost(id, cost);
+                        self.model.borrow_mut().expect_destination(id);
+                    }
+                    super::work::QueueAccepted::Saved(_, false, _)
                     | super::work::QueueAccepted::Moved(_, _) => {}
                 }
             }
             let taken = operations.taken();
             let snapshot = operations.snapshot();
-            // A delete that ends without a report returns now; one with a
-            // report returns when the report closes.
-            if let Some(id) = self.returns_after()
-                && snapshot.iter().any(|operation| {
-                    operation.id == id
-                        && matches!(&operation.state, gozler_fileops::State::Ended(outcome)
-                            if !crate::core::file_operations::reports(outcome))
-                })
-            {
-                self.administrator_delete_ended(hwnd, id);
-            }
             self.keep_ended_renames();
-            self.model.borrow_mut().observe_operations(
-                snapshot,
-                Arc::clone(&taken),
-                Instant::now(),
-            );
+            let mut model = self.model.borrow_mut();
+            model.set_local_drives(operations.local_drives());
+            model.observe_operations(snapshot, Arc::clone(&taken), Instant::now());
+            let noted = model.note_destinations();
+            drop(model);
+            if let Some(noted) = noted {
+                self.apply(hwnd, noted);
+            }
             if !self.model.borrow().shows_taken(&taken) {
                 self.show_taken(hwnd, taken);
             }
@@ -4502,46 +4474,8 @@ impl MainWindow {
             .work
             .borrow_mut()
             .retire(operations.take_retired());
-        use super::file_operations::PaneAction;
         for action in operations.take_actions() {
-            match action {
-                PaneAction::Select(detail) => self.model.borrow_mut().select_operation(detail),
-                PaneAction::Command(id, QueueAction::Report) => self
-                    .model
-                    .borrow_mut()
-                    .select_operation(crate::core::file_operations::Detail::Report(id)),
-                PaneAction::Command(id, QueueAction::Clear) => {
-                    self.model.borrow_mut().operation_reported(id);
-                }
-                PaneAction::Command(id, QueueAction::Continue)
-                    if operations.operation(id).is_some_and(|operation| {
-                        matches!(*operation.request, Request::Synchronize { .. })
-                    }) =>
-                {
-                    self.defer(hwnd, ModalStep::Synchronize(id));
-                }
-                PaneAction::Command(id, action) => self.act_operation(id, action),
-                PaneAction::Move(id, before) => operations.move_before(id, before),
-                PaneAction::CancelAll => {
-                    self.dropping.borrow_mut().clear();
-                    self.cancel_paste(None);
-                    operations.cancel_all();
-                }
-                PaneAction::CloseReport => self.model.borrow_mut().close_operation_report(),
-                PaneAction::Log(text) => self.log_error(text),
-                PaneAction::Collapse | PaneAction::Maximize | PaneAction::Flip => {
-                    let accepted = {
-                        let mut model = self.model.borrow_mut();
-                        match action {
-                            PaneAction::Collapse => model.collapse_inspector(),
-                            PaneAction::Maximize => model.maximize_inspector(),
-                            PaneAction::Flip => model.flip_transfers(),
-                            _ => unreachable!(),
-                        }
-                    };
-                    self.apply(hwnd, accepted);
-                }
-            }
+            self.on_page_action(hwnd, action);
         }
         let released = self.model.borrow_mut().next_operation_release();
         self.run_queue_steps(released);
@@ -4607,6 +4541,7 @@ impl MainWindow {
                 OperationEffect::Progress(progress) => {
                     self.refresh_operations();
                     self.show_progress(hwnd, progress);
+                    self.tell_failures(hwnd);
                 }
                 OperationEffect::Source(step) => {
                     if let Some(operations) = self.file_operations.get() {
@@ -4724,41 +4659,147 @@ impl MainWindow {
         }
     }
 
-    /// Opens File operations explicitly, with `select` selected.
-    fn show_operations(&self, select: Option<OperationId>) {
-        self.controls().inspector.remember_inspector_focus(self);
-        let accepted = {
-            let mut model = self.model.borrow_mut();
-            if self.file_operations.get().is_some() {
-                model.open_transfer_selection(select);
-            }
-            model.show_transfers()
-        };
-        self.apply(self.controls().search.row.input.hwnd().parent(), accepted);
-        if let Some(operations) = self.file_operations.get() {
-            let view = self.model.borrow().operation_view();
-            if let Some(view) = view {
-                operations.show(view);
-            }
-            self.created()
-                .work
-                .borrow_mut()
-                .retire(operations.take_retired());
+    fn toggle_page(&self) {
+        if self.model.borrow().page_is_open() {
+            self.model.borrow_mut().close_page();
+            self.refresh_operations();
+        } else {
+            self.open_page();
         }
     }
 
-    /// Refreshes the transfer pane without opening it.
+    /// Opens the File operations page on what the core chooses. A page that
+    /// is open already stays as it is.
+    fn open_page(&self) {
+        let made = (self.file_operations.get()).is_some_and(FileOperations::make_page);
+        if made && !self.model.borrow().page_is_open() {
+            self.model.borrow_mut().open_page();
+            self.refresh_operations();
+        }
+    }
+
+    /// Shows the follower's newest sheet on the page, and brings the page to
+    /// the front or takes it away when the model says so. The page has its
+    /// texts before it shows, so it never shows empty.
     fn refresh_operations(&self) {
         self.start_list_passes();
-        if let Some(operations) = self.file_operations.get() {
-            let view = self.model.borrow().operation_view();
-            if let Some(view) = view {
-                operations.refresh(view);
+        let Some(operations) = self.file_operations.get() else {
+            return;
+        };
+        let now = Instant::now();
+        let wanted = self.model.borrow_mut().follow_drives(now);
+        self.created().work.borrow_mut().drives.follow(wanted, now);
+        let page = self.model.borrow().page();
+        let shows = page.is_some();
+        if let Some((next, current)) = page {
+            let cards = self.model.borrow().drive_cards();
+            operations.show_drives(cards);
+            operations.show(next, current);
+            self.price_shown();
+        }
+        self.created()
+            .work
+            .borrow_mut()
+            .retire(operations.take_retired());
+        let covered =
+            (self.created().layout.borrow().as_ref()).is_some_and(|layout| layout.page.is_some());
+        if shows != covered {
+            let controls = self.controls();
+            if shows {
+                controls.inspector.remember_inspector_focus(self);
             }
-            self.created()
-                .work
-                .borrow_mut()
-                .retire(operations.take_retired());
+            let accepted = self.model.borrow().page_turned();
+            self.apply(controls.search.row.input.hwnd().parent(), accepted);
+        }
+    }
+
+    /// Shows on the drive cards what was read since the last call.
+    fn accept_drives(&self, hwnd: Hwnd) {
+        let now = Instant::now();
+        let answers = self.created().work.borrow_mut().drives.take(now);
+        if answers.is_empty() {
+            return;
+        }
+        let wanted = self.model.borrow_mut().accept_drives(answers);
+        self.created().work.borrow_mut().drives.follow(wanted, now);
+        if let Some(operations) = self.file_operations.get() {
+            let cards = self.model.borrow().drive_cards();
+            operations.show_drives(cards);
+        }
+        self.note_saved_state(hwnd);
+    }
+
+    fn on_page_action(&self, hwnd: Hwnd, action: PageAction) {
+        match action {
+            PageAction::Change(change) => self.model.borrow_mut().change_page(change),
+            PageAction::Close => {
+                self.model.borrow_mut().close_page();
+                self.refresh_operations();
+            }
+            PageAction::Move(id, before) => {
+                if let Some(operations) = self.file_operations.get() {
+                    operations.move_before(id, before);
+                }
+            }
+            PageAction::Log(text) => self.log_error(text),
+            PageAction::Retry(files, how) => self.press_retry(files, how),
+            PageAction::Run(..) | PageAction::Clear(..) => match self.page_question(&action) {
+                Some(question) => self.defer(hwnd, ModalStep::Page(action, question)),
+                None => self.run_page_action(hwnd, action),
+            },
+        }
+    }
+
+    /// What the page asks before `action`.
+    fn page_question(&self, action: &PageAction) -> Option<Question> {
+        let (model, numbers) = (self.model.borrow(), self.numbers.borrow());
+        let words = Words {
+            strings: model.strings(),
+            numbers: &*numbers,
+            windows: &|code| win::error_text(&std::io::Error::from_raw_os_error(code as i32)),
+        };
+        match action {
+            PageAction::Run(command, targets) => (self.file_operations.get()?)
+                .with_sheet(|sheet| sheet.question(&words, *command, targets))?,
+            PageAction::Clear(lists, rows) => lists.question(&words, rows.as_deref()),
+            PageAction::Change(_)
+            | PageAction::Close
+            | PageAction::Move(..)
+            | PageAction::Retry(..)
+            | PageAction::Log(_) => None,
+        }
+    }
+
+    /// Carries out what the person asked of the queue, after they agreed.
+    fn run_page_action(&self, hwnd: Hwnd, action: PageAction) {
+        let Some(operations) = self.file_operations.get() else {
+            return;
+        };
+        let (command, targets) = match action {
+            PageAction::Run(command, targets) => (command, targets),
+            PageAction::Clear(lists, rows) => {
+                return operations.clear(retries::Chosen::Files(lists, rows));
+            }
+            _ => return,
+        };
+        let steps = operations.with_sheet(|sheet| sheet.steps(command, &targets));
+        for step in steps.unwrap_or_default() {
+            match step {
+                Step::Continue(id)
+                    if operations.operation(id).is_some_and(|operation| {
+                        matches!(*operation.request, Request::Synchronize { .. })
+                    }) =>
+                {
+                    self.defer(hwnd, ModalStep::Synchronize(id));
+                    continue;
+                }
+                Step::Cancel(id) => {
+                    self.abandon_drop(id);
+                    self.cancel_paste(Some(id));
+                }
+                _ => {}
+            }
+            operations.step(step);
         }
     }
 
@@ -4777,35 +4818,17 @@ impl MainWindow {
         }
     }
 
-    /// Reads a running operation's counts, which change without a wake.
-    fn poll_operations(&self, _hwnd: Hwnd) {
+    /// Reads a running operation's counts, which change without a wake, and
+    /// finds the drives that take too long to answer.
+    fn poll_operations(&self, hwnd: Hwnd) {
         let Some(operations) = self.file_operations.get() else {
             return;
         };
+        self.accept_drives(hwnd);
         operations.request_refresh();
         self.refresh_operations();
-    }
-
-    /// Shows the retained failure without holding model borrows across its message loop.
-    fn operation_dialog(&self, _hwnd: Hwnd, dialog: OperationDialog) -> bool {
-        match dialog {
-            OperationDialog::Report(id) => {
-                let transfer = self.model.borrow().operation_is_transfer(id);
-                if transfer {
-                    self.show_operations(Some(id));
-                    self.model
-                        .borrow_mut()
-                        .select_operation(crate::core::file_operations::Detail::Report(id));
-                    self.refresh_operations();
-                    return false;
-                }
-                !self.search_holders(id) && self.report_failure(id)
-            }
-            OperationDialog::Stopped(id) => {
-                self.search_holders(id);
-                false
-            }
-        }
+        // The peak of a server comes with the counts.
+        self.note_saved_state(hwnd);
     }
 
     /// Prepares the report of the ended operation `id`, unless it was shown;
@@ -4819,11 +4842,7 @@ impl MainWindow {
             return false;
         };
         self.created().work.borrow_mut().operations.prepare_report(
-            Reporting {
-                operation,
-                strings,
-                may_retry_as_administrator: win::instance::may_run_as_administrator(),
-            },
+            Reporting { operation, strings },
             self.numbers.borrow().clone(),
         );
         true
@@ -4836,32 +4855,17 @@ impl MainWindow {
             .operation_outcome(prepared.id)
             .is_some_and(|outcome| Arc::ptr_eq(&outcome, &prepared.outcome));
         if current {
-            let mut retry = None;
             if let Some(failure) = prepared.failure.take() {
-                let (failure, chosen) =
+                let failure =
                     super::file_operations::show_failure(hwnd, &prepared.strings, failure);
                 prepared.failure = Some(failure);
-                retry = chosen;
             }
             if self.shutdown.borrow().is_none() {
                 self.model.borrow_mut().operation_reported(prepared.id);
                 self.start_list_passes();
                 hwnd.post(QUEUE_CHANGED);
-                if let Some(delete) = retry {
-                    // The copy replaces this window (DESIGN.md: File operations).
-                    self.created()
-                        .work
-                        .borrow_mut()
-                        .shell
-                        .start_as_administrator(
-                            AdministratorStart::Delete(delete),
-                            self.data_dir.clone(),
-                        );
-                    self.poll_work(hwnd);
-                }
             }
         }
-        self.administrator_delete_ended(hwnd, prepared.id);
         let mut retired = Retirement::default();
         retired.push(prepared, crate::core::work::INLINE_ITEMS + 1);
         self.created().work.borrow_mut().retire(retired);
@@ -4879,12 +4883,14 @@ impl MainWindow {
                 policy,
                 sources,
                 destination,
+                left_out: Vec::new(),
             }
         } else {
             Request::Copy {
                 policy,
                 sources,
                 destination,
+                left_out: Vec::new(),
             }
         }
     }
@@ -4955,33 +4961,6 @@ impl MainWindow {
         self.created().work.borrow_mut().retire(retired);
     }
 
-    fn ask_transfer(
-        &self,
-        hwnd: Hwnd,
-        start: TransferStart,
-        moves: bool,
-    ) -> Option<(Destination, TransferAction)> {
-        let (dialog, captions) = {
-            let model = self.model.borrow();
-            let strings = model.strings();
-            let mut captions = DialogCaptions::new(DialogId::Transfer, strings);
-            captions.title = start.title.clone();
-            if moves {
-                let ok = captions
-                    .items
-                    .iter_mut()
-                    .find(|(id, _)| *id == DialogItem::Ok.id());
-                if let Some((_, text)) = ok {
-                    *text = strings.text("file_operations.move").to_owned();
-                }
-            }
-            (Transfer::new(strings, start), captions)
-        };
-        win::dialog::run_modal(hwnd, DialogId::Transfer, &captions, &dialog)
-            .ok()
-            .and_then(|_| dialog.chosen())
-    }
-
     fn copy_to_folder(&self, _hwnd: Hwnd, moves: bool, list: List) {
         self.prepare_selected(list, PathAction::Transfer { moves });
     }
@@ -5001,11 +4980,11 @@ impl MainWindow {
         let side = place.side;
         let folder = start.folder.clone();
         let one = start.one.clone();
-        let Some((destination, action)) = self.ask_transfer(hwnd, start, moves) else {
-            self.retire_paths(sources);
+        let captions = DialogCaptions::transfer(self.model.borrow().strings(), moves);
+        let Some(order) = self.ask_transfer(hwnd, &captions, start, sources) else {
             return;
         };
-        let renamed = match (&destination, one) {
+        let renamed = match (&order.destination, one) {
             (Destination::Typed(path), Some(from)) if moves => {
                 let path = path.to_string_lossy().into_owned();
                 (panel::same_folder(&gozler_core::winpath::parent_of(&path), &folder))
@@ -5013,7 +4992,7 @@ impl MainWindow {
             }
             _ => None,
         };
-        let id = self.start_transfer(moves, sources, destination, action);
+        let id = self.start_transfer(moves, order);
         let follows = {
             let model = self.model.borrow();
             model.mode() == Mode::Commander && model.panels().place_is_current(place)
@@ -5035,38 +5014,43 @@ impl MainWindow {
         }
     }
 
-    fn start_transfer(
-        &self,
-        moves: bool,
-        mut sources: Vec<PathBuf>,
-        destination: Destination,
-        action: TransferAction,
-    ) -> Option<OperationId> {
+    fn start_transfer(&self, moves: bool, order: Order) -> Option<OperationId> {
+        let Order {
+            destination,
+            action,
+            going,
+            first,
+        } = order;
         let policy = match action {
-            TransferAction::Transfer(policy) => policy,
-            TransferAction::Synchronize { mirror } => {
+            Action::Transfer(policy) => policy,
+            Action::Synchronize { mirror } => {
                 let operations = self.file_operations.get()?;
-                let source = sources.pop().expect("Sync and Mirror require one folder");
+                let source = going
+                    .into_one()
+                    .expect("Sync and Mirror require one folder");
                 let settings = self.model.borrow().choices().speed.settings();
                 let id = operations.synchronize_to(source, destination, mirror, settings);
-                self.model.borrow_mut().file_operation_started(id, None);
+                let mut model = self.model.borrow_mut();
+                model.file_operation_started(id, None);
+                model.expect_destination(id);
+                drop(model);
+                if first {
+                    operations.run_first(id);
+                }
                 return Some(id);
             }
         };
-        let request = match moves {
-            true => Request::Move {
-                policy,
-                sources,
-                destination,
-            },
-            false => Request::Copy {
-                policy,
-                sources,
-                destination,
-            },
-        };
+        let (request, cost) = going.into_request(moves, policy, destination);
         self.remember_copy_policy(policy);
-        self.start_operation(request, None)
+        let id = self.start_operation(request, None)?;
+        self.model.borrow_mut().expect_destination(id);
+        if first && let Some(operations) = self.file_operations.get() {
+            operations.run_first(id);
+        }
+        if cost.is_some() {
+            self.model.borrow_mut().change_page(Change::Cost(id, cost));
+        }
+        Some(id)
     }
 
     fn copy_paths_to_folder(
@@ -5081,20 +5065,6 @@ impl MainWindow {
         };
         let start = {
             let model = self.model.borrow();
-            let strings = model.strings();
-            let (title, name_line, items_line) = if moves {
-                (
-                    "file_operations.move_to_title",
-                    "transfer.move_name",
-                    "transfer.move_items",
-                )
-            } else {
-                (
-                    "file_operations.copy_to_title",
-                    "transfer.copy_name",
-                    "transfer.copy_items",
-                )
-            };
             let one = (sources.len() == 1).then(|| {
                 first
                     .file_name()
@@ -5102,15 +5072,6 @@ impl MainWindow {
                     .to_string_lossy()
                     .into_owned()
             });
-            let line = match &one {
-                Some(name) => strings.format(name_line, &[name]),
-                None => strings.count(
-                    items_line,
-                    sources.len() as u64,
-                    &*self.numbers.borrow(),
-                    &[],
-                ),
-            };
             let folder = first
                 .parent()
                 .unwrap_or(first)
@@ -5118,33 +5079,29 @@ impl MainWindow {
                 .into_owned();
             let text = crate::core::panel::join(model.destination_folder().unwrap_or(&folder), "");
             TransferStart {
+                moves,
                 policy: model.choices().copy_policy,
-                mode: if moves {
-                    TransferMode::Move
-                } else {
-                    TransferMode::Copy { single_folder }
-                },
-                title: strings.text(title).to_owned(),
-                line,
                 selected: (0, text.encode_utf16().count()),
                 other: text.clone(),
                 text,
                 folder,
                 one,
+                single_folder,
+                edited: None,
             }
         };
-        let Some((destination, action)) = self.ask_transfer(hwnd, start, moves) else {
-            self.retire_paths(sources);
+        let captions = DialogCaptions::transfer(self.model.borrow().strings(), moves);
+        let Some(order) = self.ask_transfer(hwnd, &captions, start, sources) else {
             return;
         };
-        if let Destination::Folder(folder) = &destination {
+        if let Destination::Folder(folder) = &order.destination {
             let accepted = self
                 .model
                 .borrow_mut()
                 .set_destination_folder(folder.to_string_lossy().into_owned());
             self.apply(hwnd, accepted);
         }
-        self.start_transfer(moves, sources, destination, action);
+        self.start_transfer(moves, order);
     }
 
     /// Delete, and the list's `Delete` and `Shift+Delete`: the Delete
@@ -5404,8 +5361,8 @@ impl MainWindow {
     /// Brings the window forward with the search box focused and its text
     /// selected, so the person types the next search at once (DESIGN.md: Window
     /// lifetime, C24), or in Commander mode with the active panel's list focused
-    /// (DESIGN.md: Commander mode's window). While a dialog is open, the dialog
-    /// keeps the focus.
+    /// (DESIGN.md: Commander mode's window). A File operations page that is open
+    /// stays and takes the focus. While a dialog is open, the dialog keeps it.
     fn show_window(&self, hwnd: Hwnd) {
         // The columns fill when the window shows (DESIGN.md: Results list),
         // and a hidden window shows at the width it had, which no resize
@@ -5422,21 +5379,26 @@ impl MainWindow {
         if !hwnd.is_enabled() {
             return;
         }
-        self.home().focus();
-        let mode = self.model.borrow().mode();
-        if mode == Mode::Search {
-            self.controls().search.row.input.select_all();
+        let home = self.home();
+        home.focus();
+        let search = self.controls().search.row.input;
+        if home == search.hwnd() {
+            search.select_all();
         }
     }
 
-    /// The control that the shown mode focuses first: the search box, or the
-    /// active panel's list.
+    /// The control that takes the keyboard first: the File operations page's
+    /// while the page covers the rest, else the search box or the active
+    /// panel's list.
     fn home(&self) -> Hwnd {
         let controls = self.controls();
-        let (mode, active) = {
+        let (mode, active, covered) = {
             let model = self.model.borrow();
-            (model.mode(), model.panels().active())
+            (model.mode(), model.panels().active(), model.page_shown())
         };
+        if covered && let Some(home) = self.file_operations.get().and_then(FileOperations::home) {
+            return home;
+        }
         match mode {
             Mode::Search => controls.search.row.input.hwnd(),
             Mode::Commander => self.panel(active).list.hwnd(),
@@ -5617,42 +5579,6 @@ impl MainWindow {
         self.ending.get() == Ending::ForReset
     }
 
-    /// Has this copy, which runs as administrator, delete `delete`'s
-    /// sources once its queue is ready (DESIGN.md: File operations).
-    pub(super) fn delete_once_restored(&self, delete: DeleteAgain) {
-        self.administrator_delete
-            .replace(AdministratorDelete::Waiting(delete));
-    }
-
-    /// The delete after which Gozler starts again without administrator
-    /// rights.
-    fn returns_after(&self) -> Option<OperationId> {
-        match *self.administrator_delete.borrow() {
-            AdministratorDelete::Returning(id) => Some(id),
-            AdministratorDelete::None | AdministratorDelete::Waiting(_) => None,
-        }
-    }
-
-    fn administrator_delete_ended(&self, hwnd: Hwnd, id: OperationId) {
-        if self.returns_after() == Some(id) {
-            self.administrator_delete.replace(AdministratorDelete::None);
-            self.defer(hwnd, ModalStep::ReturnWithoutAdministrator);
-        }
-    }
-
-    /// Exits as File > Exit does, and [`super::run`] then starts Gozler
-    /// again without administrator rights. A person who keeps the running
-    /// file operations keeps this window.
-    fn return_without_administrator(&self, hwnd: Hwnd) {
-        self.exit(hwnd, Ending::WithoutAdministrator);
-    }
-
-    /// Whether the window exited to start again without administrator
-    /// rights.
-    pub(super) fn returns_without_administrator(&self) -> bool {
-        self.ending.get() == Ending::WithoutAdministrator
-    }
-
     /// Saves what changed since the last save: from another window, only
     /// what its Settings and its Language menu apply. A failure is shown
     /// once per session, and not while Windows ends the session.
@@ -5726,6 +5652,7 @@ impl MainWindow {
                     self.controls().panels.show_commander_after(self, hwnd);
                 }
             }
+            Timer::Failures => self.tell_failures(hwnd),
             Timer::OperationDelivery => {
                 hwnd.kill_timer(timer.id());
                 self.operation_timer.set(false);
@@ -5907,7 +5834,9 @@ impl WindowProc for MainWindow {
                 let saved = self.focus_on_activate.take();
                 let selects = {
                     let model = self.model.borrow();
-                    model.mode() == Mode::Search && model.choices().select_on_activate
+                    model.mode() == Mode::Search
+                        && !model.page_shown()
+                        && model.choices().select_on_activate
                 };
                 if from_another_program && selects {
                     search.hwnd().focus();
@@ -5924,6 +5853,8 @@ impl WindowProc for MainWindow {
                 if self.shortcuts.has_failures() {
                     hwnd.post_deferred();
                 }
+                // What failed while the window was behind is told here now.
+                hwnd.set_timer(Timer::Failures.id(), 1);
                 Some(LRESULT(0))
             }
             Message::Command(Command::Menu(id)) => {
@@ -6046,7 +5977,7 @@ impl WindowProc for MainWindow {
             }
             Message::VerticalScroll { .. } => None,
             Message::MouseWheel { delta, point }
-                if self.model.borrow().panes().filters
+                if self.controls().filters.pane.is_visible()
                     && self.controls().filters.pane.screen_rect().contains(point) =>
             {
                 self.controls()
@@ -6222,6 +6153,9 @@ impl WindowProc for MainWindow {
                 self.settings.include_summary_changed();
                 self.settings.include_preview_changed();
                 self.model.borrow_mut().operation_text_changed();
+                if let Some(operations) = self.file_operations.get() {
+                    operations.set_numbers(&self.numbers.borrow());
+                }
                 self.start_list_passes();
                 self.refresh_text(hwnd);
                 None

@@ -1,6 +1,7 @@
-//! Case folding for case-insensitive matching, in two forms: [`fold`], which
-//! keeps accents, for telling names apart as Windows does, and
-//! [`fold_accents`], which also drops them, for search.
+//! Case folding for case-insensitive matching, in three forms: [`fold`],
+//! which keeps accents, for telling names apart as Windows does,
+//! [`fold_accents`], which also drops them, for search, and
+//! [`fold_name_into`], for whether a file replaces the one of its name.
 //!
 //! Two tiers: an ASCII fast path (`A..=Z` → `+0x20`) and, for non-ASCII,
 //! canonical decomposition, a simple 1:1 Unicode lowercase of each scalar (the
@@ -41,6 +42,25 @@ use unicode_normalization::char::{
     canonical_combining_class, decompose_canonical, decompose_compatible,
 };
 use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+
+mod upper;
+
+pub use upper::upper;
+
+/// Appends `name` (WTF-8) to `out` as Windows compares names in a folder:
+/// each UTF-16 unit through [`upper()`], with no normalization. [`fold`] would
+/// take a file for one whose name only its normalization form tells apart,
+/// which a folder can hold beside it.
+pub fn fold_name_into(name: &[u8], out: &mut Vec<u8>) {
+    if name.is_ascii() {
+        out.extend(name.iter().map(u8::to_ascii_uppercase));
+        return;
+    }
+    for cp in CodePoints::new(name) {
+        let cp = u16::try_from(cp).map_or(cp, |unit| u32::from(upper(unit)));
+        encode_code_point(cp, out);
+    }
+}
 
 /// Folds `bytes` (WTF-8) into `out` (WTF-8), case-insensitively.
 pub fn fold_into(bytes: &[u8], out: &mut Vec<u8>) {

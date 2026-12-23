@@ -61,8 +61,20 @@ impl Drop for PipeSecurity {
 
 /// Builds the pipe `SECURITY_ATTRIBUTES` from the gozler SDDL.
 pub fn build_pipe_security() -> Result<PipeSecurity, WinError> {
-    let sddl = format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;{AUTH_USERS_ACCESS};;;AU)");
-    let wide = to_wide_nul(&sddl);
+    security(&format!(
+        "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;{AUTH_USERS_ACCESS};;;AU)"
+    ))
+}
+
+/// Of a pipe that only a process with administrator rights can open. The
+/// Administrators group of a process without them only denies, so the person's
+/// other programs cannot open it, although the person's own process made it.
+pub(crate) fn administrators_pipe_security() -> Result<PipeSecurity, WinError> {
+    security("D:P(A;;GRGW;;;BA)")
+}
+
+fn security(sddl: &str) -> Result<PipeSecurity, WinError> {
+    let wide = to_wide_nul(sddl);
 
     let mut descriptor: *mut c_void = ptr::null_mut();
     // SAFETY: `wide` is a NUL-terminated SDDL string; on success `descriptor`

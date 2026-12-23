@@ -180,9 +180,13 @@ impl Panels {
     }
 
     /// A side button of the mouse over the control `from`, or a key of the
-    /// keyboard. Returns whether Commander mode shows, which takes it.
+    /// keyboard. Returns whether the panels show, which take it.
     pub(super) fn navigate(&self, window: &MainWindow, from: Hwnd, way: Way) -> bool {
-        if window.model.borrow().mode() != Mode::Commander {
+        let shows_panels = {
+            let model = window.model.borrow();
+            model.mode() == Mode::Commander && !model.page_shown()
+        };
+        if !shows_panels {
             return false;
         }
         let side = (Side::BOTH.into_iter())

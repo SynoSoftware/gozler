@@ -13,12 +13,11 @@ use crate::core::query::{DateRange, DateRangeError, Day, SizeRange, SizeRangeErr
 use crate::core::text::{Numbers, Strings};
 use crate::core::typed::{self, Refusal};
 use crate::core::viewer::find::Query;
-use crate::win::controls::{Balloon, CheckBox, ComboBox, DropDownList, Edit, Tooltip};
+use crate::win::controls::{Balloon, CheckBox, ComboBox, DropDownList, Edit};
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
-use crate::win::gdi::{Font, TextMeter};
+use crate::win::gdi::Font;
 use crate::win::{self, Hwnd, window};
 use gozler_core::query::NameMask;
-use gozler_fileops::{Destination, Policy};
 use std::cell::{Cell, OnceCell, RefCell};
 
 /// The About Gozler dialog (DESIGN.md: C23).
@@ -531,279 +530,6 @@ impl DialogProc for CustomSize {
     }
 }
 
-/// Copy to folder… and Move to folder…: the destination as
-/// text, which only the text decides, so the dialog closes at once
-/// (DESIGN.md: Copy and Move).
-pub(super) struct Transfer {
-    line: String,
-    /// The box's text when it opens, and the part of it selected.
-    start: String,
-    selected: (usize, usize),
-    /// The active panel's folder, which a relative path is in.
-    folder: String,
-    /// The known folder prefix, which [`typed::destination`] keeps unexpanded.
-    other: RefCell<String>,
-    /// The name of the one entry it acts on; `None` for several.
-    one: Option<String>,
-    title: String,
-    characters: String,
-    reserved: String,
-    policy: Policy,
-    policies: [String; 4],
-    mode: TransferMode,
-    sync_hint: String,
-    mirror_hint: String,
-    chosen: RefCell<Option<(Destination, TransferAction)>>,
-}
-
-pub(super) enum TransferAction {
-    Transfer(Policy),
-    Synchronize { mirror: bool },
-}
-
-pub(super) enum TransferMode {
-    Copy { single_folder: bool },
-    Move,
-}
-
-/// What [`Transfer`] opens with.
-pub(super) struct TransferStart {
-    pub(super) policy: Policy,
-    pub(super) mode: TransferMode,
-    /// The dialog's title, which names its command.
-    pub(super) title: String,
-    /// What it acts on, such as "Copy report.pdf to:".
-    pub(super) line: String,
-    pub(super) text: String,
-    pub(super) selected: (usize, usize),
-    pub(super) folder: String,
-    pub(super) other: String,
-    pub(super) one: Option<String>,
-}
-
-impl Transfer {
-    pub(super) fn new(strings: &Strings, start: TransferStart) -> Transfer {
-        Transfer {
-            policy: start.policy,
-            policies: crate::core::file_operations::policy_names(strings).map(str::to_owned),
-            line: start.line,
-            start: start.text,
-            selected: start.selected,
-            folder: start.folder,
-            other: RefCell::new(start.other),
-            one: start.one,
-            title: start.title,
-            characters: strings.text("name.characters").to_owned(),
-            reserved: strings.text("name.reserved").to_owned(),
-            mode: start.mode,
-            sync_hint: strings.text("transfer.sync_hint").to_owned(),
-            mirror_hint: strings.text("transfer.mirror_hint").to_owned(),
-            chosen: RefCell::new(None),
-        }
-    }
-
-    pub(super) fn chosen(&self) -> Option<(Destination, TransferAction)> {
-        self.chosen.take()
-    }
-
-    fn path(dialog: Hwnd) -> Option<Edit> {
-        Edit::of_dialog(dialog, ControlId::TransferPath.id())
-    }
-
-    /// Copy or Move stays disabled while the box is empty.
-    fn update_ok(&self, dialog: Hwnd) {
-        let empty = Transfer::path(dialog).is_none_or(|path| path.text().trim().is_empty());
-        dialog::set_ok_enabled(dialog, !empty);
-        for id in [ControlId::TransferMirror, ControlId::TransferSync] {
-            if let Some(button) = dialog::item(dialog, id.id()) {
-                button.set_enabled(
-                    !empty
-                        && matches!(
-                            self.mode,
-                            TransferMode::Copy {
-                                single_folder: true
-                            }
-                        ),
-                );
-            }
-        }
-    }
-}
-
-impl DialogProc for Transfer {
-    fn init(&self, dialog: Hwnd) -> Opened {
-        if let Some(hint) = dialog::item(dialog, ControlId::TransferPolicyHint.id())
-            && let Ok(font) = Font::of(hint)
-        {
-            let rect = hint.rect_in(dialog);
-            let extra = TextMeter::new(&font).width(&hint.text()) - rect.width;
-            if extra > crate::core::layout::Px(0) {
-                dialog::widen(dialog, rect.x + crate::core::layout::Px(1), extra);
-            }
-        }
-        if let Some(line) = dialog::item(dialog, ControlId::TransferLine.id()) {
-            line.set_text(&self.line);
-        }
-        if let Some(path) = Transfer::path(dialog) {
-            path.hwnd().set_text(&self.start);
-            path.select(self.selected.0, self.selected.1);
-        }
-        if let Some(list) = DropDownList::of_dialog(dialog, ControlId::TransferPolicy.id()) {
-            let selected = Policy::ALL
-                .iter()
-                .position(|policy| *policy == self.policy)
-                .unwrap_or(0);
-            list.set_items(&self.policies, selected);
-        }
-        let buttons: Vec<_> = [ControlId::TransferMirror, ControlId::TransferSync]
-            .into_iter()
-            .filter_map(|id| dialog::item(dialog, id.id()))
-            .collect();
-        for button in &buttons {
-            button.set_visible(matches!(self.mode, TransferMode::Copy { .. }));
-            if matches!(self.mode, TransferMode::Move) {
-                button.set_text("");
-            }
-        }
-        if let Ok(tips) = Tooltip::create(dialog, &buttons) {
-            for (button, hint) in buttons.iter().zip([&self.mirror_hint, &self.sync_hint]) {
-                tips.set(*button, hint);
-            }
-        }
-        self.update_ok(dialog);
-        Opened {
-            focus: ControlId::TransferPath.id(),
-            fonts: Vec::new(),
-        }
-    }
-
-    fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
-        match message {
-            DialogMessage::Edited { .. } => {
-                self.update_ok(dialog);
-                true
-            }
-            DialogMessage::Command { id } if id == ControlId::TransferBrowse.id() => {
-                if let Some(path) = Transfer::path(dialog) {
-                    let start = path.text();
-                    if let Some(folder) = win::shell::pick_folder(dialog, Some(&start)) {
-                        let text = crate::core::panel::join(&folder, "");
-                        self.other.replace(text.clone());
-                        path.hwnd().set_text(&text);
-                        path.hwnd().focus();
-                    }
-                }
-                true
-            }
-            DialogMessage::Command { id }
-                if id == DialogItem::Ok.id()
-                    || id == ControlId::TransferSync.id()
-                    || id == ControlId::TransferMirror.id() =>
-            {
-                let synchronize = id != DialogItem::Ok.id();
-                if synchronize
-                    && !matches!(
-                        self.mode,
-                        TransferMode::Copy {
-                            single_folder: true
-                        }
-                    )
-                {
-                    return true;
-                }
-                let Some(path) = Transfer::path(dialog) else {
-                    return true;
-                };
-                let resolved = typed::destination(
-                    &path.text(),
-                    &self.folder,
-                    &self.other.borrow(),
-                    self.one.as_deref(),
-                    |name| std::env::var(name).ok(),
-                );
-                match resolved {
-                    Ok(Some(destination)) => {
-                        let policy =
-                            DropDownList::of_dialog(dialog, ControlId::TransferPolicy.id())
-                                .and_then(DropDownList::selected)
-                                .and_then(|i| Policy::ALL.get(i).copied())
-                                .unwrap_or(self.policy);
-                        let action = if synchronize {
-                            TransferAction::Synchronize {
-                                mirror: id == ControlId::TransferMirror.id(),
-                            }
-                        } else {
-                            TransferAction::Transfer(policy)
-                        };
-                        self.chosen.replace(Some((destination, action)));
-                        dialog::end(dialog, DialogEnd::Ok);
-                    }
-                    // Copy or Move is disabled then.
-                    Ok(None) => {}
-                    Err(refusal) => {
-                        let text = refusal_text(&refusal, &self.characters, &self.reserved);
-                        dialog::error_box(Some(dialog), &text, &self.title);
-                        path.hwnd().focus();
-                    }
-                }
-                true
-            }
-            DialogMessage::Command { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
-        }
-    }
-
-    fn buttons_sized(&self, dialog: Hwnd, width: crate::core::layout::Px) {
-        use crate::core::layout::{Px, Rect};
-        let ids = [
-            ControlId::TransferMirror.id(),
-            ControlId::TransferSync.id(),
-            DialogItem::Ok.id(),
-            DialogItem::Cancel.id(),
-        ];
-        let buttons: Vec<_> = ids
-            .into_iter()
-            .filter_map(|id| dialog::item(dialog, id))
-            .collect();
-        if buttons.len() != 4 || matches!(self.mode, TransferMode::Move) {
-            return;
-        }
-        let first = buttons[0].rect_in(dialog);
-        let margin = first.x;
-        let gap = buttons[1].rect_in(dialog).x - first.right();
-        let required = margin + margin + Px(width.0 * 4) + Px(gap.0 * 4);
-        let extra = required - dialog.client_size().width;
-        if extra > Px(0) {
-            dialog::widen(dialog, margin + Px(1), extra);
-        }
-        let right = dialog.client_size().width - margin;
-        let positions = [
-            margin,
-            margin + width + gap,
-            right - width - width - gap,
-            right - width,
-        ];
-        for (button, x) in buttons.into_iter().zip(positions) {
-            button.set_rect(Rect { x, width, ..first });
-        }
-    }
-}
-
 /// What a message box says about a typed name that Windows refuses.
 pub(super) fn refusal_text(refusal: &Refusal, characters: &str, reserved: &str) -> String {
     match refusal {
@@ -1078,22 +804,6 @@ impl SelectFiles {
         let valid = text.is_some_and(|text| NameMask::parse(&text).is_ok());
         dialog::set_ok_enabled(dialog, valid);
     }
-
-    /// `Shift+Del` in the open list removes the highlighted mask, as in
-    /// Total Commander and Multi-Rename.
-    fn forget_mask(&self, mask: ComboBox, target: Hwnd) -> bool {
-        if target.parent() != mask.hwnd() || !mask.is_open() {
-            return false;
-        }
-        if let Some(index) = mask.highlighted() {
-            let mut masks = self.masks.borrow_mut();
-            if index < masks.len() {
-                masks.remove(index);
-                mask.remove(index);
-            }
-        }
-        true
-    }
 }
 
 impl DialogProc for SelectFiles {
@@ -1132,7 +842,7 @@ impl DialogProc for SelectFiles {
                         alt: false,
                         shift: true,
                     },
-            } => mask.is_some_and(|mask| self.forget_mask(mask, target)),
+            } => mask.is_some_and(|mask| mask.forget(target, &mut self.masks.borrow_mut())),
             DialogMessage::Command { id } if id == DialogItem::Ok.id() => {
                 let text = mask.map(|mask| mask.hwnd().text());
                 if let Some(text) = text

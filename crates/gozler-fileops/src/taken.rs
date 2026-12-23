@@ -181,7 +181,7 @@ impl Taken {
     }
 }
 
-fn folded(path: &[u16]) -> Vec<u16> {
+pub(crate) fn folded(path: &[u16]) -> Vec<u16> {
     let mut units = Vec::with_capacity(path.len());
     fold_into(path, &mut units);
     trim_root(&mut units);
@@ -196,13 +196,13 @@ fn trim_root(units: &mut Vec<u16>) {
 }
 
 #[cfg(windows)]
-fn units(path: &Path) -> Vec<u16> {
+pub(crate) fn units(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     path.as_os_str().encode_wide().collect()
 }
 
 #[cfg(not(windows))]
-fn units(path: &Path) -> Vec<u16> {
+pub(crate) fn units(path: &Path) -> Vec<u16> {
     path.to_string_lossy().encode_utf16().collect()
 }
 

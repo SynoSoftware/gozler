@@ -2513,6 +2513,21 @@ impl<'a> SettingsDialog<'a> {
                 dialog::show_glyphs(hwnd, &DialogCaptions::new(page.dialog(), &self.strings));
             }
         }
+        let Some(page) = self.page(SettingsPage::Index) else {
+            return;
+        };
+        let [use_local, fix] = (self.index.borrow().as_ref()).map_or([None; 2], |shown| {
+            [&shown.use_local, &shown.fix].map(|fix| fix.as_ref().and_then(|fix| fix.icon))
+        });
+        for (control, icon) in [
+            (ControlId::IndexUseLocal, use_local),
+            (ControlId::IndexFix, fix),
+            (ControlId::IndexRebuild, Some(ButtonIcon::Shield)),
+        ] {
+            if let Some(button) = Button::of_dialog(page, control.id()) {
+                button.set_icon(icon);
+            }
+        }
     }
 
     /// Writes the program that the person chooses into the open command

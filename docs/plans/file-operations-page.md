@@ -21,13 +21,8 @@ Read it before you change a text or a control.
 
 ## Schedule
 
-**Not started.** The owner starts each build and asks for each commit.
-
-Two pieces of uncommitted work change the same files: a copy whose drive does
-not answer ([locations-that-do-not-answer.md](locations-that-do-not-answer.md),
-stage 2) and Unlock. Both change `queue.rs`, `core/file_operations.rs` and
-`app/file_operations.rs`. This plan starts after they are committed, because
-otherwise nobody can review or commit the changes apart.
+**All stages are written and reviewed, and not built.** The owner starts each build and
+asks for each commit.
 
 | Stage | What the person gets | Needs |
 |---|---|---|
@@ -558,9 +553,10 @@ only sign. The colors are tokens of the light, dark and high contrast themes.
 - **Full** on a drive with a seek penalty means that it was idle for less than
   10% of the second. Small files keep a hard disk busy far below its best
   second, and a share of the best would call that "room left". On every other
-  drive full means 90% of its best second, because one stream can keep an SSD
-  busy without filling it. Full lasts until the drive is idle for 20%, or falls
-  below 80%, so the color does not flicker.
+  drive full also needs 90% of its best second, because one stream can keep an
+  SSD busy without filling it. Full lasts until the drive is idle for 20%, or
+  falls below 80%, so the color does not flicker. A server has no idle time, so
+  its card shows the share of its peak and stays grey.
 - **Low speed** is less than 50% of the drive's best MB/s.
 
 **Where the numbers come from.**

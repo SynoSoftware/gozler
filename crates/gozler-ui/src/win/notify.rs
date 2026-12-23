@@ -22,14 +22,15 @@ use windows::Win32::UI::Controls::{
     BCN_DROPDOWN, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDIS_FOCUS,
     CDIS_SELECTED, CDIS_SHOWKEYBOARDCUES, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
     CDRF_NOTIFYPOSTPAINT, CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, HDI_WIDTH,
-    HDN_DIVIDERDBLCLICKW, HDN_ENDDRAG, HDN_ITEMCHANGEDW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT,
-    LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED, LVIS_OVERLAYMASK,
-    LVIS_SELECTED, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW, LVM_GETSUBITEMRECT, LVM_GETTEXTBKCOLOR,
-    LVM_GETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINRDRAG, LVN_COLUMNCLICK, LVN_ENDLABELEDITW,
-    LVN_GETDISPINFOW, LVN_GETINFOTIPW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ITEMCHANGING,
-    LVN_ODCACHEHINT, LVN_ODFINDITEMW, LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
-    NM_KILLFOCUS, NM_RCLICK, NM_SETFOCUS, NMHDR, NMHEADERW, NMLISTVIEW, NMLVCACHEHINT,
-    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVGETINFOTIPW, NMLVODSTATECHANGE, NMMOUSE,
+    HDN_DIVIDERDBLCLICKW, HDN_ENDDRAG, HDN_ITEMCHANGEDW, LVIF_IMAGE, LVIF_INDENT, LVIF_STATE,
+    LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED,
+    LVIS_OVERLAYMASK, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW,
+    LVM_GETSUBITEMRECT, LVM_GETTEXTBKCOLOR, LVM_GETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINRDRAG,
+    LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_GETINFOTIPW, LVN_ITEMACTIVATE,
+    LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_ODCACHEHINT, LVN_ODFINDITEMW, LVN_ODSTATECHANGED,
+    NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RCLICK, NM_SETFOCUS, NMHDR, NMHEADERW,
+    NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVGETINFOTIPW, NMLVODSTATECHANGE,
+    NMMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
@@ -439,10 +440,32 @@ impl DispInfo<'_> {
         self.0.item.iImage = image.unwrap_or(-2);
     }
 
+    /// Indents the row by `level` widths of its icon, when the list asks.
+    pub(crate) fn set_indent(&mut self, level: usize) {
+        if self.0.item.mask.contains(LVIF_INDENT) {
+            self.0.item.iIndent = i32::try_from(level).unwrap_or(0);
+        }
+    }
+
     /// Whether the list asks for the row's state, which it does only for
     /// the states the window keeps (`ListView::create`).
     pub(crate) fn wants_state(&self) -> bool {
         self.0.item.mask.contains(LVIF_STATE)
+    }
+
+    /// Whether the list asks for the row's check box
+    /// ([`ListView::show_boxes`]).
+    pub(crate) fn wants_box(&self) -> bool {
+        self.wants_state() && self.0.item.stateMask.0 & LVIS_STATEIMAGEMASK.0 != 0
+    }
+
+    /// Shows the row's check box ticked or not, or no box.
+    pub(crate) fn set_box(&mut self, ticked: Option<bool>) {
+        let item = &mut self.0.item;
+        let mask = LVIS_STATEIMAGEMASK.0;
+        // The state images count from 1, and 0 is none.
+        let image = ticked.map_or(0, |ticked| 1 + u32::from(ticked)) << 12;
+        item.state.0 = (item.state.0 & !mask) | image;
     }
 
     /// Shows the image list's `overlay`, such as Windows' link arrow

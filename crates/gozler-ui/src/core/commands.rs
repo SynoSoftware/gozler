@@ -498,7 +498,7 @@ impl CommandId {
             C::Paste => ("command.paste", &[], paste, None, Some(G::Paste), Both),
             C::FileOperations => (
                 "command.file_operations",
-                &[],
+                const { &[Keystroke::ctrl(Key::Letter(b'J'))] },
                 operations_available,
                 None,
                 None,
@@ -998,6 +998,10 @@ pub(crate) enum Focus {
     },
     /// A search panel's Look in list.
     LookIn,
+    /// Find on the File operations page.
+    PageFind {
+        text_selected: bool,
+    },
     Other,
 }
 
@@ -1132,7 +1136,8 @@ fn copy(state: &State) -> bool {
         | Focus::Value { text_selected }
         | Focus::PathBox { text_selected }
         | Focus::PanelSearch { text_selected }
-        | Focus::PanelFilter { text_selected } => text_selected,
+        | Focus::PanelFilter { text_selected }
+        | Focus::PageFind { text_selected } => text_selected,
         Focus::List | Focus::Panel => files(state),
         Focus::RangeFilter | Focus::NameBox | Focus::LookIn | Focus::Other => false,
     }
@@ -1685,7 +1690,8 @@ fn focus_keys(focus: Focus) -> impl Iterator<Item = &'static (Keystroke, KeyActi
                 )]
             }
         }
-        Focus::Value { .. } | Focus::NameBox | Focus::Other => &[],
+        // The page takes its own keys (`app::file_operations::page`).
+        Focus::Value { .. } | Focus::NameBox | Focus::PageFind { .. } | Focus::Other => &[],
     };
     let select: &'static [(Keystroke, KeyAction)] = match focus {
         Focus::List | Focus::Panel => SELECT_KEYS,
@@ -2049,6 +2055,7 @@ impl MenuItem {
                     | Focus::PathBox { .. }
                     | Focus::PanelSearch { .. }
                     | Focus::PanelFilter { .. }
+                    | Focus::PageFind { .. }
             ),
             _ => false,
         }
@@ -2065,6 +2072,7 @@ impl MenuItem {
                         | Focus::PathBox { .. }
                         | Focus::PanelSearch { .. }
                         | Focus::PanelFilter { .. }
+                        | Focus::PageFind { .. }
                 ) =>
             {
                 false
@@ -2228,10 +2236,46 @@ impl MenuItem {
         }
     }
 
+    /// Whether the File operations page covers what the item acts on. Only the
+    /// items named here work while the page shows, so a new command reaches no
+    /// hidden list. Cancel stops the job of the status bar, which the page
+    /// covers too.
+    pub(crate) fn is_covered(self, model: &Model, focus: Focus) -> bool {
+        use CommandId as C;
+        if !model.page_shown() {
+            return false;
+        }
+        match self {
+            MenuItem::Mode(_)
+            | MenuItem::Language(_)
+            | MenuItem::Panel(PanelAction::MenuBar)
+            | MenuItem::Run(
+                C::Settings
+                | C::Exit
+                | C::DarkMode
+                | C::Language
+                | C::SearchSyntax
+                | C::About
+                | C::Update
+                | C::ShowSearch
+                | C::ShowCommander
+                | C::Commander
+                | C::FileOperations
+                | C::Synchronize,
+            ) => false,
+            MenuItem::Run(C::Copy | C::SelectAll) => !matches!(focus, Focus::PageFind { .. }),
+            MenuItem::Run(C::Find) => !model.page_finds(),
+            _ => true,
+        }
+    }
+
     /// Whether the person can choose the item. In Commander mode, Path is
     /// disabled in a folder panel, which cannot show it.
     pub(crate) fn enabled(self, state: &State) -> bool {
         let model = state.model;
+        if self.is_covered(model, state.focus) {
+            return false;
+        }
         let shown = match self {
             MenuItem::PasteInto => return paste_into(state),
             MenuItem::Column(column) => {
@@ -2884,8 +2928,8 @@ pub(crate) fn accelerators(shortcuts: &CommandShortcuts, mode: Mode) -> Vec<(Key
 mod tests {
     use super::*;
     use crate::core::fetch::List;
-    use crate::core::model::ExportFormat;
     use crate::core::model::tests::{rows, search, showing};
+    use crate::core::model::{Effect, ExportFormat};
     use crate::core::results::{Fix, ListButton};
     use crate::core::text::{Strings, access_key};
     use std::collections::HashSet;
@@ -3162,6 +3206,85 @@ mod tests {
             focus: Focus::List,
             list: model.active_list(),
         })
+    }
+
+    /// A command that reached a list behind the File operations page would
+    /// select, copy or delete entries that the person can't see.
+    #[test]
+    fn no_command_reaches_a_list_behind_the_operations_page() {
+        use crate::core::model::{Instance, tests::model_for};
+        use crate::core::text::tests::English;
+        use crate::core::theme::SystemTheme;
+        let mut model = model_for(Instance::First);
+        model.set_system_theme(SystemTheme {
+            dark_controls: true,
+            ..SystemTheme::default()
+        });
+        let fetch = search(&mut model, "report");
+        model.accept(rows(&fetch, 10));
+        model.set_selection(List::Search, vec![0..1].into(), None);
+        assert!(enabled(&model, CommandId::Delete));
+        model.open_page();
+        let pass = model.take_following().expect("the page needs a sheet");
+        model.accept_followed(pass.run(&English, &|_| String::new()));
+        assert!(model.page_shown());
+        let works: Vec<CommandId> = (CommandId::ALL.into_iter())
+            .filter(|command| enabled(&model, *command))
+            .collect();
+        assert_eq!(
+            works,
+            [
+                CommandId::Settings,
+                CommandId::Exit,
+                CommandId::DarkMode,
+                CommandId::Language,
+                CommandId::SearchSyntax,
+                CommandId::About,
+                CommandId::ShowSearch,
+                CommandId::ShowCommander,
+                CommandId::FileOperations,
+                CommandId::Commander,
+                CommandId::Synchronize,
+                CommandId::Update,
+            ]
+        );
+        let on_page = |item: MenuItem, focus| {
+            item.enabled(&State {
+                model: &model,
+                operations_ready: true,
+                focus,
+                list: List::Search,
+            })
+        };
+        for action in PanelAction::ALL {
+            assert_eq!(
+                on_page(MenuItem::Panel(action), Focus::Other),
+                action == PanelAction::MenuBar,
+                "{action:?}"
+            );
+        }
+        let find = Focus::PageFind {
+            text_selected: true,
+        };
+        for command in [CommandId::Copy, CommandId::SelectAll] {
+            assert!(on_page(MenuItem::Run(command), find), "{command:?} in Find");
+        }
+    }
+
+    /// A mode that shows behind the page looks as if its key did nothing.
+    #[test]
+    fn a_mode_command_closes_the_operations_page() {
+        use crate::core::text::tests::English;
+        for mode in Mode::ALL {
+            let mut model = showing(10);
+            model.open_page();
+            let pass = model.take_following().expect("the page needs a sheet");
+            model.accept_followed(pass.run(&English, &|_| String::new()));
+            assert!(model.page_shown());
+            let accepted = model.show_mode(mode);
+            assert!(!model.page_is_open() && model.mode() == mode);
+            assert!(accepted.effects.contains(&Effect::Layout));
+        }
     }
 
     /// File Explorer asks before it opens more than 15 items, and a command

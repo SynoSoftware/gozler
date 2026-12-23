@@ -32,7 +32,7 @@ pub(crate) fn register() -> windows::core::Result<()> {
         lpszClassName: CLASS,
         ..Default::default()
     };
-    super::dark::register_class(class, super::window::Background::Window)
+    super::dark::register_class(class)
 }
 
 /// Creates the pane in `parent`. The access keys reach the pane's

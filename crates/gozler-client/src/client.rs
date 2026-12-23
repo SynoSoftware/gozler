@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use gozler_core::include::IndexSettings;
 use gozler_core::proto::{
-    DaemonStatus, Disk, FrameDecoder, Holders, HoldersRequest, MAX_SERVER_FRAME, PROTO_VERSION,
-    ProtoError, QueryResults, QueryTotals, Request, Response, ResultSnapshotId, SERVICE_NAME,
-    SearchRequest, WearReply, WearRequest, decode_response_frame, encode_request,
+    CompareEntry, CompareRequest, Compared, DaemonStatus, Disk, FrameDecoder, Holders,
+    HoldersRequest, MAX_SERVER_FRAME, PROTO_VERSION, ProtoError, QueryResults, QueryTotals,
+    Request, Response, ResultSnapshotId, SERVICE_NAME, SearchRequest, WearReply, WearRequest,
+    decode_response_frame, encode_request,
 };
 use gozler_core::query::{FoldersLeftOut, ResultNames};
 use gozler_winfs::{ClientPipe, ServiceState};
@@ -32,6 +33,10 @@ const HELD_CANCEL_CHECK: Duration = Duration::from_secs(1);
 /// How long the client waits for a free pipe instance while every instance is
 /// busy, before it reports that it cannot open the pipe.
 const BUSY_PATIENCE: Duration = Duration::from_millis(500);
+
+/// The most bytes of JSON that the entries of one [`Request::Compare`] take,
+/// so the request fits in what the pipe holds unread ([`Client::send`]).
+const COMPARE_BYTES: usize = 60 * 1024;
 
 /// The most one read of the pipe returns: larger than one 64 KiB pipe read,
 /// because a broad query streams hundreds of MB, and fewer, bigger reads cut
@@ -353,6 +358,60 @@ impl Client {
         }
     }
 
+    /// How the files of selected entries compare with the ones in the folder
+    /// they would be copied into ([`Request::Compare`]): one answer for each
+    /// entry of `request`, in its order, `None` for one that is not in the
+    /// index or that the user may not see.
+    ///
+    /// Entries that do not fit in one request go in several, and the time
+    /// limit covers them together: an entry it leaves no time for gets the
+    /// default [`Compared`], which is unknown and not complete.
+    ///
+    /// Fails with [`ClientError::Refused`] when the service cannot read the
+    /// request, and with [`ProtoError::UnknownRequest`] in it from a service
+    /// older than this request.
+    pub fn compare(
+        &mut self,
+        request: CompareRequest,
+    ) -> Result<Vec<Option<Compared>>, ClientError> {
+        let CompareRequest {
+            volume,
+            entries,
+            into,
+            limit_ms,
+        } = request;
+        let started = Instant::now();
+        let mut compared = Vec::with_capacity(entries.len());
+        for part in compare_parts(&entries) {
+            let spent = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let left = limit_ms.saturating_sub(spent);
+            if left == 0 && !compared.is_empty() {
+                compared.resize(entries.len(), Some(Compared::default()));
+                break;
+            }
+            self.send(&Request::Compare(CompareRequest {
+                volume: volume.clone(),
+                entries: part.to_vec(),
+                into: into.clone(),
+                limit_ms: left,
+            }))?;
+            match self.next_response()? {
+                Response::Compared { entries } if entries.len() == part.len() => {
+                    compared.extend(entries);
+                }
+                Response::Error { code, message } => {
+                    return Err(ClientError::Refused { code, message });
+                }
+                _ => {
+                    return Err(ClientError::Communication(
+                        "unexpected reply to compare".into(),
+                    ));
+                }
+            }
+        }
+        Ok(compared)
+    }
+
     /// Sends a [`Request::Wear`] and waits for its reply. The service holds
     /// the request until it has something to warn about, so the wait has no
     /// deadline, and it checks the cancel token only every
@@ -376,8 +435,9 @@ impl Client {
     }
 
     /// Writes one request. It never waits for the daemon: a request is a few
-    /// hundred bytes, or below 64 KiB for [`Request::Holders`], and the pipe
-    /// holds 64 KiB that the daemon has not read.
+    /// hundred bytes, or below 64 KiB for [`Request::Holders`] and
+    /// [`Request::Compare`], and the pipe holds 64 KiB that the daemon has
+    /// not read.
     fn send(&mut self, request: &Request) -> Result<(), ClientError> {
         // Every reply names only the folders it sent itself.
         self.names = ResultNames::default();
@@ -442,6 +502,26 @@ impl Client {
     }
 }
 
+/// `entries` in parts of at most [`COMPARE_BYTES`].
+fn compare_parts(entries: &[CompareEntry]) -> impl Iterator<Item = &[CompareEntry]> {
+    // An entry's field names and file ID take 57 bytes with its comma, and a
+    // UTF-16 unit at most 6.
+    let bytes = |entry: &CompareEntry| 64 + 6 * entry.name.len();
+    let mut rest = entries;
+    std::iter::from_fn(move || {
+        let mut taken = 0;
+        let fits = rest.iter().take_while(|entry| {
+            taken += bytes(entry);
+            taken <= COMPARE_BYTES
+        });
+        // A name too long for any part goes alone; no file has one.
+        let count = fits.count().max(1).min(rest.len());
+        let (part, later) = rest.split_at(count);
+        rest = later;
+        (!part.is_empty()).then_some(part)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +540,35 @@ mod tests {
         let cancel = CancelToken::default();
         cancel.cancel();
         Client::connect(pipe_name, false, cancel).err()
+    }
+
+    /// Every entry of a large selection is asked about once, in order, and
+    /// no request outgrows the pipe's buffer. An entry lost between two parts
+    /// would shift every later answer to another file.
+    #[test]
+    fn a_large_selection_is_asked_in_parts_that_fit_the_pipe() {
+        use gozler_core::proto::Destination;
+        use gozler_core::types::Frn;
+        let entries: Vec<CompareEntry> = (0..5_000)
+            .map(|number| CompareEntry {
+                file_id: Frn(u128::MAX - number),
+                name: vec![u16::MAX; 1 + number as usize % 255],
+            })
+            .collect();
+        let parts: Vec<&[CompareEntry]> = compare_parts(&entries).collect();
+        assert_eq!(parts.concat(), entries);
+        for part in parts {
+            let mut frame = Vec::new();
+            let request = Request::Compare(CompareRequest {
+                volume: r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".into(),
+                entries: part.to_vec(),
+                into: Destination::New,
+                limit_ms: u32::MAX,
+            });
+            encode_request(&request, &mut frame);
+            assert!(frame.len() < 64 * 1024, "{} bytes", frame.len());
+        }
+        assert_eq!(compare_parts(&[]).count(), 0);
     }
 
     fn reactor() -> tokio::runtime::Runtime {

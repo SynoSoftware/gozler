@@ -35,9 +35,6 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    pub(crate) fn contains(&self, id: OperationId) -> bool {
-        self.work.contains_key(&id)
-    }
     pub(crate) fn record(&mut self, snapshot: &[Operation]) {
         let transfers: Vec<_> = snapshot
             .iter()
@@ -152,10 +149,32 @@ impl Batch {
             .collect();
     }
 
+    /// How many operations the bar counts.
+    pub(crate) fn count(&self) -> usize {
+        self.work.len()
+    }
+
+    /// What is done of everything that the bar counts, and whether that is
+    /// bytes; `None` while a part of it is unknown or nothing is counted.
+    pub(crate) fn amount(&self) -> Option<(Measure, bool)> {
+        let (measure, unit) = self.sum()?;
+        (measure.total > 0).then_some((measure, unit == Some(Unit::Bytes)))
+    }
+
     pub(crate) fn bar(&self) -> Bar {
         if !self.active && !self.work.is_empty() {
             return Bar::Measured(Measure { done: 1, total: 1 });
         }
+        match self.sum() {
+            None => Bar::Moving,
+            Some((all, _)) if all.total > 0 => Bar::Measured(all),
+            Some(_) if self.active => Bar::Moving,
+            Some(_) => Bar::Measured(Measure { done: 1, total: 1 }),
+        }
+    }
+
+    /// `None` when a size is unknown or the units differ.
+    fn sum(&self) -> Option<(Measure, Option<Unit>)> {
         let mut result = Measure { done: 0, total: 0 };
         let mut unit = None;
         for (id, contribution) in &self.work {
@@ -164,27 +183,19 @@ impl Batch {
                 if self.skipped.get(id) == Some(&true) {
                     continue;
                 }
-                return Bar::Moving;
+                return None;
             };
             if contribution.measure.total == 0 {
                 continue;
             }
             if unit.is_some_and(|unit| unit != contribution.unit) {
-                return Bar::Moving;
+                return None;
             }
             unit = Some(contribution.unit);
             result.done = result.done.saturating_add(contribution.measure.done);
             result.total = result.total.saturating_add(contribution.measure.total);
         }
-        if result.total == 0 {
-            if self.active {
-                Bar::Moving
-            } else {
-                Bar::Measured(Measure { done: 1, total: 1 })
-            }
-        } else {
-            Bar::Measured(result)
-        }
+        Some((result, unit))
     }
 
     /// The operation that waits for a location, and the location.

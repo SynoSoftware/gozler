@@ -115,9 +115,9 @@ pub(crate) struct Model {
     /// Work and replies retain the accepted fix's identity before its launch.
     fix_generation: Option<Generation>,
     following: following::OperationFollow,
+    drives: super::drives::Drives,
     inspector: super::inspector::Inspector,
     location_observed: Option<(String, ScopeCheck)>,
-    inspector_content: super::layout::InspectorContent,
     /// The file operation the middle group shows.
     operation: Option<StatusOperation>,
     /// The jobs in the order they last started, the newest last.
@@ -302,6 +302,9 @@ const PROGRAM_ROWS: u64 = 1_000;
 /// another is typed.
 const MASK_HISTORY: usize = 20;
 
+/// The most folders that the Copy and Move dialog lists.
+const DESTINATIONS: usize = 20;
+
 /// The latest background observation of Location; the core never reads a disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScopeCheck {
@@ -355,9 +358,9 @@ impl Model {
             fix: Fixer::Idle,
             fix_generation: None,
             following: following::OperationFollow::new(),
+            drives: super::drives::Drives::default(),
             inspector: super::inspector::Inspector::default(),
             location_observed: None,
-            inspector_content: super::layout::InspectorContent::Selection,
             operation: None,
             started_jobs: Vec::new(),
             job_notices: [super::status_bar::Notice::default(); 3],
@@ -494,6 +497,33 @@ impl Model {
         }
     }
 
+    /// The folders that the Copy and Move dialog lists, newest first.
+    pub(crate) fn destinations(&self) -> &[String] {
+        &self.settings.window.destinations
+    }
+
+    /// Lists `folder` first. Whether that changed the list.
+    fn list_destination(&mut self, folder: &std::path::Path) -> bool {
+        let folder = super::panel::join(&folder.to_string_lossy(), "");
+        let listed = &mut self.settings.window.destinations;
+        if listed.first() == Some(&folder) {
+            return false;
+        }
+        listed.retain(|known| !super::panel::same_folder(known, &folder));
+        listed.insert(0, folder);
+        listed.truncate(DESTINATIONS);
+        true
+    }
+
+    /// Lists the folders `gone` no more, which `Shift+Delete` took out.
+    pub(crate) fn forget_destinations(&mut self, gone: &[String]) -> Accepted {
+        (self.settings.window.destinations).retain(|folder| !gone.contains(folder));
+        Accepted {
+            touched: Areas::NONE,
+            effects: vec![Effect::NoteSavedState],
+        }
+    }
+
     pub(crate) fn favorites(&self) -> &Favorites {
         &self.settings.window.favorites
     }
@@ -570,26 +600,6 @@ impl Model {
                     .collect()
             }
             _ => Vec::new(),
-        }
-    }
-
-    pub(crate) fn collapse_inspector(&mut self) -> Accepted {
-        self.settings.window.inspector = false;
-        Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::PaneFocus,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
         }
     }
 
@@ -1043,13 +1053,9 @@ impl Model {
         let window = &self.settings.window;
         Panes {
             filters: window.filter_pane,
-            inspector: window.inspector
-                && (self.mode() == Mode::Search
-                    || self.inspector_content == super::layout::InspectorContent::Transfers),
+            inspector: window.inspector && self.mode() == Mode::Search,
             inspector_height: window.inspector_height,
-            content: self.inspector_content,
-            maximized: window.inspector_maximized,
-            flipped: window.transfers_flipped,
+            page: self.page_shown(),
             key_bar: self.settings.choices.show_key_bar,
             tabs: Side::BOTH
                 .iter()
@@ -1522,14 +1528,31 @@ impl Model {
         self.choose_folder(folder)
     }
 
-    /// Shows `mode`. Each mode keeps its state while the other shows
-    /// (DESIGN.md: Commander mode's window).
+    /// Shows `mode`, and closes the File operations page, which would cover
+    /// it. Each mode keeps its state while the other shows (DESIGN.md:
+    /// Commander mode's window).
     pub(crate) fn show_mode(&mut self, mode: Mode) -> Accepted {
-        let window = &mut self.settings.window;
-        if window.mode == mode {
+        let covered = self.page_is_open();
+        if covered {
+            self.close_page();
+        }
+        let old = std::mem::replace(&mut self.settings.window.mode, mode);
+        if old == mode && !covered {
             return Accepted::default();
         }
-        window.mode = mode;
+        let mut effects = vec![Effect::Layout];
+        if old != mode {
+            effects.extend([Effect::Menu, Effect::SwitchPanels]);
+        }
+        effects.extend([
+            Effect::HomeFocus,
+            Effect::InspectAge,
+            Effect::Polling,
+            Effect::NoteSavedState,
+        ]);
+        if covered {
+            effects.push(Effect::ListPasses);
+        }
         Accepted {
             touched: Areas::TITLE
                 | Areas::SEARCH
@@ -1538,15 +1561,7 @@ impl Model {
                 | Areas::LEFT_PANEL
                 | Areas::RIGHT_PANEL
                 | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::Menu,
-                Effect::SwitchPanels,
-                Effect::HomeFocus,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
+            effects,
         }
     }
 
@@ -1591,9 +1606,7 @@ impl Model {
     pub(crate) fn toggle_inspector(&mut self) -> Accepted {
         let before = self.needs();
         let window = &mut self.settings.window;
-        window.inspector = self.inspector_content != super::layout::InspectorContent::Selection
-            || !window.inspector;
-        self.inspector_content = super::layout::InspectorContent::Selection;
+        window.inspector = !window.inspector;
         let mut accepted = Accepted {
             touched: Areas::TITLE
                 | Areas::SEARCH
@@ -1614,47 +1627,9 @@ impl Model {
         accepted
     }
 
-    pub(crate) fn show_transfers(&mut self) -> Accepted {
-        self.inspector_content = super::layout::InspectorContent::Transfers;
-        self.settings.window.inspector = true;
-        Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::PaneFocus,
-                Effect::ListPasses,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
-        }
-    }
-
-    /// Whether the inspector shows File transfers.
-    pub(crate) fn transfers_shown(&self) -> bool {
-        self.inspector_content == super::layout::InspectorContent::Transfers
-            && self.settings.window.inspector
-    }
-
-    pub(crate) fn maximize_inspector(&mut self) -> Accepted {
-        self.set_inspector_maximized(!self.settings.window.inspector_maximized)
-    }
-
-    /// File transfers full screen, as a double click on the status bar's
-    /// transfer entry asks. It sets and never restores, because the click
-    /// before it may have opened the pane with its saved size.
-    pub(crate) fn maximize_transfers(&mut self) -> Accepted {
-        self.set_inspector_maximized(true)
-    }
-
-    fn set_inspector_maximized(&mut self, maximized: bool) -> Accepted {
-        self.settings.window.inspector_maximized = maximized;
+    /// The File operations page came to the front or went, so what it covers
+    /// hides or shows again.
+    pub(crate) fn page_turned(&self) -> Accepted {
         Accepted {
             touched: Areas::TITLE
                 | Areas::SEARCH
@@ -1668,27 +1643,6 @@ impl Model {
                 Effect::PaneFocus,
                 Effect::InspectAge,
                 Effect::Polling,
-                Effect::NoteSavedState,
-            ],
-        }
-    }
-
-    pub(crate) fn flip_transfers(&mut self) -> Accepted {
-        self.settings.window.transfers_flipped = !self.settings.window.transfers_flipped;
-        Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::PaneFocus,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
             ],
         }
     }
@@ -1787,8 +1741,7 @@ impl Model {
     fn needs(&self) -> Needs {
         let window = &self.settings.window;
         let mut needs = Needs::of(self.columns.iter().copied());
-        needs.writes |= window.inspector
-            && self.inspector_content == super::layout::InspectorContent::Selection;
+        needs.writes |= window.inspector;
         needs
     }
 
@@ -5782,6 +5735,10 @@ pub(crate) mod tests {
                 }),
                 folder: gozler_fileops::SourcesFolder::Pending,
                 state: State::Preparing,
+                restored: false,
+                editable: false,
+                devices: Vec::new(),
+                retries: Vec::new(),
             }]),
             Arc::clone(&taken),
             Instant::now(),
@@ -5799,6 +5756,59 @@ pub(crate) mod tests {
             panic!("folder_size returns a folder query")
         };
         assert_eq!(search.scope.as_deref(), Some(r"C:\row0"));
+    }
+
+    /// `D:\Archive` can name a folder or a copy's new file, and only the
+    /// engine knows which. A list that took the text as typed would offer the
+    /// file, and one that took a refused folder would offer the mistake.
+    #[test]
+    fn the_dialog_lists_a_typed_folder_once_the_engine_decided_it() {
+        use gozler_fileops::{Destination, End, Outcome, Policy, Refusal, Shortfalls};
+        let mut model = model();
+        let id = OperationId::for_tests(1);
+        let mut shown = |destination: Destination, state: State| {
+            let snapshot = vec![Operation {
+                id,
+                request: Arc::new(Request::Copy {
+                    policy: Policy::default(),
+                    sources: vec![r"C:\a.txt".into()],
+                    destination,
+                    left_out: Vec::new(),
+                }),
+                folder: gozler_fileops::SourcesFolder::Pending,
+                state,
+                restored: false,
+                editable: false,
+                devices: Vec::new(),
+                retries: Vec::new(),
+            }];
+            model.expect_destination(id);
+            model.observe_operations(snapshot.into(), Arc::default(), Instant::now());
+            let _ = model.note_destinations();
+            let pending = model.take_following().expect("a new snapshot");
+            model.accept_followed(pending.run(&English, &|_| String::new()));
+            model.destinations().to_vec()
+        };
+        let ended = |end| {
+            let outcome = Outcome::new(end, 1, 0, Vec::new(), Shortfalls::default());
+            State::Ended(Arc::new(outcome))
+        };
+        let named = Destination::Named {
+            folder: r"D:\Archive".into(),
+            name: "b.txt".into(),
+        };
+        let typed = Destination::Typed(r"D:\Archive\b.txt".into());
+        assert_eq!(shown(typed, State::Preparing), [""; 0]);
+        assert_eq!(shown(named, ended(End::Complete)), [r"D:\Archive\"]);
+        let wrong = Destination::Folder(r"X:\Typo".into());
+        let refused = ended(End::Refused(Refusal::SourceUnavailable));
+        assert_eq!(shown(wrong, refused), [r"D:\Archive\"]);
+        let backup = Destination::Folder(r"D:\Backup".into());
+        let listed = shown(backup, ended(End::Complete));
+        assert_eq!(listed, [r"D:\Backup\", r"D:\Archive\"]);
+        let again = Destination::Folder(r"d:\archive\".into());
+        let listed = shown(again, ended(End::Complete));
+        assert_eq!(listed, [r"d:\archive\", r"D:\Backup\"]);
     }
 
     #[test]
@@ -5821,6 +5831,10 @@ pub(crate) mod tests {
                 Vec::new(),
                 gozler_fileops::Shortfalls::default(),
             ))),
+            restored: false,
+            editable: false,
+            devices: Vec::new(),
+            retries: Vec::new(),
         };
         let mut snapshot = vec![ended(first, r"C:\row1")];
         let mut taken = Taken::default();
@@ -5841,7 +5855,7 @@ pub(crate) mod tests {
                 .adopt_snapshot(ResultSnapshotId(1))
         );
         let steps = model.accept_followed(pending.run(&English, &|_| String::new()));
-        assert!(!steps.queue.contains(&QueueStep::Remove(first)));
+        assert!(!steps.queue.contains(&QueueStep::Release(first)));
         assert!(model.taken_rows(List::Search, &[1..2]).is_empty());
         let first_pass = model.take_keep(List::Search).unwrap();
         snapshot.push(ended(second, r"D:\elsewhere"));
@@ -5867,7 +5881,7 @@ pub(crate) mod tests {
             model
                 .accept_followed(release.run(&English, &|_| String::new()))
                 .queue,
-            [QueueStep::Remove(second)]
+            [QueueStep::Release(second)]
         );
     }
 
@@ -6748,6 +6762,7 @@ pub(crate) mod tests {
                     items: 0,
                     bytes: 0,
                     passed: 0,
+                    failed: 0,
                     total: None,
                     renames: false,
                     paused: false,
@@ -6812,7 +6827,6 @@ pub(crate) mod tests {
                     Vec::new(),
                     gozler_fileops::Shortfalls::default(),
                 )),
-                numbered: false,
             })
         };
         let start = Instant::now();
@@ -6864,9 +6878,9 @@ pub(crate) mod tests {
                     policy: Policy::default(),
                     sources: vec![r"C:\a.txt".into()],
                     destination: Destination::Folder(r"D:\b".into()),
+                    left_out: Vec::new(),
                 }),
                 outcome: Arc::new(Outcome::new(end, 1, 0, Vec::new(), shortfalls)),
-                numbered: false,
             }));
             let start = Instant::now();
             [0, 5].map(|seconds| {

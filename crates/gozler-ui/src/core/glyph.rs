@@ -8,6 +8,7 @@
 //! that table among the rows whose Windows 10 column says "yes".
 
 /// One icon of the Windows icon fonts.
+#[allow(clippy::upper_case_acronyms)] // Microsoft's own names, such as USB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Glyph {
     /// A check mark: OK.
@@ -31,6 +32,8 @@ pub(crate) enum Glyph {
     /// An arrow head pointing down: hides the inspector, which sits at the
     /// bottom.
     ChevronDown,
+    /// An arrow head pointing right: a closed group.
+    ChevronRight,
     /// An arrow head pointing up: shows the inspector from the bottom.
     ChevronUp,
     /// An arrow pointing right, out of a bar at the left: shows the filter
@@ -97,6 +100,8 @@ pub(crate) enum Glyph {
     MoveToFolder,
     /// Music notes: the Audio kind.
     MusicNote,
+    /// A network cable: a server on the File operations page.
+    Network,
     /// A folder with a star: New folder….
     NewFolder,
     /// A page with an arrow: Open, the Context menu page's Open with group
@@ -136,6 +141,8 @@ pub(crate) enum Glyph {
     /// A text cursor in a box: Copy name, and the Include page's name
     /// group.
     Rename,
+    /// A memory card, on the File operations page.
+    SDCard,
     /// A diskette: Apply.
     Save,
     /// A magnifying glass: Find, Search in this folder, and the Search page
@@ -145,6 +152,10 @@ pub(crate) enum Glyph {
     SelectAll,
     /// A gear: Settings, and the General page.
     Settings,
+    /// An outline shield: a button that asks for administrator permission.
+    Shield,
+    /// A chip with contacts: an SSD on the File operations page.
+    SmartcardVirtual,
     /// A speedometer: the File operations page.
     SpeedHigh,
     /// Two arrows in a circle: the File operations page's ring copy group.
@@ -152,6 +163,10 @@ pub(crate) enum Glyph {
     TwoPage,
     /// An arrow turning back: Reset and Reset all.
     Undo,
+    /// An arrow up onto a line: Run first.
+    Upload,
+    /// A USB stick, on the File operations page.
+    USB,
     /// An open padlock: Unlock.
     Unlock,
     /// A film camera: the Videos kind.
@@ -166,7 +181,7 @@ pub(crate) enum Glyph {
 }
 
 impl Glyph {
-    pub(crate) const ALL: [Glyph; 71] = [
+    pub(crate) const ALL: [Glyph; 78] = [
         Glyph::Accept,
         Glyph::Add,
         Glyph::Back,
@@ -178,6 +193,7 @@ impl Glyph {
         Glyph::ChromeRestore,
         Glyph::Switch,
         Glyph::ChevronDown,
+        Glyph::ChevronRight,
         Glyph::ChevronUp,
         Glyph::ClosePane,
         Glyph::CommandPrompt,
@@ -208,6 +224,7 @@ impl Glyph {
         Glyph::Lock,
         Glyph::MoveToFolder,
         Glyph::MusicNote,
+        Glyph::Network,
         Glyph::NewFolder,
         Glyph::OpenFile,
         Glyph::OpenPane,
@@ -225,14 +242,19 @@ impl Glyph {
         Glyph::Refresh,
         Glyph::Remove,
         Glyph::Rename,
+        Glyph::SDCard,
         Glyph::Save,
         Glyph::Search,
         Glyph::SelectAll,
         Glyph::Settings,
+        Glyph::Shield,
+        Glyph::SmartcardVirtual,
         Glyph::SpeedHigh,
         Glyph::Sync,
         Glyph::TwoPage,
         Glyph::Undo,
+        Glyph::Upload,
+        Glyph::USB,
         Glyph::Unlock,
         Glyph::Video,
         Glyph::View,
@@ -255,6 +277,7 @@ impl Glyph {
             Glyph::TwoPage => '\u{E89A}',
             Glyph::CheckList => '\u{E9D5}',
             Glyph::ChevronDown => '\u{E70D}',
+            Glyph::ChevronRight => '\u{E76C}',
             Glyph::ChevronUp => '\u{E70E}',
             Glyph::ClosePane => '\u{E89F}',
             Glyph::CommandPrompt => '\u{E756}',
@@ -285,6 +308,7 @@ impl Glyph {
             Glyph::Lock => '\u{E72E}',
             Glyph::MoveToFolder => '\u{E8DE}',
             Glyph::MusicNote => '\u{EC4F}',
+            Glyph::Network => '\u{E968}',
             Glyph::NewFolder => '\u{E8F4}',
             Glyph::OpenFile => '\u{E8E5}',
             Glyph::OpenPane => '\u{E8A0}',
@@ -302,13 +326,18 @@ impl Glyph {
             Glyph::Refresh => '\u{E72C}',
             Glyph::Remove => '\u{E738}',
             Glyph::Rename => '\u{E8AC}',
+            Glyph::SDCard => '\u{E7F1}',
             Glyph::Save => '\u{E74E}',
             Glyph::Search => '\u{E721}',
             Glyph::SelectAll => '\u{E8B3}',
             Glyph::Settings => '\u{E713}',
+            Glyph::Shield => '\u{EA18}',
+            Glyph::SmartcardVirtual => '\u{E964}',
             Glyph::SpeedHigh => '\u{EC4A}',
             Glyph::Sync => '\u{E895}',
             Glyph::Undo => '\u{E7A7}',
+            Glyph::Upload => '\u{E898}',
+            Glyph::USB => '\u{E88E}',
             Glyph::Unlock => '\u{E785}',
             Glyph::Video => '\u{E714}',
             Glyph::View => '\u{E890}',

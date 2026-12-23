@@ -14,12 +14,8 @@ fn show_in_commander_gives_the_destination_panel_keyboard_focus() {
     win::shell::initialize_ole();
     win::controls::initialize();
     let class = "gozler.test.show-in-commander-focus";
-    win::window::register_class::<MainWindow>(
-        class,
-        crate::core::ids::IconId::Gozler.id(),
-        win::window::Background::Window,
-    )
-    .expect("the test's window class registers");
+    win::window::register_class::<MainWindow>(class, crate::core::ids::IconId::Gozler.id())
+        .expect("the test's window class registers");
     win::pane::register().expect("the pane class registers once in this test process");
 
     let fixture =

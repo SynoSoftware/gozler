@@ -18,6 +18,8 @@ mod ioctl;
 mod util;
 
 #[cfg(windows)]
+mod administrator;
+#[cfg(windows)]
 mod cache;
 #[cfg(windows)]
 mod caller;
@@ -54,6 +56,8 @@ mod locale;
 #[cfg(windows)]
 mod locked;
 #[cfg(windows)]
+mod mapped;
+#[cfg(windows)]
 mod pages;
 #[cfg(windows)]
 mod pipe_client;
@@ -88,13 +92,17 @@ mod working_set;
 pub use error::WinError;
 
 #[cfg(windows)]
+pub use administrator::{
+    HeldFolder, has_ended, own_new_files, refuse_new_links, serves_this_program,
+};
+#[cfg(windows)]
 pub use cache::empty_standby_list;
 #[cfg(windows)]
 pub use caller::{ClientToken, Sid, account_name, account_sid, pipe_client_token};
 #[cfg(windows)]
 pub use cancel_io::{ThreadIoHandle, cancel_synchronous_io, current_thread_io_handle};
 #[cfg(windows)]
-pub use client_pipe::{ClientPipe, wait_for_pipe};
+pub use client_pipe::{ClientPipe, Listener, wait_for_pipe};
 #[cfg(windows)]
 pub use clock::{
     awake_time, own_process_cycles, process_cycles, program_linked, system_time, thread_cycles,
@@ -107,6 +115,8 @@ pub use device_notify::{DeviceEvent, DeviceNotification};
 pub use locale::first_day_of_week;
 #[cfg(windows)]
 pub use locked::{Held, LockedPages, lock_program};
+#[cfg(windows)]
+pub use mapped::mapped_share;
 #[cfg(windows)]
 pub use pages::{PAGE_BYTES, PAGES_ALIGN, decommit_tail, map_pages, unmap_pages};
 #[cfg(windows)]
@@ -146,7 +156,8 @@ pub use ring::{
 
 #[cfg(windows)]
 pub use storage::{
-    StorageDevice, VolumeStorage, disk_descriptor, nvme_health_log, volume_storage, windows_build,
+    DiskPerformance, StorageDevice, VolumeStorage, disk_descriptor, disk_performance,
+    disk_seek_penalty, nvme_health_log, volume_storage, windows_build,
 };
 
 #[cfg(windows)]

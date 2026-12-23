@@ -1360,6 +1360,13 @@ impl VolumeIndex {
         stored
     }
 
+    /// Whether folder `idx` is a folder link, a junction or a symbolic link.
+    pub(crate) fn is_folder_link(&self, idx: EntryIdx) -> bool {
+        let reparse = PackedAttributes::from_record(FILE_ATTRIBUTE_REPARSE_POINT);
+        self.entries.attributes(idx).contains(reparse)
+            && self.folder_links.get(self.entries.frn(idx)).is_some()
+    }
+
     /// The volume's folder links, mounted at `mount_prefix` (`C:\`), with
     /// their full paths as they are now: a link that has none, such as one
     /// below lost+found, is left out, and a relative symbolic link leads

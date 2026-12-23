@@ -14,7 +14,7 @@ mod message;
 
 pub(crate) use message::{ask, choose, error_box, info_box};
 
-use super::controls::{Button, TreeItem, has_image, send};
+use super::controls::{Button, ListView, TreeItem, has_image, send};
 use super::gdi::{Font, StaticColors, TextMeter, icons_shown};
 use super::notify::DispInfo;
 use super::{Hwnd, wide};
@@ -179,6 +179,17 @@ pub(crate) trait DialogProc {
     /// leaves ends the dialog with that result.
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool;
     fn list_cell(&self, _id: u16, _row: u64, _column: usize) -> Option<String> {
+        None
+    }
+    /// The check box of row `row` of the virtual list view `id`, whose list
+    /// shows boxes (`ListView::show_boxes`); `None` for a row without one.
+    /// [`DialogMessage::RowChecked`] tells a press.
+    fn row_box(&self, _id: u16, _row: usize) -> Option<bool> {
+        None
+    }
+    /// The icon of row `row` of the virtual list view `id`, an index in the
+    /// list's image list; `None` for none.
+    fn row_icon(&self, _id: u16, _row: usize) -> Option<i32> {
         None
     }
     fn resized(&self, _dialog: Hwnd) {}
@@ -457,7 +468,10 @@ unsafe extern "system" fn procedure<D: DialogProc>(
             // SAFETY: WM_NOTIFY's lparam points to an NMHDR.
             let header = unsafe { &*(lparam.0 as *const NMHDR) };
             let id = header.idFrom as u16;
-            match header.code {
+            // SAFETY: as above.
+            let pressed = unsafe { ListView::pressed_box(lparam.0 as *const NMHDR) }
+                .and_then(|row| Some((row, running.state.row_box(id, row)?)));
+            let told = match header.code {
                 LVN_GETDISPINFOW => {
                     // SAFETY: LVN_GETDISPINFOW supplies this mutable structure
                     // for the duration of the notification.
@@ -466,6 +480,13 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                         && let Some(text) = running.state.list_cell(id, cell.row(), cell.column())
                     {
                         cell.set_text(&text);
+                    }
+                    let row = usize::try_from(cell.row()).unwrap_or(usize::MAX);
+                    if cell.wants_image() {
+                        cell.set_image(running.state.row_icon(id, row));
+                    }
+                    if cell.wants_box() {
+                        cell.set_box(running.state.row_box(id, row));
                     }
                     return 0;
                 }
@@ -551,7 +572,12 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                     let notice = unsafe { &*(lparam.0 as *const NMLISTVIEW) };
                     let boxes = (notice.uNewState ^ notice.uOldState) & LVIS_STATEIMAGEMASK.0;
                     match usize::try_from(notice.iItem) {
-                        Ok(row) if notice.uChanged.contains(LVIF_STATE) && boxes != 0 => {
+                        // A virtual list's boxes change only by a press.
+                        Ok(row)
+                            if notice.uChanged.contains(LVIF_STATE)
+                                && boxes != 0
+                                && running.state.row_box(id, row).is_none() =>
+                        {
                             DialogMessage::RowChecked {
                                 id,
                                 row,
@@ -589,6 +615,14 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                     }
                 }
                 _ => DialogMessage::Other,
+            };
+            match pressed {
+                Some((row, ticked)) => DialogMessage::RowChecked {
+                    id,
+                    row,
+                    checked: !ticked,
+                },
+                None => told,
             }
         }
         WM_TIMER => DialogMessage::Timer { id: wparam.0 },
@@ -670,7 +704,10 @@ fn open<D: DialogProc>(dialog: Hwnd, running: &Running<D>) {
     let width = size_buttons(dialog, running.state);
     running.state.buttons_sized(dialog, width);
     running.fonts.replace(opened.fonts);
-    if let Some(control) = item(dialog, opened.focus) {
+    // A combo box that `init` gave the focus keeps what it selected there.
+    if let Some(control) = item(dialog, opened.focus)
+        && Hwnd::focused().is_none_or(|focused| focused.parent() != control)
+    {
         control.focus();
     }
 }

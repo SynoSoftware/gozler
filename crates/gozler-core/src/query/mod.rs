@@ -7,8 +7,10 @@
 //! [`engine`] compiles it and runs it against the index with
 //! scope, sort, and a limit; [`order`] owns the result order the engine and
 //! the page builder both sort by; `rows` runs a search over one or more
-//! volumes, through [`IndexedVolume`], and reads its rows a page at a time.
+//! volumes, through [`IndexedVolume`], and reads its rows a page at a time;
+//! [`compare()`] compares selected entries with a destination folder.
 
+mod compare;
 mod dates;
 pub mod engine;
 pub mod mask;
@@ -22,6 +24,7 @@ mod slots;
 mod through;
 pub(crate) mod wildcard;
 
+pub use compare::{InvalidName, compare};
 pub use dates::{DateField, DateRange, QueryStart};
 pub use engine::{CompiledQuery, MatchSums, MatchedParts, SizeOverflow, Totals, extension};
 pub use mask::{MaskError, MaskScratch, NameMask};

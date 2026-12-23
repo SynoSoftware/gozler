@@ -1095,6 +1095,12 @@ pub trait IndexedVolume {
     /// Where the volume is mounted: a scope reaches the volume by it, and its
     /// rows print with its [`VolumeMounts::display_prefix`].
     fn mounts(&self) -> VolumeMounts<'_>;
+
+    /// Whether the Include settings keep every entry of the volume, so a name
+    /// that a complete index lacks is not on the volume either.
+    fn keeps_everything(&self) -> bool {
+        true
+    }
 }
 
 /// A shared volume reads as the volume it points to, so a search can own the
@@ -1111,6 +1117,10 @@ impl<T: IndexedVolume + ?Sized> IndexedVolume for Arc<T> {
 
     fn mounts(&self) -> VolumeMounts<'_> {
         (**self).mounts()
+    }
+
+    fn keeps_everything(&self) -> bool {
+        (**self).keeps_everything()
     }
 }
 
@@ -1156,7 +1166,7 @@ pub enum Viewer<'a> {
 
 impl Viewer<'_> {
     /// What this viewer sees of `index`, asked under the hold that reads it.
-    fn seen_by(self, index: &VolumeIndex) -> SeenBy {
+    pub(super) fn seen_by(self, index: &VolumeIndex) -> SeenBy {
         match self {
             Viewer::Everything => SeenBy::Everything,
             Viewer::Filtered(may_list) => SeenBy::Filtered(index.listable(may_list)),

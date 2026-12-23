@@ -4,19 +4,20 @@
 //! the move rename each child into it, merge child folders the same way,
 //! and delete each emptied source folder.
 
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gozler_winfs::{Access, Entry, Reparse, open_entry, rename};
 
-use crate::conflicts::{Decision, Rule, Wanted, decide};
+use crate::conflicts::{Before, Decision, Rule, Wanted, decide};
 use crate::copy::Source;
 use crate::delete::{Disposition, remove};
-use crate::listing::{LISTING_WORDS, join, kind, list, read_names};
+use crate::listing::{LISTING_WORDS, file_size, join, kind, list};
 use crate::location::Reach;
 use crate::names::Kind;
-use crate::operation::{Listed, Pause, Progress, Reason};
+use crate::operation::{Left, Listed, Pause, Progress, Reason};
 use crate::place::{Placed, Placing, Target, place};
-use crate::receive::listed;
 use crate::tree::same_entry;
 use crate::win32::{ERROR_ALREADY_EXISTS, FILE_ATTRIBUTE_DIRECTORY, is_gone};
 
@@ -29,14 +30,25 @@ pub(crate) struct Moving<'a> {
     pub(crate) progress: &'a Progress,
 }
 
-/// Moves `sources` into `destination` by renaming them, and returns what
-/// it lists, in the order it happened. `Source::own_folder` marks an entry
-/// already in the destination, which is left alone.
+/// What a move by renaming did.
+pub(crate) struct Renamed {
+    /// In the order it happened.
+    pub(crate) listed: Vec<Listed>,
+    /// The sources that it did not complete because a location went away or
+    /// it was cancelled.
+    pub(crate) left: Vec<Left>,
+    /// [`crate::copy::Copied::reached`].
+    pub(crate) reached: Vec<PathBuf>,
+}
+
+/// Moves `sources` into `destination` by renaming them.
+/// `Source::own_folder` marks an entry already in the destination, which is
+/// left alone.
 pub(crate) fn move_by_rename(
     sources: Vec<Source>,
-    destination: &Target,
+    destination: &Arc<Target>,
     moving: &Moving<'_>,
-) -> Vec<Listed> {
+) -> Renamed {
     let _active = moving.pause.enter(moving.cancel);
     let mut run = Run {
         moving,
@@ -44,37 +56,24 @@ pub(crate) fn move_by_rename(
         page: vec![0u64; LISTING_WORDS],
         disposition: Disposition::default(),
     };
+    let mut left = Vec::new();
+    let mut reached = Vec::new();
     for source in sources {
         moving.pause.wait(moving.cancel);
-        if run.stopped() {
-            break;
+        let moved = !run.stopped() && run.selected(&source, destination);
+        // An entry that the stop met half done, or failed on, is not
+        // complete either.
+        if !moved && run.stopped() {
+            left.push(source.left());
+        } else if source.before.is_some() {
+            reached.push(source.left().path);
         }
-        let selected = source.selected;
-        if source.own_folder {
-            moving.progress.add_items(1);
-            continue;
-        }
-        let opened = open_entry(&selected.verbatim, Access::Inspect, Reparse::Open)
-            .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
-        let (tag, entry) = match opened {
-            Ok(opened) => opened,
-            Err(error) => {
-                run.fail(&selected.path, error.code);
-                continue;
-            }
-        };
-        let moved = Moved {
-            name: &source.name,
-            path: &selected.path,
-            from: &selected.verbatim,
-            entry: &entry,
-            attributes: tag.attributes,
-            reparse_tag: tag.reparse_tag,
-            shared: source.shared,
-        };
-        run.place_entry(destination, &moved);
     }
-    run.listed
+    Renamed {
+        listed: run.listed,
+        left,
+        reached,
+    }
 }
 
 /// An entry to move, opened without following links.
@@ -89,6 +88,7 @@ struct Moved<'a> {
     reparse_tag: u32,
     /// [`Wanted::shared`].
     shared: bool,
+    before: Option<Before>,
 }
 
 struct Run<'a> {
@@ -103,16 +103,59 @@ impl Run<'_> {
         self.moving.cancel.load(Ordering::Relaxed) || self.moving.reach.is_lost()
     }
 
-    fn list_entry(&mut self, path: &[u16], reason: Reason) {
+    fn list_entry(&mut self, entry: Left, reason: Reason) {
         self.moving.progress.add_items(1);
-        self.listed.push(listed(path, reason));
+        (self.moving.progress).list(&mut self.listed, entry.listed(reason));
     }
 
-    fn fail(&mut self, path: &[u16], error: u32) {
+    fn fail(&mut self, entry: Left, error: u32) {
         if self.moving.reach.loses(error) {
             return;
         }
-        self.list_entry(path, Reason::Failed(error));
+        self.list_entry(entry, Reason::Failed(error));
+    }
+
+    /// Moves a selected entry. Returns whether nothing is left of it to
+    /// move.
+    fn selected(&mut self, source: &Source, destination: &Arc<Target>) -> bool {
+        let selected = &source.selected;
+        if source.own_folder {
+            self.moving.progress.add_items(1);
+            return true;
+        }
+        let opened = open_entry(&selected.verbatim, Access::Inspect, Reparse::Open)
+            .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
+        let (tag, entry) = match opened {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.fail(source.left(), error.code);
+                return false;
+            }
+        };
+        let Moving { pause, cancel, .. } = *self.moving;
+        let below = destination.below(&source.below.names, pause, cancel, &mut self.page);
+        let target = match below {
+            Ok(target) => target,
+            Err(error) => {
+                self.fail(source.left(), error);
+                return false;
+            }
+        };
+        // A stop leaves the names of the folder read in part.
+        if self.stopped() {
+            return false;
+        }
+        let moved = Moved {
+            name: &source.name,
+            path: &selected.path,
+            from: &selected.verbatim,
+            entry: &entry,
+            attributes: tag.attributes,
+            reparse_tag: tag.reparse_tag,
+            shared: source.shared,
+            before: source.before,
+        };
+        self.place_entry(&target, &moved)
     }
 
     /// Renames one entry into `target`, or merges a folder into the folder
@@ -121,10 +164,12 @@ impl Run<'_> {
         let stat = match moved.entry.stat() {
             Ok(stat) => stat,
             Err(error) => {
-                self.fail(moved.path, error.code);
+                self.fail(target.left(moved.path, moved.name, None), error.code);
                 return false;
             }
         };
+        let size = file_size(moved.attributes, stat.size);
+        let left = || target.left(moved.path, moved.name, size);
         let wanted = Wanted {
             kind: kind(moved.attributes, moved.reparse_tag),
             size: stat.size,
@@ -132,6 +177,7 @@ impl Run<'_> {
             own_folder: false,
             copied: false,
             shared: moved.shared,
+            before: moved.before,
         };
         let decision = {
             let mut names = target.names.lock().expect("one thread");
@@ -157,30 +203,30 @@ impl Run<'_> {
                         self.moving.progress.add_items(1);
                         true
                     }
-                    Placed::Skipped => {
-                        self.list_entry(moved.path, Reason::Skipped);
+                    Placed::Skipped(skipped) => {
+                        self.list_entry(left(), Reason::Skipped(skipped));
                         false
                     }
                     Placed::Failed(error) => {
-                        self.fail(moved.path, error);
+                        self.fail(left(), error);
                         false
                     }
                 }
             }
             Decision::Merge if wanted.kind == Kind::Folder => self.merge(target, moved),
             Decision::Merge | Decision::Mismatch => {
-                self.fail(moved.path, ERROR_ALREADY_EXISTS);
+                self.fail(left(), ERROR_ALREADY_EXISTS);
                 false
             }
             Decision::Resume { .. } => unreachable!("only a copied entry is unfinished"),
             Decision::Done => {
                 // Equal size and time are a guess, and no hash checks it, so
                 // a move never deletes a source on it.
-                self.list_entry(moved.path, Reason::SourceKept);
+                self.list_entry(left(), Reason::SourceKept);
                 false
             }
-            Decision::Skip => {
-                self.list_entry(moved.path, Reason::Skipped);
+            Decision::Skip(skipped) => {
+                self.list_entry(left(), Reason::Skipped(skipped));
                 false
             }
         }
@@ -190,6 +236,7 @@ impl Run<'_> {
     /// of its name in `target`, then deletes the source folder when it is
     /// empty. Returns whether it went.
     fn merge(&mut self, target: &Target, moved: &Moved<'_>) -> bool {
+        let left = || target.left(moved.path, moved.name, None);
         let into = join(&target.verbatim, moved.name);
         let into = target.child(
             &into,
@@ -197,20 +244,15 @@ impl Run<'_> {
             self.moving.pause,
             self.moving.cancel,
             || {
-                let names = open_entry(&into, Access::List, Reparse::Open)
-                    .map_err(|error| error.code)
-                    .and_then(|folder| {
-                        read_names(&folder, &mut self.page, || {
-                            self.moving.cancel.load(Ordering::Relaxed)
-                        })
-                    })?;
-                Ok(Target::new(into.clone(), names, false))
+                Target::existing(into.clone(), &mut self.page, || {
+                    self.moving.cancel.load(Ordering::Relaxed)
+                })
             },
         );
         let into = match into {
             Ok(into) => into,
             Err(error) => {
-                self.fail(moved.path, error);
+                self.fail(left(), error);
                 return false;
             }
         };
@@ -226,14 +268,14 @@ impl Run<'_> {
         let (source, view) = match source {
             Ok(source) => source,
             Err(error) => {
-                self.fail(moved.path, error.code);
+                self.fail(left(), error.code);
                 return false;
             }
         };
         if let Some(view) = &view
             && let Err(error) = same_entry(&source, view)
         {
-            self.fail(moved.path, error);
+            self.fail(left(), error);
             return false;
         }
         let children_of = view.as_ref().unwrap_or(&source);
@@ -248,7 +290,7 @@ impl Run<'_> {
         self.page = page;
         let mut emptied = true;
         if let Err(error) = listed_all {
-            self.fail(moved.path, error);
+            self.fail(left(), error);
             emptied = false;
         }
         for child in children {
@@ -259,7 +301,7 @@ impl Run<'_> {
             let child = match child {
                 Ok(child) => child,
                 Err(error) => {
-                    self.fail(moved.path, error);
+                    self.fail(left(), error);
                     emptied = false;
                     continue;
                 }
@@ -274,7 +316,8 @@ impl Run<'_> {
                     continue;
                 }
                 Err(error) => {
-                    self.fail(&path, error.code);
+                    let size = file_size(child.attributes, child.size);
+                    self.fail(into.left(&path, &child.name, size), error.code);
                     emptied = false;
                     continue;
                 }
@@ -287,6 +330,7 @@ impl Run<'_> {
                 attributes: tag.attributes,
                 reparse_tag: tag.reparse_tag,
                 shared: moved.shared,
+                before: moved.before,
             };
             emptied &= self.place_entry(&into, &child);
         }
@@ -301,7 +345,7 @@ impl Run<'_> {
                 true
             }
             Err(error) => {
-                self.fail(moved.path, error);
+                self.fail(left(), error);
                 false
             }
         }

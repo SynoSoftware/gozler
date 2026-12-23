@@ -10,6 +10,7 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io;
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -26,9 +27,9 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetVolumeInformationW, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-    COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
-    CreateBindCtx, IBindCtx, IDataObject, IDispatch, IServiceProvider,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CreateBindCtx, IBindCtx,
+    IDataObject,
 };
 use windows::Win32::System::Ole::{
     DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource, OleInitialize, OleUninitialize,
@@ -42,26 +43,23 @@ use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     STARTUPINFOW, WaitForSingleObject,
 };
-use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VariantClear};
 use windows::Win32::UI::Shell::Common::{COMDLG_FILTERSPEC, ITEMIDLIST};
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FOLDERID_Documents,
     FOLDERID_Downloads, FOLDERID_LocalAppData, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
     FOS_NOTESTFILECREATE, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
     HDROP, IFileOpenDialog, IFileSaveDialog, IFileSystemBindData, IFileSystemBindData_Impl,
-    ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent, ILRemoveLastID, IShellBrowser,
-    IShellDispatch2, IShellFolderViewDual, IShellItem, IShellItem2, IShellWindows, KF_FLAG_DEFAULT,
-    KF_FLAG_DONT_VERIFY, KNOWN_FOLDER_FLAG, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC,
-    SEE_MASK_NOCLOSEPROCESS, SHCreateDataObject, SHCreateItemFromParsingName, SHDoDragDrop,
-    SHELLEXECUTEINFOW, SHGetKnownFolderPath, SHOP_FILEPATH, SHObjectProperties,
-    SHOpenFolderAndSelectItems, SHParseDisplayName, SID_STopLevelBrowser, SIGDN_FILESYSPATH,
-    STR_FILE_SYS_BIND_DATA, SVGIO_BACKGROUND, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellExecuteExW,
-    ShellWindows,
+    ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent, ILRemoveLastID, IShellItem,
+    IShellItem2, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, KNOWN_FOLDER_FLAG, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHCreateDataObject, SHCreateItemFromParsingName,
+    SHDoDragDrop, SHELLEXECUTEINFOW, SHGetKnownFolderPath, SHOP_FILEPATH, SHObjectProperties,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH, STR_FILE_SYS_BIND_DATA,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetShellWindow, GetWindowThreadProcessId, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL,
 };
-use windows::core::{BSTR, GUID, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, w};
+use windows::core::{GUID, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, w};
 
 mod windows_shortcut;
 
@@ -869,6 +867,15 @@ impl Process {
     }
 }
 
+impl From<Process> for OwnedHandle {
+    fn from(process: Process) -> OwnedHandle {
+        let process = ManuallyDrop::new(process);
+        // SAFETY: the handle is open, and `ManuallyDrop` leaves its close to
+        // the new owner.
+        unsafe { OwnedHandle::from_raw_handle(process.0.0) }
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         // SAFETY: this process owns the handle and closes it once.
@@ -1008,67 +1015,6 @@ pub(crate) fn run_as_user(
         Ok(process
             .wait(INFINITE)?
             .expect("an infinite wait cannot time out"))
-    }
-}
-
-/// Starts `program` with `parameters` as the desktop's File Explorer does,
-/// which for a program that runs as administrator means without
-/// administrator rights: Windows gives a program the rights of the program
-/// that starts it, and File Explorer runs with the person's filtered token.
-/// File Explorer's desktop view starts it, through
-/// `IShellDispatch2::ShellExecute`. Fails when File Explorer does not run.
-pub(crate) fn start_as_desktop_user(
-    program: &Path,
-    parameters: &OsStr,
-    _worker: &super::work::OffThread,
-) -> io::Result<()> {
-    // SAFETY: this worker thread initializes its own STA once.
-    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }
-        .ok()
-        .map_err(io_error)?;
-    // SAFETY: COM runs on this thread, and the call releases every
-    // interface before it returns.
-    let started = unsafe { execute_from_desktop(program, parameters) };
-    // SAFETY: matches the successful CoInitializeEx above.
-    unsafe { CoUninitialize() };
-    started.map_err(io_error)
-}
-
-/// [`start_as_desktop_user`]'s calls to File Explorer.
-///
-/// # Safety
-///
-/// COM is initialized as an STA on this thread.
-unsafe fn execute_from_desktop(program: &Path, parameters: &OsStr) -> windows::core::Result<()> {
-    // SAFETY: plain COM calls on this thread's apartment; each VARIANT is
-    // empty or holds a BSTR that it owns until VariantClear frees it.
-    unsafe {
-        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
-        let empty = VARIANT::default();
-        let mut hwnd = 0;
-        let desktop =
-            windows.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
-        let browser: IShellBrowser = desktop
-            .cast::<IServiceProvider>()?
-            .QueryService(&SID_STopLevelBrowser)?;
-        let view: IDispatch = browser
-            .QueryActiveShellView()?
-            .GetItemObject(SVGIO_BACKGROUND)?;
-        let shell: IShellDispatch2 = view.cast::<IShellFolderViewDual>()?.Application()?.cast()?;
-        let wide = |text: &OsStr| BSTR::from_wide(&text.encode_wide().collect::<Vec<_>>());
-        let mut arguments = VARIANT::default();
-        let inner = &mut *arguments.Anonymous.Anonymous;
-        inner.vt = VT_BSTR;
-        inner.Anonymous.bstrVal = std::mem::ManuallyDrop::new(wide(parameters));
-        let started = shell.ShellExecute(
-            &wide(program.as_os_str()),
-            &arguments,
-            &empty,
-            &empty,
-            &empty,
-        );
-        let _ = VariantClear(&mut arguments);
-        started
     }
 }
 

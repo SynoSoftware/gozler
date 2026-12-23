@@ -22,6 +22,7 @@ pub(crate) struct StatusCaptions {
     pub(crate) view: String,
     pub(crate) jobs: Vec<(Job, JobCaption)>,
     pub(crate) transfer: Option<crate::core::status_transfer::Caption>,
+    pub(crate) warning: Option<crate::core::status_transfer::Warning>,
     pub(crate) indexing: Vec<IndexingCaption>,
     /// The service and index state, followed by the search's totals, each
     /// after its icon.
@@ -232,6 +233,7 @@ impl StatusCaptions {
                 })
                 .collect(),
             transfer: model.transfer_caption(),
+            warning: model.transfer_warning(),
             right: std::iter::once(ValuePart::plain(service))
                 .filter(|part| !part.text.is_empty())
                 .chain(
@@ -571,18 +573,8 @@ fn operation_status(model: &Model, numbers: &dyn Numbers) -> (String, JobProgres
         file_operations::status_line(model.strings(), numbers, operation, model.operation_speed());
     let backlog = model.operation_backlog();
     if !backlog.is_empty() {
-        if matches!(
-            operation,
-            file_operations::StatusOperation::Pending {
-                phase: file_operations::Pending::Interrupted,
-                ..
-            }
-        ) {
-            text = backlog.to_owned();
-        } else {
-            text.push_str(model.strings().text("file_operations.separator"));
-            text.push_str(backlog);
-        }
+        text.push_str(model.strings().text("file_operations.separator"));
+        text.push_str(backlog);
     }
     let progress = match bar {
         None => JobProgress::None,

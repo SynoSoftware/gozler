@@ -5,13 +5,13 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-mod upper;
+use gozler_core::fold::upper;
 
 /// `name` as Windows compares names: each UTF-16 unit upper-cased one to
-/// one, as `CharUpperW` does, with no normalization. Neither
-/// `gozler_core::fold`, which normalizes, nor `char::to_uppercase`, which
-/// turns `ß` into `SS` and differs from `CharUpperW` in other units, matches
-/// NTFS, and a false match with Skip would leave a file uncopied.
+/// one ([`upper`]), as `CharUpperW` does, with no normalization. Neither
+/// [`gozler_core::fold::fold`], which normalizes, nor `char::to_uppercase`,
+/// which turns `ß` into `SS` and differs from `CharUpperW` in other units,
+/// matches NTFS, and a false match with Skip would leave a file uncopied.
 pub fn fold(name: &[u16]) -> Vec<u16> {
     let mut folded = Vec::with_capacity(name.len());
     fold_into(name, &mut folded);
@@ -21,15 +21,7 @@ pub fn fold(name: &[u16]) -> Vec<u16> {
 /// [`fold`] into `folded`, a buffer that the caller reuses for many names.
 pub(crate) fn fold_into(name: &[u16], folded: &mut Vec<u16>) {
     folded.clear();
-    folded.extend(name.iter().map(|&unit| match unit {
-        // The table changes no ASCII unit but a–z, which most paths hold.
-        0x61..=0x7a => unit - 0x20,
-        0..0x80 => unit,
-        _ => match upper::UPPER.binary_search_by_key(&unit, |&(lower, _)| lower) {
-            Ok(i) => upper::UPPER[i].1,
-            Err(_) => unit,
-        },
-    }));
+    folded.extend(name.iter().map(|&unit| upper(unit)));
 }
 
 /// What a destination entry is, for the conflict rules.

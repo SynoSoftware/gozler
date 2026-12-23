@@ -1,9 +1,13 @@
 //! What the window asks the queue for, and what it reads back.
 
-use crate::conflicts::Policy;
+use crate::again::Retry;
+use crate::conflicts::{Before, Policy};
+use crate::delete::Stayed;
+use crate::fit::NoFit;
 use crate::renames::InUse;
+use crate::volumes::Disk;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError, Weak};
@@ -18,6 +22,10 @@ pub enum Request {
         sources: Vec<PathBuf>,
         destination: Destination,
         policy: Policy,
+        /// What the dialog showed as unticked because it does not fit. It is
+        /// not among `sources`. An ended operation that is loaded has none
+        /// here, because it lists them.
+        left_out: Vec<LeftOut>,
     },
     /// Moves the entries to `destination`: a rename on one volume, a copy
     /// and a delete across volumes.
@@ -25,6 +33,8 @@ pub enum Request {
         sources: Vec<PathBuf>,
         destination: Destination,
         policy: Policy,
+        /// As for [`Request::Copy`].
+        left_out: Vec<LeftOut>,
     },
     /// Deletes the entries permanently.
     Delete { sources: Vec<PathBuf> },
@@ -58,6 +68,24 @@ impl Request {
             Self::Delete { .. } | Self::NewFolder { .. } | Self::Rename { .. } => None,
         }
     }
+
+    /// Of a copy or a move.
+    pub(crate) fn destination(&self) -> Option<&Destination> {
+        match self {
+            Self::Copy { destination, .. } | Self::Move { destination, .. } => Some(destination),
+            _ => None,
+        }
+    }
+}
+
+/// An entry that the dialog left out of a copy or a move, as it showed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub path: PathBuf,
+    /// Its bytes, and for a folder those of every file below it; `None` when
+    /// they are not known.
+    pub size: Option<u64>,
+    pub cause: NoFit,
 }
 
 /// One entry of a batch rename.
@@ -114,7 +142,8 @@ pub enum Destination {
     /// One entry's destination as the person typed it: the folder `0` when
     /// it exists and is not the entry itself, otherwise the entry's new
     /// full path. Prepare replaces it with [`Destination::Folder`] or
-    /// [`Destination::Named`], so it never runs or is saved.
+    /// [`Destination::Named`], so it never runs. It is saved only with an
+    /// operation that was refused before that.
     Typed(PathBuf),
     /// One entry's new full path: `name` in `folder`.
     Named { folder: PathBuf, name: OsString },
@@ -159,6 +188,96 @@ pub struct Operation {
     pub request: Arc<Request>,
     pub folder: SourcesFolder,
     pub state: State,
+    /// It ended before the queue opened, which loaded it with what it still
+    /// lists.
+    pub restored: bool,
+    /// Whether Edit can change it: a copy or a move that never started. It
+    /// stays so while the dialog is open, until it is cancelled.
+    pub editable: bool,
+    /// The disks and servers that it uses or waits for, transfer by transfer,
+    /// so one can be there twice. Those of its retries stand here too, and an
+    /// ended operation has no others.
+    pub devices: Vec<Device>,
+    /// The retries of files that it lists, in the order of the presses. No
+    /// other row shows them.
+    pub retries: Vec<Retrying>,
+}
+
+/// One disk, or one server, of a volume that an operation needs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub disk: Disk,
+    /// The volume or share there as the person knows it, such as `E:` or
+    /// `\\nas\media`. A volume on several disks gives each of them this name.
+    pub name: PathBuf,
+    pub access: Access,
+    pub hold: Hold,
+    /// A new copy that needs the disk waits for this operation, because no
+    /// other transfer fits beside it there. Also of one that waits itself,
+    /// while its disks are kept for it.
+    pub blocks: bool,
+}
+
+/// What an operation does with the data of a volume.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+    /// A copy within the volume.
+    Both,
+    /// A delete or a rename, which moves no data.
+    None,
+}
+
+/// How an operation stands to a device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hold {
+    /// It works there.
+    Held,
+    /// The volume does not answer or went away, and the operation waits for
+    /// it.
+    Silent,
+    /// It waits for its turn, or until the person lets it go on.
+    Awaited,
+}
+
+/// A retry of files that an ended operation lists ([`crate::Queue::retry`]),
+/// as the window reads it inside that operation. [`crate::Queue::cancel`],
+/// [`crate::Queue::set_paused`], [`crate::Queue::resume`] and
+/// [`crate::Queue::dismiss`] take its id for it alone, and the operation's
+/// for each of its retries.
+#[derive(Debug, Clone)]
+pub struct Retrying {
+    pub id: OperationId,
+    pub how: Retry,
+    /// The listed entries that it was given, which stay listed until it ends.
+    /// Find an entry of the operation's list here by its path, because the
+    /// retry can have decided its place since.
+    pub files: Arc<[Listed]>,
+    /// While it waits behind an earlier retry of its operation, it waits
+    /// for that operation. The outcome of an ended one lists the files that
+    /// failed in it and no older ones. It stays until
+    /// [`crate::Queue::release`].
+    pub state: State,
+    /// Of an ended one.
+    pub retried: Option<Retried>,
+    /// A second process runs it with administrator rights
+    /// ([`crate::Queue::retry_as_administrator`]). While it prepares, Windows
+    /// asks the person for them.
+    pub as_administrator: bool,
+}
+
+/// What a retry came to: "191 done, 13 failed again".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retried {
+    /// The files that it was given and that are done.
+    pub done: u64,
+    /// The entries that failed in it ([`Reason::is_failure`]); a folder can
+    /// give several.
+    pub failed: u64,
+    /// The files that it was given and neither ended nor lists, because it
+    /// was cancelled first.
+    pub untried: u64,
 }
 
 /// The folder that holds every source of an operation, which the window
@@ -254,13 +373,19 @@ pub enum State {
     Prepared(Prepared),
     /// Observes the preview without keeping its potentially large tree alive.
     Compared(Weak<crate::Comparison>),
-    /// Submitted, and waiting for an operation that runs, or for one before
-    /// it in the run order.
+    /// Submitted and not started.
     Waiting {
-        on: OperationId,
+        /// Every operation that holds a disk it waits for: those that run, or
+        /// ones before it in the run order. Empty only when `reason` is not
+        /// [`Wait::Disk`].
+        on: Vec<OperationId>,
         reason: Wait,
         /// Prepare's total.
         total: Option<Total>,
+        /// The drive it no longer fits on, such as `F:`, by a free space
+        /// that the queue reads again every few seconds. When its turn
+        /// comes, the entries that fit still go.
+        short: Option<PathBuf>,
     },
     /// Running, or paused.
     Running(Running),
@@ -292,6 +417,10 @@ pub struct Running {
     /// the total and not toward the speed, because a walk passes many at
     /// once.
     pub passed: u64,
+    /// The entries listed so far whose reason is a failure
+    /// ([`Reason::is_failure`]). The entries themselves come with the
+    /// [`Outcome`].
+    pub failed: u64,
     /// Prepare's total.
     pub total: Option<Total>,
     /// It moves no bytes: a move whose every entry is renamed on one
@@ -377,6 +506,10 @@ impl std::iter::Sum for Total {
 pub enum Wait {
     /// A required physical device has reached its transfer limit.
     Disk,
+    /// The person paused it before it started.
+    Paused,
+    /// The person changes it in the dialog.
+    Edit,
 }
 
 /// How an operation ended.
@@ -385,8 +518,48 @@ pub enum End {
     Complete,
     Cancelled,
     /// The destination disk filled, which would fail every later file too.
+    /// The outcome lists each selected entry that is not complete.
     DiskFull(NoRoom),
+    /// The outcome lists every selected entry, or the operation itself when
+    /// it has none.
     Refused(Refusal),
+}
+
+impl End {
+    /// Why the selected entries that it left are listed; `None` when it
+    /// leaves none, or because the person chose it.
+    fn reason(&self) -> Option<Reason> {
+        match self {
+            End::DiskFull(_) => Some(Reason::NoSpace),
+            End::Refused(refusal) => Some(Reason::Refused(*refusal)),
+            End::Complete | End::Cancelled => None,
+        }
+    }
+
+    /// The end of an operation that ended so, after a retry of its files
+    /// ended with `retry` and it lists `listed`.
+    pub(crate) fn after(&self, retry: &End, listed: &[Listed]) -> End {
+        let holds = |test: fn(Reason) -> bool| listed.iter().any(|entry| test(entry.reason));
+        match (self, retry) {
+            (_, End::DiskFull(_) | End::Refused(_)) => retry.clone(),
+            (End::DiskFull(_), _) if !holds(|reason| reason == Reason::NoSpace) => End::Complete,
+            (End::Refused(_), _) if !holds(|reason| matches!(reason, Reason::Refused(_))) => {
+                End::Complete
+            }
+            _ => self.clone(),
+        }
+    }
+
+    /// `left`, what a run did not complete, as the entries that this end
+    /// lists.
+    pub(crate) fn list(&self, left: Vec<Left>) -> Vec<Listed> {
+        match self.reason() {
+            Some(reason) => (left.into_iter())
+                .map(|entry| entry.listed(reason))
+                .collect(),
+            None => Vec::new(),
+        }
+    }
 }
 
 /// The first file that found the destination disk full.
@@ -403,7 +576,12 @@ pub struct NoRoom {
 }
 
 /// What an operation refuses at prepare, or a copy at its start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+///
+/// Its names are a saved format, as [`Reason`]'s are.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
 pub enum Refusal {
     #[error("the synchronization roots are identical or nested")]
     SynchronizationRootsOverlap,
@@ -429,27 +607,164 @@ pub enum Refusal {
 }
 
 /// An entry the result lists.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Listed {
+    /// As the window gave it, or below such a path. For a refused operation
+    /// without entries, its destination.
     pub path: PathBuf,
     pub reason: Reason,
+    /// A file's bytes, and for a folder that did not fit those of every file
+    /// below it; `None` for another folder, and when they were not read.
+    pub size: Option<u64>,
+    /// `None` when the entry was to go nowhere, as for a delete or a file
+    /// that stands at the destination itself, and when the operation was
+    /// refused before prepare decided a [`Destination::Typed`].
+    pub to: Option<Place>,
+    /// Kept only for the next retry; `None` for all but a delete.
+    pub(crate) stayed: Option<Stayed>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+impl Listed {
+    /// An entry of which only the path is known.
+    pub fn new(path: PathBuf, reason: Reason) -> Listed {
+        Left::new(path).listed(reason)
+    }
+}
+
+/// Where a copy, a move or a rename was to write an entry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Place {
+    /// Shared by the entries that were to go there, because one operation
+    /// can list 100,000 of them.
+    pub folder: Arc<Path>,
+    /// Its name there, when that differs from the source's: a new name that
+    /// the person gave, or the name that a folder of the copy already got.
+    /// A number that Keep both was to give a file is not in it.
+    pub name: Option<OsString>,
+    /// Kept only for the next retry.
+    pub(crate) before: Before,
+}
+
+impl Place {
+    /// `name` in `folder`, for the entry at `source`.
+    pub(crate) fn new(folder: &Arc<Path>, source: &Path, name: &OsStr) -> Place {
+        Place {
+            folder: Arc::clone(folder),
+            name: (source.file_name() != Some(name)).then(|| name.to_owned()),
+            before: Before::default(),
+        }
+    }
+}
+
+/// An entry that stays where it was, before it is known whether and why it
+/// is listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Left {
+    pub(crate) path: PathBuf,
+    pub(crate) size: Option<u64>,
+    pub(crate) to: Option<Place>,
+    /// [`Listed::stayed`].
+    pub(crate) stayed: Option<Stayed>,
+}
+
+impl Left {
+    /// An entry of which only the path is known.
+    pub(crate) fn new(path: PathBuf) -> Left {
+        Left {
+            path,
+            size: None,
+            to: None,
+            stayed: None,
+        }
+    }
+
+    pub(crate) fn listed(self, reason: Reason) -> Listed {
+        let Left {
+            path,
+            size,
+            to,
+            stayed,
+        } = self;
+        Listed {
+            path,
+            reason,
+            size,
+            to,
+            stayed,
+        }
+    }
+}
+
+/// Why an entry is listed.
+///
+/// The names are a saved format: an operation's report keeps them, so an
+/// existing one is never renamed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Reason {
     SynchronizationChanged,
     /// With Windows' error code.
     Failed(u32),
     RecoveryFailed(u32),
     CleanupFailed(u32),
-    /// A conflict that the choice skipped, or that nobody was asked about.
-    Skipped,
+    /// The destination disk filled before the entry was complete, or had too
+    /// little room for it before the copy began.
+    NoSpace,
+    /// The dialog showed that the entry does not fit, so the person knows.
+    LeftOut(NoFit),
+    /// The operation was refused.
+    Refused(Refusal),
+    /// The choice left the entry alone because of what the destination
+    /// holds.
+    Skipped(Skipped),
     /// A continued move found the file already at the destination and kept
     /// its source, because equal size and time are a guess.
     SourceKept,
     /// A move kept a source that another program changed or replaced while
-    /// it was copied, so its copy may not hold what it holds now.
+    /// it was copied, so its copy may not hold what it holds now. The retry
+    /// of a delete found another entry in the place of the one it was to
+    /// delete, and left it alone.
     SourceChanged,
+}
+
+impl Reason {
+    /// Whether the entry failed, instead of being left alone by the choice,
+    /// by a move's own rule or by the dialog.
+    pub fn is_failure(self) -> bool {
+        !matches!(
+            self,
+            Reason::Skipped(_) | Reason::SourceKept | Reason::LeftOut(_)
+        )
+    }
+
+    /// Whether the run counted the entry as an item done. It did not count a
+    /// row beside the entry's own, or an entry that it never completed.
+    pub(crate) fn is_item(self) -> bool {
+        match self {
+            Reason::RecoveryFailed(_)
+            | Reason::CleanupFailed(_)
+            | Reason::NoSpace
+            | Reason::LeftOut(_)
+            | Reason::Refused(_) => false,
+            Reason::SynchronizationChanged
+            | Reason::Failed(_)
+            | Reason::Skipped(_)
+            | Reason::SourceKept
+            | Reason::SourceChanged => true,
+        }
+    }
+}
+
+/// What the destination held when the choice left an entry alone, which can
+/// have changed by the time the result is read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Skipped {
+    /// An update left a file that was last written after the source.
+    Newer,
+    /// Any other entry of the name: under Skip, or under an update with
+    /// equal times and another size.
+    Exists,
 }
 
 /// What an ended operation did.
@@ -463,6 +778,7 @@ pub struct Outcome {
     /// so presentation never scans a large report to count them.
     pub completed: u64,
     /// All source entries were processed, even if recovery cleanup failed.
+    /// What the dialog left out was not to be processed.
     pub succeeded: bool,
     pub bytes: u64,
     /// In the order they happened.
@@ -480,17 +796,12 @@ impl Outcome {
         listed: Vec<Listed>,
         shortfalls: Shortfalls,
     ) -> Outcome {
-        let failed = listed
-            .iter()
-            .filter(|entry| {
-                !matches!(
-                    entry.reason,
-                    Reason::RecoveryFailed(_) | Reason::CleanupFailed(_)
-                )
-            })
+        let failed = (listed.iter())
+            .filter(|entry| entry.reason.is_item())
             .count() as u64;
+        let no_space = (listed.iter()).any(|entry| entry.reason == Reason::NoSpace);
         Outcome {
-            succeeded: end == End::Complete && failed == 0,
+            succeeded: end == End::Complete && failed == 0 && !no_space,
             end,
             items,
             completed: items.saturating_sub(failed),
@@ -511,6 +822,23 @@ impl Outcome {
             listed: Vec::new(),
             shortfalls: Shortfalls::default(),
             renamed: Vec::new(),
+        }
+    }
+
+    /// The same outcome without the entries that `keep` refuses.
+    pub(crate) fn keeping(&self, keep: impl Fn(&Listed) -> bool) -> Outcome {
+        Outcome {
+            end: self.end.clone(),
+            items: self.items,
+            completed: self.completed,
+            succeeded: self.succeeded,
+            bytes: self.bytes,
+            listed: (self.listed.iter())
+                .filter(|entry| keep(entry))
+                .cloned()
+                .collect(),
+            shortfalls: self.shortfalls,
+            renamed: self.renamed.clone(),
         }
     }
 }
@@ -549,6 +877,13 @@ pub(crate) struct Progress {
     items: AtomicU64,
     bytes: AtomicU64,
     passed: AtomicU64,
+    /// Counted in `items`, although an earlier run of the operation counted
+    /// them already.
+    known: AtomicU64,
+    failed: AtomicU64,
+    /// The sizes of the files started, which the drive's free space lacks
+    /// already.
+    started: AtomicU64,
     current: Mutex<Option<Arc<CurrentFile>>>,
     /// Runs once, on the engine's thread, at the operation's first report
     /// that counts an item or a byte, while the engine waits for it, so a
@@ -822,7 +1157,9 @@ impl<T: Clone> Initialization<T> {
 impl Progress {
     pub(crate) fn add_items(&self, count: u64) {
         self.items.fetch_add(count, Ordering::Relaxed);
-        self.reported();
+        if count > 0 {
+            self.reported();
+        }
     }
 
     /// Counts an item that is not copied, with `bytes`, the size of its
@@ -830,6 +1167,37 @@ impl Progress {
     pub(crate) fn pass(&self, bytes: u64) {
         self.passed.fetch_add(bytes, Ordering::Relaxed);
         self.add_items(1);
+    }
+
+    /// Notes that an item counted here arrived before the full disk of the
+    /// run that is tried again.
+    pub(crate) fn know(&self) {
+        self.known.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn known(&self) -> u64 {
+        self.known.load(Ordering::Relaxed)
+    }
+
+    /// Passes `bytes` of the total that belong to an entry which the run
+    /// leaves without counting it as an item.
+    pub(crate) fn leave(&self, bytes: u64) {
+        self.passed.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// The bytes of the total that the destination needs no more room for:
+    /// those of the files started, and of the ones passed.
+    pub(crate) fn gone(&self) -> u64 {
+        (self.started.load(Ordering::Relaxed)).saturating_add(self.passed())
+    }
+
+    /// Puts `entry` in `entries`, a run's list, and counts it when it
+    /// failed, as [`Running::failed`].
+    pub(crate) fn list(&self, entries: &mut Vec<Listed>, entry: Listed) {
+        if entry.reason.is_failure() {
+            self.failed.fetch_add(1, Ordering::Relaxed);
+        }
+        entries.push(entry);
     }
 
     pub(crate) fn add_bytes(&self, count: u64) {
@@ -857,6 +1225,7 @@ impl Progress {
         destination: Option<Vec<u16>>,
         size: u64,
     ) -> Arc<CurrentFile> {
+        self.started.fetch_add(size, Ordering::Relaxed);
         let file = Arc::new(CurrentFile {
             source: source.to_vec(),
             destination,
@@ -896,6 +1265,10 @@ impl Progress {
 
     pub(crate) fn passed(&self) -> u64 {
         self.passed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn failed(&self) -> u64 {
+        self.failed.load(Ordering::Relaxed)
     }
 }
 

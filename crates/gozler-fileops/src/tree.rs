@@ -93,16 +93,17 @@ impl<T> Folder<T> {
     /// calls `empty` on it, unless an entry stays below it or `stopped` is
     /// set, and gives up its parent's count, and so on up the tree. `empty`
     /// returns whether the folder went; a folder that stays keeps its
-    /// parents.
+    /// parents. Returns whether the last count of the top folder went, so
+    /// nothing below the selected entry is open any more.
     pub(crate) fn release(
         folder: Arc<Self>,
         stopped: impl Fn() -> bool,
         mut empty: impl FnMut(&Self) -> bool,
-    ) {
+    ) -> bool {
         let mut next = Some(folder);
         while let Some(folder) = next.take() {
             if folder.open.fetch_sub(1, Ordering::AcqRel) != 1 {
-                return;
+                return false;
             }
             let parent = folder.parent.clone();
             let gone = !folder.kept.load(Ordering::Acquire) && !stopped() && empty(&folder);
@@ -114,6 +115,7 @@ impl<T> Folder<T> {
             drop(folder);
             next = parent;
         }
+        true
     }
 }
 

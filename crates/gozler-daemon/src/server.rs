@@ -25,7 +25,7 @@ use gozler_core::index::volume::FolderMark;
 use gozler_core::index::{PathStatus, VolumeIndex};
 use gozler_core::links::{FolderLink, Links, StoredLinks};
 use gozler_core::proto::{
-    CallerSees, DaemonStatus, DecodeError, Decoded, MAX_CLIENT_FRAME, MemPair,
+    CallerSees, CompareRequest, DaemonStatus, DecodeError, Decoded, MAX_CLIENT_FRAME, MemPair,
     OLDEST_PROTO_VERSION, PIPE_NAME, PROTO_VERSION, ProtoError, Request, Response,
     ResultSnapshotId, Returns, Rows, SentFolders, SnapshotRowsRequest, SortSnapshotRequest,
     VolumeMemory, VolumeStatus, Want, decode_request, encode_page, encode_response_frame,
@@ -620,6 +620,7 @@ fn kind(decoded: &Result<Decoded, DecodeError>) -> &'static str {
         Request::Wear(_) => "wear",
         Request::DiskHealth => "disk health",
         Request::Holders(_) => "holders",
+        Request::Compare(_) => "compare",
     }
 }
 
@@ -747,6 +748,7 @@ impl Serving<'_> {
             Request::Holders(asked) => {
                 return self.reply(crate::holders::answer(asked, viewer, stop));
             }
+            Request::Compare(asked) => return self.compare(&asked, viewer),
             Request::Hello { .. }
             | Request::Status { .. }
             | Request::SettingsSaved
@@ -1044,6 +1046,16 @@ impl Serving<'_> {
                 code: ProtoError::Overflow,
                 message: overflow.to_string(),
             },
+        };
+        self.reply(response);
+    }
+
+    /// Answers a [`Request::Compare`] with what `viewer` sees.
+    fn compare(&mut self, asked: &CompareRequest, viewer: Viewer<'_>) {
+        let volumes = self.volumes.as_slice();
+        let response = match gozler_core::query::compare(volumes, asked, viewer, self.stop) {
+            Ok(entries) => Response::Compared { entries },
+            Err(invalid) => refusal(invalid.to_string()),
         };
         self.reply(response);
     }
@@ -1350,6 +1362,10 @@ impl gozler_core::query::IndexedVolume for VolumeState {
 
     fn mounts(&self) -> VolumeMounts<'_> {
         self.mounted()
+    }
+
+    fn keeps_everything(&self) -> bool {
+        VolumeState::keeps_everything(self)
     }
 }
 
@@ -1727,6 +1743,7 @@ mod tests {
             totals_search("System32", None),
             Request::CountIncluded(IndexSettings::default()),
             snapshot_read,
+            compare_request(101, r"\\?\Volume{none}"),
         ] {
             match answer_as(&vols, &refused, &request) {
                 Response::Error {
@@ -2072,6 +2089,81 @@ mod tests {
                 message: "Thumbnails".into(),
             }]
         );
+    }
+
+    /// A request to copy file ID `file` of a test volume into folder 100 of
+    /// `volume`, as `new`.
+    fn compare_request(file: u128, volume: &str) -> Request {
+        use gozler_core::proto::{CompareEntry, CompareRequest, Destination};
+        Request::Compare(CompareRequest {
+            volume: TEST_GUID.into(),
+            entries: vec![CompareEntry {
+                file_id: Frn(file),
+                name: "new".encode_utf16().collect(),
+            }],
+            into: Destination::Folder {
+                volume: volume.into(),
+                file_id: Frn(100),
+            },
+            limit_ms: 1_000,
+        })
+    }
+
+    /// The GUID path that `VolumeState::in_state` gives every test volume,
+    /// without its last backslash, as the final path of a file has it.
+    const TEST_GUID: &str = r"\\?\Volume{00000000-0000-0000-0000-000000000000}";
+
+    /// A comparison counts for the client that asks. Served unfiltered, it
+    /// would tell any user the sizes of files in folders they may not list.
+    #[test]
+    fn a_comparison_is_answered_for_the_client_that_asks() {
+        let mut index = windows_index();
+        let mut file = dir_record(102, 101, "secret.txt");
+        file.attributes = 0;
+        index.insert_enum(&file);
+        index.set_stat(Frn(102), 5, 50);
+        index.set_folder_descriptor(NTFS_ROOT_FRN, b"open");
+        index.set_folder_descriptor(Frn(100), b"open");
+        index.set_folder_descriptor(Frn(101), b"hidden");
+        let vols = set(&[volume(r"C:\", index, VolumePhase::Live)]);
+        let missing =
+            |access: &Access| match answer_as(&vols, access, &compare_request(101, TEST_GUID)) {
+                Response::Compared { entries } => {
+                    let answer = entries[0].clone().expect("System32 is in a listed folder");
+                    (answer.missing.bytes, answer.complete)
+                }
+                other => panic!("a comparison, not {other:?}"),
+            };
+        let filtered = Access::Sees(Visibility::Filtered(Box::new(|descriptor: &[u8]| {
+            descriptor == b"open"
+        })));
+        assert_eq!(missing(&Access::Sees(Visibility::Everything)), (5, true));
+        assert_eq!(missing(&filtered), (0, false));
+    }
+
+    /// A comparison that lacks its destination, holds a field this daemon
+    /// does not know, or a name with a backslash is refused. Read as a new
+    /// folder, a missing destination would answer that nothing is replaced.
+    #[test]
+    fn a_malformed_comparison_is_refused() {
+        let vols = set(&[live_volume(r"C:\")]);
+        let whole = serde_json::to_value(compare_request(101, TEST_GUID)).expect("serializes");
+        let refused = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut request = whole.clone();
+            change(&mut request);
+            match &replies_to_json(&vols, &request)[..] {
+                [Response::Error { code, .. }] => *code,
+                other => panic!("one refusal, not {other:?}"),
+            }
+        };
+        let no_destination = refused(&|request| {
+            request.as_object_mut().expect("an object").remove("into");
+        });
+        assert_eq!(no_destination, ProtoError::UnknownRequest);
+        let new_field = refused(&|request| request["follow_links"] = true.into());
+        assert_eq!(new_field, ProtoError::UnknownRequest);
+        let path = refused(&|request| request["entries"][0]["name"] = serde_json::json!([97, 92]));
+        assert_eq!(path, ProtoError::BadQuery);
     }
 
     /// A search for the totals of `query` below `scope`.
