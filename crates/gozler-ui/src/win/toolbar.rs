@@ -13,17 +13,20 @@ use super::notify::{ControlEvent, Notification};
 use super::{Hwnd, wide};
 use crate::core::glyph::Glyph;
 use crate::core::layout::{Px, icon};
-use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
-use windows::Win32::Graphics::Gdi::{COLOR_BTNTEXT, COLOR_WINDOW};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    COLOR_BTNTEXT, COLOR_WINDOW, DT_END_ELLIPSIS, DT_NOPREFIX, MapWindowPoints,
+};
 use windows::Win32::UI::Controls::{
-    BTNS_AUTOSIZE, BTNS_BUTTON, BTNS_CHECK, BTNS_SEP, BTNS_SHOWTEXT, CCS_NODIVIDER,
-    CCS_NOPARENTALIGN, CCS_NORESIZE, I_IMAGENONE, NMTBGETINFOTIPW, TB_ADDBUTTONSW, TB_BUTTONCOUNT,
-    TB_BUTTONSTRUCTSIZE, TB_CHECKBUTTON, TB_ENABLEBUTTON, TB_GETBUTTON, TB_GETBUTTONINFOW,
-    TB_GETBUTTONSIZE, TB_GETIDEALSIZE, TB_ISBUTTONCHECKED, TB_ISBUTTONENABLED, TB_MAPACCELERATORW,
-    TB_SETBUTTONINFOW, TB_SETBUTTONSIZE, TB_SETDISABLEDIMAGELIST, TB_SETEXTENDEDSTYLE,
-    TB_SETIMAGELIST, TBBUTTON, TBBUTTONINFOW, TBIF_IMAGE, TBIF_STYLE, TBIF_TEXT, TBN_GETINFOTIPW,
-    TBSTATE_ENABLED, TBSTYLE_EX_MIXEDBUTTONS, TBSTYLE_FLAT, TBSTYLE_LIST, TBSTYLE_TOOLTIPS,
-    TOOLBARCLASSNAMEW,
+    BTNS_AUTOSIZE, BTNS_BUTTON, BTNS_CHECK, BTNS_GROUP, BTNS_SEP, BTNS_SHOWTEXT, CCS_NODIVIDER,
+    CCS_NOPARENTALIGN, CCS_NORESIZE, I_IMAGENONE, NM_RCLICK, NMMOUSE, NMTBGETINFOTIPW,
+    TB_ADDBUTTONSW, TB_BUTTONCOUNT, TB_BUTTONSTRUCTSIZE, TB_CHECKBUTTON, TB_DELETEBUTTON,
+    TB_ENABLEBUTTON, TB_GETBUTTON, TB_GETBUTTONINFOW, TB_GETBUTTONSIZE, TB_GETIDEALSIZE,
+    TB_HITTEST, TB_ISBUTTONCHECKED, TB_ISBUTTONENABLED, TB_MAPACCELERATORW, TB_SETBUTTONINFOW,
+    TB_SETBUTTONSIZE, TB_SETDISABLEDIMAGELIST, TB_SETDRAWTEXTFLAGS, TB_SETEXTENDEDSTYLE,
+    TB_SETIMAGELIST, TBBUTTON, TBBUTTONINFOW, TBIF_IMAGE, TBIF_SIZE, TBIF_STYLE, TBIF_TEXT,
+    TBN_GETINFOTIPW, TBSTATE_ENABLED, TBSTYLE_EX_MIXEDBUTTONS, TBSTYLE_FLAT, TBSTYLE_LIST,
+    TBSTYLE_TOOLTIPS, TOOLBARCLASSNAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, EnumChildWindows, GetClassNameW, SendMessageW, WINDOW_EX_STYLE, WM_COMMAND,
@@ -50,6 +53,11 @@ pub(crate) enum Tool {
     Check {
         id: u16,
     },
+    /// A folder tab: its text alone, pressed in while its folder shows, as
+    /// one of its toolbar's tabs always is. It has no access key.
+    Tab {
+        id: u16,
+    },
     Separator,
 }
 
@@ -57,18 +65,39 @@ impl Tool {
     fn glyph(self) -> Option<Glyph> {
         match self {
             Tool::Icon { glyph, .. } | Tool::IconOrText { glyph, .. } => Some(glyph),
-            Tool::Check { .. } | Tool::Separator => None,
+            Tool::Check { .. } | Tool::Tab { .. } | Tool::Separator => None,
         }
     }
 
     /// What the button keeps as its data, from which [`Toolbar::show_images`]
     /// reads its image: its glyph's, with the lowest bit set for
-    /// [`Tool::IconOrText`]; 0 for none.
+    /// [`Tool::IconOrText`]; 1 for a tab, and 0 for none.
     fn data(self) -> usize {
         match self {
             Tool::Icon { glyph, .. } => glyph.data() << 1,
             Tool::IconOrText { glyph, .. } => (glyph.data() << 1) | 1,
+            Tool::Tab { .. } => 1,
             Tool::Check { .. } | Tool::Separator => 0,
+        }
+    }
+
+    /// The button that `TB_ADDBUTTONSW` adds, without a string: the texts
+    /// come from `TB_SETBUTTONINFOW`, which copies them.
+    fn button(self, image: i32) -> TBBUTTON {
+        let (id, style) = match self {
+            Tool::Icon { id, .. } | Tool::IconOrText { id, .. } => (id, BTNS_BUTTON),
+            Tool::Check { id } => (id, BTNS_CHECK | BTNS_SHOWTEXT | BTNS_AUTOSIZE),
+            Tool::Tab { id } => (id, BTNS_CHECK | BTNS_GROUP | BTNS_SHOWTEXT),
+            Tool::Separator => (0, BTNS_SEP),
+        };
+        TBBUTTON {
+            iBitmap: image,
+            idCommand: i32::from(id),
+            fsState: TBSTATE_ENABLED as u8,
+            fsStyle: style as u8,
+            dwData: self.data(),
+            iString: -1,
+            ..Default::default()
         }
     }
 }
@@ -103,11 +132,6 @@ impl Toolbar {
         let buttons: Vec<TBBUTTON> = tools
             .iter()
             .map(|tool| {
-                let (id, style) = match *tool {
-                    Tool::Icon { id, .. } | Tool::IconOrText { id, .. } => (id, BTNS_BUTTON),
-                    Tool::Check { id } => (id, BTNS_CHECK | BTNS_SHOWTEXT | BTNS_AUTOSIZE),
-                    Tool::Separator => (0, BTNS_SEP),
-                };
                 let image = match tool.glyph() {
                     Some(_) => {
                         images += 1;
@@ -116,23 +140,121 @@ impl Toolbar {
                     None if *tool == Tool::Separator => 0,
                     None => I_IMAGENONE,
                 };
-                TBBUTTON {
-                    iBitmap: image,
-                    idCommand: i32::from(id),
-                    fsState: TBSTATE_ENABLED as u8,
-                    fsStyle: style as u8,
-                    dwData: tool.data(),
-                    // No string: the texts come from TB_SETBUTTONINFOW,
-                    // which copies them.
-                    iString: -1,
-                    ..Default::default()
-                }
+                tool.button(image)
             })
             .collect();
+        let toolbar = Toolbar(toolbar);
+        toolbar.add(&buttons);
+        Ok(toolbar)
+    }
+
+    /// A toolbar for [`Toolbar::set_tabs`], which cuts a text that a tab is
+    /// too narrow for with an ellipsis and shows an `&` as it is.
+    pub(crate) fn create_tabs(parent: Hwnd, id: u16) -> windows::core::Result<Toolbar> {
+        let toolbar = Toolbar::create(parent, id, &[])?;
+        let flags = DT_END_ELLIPSIS | DT_NOPREFIX;
+        send(
+            toolbar.0,
+            TB_SETDRAWTEXTFLAGS,
+            flags.0 as usize,
+            flags.0 as isize,
+        );
+        Ok(toolbar)
+    }
+
+    fn add(self, buttons: &[TBBUTTON]) {
         // SAFETY: `buttons` holds as many buttons as passed and outlives the
         // call, which copies them.
-        unsafe { send_pointer(toolbar, TB_ADDBUTTONSW, buttons.len(), buttons.as_ptr()) };
-        Ok(Toolbar(toolbar))
+        unsafe { send_pointer(self.0, TB_ADDBUTTONSW, buttons.len(), buttons.as_ptr()) };
+    }
+
+    /// Shows a tab for each of `texts`, each `width` pixels wide, with the
+    /// one at `shown` pressed in. A tab's ID is its place, from 1.
+    pub(crate) fn set_tabs(self, texts: &[String], shown: usize, width: Px) {
+        let id_of = |index: usize| u16::try_from(index + 1).unwrap_or(u16::MAX);
+        let ids = 0..texts.len();
+        let count = usize::try_from(send(self.0, TB_BUTTONCOUNT, 0, 0)).unwrap_or(0);
+        let width = u16::try_from(width.0).unwrap_or(0);
+        let same = count == texts.len()
+            && (ids.clone().zip(texts)).all(|(i, text)| self.is_tab(id_of(i), text, width));
+        if !same {
+            super::present::mark_after(self.0, || {
+                for index in (texts.len()..count).rev() {
+                    send(self.0, TB_DELETEBUTTON, index, 0);
+                }
+                let added: Vec<TBBUTTON> = (count..texts.len())
+                    .map(|index| Tool::Tab { id: id_of(index) }.button(I_IMAGENONE))
+                    .collect();
+                if !added.is_empty() {
+                    self.add(&added);
+                }
+                for (index, text) in texts.iter().enumerate() {
+                    let mut text = wide(text);
+                    let info = TBBUTTONINFOW {
+                        cbSize: size_of::<TBBUTTONINFOW>() as u32,
+                        dwMask: TBIF_TEXT | TBIF_SIZE,
+                        cx: width,
+                        pszText: PWSTR(text.as_mut_ptr()),
+                        ..Default::default()
+                    };
+                    let id = usize::from(id_of(index));
+                    // SAFETY: `info` and the text it points to outlive the
+                    // call, which copies the text.
+                    unsafe { send_pointer(self.0, TB_SETBUTTONINFOW, id, &raw const info) };
+                }
+            });
+        }
+        self.set_checked(id_of(shown), true);
+        for index in ids.filter(|index| *index != shown) {
+            self.set_checked(id_of(index), false);
+        }
+    }
+
+    fn is_tab(self, id: u16, text: &str, width: u16) -> bool {
+        let text = wide(text);
+        let mut shown = vec![0u16; text.len() + 1];
+        let mut info = TBBUTTONINFOW {
+            cbSize: size_of::<TBBUTTONINFOW>() as u32,
+            dwMask: TBIF_TEXT | TBIF_SIZE,
+            pszText: PWSTR(shown.as_mut_ptr()),
+            cchText: shown.len() as i32,
+            ..Default::default()
+        };
+        // SAFETY: `info` points to `shown`, which holds cchText units.
+        let read =
+            unsafe { send_pointer(self.0, TB_GETBUTTONINFOW, usize::from(id), &raw mut info) };
+        read >= 0 && info.cx == width && shown.starts_with(&text)
+    }
+
+    /// The ID of the button at `point` in the client area of the toolbar's
+    /// parent.
+    pub(crate) fn button_at(self, point: (i32, i32)) -> Option<u16> {
+        if !self.0.is_visible() {
+            return None;
+        }
+        let mut points = [POINT {
+            x: point.0,
+            y: point.1,
+        }];
+        // SAFETY: `points` is a local the call converts in place.
+        unsafe { MapWindowPoints(Some(self.0.parent().0), Some(self.0.0), &mut points) };
+        // SAFETY: the call reads the point, a local.
+        let index = unsafe { send_pointer(self.0, TB_HITTEST, 0, points.as_ptr()) };
+        let (id, _) = *self.buttons().get(usize::try_from(index).ok()?)?;
+        Some(id)
+    }
+
+    /// The ID of the button that `notification` says was right-clicked, if
+    /// this toolbar sent it.
+    pub(crate) fn right_clicked(self, notification: &Notification) -> Option<u16> {
+        let header = notification.header();
+        if header.hwndFrom != self.0.0 || header.code != NM_RCLICK {
+            return None;
+        }
+        // SAFETY: a toolbar sends NM_RCLICK with an NMMOUSE, whose item is
+        // the button's ID, for the notification's lifetime.
+        let mouse = unsafe { &*notification.header.cast::<NMMOUSE>() };
+        u16::try_from(mouse.dwItemSpec).ok()
     }
 
     pub(crate) fn hwnd(self) -> Hwnd {
@@ -151,12 +273,15 @@ impl Toolbar {
             .iter()
             .filter_map(|(_, tool)| tool.glyph())
             .collect();
-        let normal = glyph_list(&glyphs, side, system_color(COLOR_BTNTEXT)).unwrap_or_default();
-        let disabled = glyph_list(&glyphs, side, disabled_color(COLOR_WINDOW)).unwrap_or_default();
-        // The toolbar keeps the lists without owning them, and `glyph_list`
-        // keeps them alive.
-        send(self.0, TB_SETIMAGELIST, 0, normal.0);
-        send(self.0, TB_SETDISABLEDIMAGELIST, 0, disabled.0);
+        if !glyphs.is_empty() {
+            let normal = glyph_list(&glyphs, side, system_color(COLOR_BTNTEXT)).unwrap_or_default();
+            let disabled =
+                glyph_list(&glyphs, side, disabled_color(COLOR_WINDOW)).unwrap_or_default();
+            // The toolbar keeps the lists without owning them, and
+            // `glyph_list` keeps them alive.
+            send(self.0, TB_SETIMAGELIST, 0, normal.0);
+            send(self.0, TB_SETDISABLEDIMAGELIST, 0, disabled.0);
+        }
         let mut image = 0;
         for (id, tool) in buttons {
             if let Tool::IconOrText { .. } = tool {
@@ -199,7 +324,8 @@ impl Toolbar {
                     _ if button.fsStyle as u32 & BTNS_SEP != 0 => Tool::Separator,
                     (Some(glyph), 0) => Tool::Icon { id, glyph },
                     (Some(glyph), _) => Tool::IconOrText { id, glyph },
-                    (None, _) => Tool::Check { id },
+                    (None, 0) => Tool::Check { id },
+                    (None, _) => Tool::Tab { id },
                 };
                 (found != 0).then_some((id, tool))
             })
@@ -318,8 +444,11 @@ impl Toolbar {
         if mapped == 0 || !self.is_enabled(id) {
             return false;
         }
-        if let Some((_, Tool::Check { .. })) = self.buttons().into_iter().find(|(b, _)| *b == id) {
-            self.set_checked(id, !self.is_checked(id));
+        match self.buttons().into_iter().find(|(b, _)| *b == id) {
+            // A folder's name holds no access key.
+            Some((_, Tool::Tab { .. })) => return false,
+            Some((_, Tool::Check { .. })) => self.set_checked(id, !self.is_checked(id)),
+            _ => {}
         }
         let wparam = usize::from(id) | (BN_CLICKED as usize) << 16;
         // SAFETY: plain values; the parent decodes the toolbar's handle as

@@ -219,6 +219,9 @@ pub(crate) struct Panes {
     pub(crate) flipped: bool,
     /// Commander mode's key bar (Settings > General).
     pub(crate) key_bar: bool,
+    /// The row of the panels' tabs, which both panels have while one of them
+    /// has two tabs, so their lists stay level.
+    pub(crate) tabs: bool,
     /// The panels whose filter is open, by [`Side::index`](super::panel::Side::index).
     pub(crate) filtering: [bool; 2],
 }
@@ -235,6 +238,7 @@ impl Default for Panes {
             maximized: false,
             flipped: true,
             key_bar: true,
+            tabs: false,
             filtering: [false; 2],
         }
     }
@@ -1310,6 +1314,7 @@ pub(crate) enum Body {
 /// the list, as Search's does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PanelLayout {
+    pub(crate) tabs: Option<Rect>,
     pub(crate) drive: Rect,
     pub(crate) path: Rect,
     pub(crate) search: Rect,
@@ -1476,7 +1481,12 @@ impl Layout {
         } else {
             Px(0)
         };
-        let path_row = related + control_height + related;
+        let tab_row = if panes.tabs {
+            related + control_height
+        } else {
+            Px(0)
+        };
+        let path_row = tab_row + related + control_height + related;
         let filter_row = Px(1) + related + control_height + related;
         let filter_room = if panes.filtering.contains(&true) {
             filter_row
@@ -1586,17 +1596,21 @@ impl Layout {
         let panel = |x: Px, panel_width: Px, inner: Px, dividers: &mut Vec<Rect>| {
             let drive = Rect {
                 x: x + margin,
-                y: related,
+                y: tab_row + related,
                 width: drive_width,
                 height: control_height,
             };
             let path_x = drive.right() + related;
             let row_right = x + panel_width - inner;
+            let tabs = panes.tabs.then_some(Rect {
+                y: related,
+                width: row_right - drive.x,
+                ..drive
+            });
             let path = Rect {
                 x: path_x,
-                y: related,
                 width: (row_right - path_x).max(Px(0)),
-                height: control_height,
+                ..drive
             };
             // As Search's Match label and list stand at its row's end.
             let look_in = Rect {
@@ -1606,7 +1620,7 @@ impl Layout {
             };
             let look_in_label = Rect {
                 x: look_in.x - related - captions.look_in_label,
-                y: related + Px((control_height.0 - font_height.0) / 2),
+                y: drive.y + Px((control_height.0 - font_height.0) / 2),
                 width: captions.look_in_label,
                 height: font_height,
             };
@@ -1654,6 +1668,7 @@ impl Layout {
                 ..line
             };
             PanelLayout {
+                tabs,
                 drive,
                 path,
                 search,
@@ -2771,8 +2786,9 @@ mod tests {
             };
             let font_height = Dip(15).to_px(dpi);
             let status_height = StatusLayout::min_height(dpi, font_height) + Dip(4).to_px(dpi);
-            // With the most rows: a filter in one panel.
+            // With the most rows: tabs, and a filter in one panel.
             let rows = Panes {
+                tabs: true,
                 filtering: [true, false],
                 ..Panes::default()
             };
@@ -2850,6 +2866,7 @@ mod tests {
                         );
                     }
                     assert!(!overlaps(buttons[0], buttons[1]));
+                    controls.extend(panel.tabs);
                     controls.extend(
                         (panel.filter)
                             .map(|row| [row.icon, row.input, row.count])

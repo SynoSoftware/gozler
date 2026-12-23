@@ -304,6 +304,10 @@ folder, and the person types a path there and presses `Enter` to go to it.
 The button left of a panel's path box. It shows the drive, such as `C:`, and
 opens the drive menu.
 
+**Tab**:
+One of the folders a panel holds, with its own sort and its own Back and
+Forward. The panel shows one tab at a time.
+
 **Status line**:
 The line under a panel's list: its counts at the left, and the free space of
 its drive at the right.

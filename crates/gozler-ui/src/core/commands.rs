@@ -78,6 +78,10 @@ pub(crate) enum CommandId {
     /// Commander mode's filter of the panel's folder; [`Self::Filters`] is
     /// Search's filter pane.
     FilterFolder,
+    /// Shows the chosen folder in a new tab.
+    OpenTab,
+    NewTab,
+    CloseTab,
     // The selection commands of a panel (DESIGN.md: Selecting entries).
     RestoreSelection,
     InvertSelection,
@@ -113,7 +117,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    pub(crate) const ALL: [CommandId; 80] = [
+    pub(crate) const ALL: [CommandId; 83] = [
         CommandId::Open,
         CommandId::OpenFileLocation,
         CommandId::ShowInCommander,
@@ -163,6 +167,9 @@ impl CommandId {
         CommandId::Back,
         CommandId::Forward,
         CommandId::FilterFolder,
+        CommandId::OpenTab,
+        CommandId::NewTab,
+        CommandId::CloseTab,
         CommandId::RestoreSelection,
         CommandId::InvertSelection,
         CommandId::SelectSameExtension,
@@ -545,6 +552,26 @@ impl CommandId {
                 lists_folder,
                 None,
                 Some(G::Filter),
+                COMMANDER,
+            ),
+            C::OpenTab => ("command.open_tab", &[], one_folder, None, None, COMMANDER),
+            C::NewTab => (
+                "command.new_tab",
+                &[],
+                |s| {
+                    panel_of(s)
+                        .is_some_and(|side| !s.model.panels().panel(side).folder().is_empty())
+                },
+                None,
+                None,
+                COMMANDER,
+            ),
+            C::CloseTab => (
+                "command.close_tab",
+                &[],
+                |s| panel_of(s).is_some_and(|side| s.model.panels().panel(side).has_tabs()),
+                None,
+                None,
                 COMMANDER,
             ),
             C::NewFolder => (
@@ -1645,6 +1672,10 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
     }
     &[
         (Keystroke::plain(Key::Enter), P(PanelKey::Enter)),
+        (
+            Keystroke::ctrl(Key::Enter),
+            KeyAction::Run(CommandId::OpenTab),
+        ),
         (Keystroke::plain(Key::Backspace), P(PanelKey::Back)),
         (Keystroke::ctrl(Key::Left), P(PanelKey::ShowIn(Side::Left))),
         (
@@ -1789,16 +1820,21 @@ pub(crate) enum PanelAction {
     Drives(Side),
     /// `F9`: the menu bar, because `Alt` with a letter is quick search.
     MenuBar,
+    /// `Ctrl+Tab`, and `Ctrl+Shift+Tab` when `backward`: the active
+    /// panel's next tab.
+    NextTab { backward: bool },
 }
 
 impl PanelAction {
-    const ALL: [PanelAction; 6] = [
+    const ALL: [PanelAction; 8] = [
         PanelAction::PathBox,
         PanelAction::Visited,
         PanelAction::Favorites,
         PanelAction::Drives(Side::Left),
         PanelAction::Drives(Side::Right),
         PanelAction::MenuBar,
+        PanelAction::NextTab { backward: false },
+        PanelAction::NextTab { backward: true },
     ];
 }
 
@@ -1839,6 +1875,22 @@ const COMMANDER_KEYS: &[(Keystroke, MenuItem)] = &[
     (
         Keystroke::ctrl(Key::Letter(b'S')),
         MenuItem::Run(CommandId::FilterFolder),
+    ),
+    (
+        Keystroke::ctrl(Key::Letter(b'T')),
+        MenuItem::Run(CommandId::NewTab),
+    ),
+    (
+        Keystroke::ctrl(Key::Letter(b'W')),
+        MenuItem::Run(CommandId::CloseTab),
+    ),
+    (
+        Keystroke::ctrl(Key::Tab),
+        MenuItem::Panel(PanelAction::NextTab { backward: false }),
+    ),
+    (
+        Keystroke::ctrl_shift(Key::Tab),
+        MenuItem::Panel(PanelAction::NextTab { backward: true }),
     ),
     (
         Keystroke::ctrl(Key::Letter(b'F')),
@@ -2002,6 +2054,7 @@ impl MenuItem {
                 | C::SearchInThisFolder
                 | C::View
                 | C::Edit
+                | C::OpenTab
                 | C::SaveSelection
                 | C::SaveSelectionToFile,
             ) => true,
@@ -2406,6 +2459,7 @@ fn every_menu() -> Vec<Menu> {
                     .collect(),
                 run(&[C::Back, C::Forward]),
                 run(&[C::FilterFolder]),
+                run(&[C::NewTab, C::CloseTab]),
                 vec![
                     Entry::Item(MenuItem::Run(C::Filters)),
                     Entry::Item(MenuItem::Run(C::Inspector)),
@@ -2555,7 +2609,7 @@ pub(crate) fn panel_row_menu(folder: bool) -> Vec<Vec<MenuItem>> {
     };
     let mut open = run(&[C::Open]);
     open.extend(run(if folder {
-        &[C::View]
+        &[C::OpenTab, C::View]
     } else {
         &[C::View, C::Edit]
     }));

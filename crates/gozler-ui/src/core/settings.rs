@@ -1444,7 +1444,7 @@ fn is_windows_default(choice: &LanguageChoice) -> bool {
 mod tests {
     use super::*;
     use crate::core::commands::{CommandId, Key, Keystroke};
-    use crate::core::panel::{PanelColumn, SavedPanel, Side};
+    use crate::core::panel::{PanelColumn, SavedPanel, SavedTab, Side};
     use crate::core::query::{DateModified, DateRange, Day, Kind, SizeFilter, SizeWord};
     use crate::core::speed;
     use gozler_fileops::Count;
@@ -1885,6 +1885,11 @@ mod tests {
                         history: vec![r"D:\work".into(), r"C:\".into()],
                         columns: vec![PanelColumn::Writes, PanelColumn::Files],
                         hidden: vec![PanelColumn::Size],
+                        tabs_before: vec![SavedTab {
+                            folder: r"C:\a".into(),
+                            sort: SortSpec::default(),
+                        }],
+                        tabs_after: Vec::new(),
                     },
                     right: SavedPanel::default(),
                     active: Side::Right,

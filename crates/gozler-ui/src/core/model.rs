@@ -1051,6 +1051,9 @@ impl Model {
             maximized: window.inspector_maximized,
             flipped: window.transfers_flipped,
             key_bar: self.settings.choices.show_key_bar,
+            tabs: Side::BOTH
+                .iter()
+                .any(|side| self.panels.panel(*side).has_tabs()),
             filtering: Side::BOTH.map(|side| self.panels.panel(side).filter_text().is_some()),
         }
     }

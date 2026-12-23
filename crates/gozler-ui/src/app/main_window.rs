@@ -290,6 +290,7 @@ impl Controls {
             toolbar.show_images(heights.row);
         }
         for panel in &self.panels.sides {
+            panel.tabs.show_images(heights.row);
             let side = layout::icon::SMALL.to_px(panel.filter_icon.hwnd().dpi());
             panel.filter_icon.show_glyph(Glyph::Filter, side);
         }
@@ -2323,6 +2324,9 @@ impl MainWindow {
                 CommandId::FilterFolder => {
                     return controls.panels.filter_folder(self, hwnd, active);
                 }
+                CommandId::OpenTab => return controls.panels.open_tab(self, active),
+                CommandId::NewTab => return controls.panels.new_tab(self, active, None),
+                CommandId::CloseTab => return controls.panels.close_tab(self, active, None),
                 CommandId::Cut => return self.copy(hwnd, list, ClipboardFormat::CutFiles),
                 CommandId::Paste => return self.paste(list),
                 CommandId::FileOperations => return self.show_operations(None),
@@ -5876,6 +5880,13 @@ impl WindowProc for MainWindow {
                     }
                     return Some(LRESULT(0));
                 }
+                if controls.panels.show_tab_tip(self, &notification) {
+                    return Some(LRESULT(0));
+                }
+                // An answer of 1 keeps the click from a WM_CONTEXTMENU.
+                if controls.panels.tabs_menu(self, hwnd, &notification) {
+                    return Some(LRESULT(1));
+                }
                 if controls.filters.kind.selection_changed(&notification) {
                     self.controls().filters.on_kind_selected(self, hwnd);
                     return Some(LRESULT(0));
@@ -6057,6 +6068,10 @@ impl WindowProc for MainWindow {
                 } else {
                     BROADCAST_QUERY_DENY as isize
                 }))
+            }
+            Message::MiddleButtonDown { point } => {
+                self.controls().panels.middle_clicked(self, point);
+                Some(LRESULT(0))
             }
             Message::Navigate { from, way } => {
                 (self.controls().panels.navigate(self, from, way)).then_some(LRESULT(1))

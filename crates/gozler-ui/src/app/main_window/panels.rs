@@ -33,6 +33,7 @@ use crate::win::controls::{
 use crate::win::dialog::DialogEnd;
 use crate::win::folder::{self, PanelEvent, Removal};
 use crate::win::notify::{CustomDraw, DispInfo, DrawAnswer, DrawStage, ListNotify};
+use crate::win::toolbar::Toolbar;
 use crate::win::{self, Hwnd, shell};
 use gozler_core::types::{SortDir, SortKey, SortSpec};
 use gozler_core::winpath::parent_of;
@@ -69,6 +70,7 @@ const DRIVE_IDS: u16 = 0x900;
 pub(super) struct PanelControls {
     pub(super) changed: Cell<ListChanged>,
     pub(super) typed: std::cell::RefCell<Option<String>>,
+    pub(super) tabs: Toolbar,
     pub(super) drive: Button,
     /// The path box, whose list holds the folders the panel showed
     /// (DESIGN.md: Back and Forward).
@@ -112,6 +114,7 @@ impl PanelControls {
         use ControlId as C;
         let ids = match side {
             Side::Left => [
+                C::LeftTabs,
                 C::LeftDrive,
                 C::LeftPath,
                 C::LeftSearch,
@@ -130,6 +133,7 @@ impl PanelControls {
                 C::LeftFolder,
             ],
             Side::Right => [
+                C::RightTabs,
                 C::RightDrive,
                 C::RightPath,
                 C::RightSearch,
@@ -149,6 +153,7 @@ impl PanelControls {
             ],
         };
         let [
+            tabs,
             drive,
             path,
             search,
@@ -166,11 +171,13 @@ impl PanelControls {
             free,
             folder,
         ] = ids.map(ControlId::id);
+        let tabs = Toolbar::create_tabs(parent, tabs)?;
         let drive = Button::create_drop_down(parent, drive)?;
         let (visited, path) = ComboBox::create(parent, path)?;
         let controls = PanelControls {
             changed: Cell::new(ListChanged::Nothing),
             typed: std::cell::RefCell::new(None),
+            tabs,
             drive,
             visited,
             path,
@@ -201,8 +208,9 @@ impl PanelControls {
     }
 
     /// Every control, which the window shows only in Commander mode.
-    pub(super) fn hwnds(&self) -> [Hwnd; 16] {
+    pub(super) fn hwnds(&self) -> [Hwnd; 17] {
         [
+            self.tabs.hwnd(),
             self.filter_icon.hwnd(),
             self.filter.hwnd(),
             self.filter_count.hwnd(),
@@ -247,6 +255,7 @@ impl PanelControls {
             (self.free.hwnd(), layout.free),
             (self.folder.hwnd(), layout.folder),
         ];
+        placed.extend(layout.tabs.map(|tabs| (self.tabs.hwnd(), tabs)));
         if let Some(filter) = layout.filter {
             placed.extend([
                 (self.filter_icon.hwnd(), filter.icon),
@@ -360,6 +369,9 @@ impl Panels {
         hwnd: Hwnd,
         event: crate::win::notify::ControlEvent,
     ) -> bool {
+        if self.tabs_clicked(window, event) {
+            return true;
+        }
         if let Some(side) = self.panel_search(event.sender()) {
             let search = self.panel(side).search;
             if search.changed(event) {
@@ -547,7 +559,8 @@ impl Panels {
         }
     }
 
-    /// Lays the window out again when a filter's row came or went.
+    /// Lays the window out again when the tab row or a filter's row came or
+    /// went.
     fn fit_rows(&self, window: &MainWindow) {
         let panes = window.model.borrow().panes();
         let mut stale = false;
@@ -557,9 +570,9 @@ impl Panels {
             if !filtering && Hwnd::focused() == Some(c.filter.hwnd()) {
                 c.list.hwnd().focus();
             }
-            stale |= self
-                .panel_layout(window, side)
-                .is_some_and(|placed| placed.filter.is_some() != filtering);
+            stale |= self.panel_layout(window, side).is_some_and(|placed| {
+                placed.tabs.is_some() != panes.tabs || placed.filter.is_some() != filtering
+            });
         }
         if stale {
             window.layout(self.panel(Side::Left).list.hwnd().parent());
@@ -596,6 +609,7 @@ impl Panels {
         show_text(c.free.hwnd(), &captions.free);
         show_text(c.folder.hwnd(), &captions.folder);
         show_text(c.filter_count.hwnd(), &captions.filtered);
+        self.show_tabs(window, side, placed.and_then(|placed| placed.tabs));
         if let Some(look_in) = kind {
             c.look_in
                 .select(LookIn::ALL.iter().position(|l| *l == look_in).unwrap_or(0));
@@ -603,6 +617,7 @@ impl Panels {
         let visible = self.panel_visible(window);
         let all_drives = kind == Some(LookIn::AllDrives);
         shown.extend([
+            (c.tabs.hwnd(), visible && panes.tabs),
             (c.drive.hwnd(), visible),
             (c.list.hwnd(), visible),
             (c.visited.hwnd(), visible && kind.is_none()),
@@ -1976,6 +1991,10 @@ impl Panels {
             PanelAction::Favorites => self.favorites_menu(window, hwnd),
             PanelAction::Drives(side) => self.drive_menu(window, hwnd, side),
             PanelAction::MenuBar => win::window::open_menu_bar(hwnd),
+            PanelAction::NextTab { backward } => {
+                let side = window.model.borrow().panels().active();
+                self.next_tab(window, side, backward);
+            }
         }
     }
 

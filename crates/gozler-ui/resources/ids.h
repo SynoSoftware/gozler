@@ -74,9 +74,11 @@
 #define IDC_KEY_F8 100
 // Each panel's tabs, and its filter's icon, box and count, numbered after
 // the rest.
+#define IDC_LEFT_TABS 111
 #define IDC_LEFT_FILTER_ICON 112
 #define IDC_LEFT_FILTER 113
 #define IDC_LEFT_FILTER_COUNT 114
+#define IDC_RIGHT_TABS 115
 #define IDC_RIGHT_FILTER_ICON 116
 #define IDC_RIGHT_FILTER 117
 #define IDC_RIGHT_FILTER_COUNT 118

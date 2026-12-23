@@ -44,6 +44,7 @@ mod filter;
 mod quick;
 mod rows;
 mod selecting;
+mod tabs;
 mod trail;
 pub(crate) use calculation::{Calculated, Calculation, PanelUpdate, UpdatedKind};
 use calculation::{Change as RowChange, End, Input, Interaction};
@@ -54,6 +55,8 @@ pub(crate) use quick::{Finding, Found, QuickAction};
 use rows::{FolderRows, Name, name_hash, name_key, same_name};
 pub(crate) use rows::{Given, give_sizes, sort_listing};
 pub(crate) use selecting::{Matcher, Paths, Selected, Selecting, decoded, listed_paths, listing};
+pub(crate) use tabs::TabId;
+use tabs::{Tab, Tabs};
 use trail::Trail;
 pub(crate) use trail::Way;
 
@@ -745,14 +748,18 @@ enum ReadKind {
     Again,
 }
 
-/// What a Go changes in the panel's trail, once its folder shows:
-/// a folder that does not open leaves it as it was.
+/// What a Go changes in the panel's trail and tabs, once its folder shows:
+/// a folder that does not open leaves both as they were.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
     /// A folder after the shown one.
     On,
     /// A place in the trail, by Back or Forward.
     Stop(usize),
+    Tab(TabId),
+    NewTab,
+    /// The tab that shows once the shown one closed.
+    Close(TabId),
     /// The folder that the trail names already.
     Stay,
 }
@@ -828,6 +835,14 @@ impl Totals {
     }
 }
 
+/// A tab that a panel does not show, as `ui.json` saves it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedTab {
+    pub(crate) folder: String,
+    #[serde(default)]
+    pub(crate) sort: SortSpec,
+}
+
 /// What a panel saves in `ui.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedPanel {
@@ -854,6 +869,11 @@ pub(crate) struct SavedPanel {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub(crate) hidden: Vec<PanelColumn>,
+    /// The tabs left and right of the shown one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tabs_before: Vec<SavedTab>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) tabs_after: Vec<SavedTab>,
 }
 
 /// One panel.
@@ -872,6 +892,7 @@ pub(crate) struct Panel {
     hidden: Vec<PanelColumn>,
     history: Vec<String>,
     trail: Trail,
+    tabs: Tabs,
     /// What leaves only the matching entries, while its box is open.
     filter: Option<Arc<Filter>>,
     /// The folder the panel last showed on each drive in this session, by
@@ -1001,6 +1022,7 @@ impl Panel {
             hidden: saved.hidden.clone(),
             history: saved.history.clone(),
             trail: Trail::default(),
+            tabs: Tabs::new(saved),
             filter: None,
             drive_folders: HashMap::new(),
             read: None,
@@ -1205,6 +1227,30 @@ impl Panel {
             || !self.trail.beyond(self.trail_at(), way).is_empty()
     }
 
+    /// The tabs from the left, each with its folder.
+    pub(crate) fn tabs(&self) -> Vec<(TabId, &str)> {
+        let shown = match self.route() {
+            Some(Route::Tab(_) | Route::NewTab | Route::Close(_)) => self.folder.as_str(),
+            _ => self.path_box(),
+        };
+        (self.tabs.before.iter().map(|tab| (tab.id, tab.folder())))
+            .chain([(self.tabs.shown, shown)])
+            .chain(self.tabs.after.iter().map(|tab| (tab.id, tab.folder())))
+            .collect()
+    }
+
+    /// The shown tab, or the one whose folder is being read.
+    pub(crate) fn shown_tab(&self) -> TabId {
+        match self.route() {
+            Some(Route::Tab(id) | Route::Close(id)) => id,
+            _ => self.tabs.shown,
+        }
+    }
+
+    pub(crate) fn has_tabs(&self) -> bool {
+        !self.tabs.is_single()
+    }
+
     /// The route of the Go that reads.
     fn route(&self) -> Option<Route> {
         match self.read.as_ref()?.kind {
@@ -1221,6 +1267,20 @@ impl Panel {
         }
     }
 
+    /// The shown tab, which the panel leaves for one with `trail`.
+    fn leave_tab(&mut self, trail: Trail) -> Tab {
+        let left = std::mem::replace(&mut self.trail, trail);
+        Tab {
+            id: self.tabs.shown,
+            sort: self.sort,
+            // A tab left before its first folder opened keeps that folder.
+            trail: match left.current() {
+                Some(_) => left,
+                None => Trail::new(self.saved_folder().unwrap_or_default().to_owned()),
+            },
+        }
+    }
+
     /// The panel shows `folder`, which it reached by `route`. Its rows are
     /// still those of the folder it leaves.
     fn arrive(&mut self, route: Route, folder: &str) {
@@ -1231,6 +1291,26 @@ impl Panel {
         match route {
             Route::On => self.trail.arrive(folder),
             Route::Stop(at) => self.trail.go(at, folder),
+            Route::NewTab => {
+                let left = self.leave_tab(Trail::new(folder.to_owned()));
+                self.tabs.open(left);
+            }
+            Route::Tab(id) | Route::Close(id) => {
+                let closed = self.tabs.shown;
+                let left = self.leave_tab(Trail::default());
+                let shown = match self.tabs.show(id, left) {
+                    Ok(tab) => {
+                        if matches!(route, Route::Close(_)) {
+                            self.tabs.retain(|id| id != closed);
+                        }
+                        tab
+                    }
+                    Err(left) => left,
+                };
+                self.sort = shown.sort;
+                self.trail = shown.trail;
+                self.trail.settle(folder);
+            }
             Route::Stay => self.trail.settle(folder),
         }
     }
@@ -2046,12 +2126,17 @@ impl Panels {
 
     /// What `ui.json` saves.
     pub(crate) fn saved(&self) -> SavedPanels {
-        let saved = |panel: &Panel| SavedPanel {
-            folder: panel.saved_folder().map(str::to_owned),
-            sort: panel.sort,
-            history: panel.history.clone(),
-            columns: panel.chosen.clone(),
-            hidden: panel.hidden.clone(),
+        let saved = |panel: &Panel| {
+            let [tabs_before, tabs_after] = panel.tabs.saved();
+            SavedPanel {
+                folder: panel.saved_folder().map(str::to_owned),
+                sort: panel.sort,
+                history: panel.history.clone(),
+                columns: panel.chosen.clone(),
+                hidden: panel.hidden.clone(),
+                tabs_before,
+                tabs_after,
+            }
         };
         SavedPanels {
             left: saved(&self.panels[0]),
@@ -2068,6 +2153,7 @@ impl Panels {
                 && panel.history == saved.history
                 && panel.chosen == saved.columns
                 && panel.hidden == saved.hidden
+                && panel.tabs.saved_as(saved)
         };
         self.active == saved.active
             && same(&self.panels[0], &saved.left)
@@ -2086,7 +2172,13 @@ impl Panels {
             panel.quick.close(&mut panel.retired);
             panel.set_awaited(None);
         }
-        let sort = panel.sort;
+        let sort = match kind {
+            ReadKind::Go {
+                route: Route::Tab(id) | Route::Close(id),
+                ..
+            } => panel.tabs.find(id).map_or(panel.sort, |tab| tab.sort),
+            _ => panel.sort,
+        };
         let sizes = if folder_key(&path) == folder_key(&panel.folder) {
             ReadSizes(Some(Arc::clone(&panel.rows)))
         } else {
@@ -2271,6 +2363,84 @@ impl Panels {
             route: Route::Stop(at),
         };
         Some(self.start(side, stop.folder, kind, false))
+    }
+
+    /// Opens a tab of `side` right of the shown one: with `folder`, or with
+    /// the shown folder and its rows, which needs no reading, so the tab
+    /// is there when this returns `None`.
+    pub(crate) fn new_tab(&mut self, side: Side, folder: Option<String>) -> Option<ReadAsk> {
+        let panel = self.panel_mut(side);
+        let folder = match folder {
+            None if panel.folder.is_empty() => return None,
+            None if panel.search().is_none() => {
+                let folder = panel.folder.clone();
+                panel.arrive(Route::NewTab, &folder);
+                return None;
+            }
+            None => panel.folder.clone(),
+            Some(folder) => folder,
+        };
+        let kind = ReadKind::Go {
+            focus: None,
+            typed: false,
+            route: Route::NewTab,
+        };
+        Some(self.start(side, folder, kind, false))
+    }
+
+    pub(crate) fn show_tab(&mut self, side: Side, id: TabId) -> Option<ReadAsk> {
+        (id != self.panel(side).shown_tab()).then_some(())?;
+        self.go_tab(side, id, Route::Tab(id))
+    }
+
+    /// Shows the tab right of `side`'s shown one, or left of it with
+    /// `backward`; after the last tab comes the first.
+    pub(crate) fn next_tab(&mut self, side: Side, backward: bool) -> Option<ReadAsk> {
+        let panel = self.panel(side);
+        let tabs = panel.tabs();
+        let shown = panel.shown_tab();
+        let at = tabs.iter().position(|(id, _)| *id == shown)?;
+        let step = if backward { tabs.len() - 1 } else { 1 };
+        let next = tabs[(at + step) % tabs.len()].0;
+        self.show_tab(side, next)
+    }
+
+    /// Closes the tab `id` of `side`, which keeps its last one. The shown
+    /// tab closes once the tab that takes its place shows; every other one
+    /// is gone when this returns.
+    pub(crate) fn close_tab(&mut self, side: Side, id: TabId) -> Option<ReadAsk> {
+        let panel = self.panel_mut(side);
+        if id == panel.tabs.shown {
+            let next = panel.tabs.neighbour()?;
+            return self.go_tab(side, next, Route::Close(next));
+        }
+        // The tab being read is about to be the shown one.
+        if id != panel.shown_tab() {
+            panel.tabs.retain(|tab| tab != id);
+        }
+        None
+    }
+
+    /// Closes every tab of `side` but `id`.
+    pub(crate) fn close_others(&mut self, side: Side, id: TabId) -> Option<ReadAsk> {
+        let panel = self.panel_mut(side);
+        let (shown, going) = (panel.tabs.shown, panel.shown_tab());
+        // A tab that is being read takes the shown one's place.
+        panel
+            .tabs
+            .retain(|tab| tab == id || id == shown && tab == going);
+        (id != shown).then_some(())?;
+        self.go_tab(side, id, Route::Close(id))
+    }
+
+    fn go_tab(&mut self, side: Side, id: TabId, route: Route) -> Option<ReadAsk> {
+        let stop = self.panel(side).tabs.find(id)?.trail.current()?.clone();
+        let kind = ReadKind::Go {
+            focus: stop.focus,
+            typed: false,
+            route,
+        };
+        Some(self.start(side, stop.folder, kind, true))
     }
 
     /// Leaves only the entries of `side`'s folder that `text` matches, or
@@ -4672,6 +4842,39 @@ pub(crate) mod tests {
         assert_eq!(panels.panel(Side::Left).visited(), [r"C:\f", r"C:\g"]);
         let ask = panels.go_visited(Side::Left, r"C:\g");
         assert_eq!(ask.expect("another folder").path, r"C:\g");
+    }
+
+    #[test]
+    fn a_tab_keeps_its_folder_and_sort_and_stays_hidden_when_refused() {
+        let mut panels = showing(r"C:\f", vec![]);
+        let first = panels.panel(Side::Left).shown_tab();
+        let ask = panels.new_tab(Side::Left, Some(r"C:\g".to_owned()));
+        complete(
+            &mut panels,
+            &ask.expect("a folder to read"),
+            r"C:\g",
+            vec![],
+        );
+        let by_size = SortSpec {
+            key: SortKey::Size,
+            dir: SortDir::Desc,
+        };
+        let ask = panels.sort(Side::Left, by_size).expect("a folder shows");
+        complete(&mut panels, &ask, r"C:\g", vec![]);
+        let second = panels.panel(Side::Left).shown_tab();
+
+        let ask = panels.show_tab(Side::Left, first).expect("another tab");
+        refuse(&mut panels, &ask);
+        let panel = panels.panel(Side::Left);
+        assert_eq!((panel.shown_tab(), panel.folder()), (second, r"C:\g"));
+        assert_eq!(panel.sort(), by_size);
+
+        let ask = panels.close_tab(Side::Left, second).expect("another tab");
+        complete(&mut panels, &ask, r"C:\f", vec![]);
+        let panel = panels.panel(Side::Left);
+        assert_eq!((panel.shown_tab(), panel.folder()), (first, r"C:\f"));
+        assert_eq!(panel.sort(), SortSpec::default());
+        assert!(!panel.has_tabs());
     }
 
     /// Delete acts on the selection, so an entry that the person cannot see
