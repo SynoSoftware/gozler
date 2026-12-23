@@ -220,7 +220,7 @@ sentences.
   that the filter selects, it runs and records every selected case again;
   the file shows where the time goes.
   `build.ps1 -Timing optimizations` checks that each shortcut still beats
-  the work it replaces. A bench run is a build, so it takes the steps in
+  the work it replaces. A bench run is a build, so it follows
   "Building and finishing". On Windows the benches count the bench thread's
   CPU cycles, not wall time, so time the thread waits for a CPU does not
   count.
@@ -426,52 +426,31 @@ is verified by running it.
 batches: finish the agreed change, replace or delete its temporary paths, and
 review it before you compile. Reuse valid review and verification evidence.
 
-**Owner ruling: the owner starts every compile.** Compile only when the owner
-asks for it; a step in a plan is not that request. During development, read
-the code and use existing binaries. This covers every compile: `build.ps1` in
-any mode, tests, benchmarks, probes, experiments and release packages. Work
-ends at source review, and the report names each question that only a compile
-can settle as unverified, so the owner decides whether a build is worth its
-minutes. The owner refuses a build whose reason they cannot see, so before
-you ask for one, take these steps in order, and stop at the first that fails.
+**Owner ruling: every build needs the owner's approval.** The PC has a 15 W
+CPU, so a build is slow and slows down everything else. A build is any
+compilation or test run: `build.ps1` in any mode, a benchmark, a probe or a
+release package.
 
-1. **Need.** Try to answer the question without a build. Read the code, the
-   compiler's guarantees, documented Windows behavior, and the record:
-   `docs/plans/`, `docs/research/`, `docs/DESIGN.md` and the open issues. A
-   mechanism a plan lists as rejected already has its answer, and so does a
-   narrower form of it, such as the same window style turned on for one
-   frame. Reassurance, a small edit, a harness change and a skill's test
-   loop are not a need.
-2. **Justify.** In the message that asks for the build, write the one
-   question it answers, what the record says about it, two results the
-   build can give with the different next edit each one leads to, and that
-   every edit a build can answer is in the tree, so one build answers them
-   all.
-3. **Challenge.** Try to refute the justification: find the answer in the
-   code or the record, predict the result, or show that both results lead
-   to the same edit. Where the host can launch one, give the justification
-   to a fresh agent that did not write it, because an author approves its
-   own reasons. A justification that loses any part stops the request.
-4. **Nobody built it.** Check that no other session has built your code, as
-   the next ruling says.
+1. **Before you ask,** finish the code, and check that the code, `docs/` and
+   the open issues cannot answer the question. All sessions share this
+   checkout, so if another session has built your code, use its result. Then
+   ask, and say in one sentence what the build will tell us.
+2. **Before you start,** check whether another session still codes on the
+   current tree. If one does, do not start: say who it is, and ask the owner
+   if they are sure.
+3. **One approval is for one build, until it passes.** Fix everything it
+   reports as well as you can, and build again until it passes. The next
+   build needs a new approval. If the owner stops a build, ask again only
+   for a new reason.
 
-When the owner agrees, run the smallest check that answers the question, such
-as `-Test <name filter>`, and return to development. An explicit request from
-the owner, such as an exe to try or the final verification below, skips
-steps 1 to 3 and still takes step 4. A build the owner stops stays
-stopped: ask for it again only with a new reason that passes these steps,
-and say what changed.
+Without a build, say in your report what is not verified.
 
-**Owner ruling: never compile what another session already compiled.** All
-sessions work in this one checkout, so a build by any session compiles every
-session's uncommitted changes, yours included. Before you compile, find out
-whether another session has built the tree since your last edit, or is
-building it now: list the running `build.ps1` and `cargo` processes, and ask
-the sessions at work. If it has, do not compile, do not wait so that you can
-compile after it, and do not run a "focused" check instead. Ask that session
-for its result and report what it proved. The same code compiled twice gives
-the same result, so a second build only takes minutes of the owner's shared
-laptop.
+**Owner ruling: a speed test needs a named slowdown or gain.** Run the benches
+only when you can name the work that the change adds to, or removes from, code
+they measure. Before a release, also run them when you suspect that a change
+since the last release slowed that code, and compare with that release's tag.
+Filter `-Bench` to the cases in question, because comparing every case takes
+about 3 hours.
 
 Read the final diff as its next maintainer. Each new file, type, state,
 dependency and branch names the requirement that forces it. Simplify a
@@ -481,19 +460,12 @@ the code free of unused and commented-out lines, check each new comment
 against `docs/COMMENTS.md`, and for a changed contract (the wire protocol,
 command-line output, saved settings) name every consumer and what it needs.
 
-Final verification is a full `build.ps1` run, and the owner starts it. The
-work is ready for it when you have done that, traced each changed behavior
-from its callers, and named the failure each new test watches. Report it
-ready, and name what the run would settle as unverified. When the owner asks
-for the run:
-
-1. Run `pwsh ./build.ps1`, unless another session's build already covers
-   your change.
-2. Fix all reported errors before rerunning, and repeat until the full script
-   is green. A focused `-Test <name filter>` may verify a correction before
-   the final full run.
-3. If a failure belongs to another session's work outside the authorized task,
-   report it instead of changing those files without authorization.
+Final verification is a full `pwsh ./build.ps1` run. The work is ready for it
+when you have done that, traced each changed behavior from its callers, and
+named the failure each new test watches. After a fix, a focused
+`-Test <name filter>` may check the correction before the next full run. If a
+failure belongs to another session's work outside the authorized task, report
+it instead of changing those files without authorization.
 
 `build.ps1` runs the Windows half of CI's test job. CI runs on pushes to
 `main` and on pull requests: it also compiles on Ubuntu, where the
