@@ -141,6 +141,8 @@ pub(crate) const CHECK_BOX_CHROME: Dip = Dip(20);
 const DROP_DOWN_CHROME: Dip = Dip(30);
 /// The search box keeps room for a few words when the window is narrow.
 const SEARCH_MIN_WIDTH: Dip = Dip(120);
+/// The count beside a filter's box, such as "2 of 1,940,537 items".
+const FILTER_COUNT_WIDTH: Dip = Dip(150);
 /// The filter pane's narrowest width; longer captions widen it.
 const FILTER_PANE_WIDTH: Dip = Dip(180);
 /// Between a label and the control below it.
@@ -217,6 +219,8 @@ pub(crate) struct Panes {
     pub(crate) flipped: bool,
     /// Commander mode's key bar (Settings > General).
     pub(crate) key_bar: bool,
+    /// The panels whose filter is open, by [`Side::index`](super::panel::Side::index).
+    pub(crate) filtering: [bool; 2],
 }
 
 impl Default for Panes {
@@ -231,6 +235,7 @@ impl Default for Panes {
             maximized: false,
             flipped: true,
             key_bar: true,
+            filtering: [false; 2],
         }
     }
 }
@@ -1267,9 +1272,9 @@ impl InspectorLayout {
 }
 
 /// The most dividers a layout has: in Commander mode, the line between the
-/// panels, the line above the key bar and the line above each panel's
-/// status line. The window makes a control for each.
-pub(crate) const DIVIDERS: usize = 4;
+/// panels, the line above the key bar and the lines above each panel's
+/// status line and filter. The window makes a control for each.
+pub(crate) const DIVIDERS: usize = 6;
 
 /// Every control's rectangle in the client area, the status bar's part
 /// widths, and the smallest client size at which every control fits.
@@ -1311,6 +1316,7 @@ pub(crate) struct PanelLayout {
     pub(crate) look_in_label: Rect,
     pub(crate) look_in: Rect,
     pub(crate) list: Rect,
+    pub(crate) filter: Option<FilterRow>,
     /// The status line's counts, which the quick search box replaces.
     pub(crate) counts: Rect,
     /// The free space, at the status line's right end.
@@ -1319,6 +1325,14 @@ pub(crate) struct PanelLayout {
     /// line's left half, and the focused result's folder in its right half.
     pub(crate) counts_half: Rect,
     pub(crate) folder: Rect,
+}
+
+/// A panel's open filter, between its list and its status line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FilterRow {
+    pub(crate) icon: Rect,
+    pub(crate) input: Rect,
+    pub(crate) count: Rect,
 }
 
 /// Search's controls between the menu bar and the status bar.
@@ -1463,6 +1477,12 @@ impl Layout {
             Px(0)
         };
         let path_row = related + control_height + related;
+        let filter_row = Px(1) + related + control_height + related;
+        let filter_room = if panes.filtering.contains(&true) {
+            filter_row
+        } else {
+            Px(0)
+        };
         let status_line = Px(1) + line_height;
         let key_height = button_height(font_height, dpi);
         let key_row = if panes.key_bar {
@@ -1517,6 +1537,7 @@ impl Layout {
                 .max(key_min),
             height: path_row
                 + list_min_height
+                + filter_room
                 + status_line
                 + key_row
                 + status_height
@@ -1532,7 +1553,7 @@ impl Layout {
         );
         let key_top = height - status_height - key_row;
         let inspector = show_inspector.then(|| {
-            let room = key_top - path_row - list_min_height - status_line - px(GROUP);
+            let room = key_top - path_row - list_min_height - filter_room - status_line - px(GROUP);
             let pane_height = panes
                 .inspector_height
                 .to_px(dpi)
@@ -1639,14 +1660,46 @@ impl Layout {
                 look_in_label,
                 look_in,
                 list,
+                filter: None,
                 counts,
                 free,
                 counts_half,
                 folder,
             }
         };
-        let left = panel(Px(0), half, related, &mut dividers);
-        let right = panel(half + Px(1), width - half - Px(1), margin, &mut dividers);
+        let mut panels = [
+            panel(Px(0), half, related, &mut dividers),
+            panel(half + Px(1), width - half - Px(1), margin, &mut dividers),
+        ];
+        for (panel, filtering) in panels.iter_mut().zip(panes.filtering) {
+            if !filtering {
+                continue;
+            }
+            panel.list.height = panel.list.height - filter_row;
+            dividers.push(Rect {
+                y: panel.list.bottom(),
+                height: Px(1),
+                ..panel.list
+            });
+            let icon = Rect {
+                y: panel.list.bottom() + Px(1) + related,
+                width: control_height,
+                ..panel.drive
+            };
+            let right = panel.free.right();
+            let count_width = px(FILTER_COUNT_WIDTH).min(Px((right - icon.right()).0 / 2));
+            let count = Rect {
+                x: right - count_width,
+                width: count_width,
+                ..icon
+            };
+            let input = Rect {
+                x: icon.right() + related,
+                width: count.x - related - icon.right() - related,
+                ..icon
+            };
+            panel.filter = Some(FilterRow { icon, input, count });
+        }
         let buttons_width = Px(width.0 - margin.0 * 2 - related.0 * 5);
         let key_y = key_top + Px(1) + related;
         let key_bar = panes.key_bar.then(|| {
@@ -1666,7 +1719,7 @@ impl Layout {
         Layout {
             inspector,
             body: Body::Commander {
-                panels: Box::new([left, right]),
+                panels: Box::new(panels),
                 key_bar,
             },
             dividers,
@@ -2718,7 +2771,12 @@ mod tests {
             };
             let font_height = Dip(15).to_px(dpi);
             let status_height = StatusLayout::min_height(dpi, font_height) + Dip(4).to_px(dpi);
-            let compute = |client| {
+            // With the most rows: a filter in one panel.
+            let rows = Panes {
+                filtering: [true, false],
+                ..Panes::default()
+            };
+            let compute = |client, panes: &Panes| {
                 Layout::compute(
                     client,
                     dpi,
@@ -2726,18 +2784,24 @@ mod tests {
                     status_height,
                     &captions,
                     Mode::Commander,
-                    &Panes::default(),
+                    panes,
                 )
             };
-            let min = compute(Size::default()).min_client;
-            for client in [
-                min,
-                Size {
-                    width: Px(min.width.0 * 2 + 1),
-                    height: Px(min.height.0 * 2),
-                },
+            let min = compute(Size::default(), &rows).min_client;
+            let large = Size {
+                width: Px(min.width.0 * 2 + 1),
+                height: Px(min.height.0 * 2),
+            };
+            for (client, panes) in [
+                (
+                    compute(Size::default(), &Panes::default()).min_client,
+                    Panes::default(),
+                ),
+                (min, rows),
+                (large, rows),
             ] {
-                let layout = compute(client);
+                let layout = compute(client, &panes);
+                assert!(layout.dividers.len() <= DIVIDERS);
                 let Body::Commander { panels, key_bar } = layout.body else {
                     panic!("Two panels shows");
                 };
@@ -2786,6 +2850,12 @@ mod tests {
                         );
                     }
                     assert!(!overlaps(buttons[0], buttons[1]));
+                    controls.extend(
+                        (panel.filter)
+                            .map(|row| [row.icon, row.input, row.count])
+                            .into_iter()
+                            .flatten(),
+                    );
                     controls.extend([
                         panel.drive,
                         panel.path,

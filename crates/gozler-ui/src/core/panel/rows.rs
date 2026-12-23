@@ -3,6 +3,7 @@
 //! only the row algorithms mutate their storage while preparing a candidate.
 
 use super::calculation::End;
+use super::filter::{Filter, Scratch};
 use super::{
     Awaited, Entry, FolderChange, Indexed, Outcome, Place, Row, Totals, changes_sizes, ends_in,
     last_name,
@@ -188,8 +189,11 @@ pub(super) struct FolderRows {
     /// listing is read.
     order: SortSpec,
     totals: Totals,
-    /// Indexes in display order while entries are taken; `None` when all show.
+    /// Indexes in display order while entries are taken or filtered out;
+    /// `None` when all show.
     shown: Option<Vec<u32>>,
+    /// How many entries show without the filter, while one is applied.
+    filtered_from: Option<u64>,
     /// Shown entry indexes by hash and raw name, for exact lookup.
     exact_names: Vec<u32>,
     /// Shown entry indexes by hash, folded name and display order, so a
@@ -218,6 +222,7 @@ impl FolderRows {
             order,
             totals: Totals::default(),
             shown: None,
+            filtered_from: None,
             exact_names: Vec::new(),
             folded_names: Vec::new(),
             taken_hashes: None,
@@ -504,9 +509,25 @@ impl FolderRows {
         }
     }
 
-    pub(super) fn filter(&mut self, folder: &str, taken: &Arc<Taken>) {
+    pub(super) fn filter(&mut self, folder: &str, taken: &Arc<Taken>, filter: Option<&Filter>) {
         self.filter_taken(folder, taken);
+        self.filter_names(filter);
         self.index_names();
+    }
+
+    fn filter_names(&mut self, filter: Option<&Filter>) {
+        let filter = filter.filter(|filter| !filter.keeps_all());
+        self.filtered_from = filter.map(|_| self.shown_len() as u64);
+        let Some(filter) = filter else { return };
+        let entries = &self.entries;
+        let mut scratch = Scratch::default();
+        let mut shown = (self.shown.take()).unwrap_or_else(|| (0..entries.len() as u32).collect());
+        shown.retain(|&i| filter.keeps(&entries[i as usize].name, &mut scratch));
+        self.shown = Some(shown);
+    }
+
+    pub(super) fn filtered_from(&self) -> Option<u64> {
+        self.filtered_from
     }
 
     fn index_names(&mut self) {

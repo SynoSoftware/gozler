@@ -25,6 +25,8 @@ pub(crate) struct PanelCaptions {
     /// A search panel's focused result's full folder, at the status line's
     /// right end in place of the free space while it searches all drives.
     pub(crate) folder: String,
+    /// Beside the filter's box: how many entries it leaves.
+    pub(crate) filtered: String,
 }
 
 impl PanelCaptions {
@@ -55,6 +57,9 @@ impl PanelCaptions {
             quick: quick.is_some(),
             free,
             folder,
+            filtered: (panel.filtered_from())
+                .map(|all| filtered(strings, numbers, panel.counts().items, all))
+                .unwrap_or_default(),
         }
     }
 
@@ -62,7 +67,7 @@ impl PanelCaptions {
         let strings = model.strings();
         let panel = model.panels().panel(side);
         let counts = match panel.view() {
-            View::Folder => panel_counts(strings, numbers, panel.counts()),
+            View::Folder => panel_counts(strings, numbers, panel.counts(), panel.filtered_from()),
             View::Search(search) => search_counts(strings, numbers, panel, search),
             View::Reading | View::Cancelled | View::NotReady { .. } => String::new(),
         };
@@ -176,13 +181,24 @@ pub(crate) fn panel_list_message(model: &Model, side: Side) -> Option<String> {
     })
 }
 
-/// The status line's counts: "14 items · 5.2 GB" or "3 of 14 selected ·
-/// 4.2 GB". A panel's files always have their size, so only folders are
+/// "2 of 6 items": what a filter leaves of `all`.
+fn filtered(strings: &Strings, numbers: &dyn Numbers, items: u64, all: u64) -> String {
+    strings.count("panel.filtered", all, numbers, &[&numbers.integer(items)])
+}
+
+/// The status line's counts: "14 items · 5.2 GB", "2 of 6 items · 779 KB"
+/// while a filter leaves some of `all` out, or "3 of 14 selected · 4.2 GB". A panel's files always have their size, so only folders are
 /// counted as unknown.
-fn panel_counts(strings: &Strings, numbers: &dyn Numbers, counts: Counts) -> String {
-    let count = match counts.selected {
-        None => strings.count("panel.items", counts.items, numbers, &[]),
-        Some(selected) => strings.count(
+fn panel_counts(
+    strings: &Strings,
+    numbers: &dyn Numbers,
+    counts: Counts,
+    all: Option<u64>,
+) -> String {
+    let count = match (counts.selected, all) {
+        (None, Some(all)) => filtered(strings, numbers, counts.items, all),
+        (None, None) => strings.count("panel.items", counts.items, numbers, &[]),
+        (Some(selected), _) => strings.count(
             "panel.selected",
             selected,
             numbers,
@@ -348,7 +364,7 @@ mod tests {
                 selected: None,
                 size,
             };
-            panel_counts(&strings, &numbers, counts)
+            panel_counts(&strings, &numbers, counts, None)
         };
         assert_eq!(status(20, 2 << 30, 12), "20 items · (2.00 GB, 12 unknown)");
         assert_eq!(status(12, 0, 12), "12 items · (12 unknown)");

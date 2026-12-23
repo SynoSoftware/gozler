@@ -1320,7 +1320,7 @@ The page has two parts: the separate shortcuts that show Search and Commander fr
 - **The command list starts in the menus' order.** A click on Command or Shortcuts sorts by it, and a second click reverses the order. Sorted by Shortcuts, the commands without one come last in both directions, so the keys in use stand together.
 - **A command shortcut needs `Ctrl`, `Alt` or a function key.** `Alt` with a letter or a digit is refused, because those keys open the menus and reach the window's controls ("Words"), and a key with neither `Ctrl` nor `Alt` is refused unless it is a function key, because the search box needs it for typing. A shortcut that another command has moves to the command being edited, and a balloon on its shortcut list names the command it came from, so two commands never share one and the person never has to remove it there first. Keys that belong to a control keep their meaning and are refused: `Tab`, `Enter`, `Esc`, `Shift+F10`, `Alt+F4`, `Ctrl+V`, `Ctrl+X`, `Ctrl+Z`, and `Ctrl` with an arrow, `Home`, `End`, `Page Up`, `Page Down`, `Backspace` or `Delete`.
 - **The mode keys are fixed:** `Alt+F7` selects Search and `Alt+F12` selects Commander. The shortcut dialog refuses these keys and names their mode. Saved command bindings on these keys are removed when loaded; the other bindings remain.
-- **Commander mode keeps some keys** (see "Keys"): `F3` to `F9`, `Alt+F1`, `Alt+F2`, `Alt+Left`, `Alt+Right`, `Alt+Down`, `Ctrl+D`, `Ctrl+F`, `Ctrl+L` and `Ctrl+R`, and `Alt` with a letter, a digit, a comma or a period. Its accelerator table leaves out a person's shortcut on one of these keys, so such a shortcut works in Search only. The shortcut dialog says so in a balloon when the person picks one of these keys, and OK still accepts it; the page shows no standing note, because the limit matters only to a person who picks such a key.
+- **Commander mode keeps some keys** (see "Keys"): `F3` to `F9`, `Alt+F1`, `Alt+F2`, `Alt+Left`, `Alt+Right`, `Alt+Down`, `Ctrl+D`, `Ctrl+F`, `Ctrl+L`, `Ctrl+R` and `Ctrl+S`, and `Alt` with a letter, a digit, a comma or a period. Its accelerator table leaves out a person's shortcut on one of these keys, so such a shortcut works in Search only. The shortcut dialog says so in a balloon when the person picks one of these keys, and OK still accepts it; the page shows no standing note, because the limit matters only to a person who picks such a key.
 - **The menus show the person's shortcuts,** so what a menu says is always what the key does. Reset gives every command its default keys again.
 
 ### The File operations page
@@ -1503,7 +1503,7 @@ Commander mode is the window's second mode: a file manager that works like Norto
 
 - **gozlerd finds the files and gives the folder sizes.** Each folder in a panel shows its size, which gozlerd already knows, without a key press.
 - **Copy, move and delete are as fast as possible,** with the engine's methods: parallel deletion and the copy engine that measures faster.
-- **Only the asked features:** the keys above, with what makes them usable, such as selecting several entries for `F5`, and the features the owner approved since: Back and Forward, and drops on a panel. "Not planned" lists what this left out.
+- **Only the asked features:** the keys above, with what makes them usable, such as selecting several entries for `F5`, and the features the owner approved since: Back and Forward, the filter, and drops on a panel. "Not planned" lists what this left out.
 - **No Recycle Bin.** Every delete is permanent and fast. A person who wants the Recycle Bin uses File Explorer.
 - **Operations run in the background,** with a queue (see "Waits").
 - **The window never waits for disk work:** a command replies when the person's choice is recorded, the disk work runs on a worker, and its progress shows on the operation.
@@ -1514,7 +1514,7 @@ Commander mode is the window's second mode: a file manager that works like Norto
 | Area | Control |
 | --- | --- |
 | Top | the menu bar |
-| Left half, right half | a panel: the drive button and the path box, the list, and the status line |
+| Left half, right half | a panel: the drive button and the path box, the list, the filter's row while it is open, and the status line |
 | Under the panels | the key bar |
 | Bottom edge | the status bar |
 
@@ -1552,6 +1552,7 @@ Commander mode is the window's second mode: a file manager that works like Norto
   | Case | Left | Right |
   | --- | --- | --- |
   | Nothing selected | "14 items · 5.2 GB" | "120 GB free" |
+  | A filter that leaves some out, nothing selected | "2 of 6 items · 779 KB" | "120 GB free" |
   | Entries selected | "3 of 14 selected · 4.2 GB" | "120 GB free" |
   | A search panel | "1,204 results in C:\Users\me", or "3 of 1,204 selected · 4.2 GB" | the searched drive's free space; for All drives, the focused result's full folder, because the Folder column may cut it off. A folder that does not fit loses its middle, so the drive and the last folders stay |
 
@@ -1602,11 +1603,11 @@ Choose drive opens the same menu as the drive selector above the list, with its 
 | `Alt+Down` | open the path box's list of visited folders (see "Back and Forward") |
 | `Ctrl+D` | open the favorites menu (see "Favorites") |
 | `Ctrl+Left`, `Ctrl+Right` | show in the left or the right panel, as in Total Commander: on a folder, that folder; on `..`, the parent folder, with the folder the panel came from focused; on a file, the folder that holds it, with the file focused. The active panel stays active. A panel that already shows that folder reads nothing, so `Ctrl+Left` on a file of the left panel keeps its selection |
-| `Tab`, `Shift+Tab` | make the other panel active, from the list, the path box, the search box and Look in; from any other control, such as a drive button, return to the active panel. Search's controls are hidden, so `Tab` never reaches them |
+| `Tab`, `Shift+Tab` | make the other panel active, from the list, the path box, the search box, the filter's box and Look in; from any other control, such as a drive button, return to the active panel. Search's controls are hidden, so `Tab` never reaches them |
 | `Alt+F1`, `Alt+F2` | open the left or the right panel's drive menu |
 | `Ctrl+L` | focus the path box |
 | `Ctrl+R` | read the folder again, and ask gozlerd for the folder sizes again |
-| `Esc` | close the quick search box; when it is closed, clear the selection; when nothing is selected, in a search panel, show the folder again. Each press does the first that applies, so the first `Esc` never drops a search whose results are selected |
+| `Esc` | close the quick search box; when it is closed, clear the selection; when nothing is selected, close the filter, or in a search panel, show the folder again. Each press does the first that applies, so the first `Esc` never drops a search whose results are selected |
 | `Alt` pressed and released alone, `F9`, `F10` | open the menu bar, because `Alt`+a letter is quick search |
 
 Going to a parent folder focuses the folder that the panel came from, as Norton Commander and File Explorer do, so `Backspace` then `Enter` returns.
@@ -1631,6 +1632,17 @@ A favorite is a folder that the person marked to return to, as in Total Commande
 - **Edit list…** opens the Favorites dialog, where Rename edits the name in its row, Remove takes the favorite off the list, and Up and Down order the list. OK saves the changes.
 - **The drive menu** lists the favorites below the drives.
 - **No menu waits for a favorite.** The menus and the dialog show only the saved names and paths, and never ask a drive or a server whether a folder exists. Choosing a favorite opens it as the path box does: the panel reads it in the background and says why when it does not open.
+
+### Filter
+
+`Ctrl+S`, as in Total Commander, or View > Filter opens a box under the active panel's list, above the status line. While the person types, the list shows only the entries whose names contain the text, without regard to case. A text with `*` or `?` is a mask as in Select files…, such as `*.pdf` (see "Selecting entries"). `..` always shows.
+
+- **The count** beside the box and in the status line says what shows: "2 of 6 items".
+- **`Down` and `Enter`** go to the list, with the filter kept, so the person works on what it left. `Ctrl+S` goes back to the box.
+- **`Esc`** in the box closes the filter and shows every entry; in the list it first clears the selection. Another folder or tab closes it too.
+- **An entry that does not show is not selected,** so `F8` never deletes an entry that the person cannot see. An entry that appears on the disk while the filter is open shows only when it matches.
+- **It looks at one folder,** and quick search only moves the focus. Find (`Ctrl+F`) searches the subfolders.
+- **A large folder is filtered through the work owner,** as its other row calculations are, so typing never waits; an answer for an older text is calculated again with the text of now.
 
 ### Selecting entries
 
@@ -1761,6 +1773,7 @@ A row of push buttons under the panels: `F3 View`, `F4 Edit`, `F5 Copy`, `F6 Mov
 | Copy path, Copy name | none | an entry is selected or focused | the selected entries' full paths or names, or the focused row's, as text on the clipboard |
 | Explore | none | as in Search | the entries, in File Explorer |
 | Back, Forward | `Alt+Left`, `Alt+Right` | there is a folder to go to | the active panel (see "Back and Forward") |
+| Filter | `Ctrl+S` | the panel shows a folder | the panel's folder (see "Filter") |
 | Find | `Ctrl+F` | always | the active panel (see "Search in a panel") |
 | Open, Properties | `Enter` on a file in a folder panel; none | as in Search | the focused row, or the selected entries |
 | Select all | `Ctrl+A` | always | the panel's entries, or the focused box's text |
@@ -1778,14 +1791,14 @@ A row of push buttons under the panels: `F3 View`, `F4 Edit`, `F5 Copy`, `F6 Mov
 
 Copy to folder… and Move to folder… are commands of both modes (window rule 9). Both use the destination dialog of "Copy and Move". The key bar still reads `F5 Copy` and `F6 Move`. The key bar, the menus and the context menus show each command disabled by these rules, on the active panel's state, so the key bar never offers a key that does nothing. A second Gozler window, which owns no file operations, disables Copy to folder…, Move to folder…, Cut, Paste, Synchronize folders…, New folder… and Delete (see "Interrupted operations").
 
-`Ctrl+C`, `Ctrl+X` and `Ctrl+V` in the path box and the search box edit their text, as in any edit box.
+`Ctrl+C`, `Ctrl+X` and `Ctrl+V` in the path box, the search box and the filter's box edit their text, as in any edit box.
 
 ### Keys
 
 **Keys belong to a mode.** `F5` is Refresh in Search and Copy to folder… in Commander mode. Each mode has its own accelerator table, built when the mode shows. Both include the fixed mode keys: `Alt+F7` selects Search and `Alt+F12` selects Commander. Selecting the current mode does nothing, preserving its query, rows, selection and focus. The other keys have one of three owners:
 
 - **Commander mode's fixed keys** are accelerators of Commander mode. They work wherever the focus is in Commander mode, the path box included, as Norton Commander's function keys do. They are fixed because they are the keys people choose Norton Commander for.
-- **Keys of the focused control** (window rule 8) act only in that control. A panel's list takes the keys marked "list" below; the path box takes `Enter`, `Esc` and `Tab`; a panel's search box takes `Down`, `Enter`, `Esc` and `Tab`. The path box and the search box keep every other key for their text.
+- **Keys of the focused control** (window rule 8) act only in that control. A panel's list takes the keys marked "list" below; the path box takes `Enter`, `Esc` and `Tab`; a panel's search box and its filter's box take `Down`, `Enter`, `Esc` and `Tab`. The path box and the search box keep every other key for their text.
 - **The person's shortcuts** (Settings > Keyboard) for a command that both modes have, such as Settings…, work in both modes. In Commander mode a fixed key wins over a shortcut on the same key, and the menus show the key that works in the shown mode, so a menu never shows a key that does something else. Commander mode's accelerator table also leaves out a person's shortcut on `Alt` with a letter, a digit, `,` or `.`, such as `Alt+.`, because the message loop translates accelerators first and quick search needs those keys; such a shortcut works only in Search, and the Keyboard page says so (see "The Keyboard page").
 
 | Key | Commander mode | Owner in Commander mode | Search |
@@ -1804,6 +1817,7 @@ Copy to folder… and Move to folder… are commands of both modes (window rule 
 | `Alt+Left`, `Alt+Right` | Back, Forward | fixed | no action |
 | `Alt+Down` | the list of visited folders | fixed | no action |
 | `Ctrl+D` | the favorites menu | fixed | — |
+| `Ctrl+S` | Filter | fixed | — |
 | `Ctrl+F` | Find | fixed | `Ctrl+F` and `Ctrl+E` are Find |
 | `Ctrl+R` | Refresh | fixed | — |
 | `Ctrl+L` | focus the path box | fixed | — |
@@ -1870,7 +1884,7 @@ The menus follow Search's (see "Menus"): File acts on the selected entries and t
 
 - **File:** Open, View, Edit, Properties | Copy to folder…, Move to folder…, Multi-Rename…, New folder…, Delete | Synchronize folders…, Compare by content… | Cancel | Settings… | Exit. Cancel stops the job that the status bar shows, as its Cancel does.
 - **Edit:** Cut, Copy, Paste, Copy path, Copy name | Select all, Select files…, Unselect files…, Invert selection, Select same extension, Unselect same extension, Restore selection, Save selection, Clear selection, Files or folders only ▸, By focused entry ▸, Selection list ▸ | Find. The submenus hold the selection commands without a key of their own, so the menu stays short (see "Selecting entries").
-- **View:** Search (`Alt+F7`) | Back, Forward | Columns ▸ (the active panel's columns, see "A panel") | Sort by ▸ | Refresh | File operations. Search's View menu instead offers Commander (`Alt+F12`).
+- **View:** Search (`Alt+F7`) | Back, Forward | Filter | Columns ▸ (the active panel's columns, see "A panel") | Sort by ▸ | Refresh | File operations. Search's View menu instead offers Commander (`Alt+F12`).
 - **Help** and **Language** as in Search.
 - **The context menu on a row:** Open, View, and Edit on a file | Cut, Copy, Copy path, Copy name, Paste, Copy to folder…, Move to folder…, Delete | Explore, Properties. Paste is there only on a folder, and shows no key, because `Ctrl+V` pastes into the folder that the panel shows. The context menu on the empty area of a list: Paste | New folder… | Refresh.
 

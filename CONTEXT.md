@@ -231,7 +231,8 @@ _Avoid_: table, grid
 
 **Filter**:
 A choice in the filter pane that narrows the results, such as Kind or Size.
-Each filter adds one clause to the typed search.
+Each filter adds one clause to the typed search. In Commander mode, the
+filter is the text that leaves only the matching entries in a panel.
 
 **Include**:
 The Settings page whose folder tree and file patterns decide what the

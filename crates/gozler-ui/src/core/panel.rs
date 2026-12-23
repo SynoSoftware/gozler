@@ -40,6 +40,7 @@ use std::sync::Arc;
 
 mod calculation;
 mod counting;
+mod filter;
 mod quick;
 mod rows;
 mod selecting;
@@ -47,6 +48,7 @@ mod trail;
 pub(crate) use calculation::{Calculated, Calculation, PanelUpdate, UpdatedKind};
 use calculation::{Change as RowChange, End, Input, Interaction};
 pub(crate) use counting::{Counted, Counting};
+use filter::Filter;
 use quick::Quick;
 pub(crate) use quick::{Finding, Found, QuickAction};
 use rows::{FolderRows, Name, name_hash, name_key, same_name};
@@ -870,6 +872,8 @@ pub(crate) struct Panel {
     hidden: Vec<PanelColumn>,
     history: Vec<String>,
     trail: Trail,
+    /// What leaves only the matching entries, while its box is open.
+    filter: Option<Arc<Filter>>,
     /// The folder the panel last showed on each drive in this session, by
     /// the drive's folded root.
     drive_folders: HashMap<Vec<u8>, String>,
@@ -997,6 +1001,7 @@ impl Panel {
             hidden: saved.hidden.clone(),
             history: saved.history.clone(),
             trail: Trail::default(),
+            filter: None,
             drive_folders: HashMap::new(),
             read: None,
             sizes_asked: None,
@@ -1162,6 +1167,16 @@ impl Panel {
 
     pub(crate) fn quick_text(&self) -> Option<&str> {
         self.quick.text.as_deref()
+    }
+
+    /// The text of the filter's box, while it is open.
+    pub(crate) fn filter_text(&self) -> Option<&str> {
+        self.filter.as_deref().map(Filter::text)
+    }
+
+    /// How many entries the folder has, while the filter leaves some out.
+    pub(crate) fn filtered_from(&self) -> Option<u64> {
+        self.rows.filtered_from()
     }
 
     /// The place in the trail that the panel shows, or that Back or Forward
@@ -1396,6 +1411,7 @@ impl Panel {
         self.retired.push(old, items);
         self.select(Vec::new());
         self.quick.close(&mut self.retired);
+        self.filter = None;
         self.gone_focus = None;
         let ends = std::mem::take(&mut self.ends);
         self.retired.push(ends, work::INLINE_ITEMS + 1);
@@ -1496,6 +1512,7 @@ impl Panel {
             before_up: self.up_rows(),
             interaction: self.interaction(),
             taken: Arc::clone(taken),
+            filter: self.filter.clone(),
             ends: std::mem::take(&mut self.ends),
             end_revision: self.end_revision,
             input: Input::Change(change),
@@ -1563,6 +1580,7 @@ impl Panel {
             || answer.interaction.revision != self.interaction_revision
             || answer.end_revision != self.end_revision
             || !Arc::ptr_eq(&answer.taken, taken)
+            || !same_filter(answer.filter.as_ref(), self.filter.as_ref())
         {
             let input = Calculation {
                 epoch: self.epoch,
@@ -1571,6 +1589,7 @@ impl Panel {
                 before_up: self.up_rows(),
                 interaction: self.interaction(),
                 taken: Arc::clone(taken),
+                filter: self.filter.clone(),
                 ends: std::mem::take(&mut self.ends),
                 end_revision: self.end_revision,
                 input: Input::Remap(Box::new(answer)),
@@ -1597,6 +1616,9 @@ impl Panel {
         };
         if let Some(route) = answer.route() {
             self.arrive(route, &answer.folder);
+        }
+        if answer.is_other() {
+            self.filter = None;
         }
         let old = std::mem::replace(&mut self.rows, Arc::new(rows));
         let items = old.items();
@@ -1644,6 +1666,14 @@ pub(crate) fn header_sort(shown: SortSpec, key: SortKey) -> SortSpec {
 /// spellings of one folder compare equal.
 fn folder_key(folder: &str) -> Vec<u8> {
     fold(folder.trim_end_matches('\\').as_bytes())
+}
+
+fn same_filter(a: Option<&Arc<Filter>>, b: Option<&Arc<Filter>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Whether `a` and `b` name the same folder, as Windows compares names.
@@ -1937,6 +1967,7 @@ impl Panels {
                 before_up: panel.up_rows(),
                 interaction: panel.interaction(),
                 taken,
+                filter: panel.filter.clone(),
                 ends: std::mem::take(&mut panel.ends),
                 end_revision: panel.end_revision,
                 input: Input::Remap(answer),
@@ -2110,6 +2141,7 @@ impl Panels {
             panel.select(Vec::new());
             panel.focused = None;
             panel.quick.close(&mut panel.retired);
+            panel.filter = None;
         }
         true
     }
@@ -2239,6 +2271,23 @@ impl Panels {
             route: Route::Stop(at),
         };
         Some(self.start(side, stop.folder, kind, false))
+    }
+
+    /// Leaves only the entries of `side`'s folder that `text` matches, or
+    /// with `None` closes the filter.
+    pub(crate) fn set_filter(&mut self, side: Side, text: Option<&str>) -> Option<PanelUpdate> {
+        let taken = Arc::clone(&self.taken);
+        let panel = self.panel_mut(side);
+        if !matches!(panel.view, View::Folder) || panel.filter_text() == text {
+            return None;
+        }
+        panel.quick.close(&mut panel.retired);
+        panel.filter = text.map(|text| Arc::new(Filter::new(text)));
+        // What runs or waits applies the filter that is set when it ends.
+        if !matches!(panel.calculation, CalculationState::Idle) || !panel.pending.is_empty() {
+            return None;
+        }
+        panel.submit(RowChange::Filter, &taken)
     }
 
     /// The path the person typed in `side`'s path box; `None` for an empty
@@ -4623,6 +4672,24 @@ pub(crate) mod tests {
         assert_eq!(panels.panel(Side::Left).visited(), [r"C:\f", r"C:\g"]);
         let ask = panels.go_visited(Side::Left, r"C:\g");
         assert_eq!(ask.expect("another folder").path, r"C:\g");
+    }
+
+    /// Delete acts on the selection, so an entry that the person cannot see
+    /// must not stay in it.
+    #[test]
+    fn an_entry_that_the_filter_hides_is_not_selected() {
+        let mut panels = showing(r"C:\f", vec![file("a.pdf", 1, 0), file("b.txt", 1, 0)]);
+        // `..`, a.pdf, b.txt: both selected.
+        panels.set_selected(Side::Left, vec![1..3].into());
+        let update = panels.set_filter(Side::Left, Some("*.PDF"));
+        let place = update.expect("a small folder").place;
+        assert_eq!(names(&panels, Side::Left), ["..", "a.pdf"]);
+        assert_eq!(place.selected.as_slice(), [1..2]);
+        assert_eq!(panels.panel(Side::Left).filtered_from(), Some(2));
+
+        list(&mut panels, r"C:\g", vec![file("b.txt", 1, 0)]);
+        assert_eq!(panels.panel(Side::Left).filter_text(), None);
+        assert_eq!(names(&panels, Side::Left), ["..", "b.txt"]);
     }
 
     /// A Go keeps the folder it leaves on screen until the listing replaces

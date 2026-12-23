@@ -75,6 +75,9 @@ pub(crate) enum CommandId {
     MultiRename,
     Back,
     Forward,
+    /// Commander mode's filter of the panel's folder; [`Self::Filters`] is
+    /// Search's filter pane.
+    FilterFolder,
     // The selection commands of a panel (DESIGN.md: Selecting entries).
     RestoreSelection,
     InvertSelection,
@@ -110,7 +113,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    pub(crate) const ALL: [CommandId; 79] = [
+    pub(crate) const ALL: [CommandId; 80] = [
         CommandId::Open,
         CommandId::OpenFileLocation,
         CommandId::ShowInCommander,
@@ -159,6 +162,7 @@ impl CommandId {
         CommandId::MultiRename,
         CommandId::Back,
         CommandId::Forward,
+        CommandId::FilterFolder,
         CommandId::RestoreSelection,
         CommandId::InvertSelection,
         CommandId::SelectSameExtension,
@@ -533,6 +537,14 @@ impl CommandId {
                 |s| can_go(s, Way::Forward),
                 None,
                 Some(G::Forward),
+                COMMANDER,
+            ),
+            C::FilterFolder => (
+                "command.filter_folder",
+                &[],
+                lists_folder,
+                None,
+                Some(G::Filter),
                 COMMANDER,
             ),
             C::NewFolder => (
@@ -928,6 +940,10 @@ pub(crate) enum Focus {
     PanelSearch {
         text_selected: bool,
     },
+    /// The box of a panel's filter (DESIGN.md: Filter).
+    PanelFilter {
+        text_selected: bool,
+    },
     /// A search panel's Look in list.
     LookIn,
     Other,
@@ -1056,7 +1072,8 @@ fn copy(state: &State) -> bool {
         Focus::SearchBox { text_selected }
         | Focus::Value { text_selected }
         | Focus::PathBox { text_selected }
-        | Focus::PanelSearch { text_selected } => text_selected,
+        | Focus::PanelSearch { text_selected }
+        | Focus::PanelFilter { text_selected } => text_selected,
         Focus::List | Focus::Panel => files(state),
         Focus::RangeFilter | Focus::LookIn | Focus::Other => false,
     }
@@ -1441,19 +1458,21 @@ pub(crate) enum PanelKey {
     /// focused row's folder ([`Panels::show_in`](super::panel::Panels::show_in)).
     ShowIn(Side),
     /// `Esc` in the list: the quick search box closes, else the selection
-    /// is cleared.
+    /// is cleared, else the search or the filter closes.
     Escape,
     /// `Enter` in the path box: the panel goes to the typed path.
     PathEnter,
     /// `Esc` in the path box: the folder's path is back and the list has
     /// the focus.
     PathEscape,
-    /// `Down` and `Enter` in a search panel's search box: the list takes
-    /// the focus, on the row the person left there, as in Search.
+    /// `Down` and `Enter` in a search panel's search box or in the filter's
+    /// box: the list takes the focus, on the row the person left there, as in Search.
     ToList,
     /// `Esc` in a search panel's search box: the searched folder shows
     /// again.
     LeaveSearch,
+    /// `Esc` in the filter's box: every entry shows again.
+    CloseFilter,
     /// `Enter` in a search panel's closed Look in list: the search box
     /// takes the focus.
     LookInEnter,
@@ -1467,9 +1486,11 @@ pub(crate) fn control_key(focus: Focus, key: Keystroke) -> Option<KeyAction> {
     if key.key == Key::Tab && !key.ctrl && !key.alt {
         // In a panel, Tab switches panels (DESIGN.md: Keys).
         return Some(match focus {
-            Focus::Panel | Focus::PathBox { .. } | Focus::PanelSearch { .. } | Focus::LookIn => {
-                KeyAction::Panel(PanelKey::OtherPanel)
-            }
+            Focus::Panel
+            | Focus::PathBox { .. }
+            | Focus::PanelSearch { .. }
+            | Focus::PanelFilter { .. }
+            | Focus::LookIn => KeyAction::Panel(PanelKey::OtherPanel),
             _ => KeyAction::MoveTab {
                 backward: key.shift,
             },
@@ -1574,6 +1595,24 @@ fn focus_keys(focus: Focus) -> impl Iterator<Item = &'static (Keystroke, KeyActi
                     (
                         Keystroke::plain(Key::Escape),
                         KeyAction::Panel(PanelKey::LeaveSearch),
+                    ),
+                ]
+            }
+        }
+        Focus::PanelFilter { .. } => {
+            const {
+                &[
+                    (
+                        Keystroke::plain(Key::Down),
+                        KeyAction::Panel(PanelKey::ToList),
+                    ),
+                    (
+                        Keystroke::plain(Key::Enter),
+                        KeyAction::Panel(PanelKey::ToList),
+                    ),
+                    (
+                        Keystroke::plain(Key::Escape),
+                        KeyAction::Panel(PanelKey::CloseFilter),
                     ),
                 ]
             }
@@ -1798,6 +1837,10 @@ const COMMANDER_KEYS: &[(Keystroke, MenuItem)] = &[
         MenuItem::Panel(PanelAction::Favorites),
     ),
     (
+        Keystroke::ctrl(Key::Letter(b'S')),
+        MenuItem::Run(CommandId::FilterFolder),
+    ),
+    (
         Keystroke::ctrl(Key::Letter(b'F')),
         MenuItem::Run(CommandId::Find),
     ),
@@ -1918,6 +1961,7 @@ impl MenuItem {
                     | Focus::Value { .. }
                     | Focus::PathBox { .. }
                     | Focus::PanelSearch { .. }
+                    | Focus::PanelFilter { .. }
             ),
             _ => false,
         }
@@ -1933,6 +1977,7 @@ impl MenuItem {
                         | Focus::Value { .. }
                         | Focus::PathBox { .. }
                         | Focus::PanelSearch { .. }
+                        | Focus::PanelFilter { .. }
                 ) =>
             {
                 false
@@ -2360,6 +2405,7 @@ fn every_menu() -> Vec<Menu> {
                     .map(|mode| Entry::Item(MenuItem::Mode(mode)))
                     .collect(),
                 run(&[C::Back, C::Forward]),
+                run(&[C::FilterFolder]),
                 vec![
                     Entry::Item(MenuItem::Run(C::Filters)),
                     Entry::Item(MenuItem::Run(C::Inspector)),

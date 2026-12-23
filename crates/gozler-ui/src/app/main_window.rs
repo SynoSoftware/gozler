@@ -289,6 +289,10 @@ impl Controls {
         ] {
             toolbar.show_images(heights.row);
         }
+        for panel in &self.panels.sides {
+            let side = layout::icon::SMALL.to_px(panel.filter_icon.hwnd().dpi());
+            panel.filter_icon.show_glyph(Glyph::Filter, side);
+        }
         for copy in [inspector.copy_name, inspector.copy_folder] {
             copy.show_images(heights.copy);
         }
@@ -1951,6 +1955,11 @@ impl MainWindow {
                 text_selected: self.panel(side).search.has_selected_text(),
             };
         }
+        if let Some(side) = control.and_then(|c| controls.panels.panel_filter(c)) {
+            return Focus::PanelFilter {
+                text_selected: self.panel(side).filter.has_selected_text(),
+            };
+        }
         match control {
             Some(control) if control == controls.search.row.input.hwnd() => Focus::SearchBox {
                 text_selected: controls.search.row.input.has_selected_text(),
@@ -2166,6 +2175,10 @@ impl MainWindow {
                         self.cancel_copy(hwnd);
                         return self.copy_text(hwnd, self.panel(active).search.selected_text());
                     }
+                    Focus::PanelFilter { .. } => {
+                        self.cancel_copy(hwnd);
+                        return self.copy_text(hwnd, self.panel(active).filter.selected_text());
+                    }
                     Focus::List
                     | Focus::RangeFilter
                     | Focus::Panel
@@ -2187,6 +2200,7 @@ impl MainWindow {
                     }
                     Focus::PathBox { .. } => return self.panel(active).path.select_all(),
                     Focus::PanelSearch { .. } => return self.panel(active).search.select_all(),
+                    Focus::PanelFilter { .. } => return self.panel(active).filter.select_all(),
                     Focus::List
                     | Focus::RangeFilter
                     | Focus::Panel
@@ -2306,6 +2320,9 @@ impl MainWindow {
                 CommandId::Edit => return self.edit(list),
                 CommandId::Back => return controls.panels.go_way(self, active, Way::Back),
                 CommandId::Forward => return controls.panels.go_way(self, active, Way::Forward),
+                CommandId::FilterFolder => {
+                    return controls.panels.filter_folder(self, hwnd, active);
+                }
                 CommandId::Cut => return self.copy(hwnd, list, ClipboardFormat::CutFiles),
                 CommandId::Paste => return self.paste(list),
                 CommandId::FileOperations => return self.show_operations(None),

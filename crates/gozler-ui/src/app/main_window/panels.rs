@@ -27,7 +27,9 @@ use crate::core::panel::{
 use crate::core::selection::{Change, Kinds, Matches, Rule, SELECTION_LIMIT};
 use crate::core::settings::Mode;
 use crate::core::work::Waiting;
-use crate::win::controls::{Button, ComboBox, DropDownList, Edit, Label, ListColumn, ListView};
+use crate::win::controls::{
+    Button, ComboBox, DropDownList, Edit, GlyphLabel, Label, ListColumn, ListView,
+};
 use crate::win::dialog::DialogEnd;
 use crate::win::folder::{self, PanelEvent, Removal};
 use crate::win::notify::{CustomDraw, DispInfo, DrawAnswer, DrawStage, ListNotify};
@@ -83,6 +85,9 @@ pub(super) struct PanelControls {
     pub(super) retry: Button,
     pub(super) choose_drive: Button,
     pub(super) list: ListView,
+    pub(super) filter_icon: GlyphLabel,
+    pub(super) filter: Edit,
+    filter_count: Label,
     pub(super) counts: Label,
     /// The quick search box, in the status line's place while it is open.
     pub(super) quick: Edit,
@@ -116,6 +121,9 @@ impl PanelControls {
                 C::LeftRetry,
                 C::LeftChooseDrive,
                 C::LeftPanel,
+                C::LeftFilterIcon,
+                C::LeftFilter,
+                C::LeftFilterCount,
                 C::LeftCounts,
                 C::LeftQuick,
                 C::LeftFree,
@@ -131,6 +139,9 @@ impl PanelControls {
                 C::RightRetry,
                 C::RightChooseDrive,
                 C::RightPanel,
+                C::RightFilterIcon,
+                C::RightFilter,
+                C::RightFilterCount,
                 C::RightCounts,
                 C::RightQuick,
                 C::RightFree,
@@ -147,6 +158,9 @@ impl PanelControls {
             retry,
             choose_drive,
             list,
+            filter_icon,
+            filter,
+            filter_count,
             counts,
             quick,
             free,
@@ -168,6 +182,9 @@ impl PanelControls {
             retry: Button::create(parent, retry)?,
             choose_drive: Button::create(parent, choose_drive)?,
             list: ListView::create(parent, list)?,
+            filter_icon: GlyphLabel::create(parent, filter_icon)?,
+            filter: Edit::create(parent, filter)?,
+            filter_count: Label::create_right_heading(parent, filter_count)?,
             counts: Label::create_heading(parent, counts)?,
             quick: Edit::create_echo(parent, quick)?,
             free: Label::create_right_heading(parent, free)?,
@@ -184,8 +201,11 @@ impl PanelControls {
     }
 
     /// Every control, which the window shows only in Commander mode.
-    pub(super) fn hwnds(&self) -> [Hwnd; 13] {
+    pub(super) fn hwnds(&self) -> [Hwnd; 16] {
         [
+            self.filter_icon.hwnd(),
+            self.filter.hwnd(),
+            self.filter_count.hwnd(),
             self.drive.hwnd(),
             self.visited.hwnd(),
             self.search.hwnd(),
@@ -206,7 +226,7 @@ impl PanelControls {
     /// line, and the counts in its left half while the panel searches all
     /// drives. The message and its buttons go where their text needs
     /// ([`Panels::show_panel`]).
-    pub(super) fn placed(&self, layout: &PanelLayout) -> [(Hwnd, Rect); 10] {
+    pub(super) fn placed(&self, layout: &PanelLayout) -> Vec<(Hwnd, Rect)> {
         let line = Rect {
             width: layout.free.right() - layout.counts.x,
             ..layout.counts
@@ -215,7 +235,7 @@ impl PanelControls {
             Some(LookIn::AllDrives) => layout.counts_half,
             Some(LookIn::ThisFolder) | None => layout.counts,
         };
-        [
+        let mut placed = vec![
             (self.drive.hwnd(), layout.drive),
             (self.visited.hwnd(), with_open_list(layout.path)),
             (self.search.hwnd(), layout.search),
@@ -226,7 +246,15 @@ impl PanelControls {
             (self.quick.hwnd(), line),
             (self.free.hwnd(), layout.free),
             (self.folder.hwnd(), layout.folder),
-        ]
+        ];
+        if let Some(filter) = layout.filter {
+            placed.extend([
+                (self.filter_icon.hwnd(), filter.icon),
+                (self.filter.hwnd(), filter.input),
+                (self.filter_count.hwnd(), filter.count),
+            ]);
+        }
+        placed
     }
 
     /// The columns the list shows.
@@ -339,6 +367,18 @@ impl Panels {
             } else if search.focused(event) {
                 self.activate_panel(window, side, false);
             }
+        } else if let Some(side) = self.panel_filter(event.sender()) {
+            let filter = self.panel(side).filter;
+            if filter.changed(event) {
+                let open = (window.model.borrow().panels().panel(side))
+                    .filter_text()
+                    .is_some();
+                if open {
+                    self.set_filter(window, hwnd, side, Some(&filter.text()));
+                }
+            } else if filter.focused(event) {
+                self.activate_panel(window, side, false);
+            }
         } else if let Some(side) = self.panel_look_in(event.sender()) {
             let look_in = self.panel(side).look_in;
             if look_in.selection_changed(event) {
@@ -438,6 +478,13 @@ impl Panels {
             .find(|side| self.panel(*side).search.hwnd() == control)
     }
 
+    /// The panel whose filter's box is `control`.
+    pub(super) fn panel_filter(&self, control: Hwnd) -> Option<Side> {
+        Side::BOTH
+            .into_iter()
+            .find(|side| self.panel(*side).filter.hwnd() == control)
+    }
+
     /// The panel whose Look in list is `control`.
     pub(super) fn panel_look_in(&self, control: Hwnd) -> Option<Side> {
         Side::BOTH
@@ -489,6 +536,7 @@ impl Panels {
     /// the list's message and Retry, placed for their text. A path box with
     /// the focus keeps what the person types.
     pub(super) fn show_panel(&self, window: &MainWindow, side: Side) {
+        self.fit_rows(window);
         let placed = self.panel_layout(window, side);
         let mut moves = Vec::new();
         let mut shown = Vec::new();
@@ -496,6 +544,25 @@ impl Panels {
         win::place_children(&moves, &shown);
         if side == window.model.borrow().panels().active() {
             window.update_status();
+        }
+    }
+
+    /// Lays the window out again when a filter's row came or went.
+    fn fit_rows(&self, window: &MainWindow) {
+        let panes = window.model.borrow().panes();
+        let mut stale = false;
+        for side in Side::BOTH {
+            let c = self.panel(side);
+            let filtering = panes.filtering[side.index()];
+            if !filtering && Hwnd::focused() == Some(c.filter.hwnd()) {
+                c.list.hwnd().focus();
+            }
+            stale |= self
+                .panel_layout(window, side)
+                .is_some_and(|placed| placed.filter.is_some() != filtering);
+        }
+        if stale {
+            window.layout(self.panel(Side::Left).list.hwnd().parent());
         }
     }
 
@@ -528,6 +595,7 @@ impl Panels {
         show_text(c.quick.hwnd(), &captions.counts);
         show_text(c.free.hwnd(), &captions.free);
         show_text(c.folder.hwnd(), &captions.folder);
+        show_text(c.filter_count.hwnd(), &captions.filtered);
         if let Some(look_in) = kind {
             c.look_in
                 .select(LookIn::ALL.iter().position(|l| *l == look_in).unwrap_or(0));
@@ -545,6 +613,9 @@ impl Panels {
         ]);
         for control in [c.search.hwnd(), c.look_in_label.hwnd(), c.look_in.hwnd()] {
             shown.push((control, visible && kind.is_some()));
+        }
+        for control in [c.filter_icon.hwnd(), c.filter.hwnd(), c.filter_count.hwnd()] {
+            shown.push((control, visible && panes.filtering[side.index()]));
         }
         if let Some(placed) = placed {
             moves.extend(c.placed(placed));
@@ -1510,6 +1581,48 @@ impl Panels {
         search.select_all();
     }
 
+    /// Filter: the box under `side`'s list takes the focus, with its text
+    /// selected (DESIGN.md: Filter).
+    pub(super) fn filter_folder(&self, window: &MainWindow, hwnd: Hwnd, side: Side) {
+        let filter = self.panel(side).filter;
+        let closed = (window.model.borrow().panels().panel(side))
+            .filter_text()
+            .is_none();
+        if closed {
+            // While the filter is closed, the box's change says nothing.
+            filter.hwnd().set_text("");
+            self.set_filter(window, hwnd, side, Some(""));
+        }
+        filter.hwnd().focus();
+        filter.select_all();
+    }
+
+    /// Leaves only the entries that `text` matches, or with `None` closes the
+    /// filter. A large folder shows them once a thread has filtered it.
+    pub(super) fn set_filter(
+        &self,
+        window: &MainWindow,
+        hwnd: Hwnd,
+        side: Side,
+        text: Option<&str>,
+    ) {
+        let shown = self.place(window, side);
+        let update = {
+            let mut model = window.model.borrow_mut();
+            let panels = model.panels_mut();
+            panels.set_focused(side, shown.focused);
+            panels.set_filter(side, text)
+        };
+        match update {
+            Some(update) => self.apply_panel_update(window, hwnd, side, update),
+            None => {
+                window.start_list_passes();
+                self.show_panel(window, side);
+                window.update_status();
+            }
+        }
+    }
+
     /// The text of `side`'s search box changed; its search runs once the
     /// person pauses.
     pub(super) fn on_panel_search_text(&self, window: &MainWindow, hwnd: Hwnd, side: Side) {
@@ -1569,6 +1682,7 @@ impl Panels {
         let Some(side) = (self.panel_list(target))
             .or(self.panel_path(target))
             .or(self.panel_search(target))
+            .or(self.panel_filter(target))
             .or(self.panel_look_in(target))
         else {
             return false;
@@ -1610,6 +1724,13 @@ impl Panels {
             // not have read yet.
             PanelKey::Escape => {
                 let selected = c.list.selected_count() != 0;
+                let filtering = (window.model.borrow().panels().panel(side))
+                    .filter_text()
+                    .is_some();
+                if filtering && !selected {
+                    self.set_filter(window, hwnd, side, None);
+                    return true;
+                }
                 let ask = window
                     .model
                     .borrow_mut()
@@ -1639,6 +1760,10 @@ impl Panels {
                 let ask = window.model.borrow_mut().panels_mut().leave_search(side);
                 c.list.hwnd().focus();
                 self.read(window, side, ask);
+            }
+            PanelKey::CloseFilter => {
+                c.list.hwnd().focus();
+                self.set_filter(window, hwnd, side, None);
             }
             PanelKey::LookInEnter => c.search.hwnd().focus(),
             PanelKey::PathEnter => {

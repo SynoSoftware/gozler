@@ -100,6 +100,7 @@ pub(crate) struct Calculation {
     pub(super) before_up: u64,
     pub(super) interaction: Interaction,
     pub(super) taken: Arc<Taken>,
+    pub(super) filter: Option<Arc<Filter>>,
     pub(super) ends: Vec<End>,
     pub(super) end_revision: u64,
     pub(super) input: Input,
@@ -118,6 +119,7 @@ pub(crate) struct Calculated {
     pub(super) before: Arc<FolderRows>,
     pub(super) rows: Option<FolderRows>,
     pub(super) taken: Arc<Taken>,
+    pub(super) filter: Option<Arc<Filter>>,
     pub(super) end_revision: u64,
     pub(super) interaction: Interaction,
     pub(super) place: Place,
@@ -155,6 +157,7 @@ impl Calculation {
             before_up,
             mut interaction,
             taken,
+            filter,
             ends,
             end_revision,
             input,
@@ -246,7 +249,9 @@ impl Calculation {
             let stale = rows.release(read.generation);
             mapping.read_again = stale;
         }
-        rows.filter(&folder, &taken);
+        // Another folder closes the filter.
+        let applied = filter.as_deref().filter(|_| mapping.same);
+        rows.filter(&folder, &taken, applied);
         let up = u64::from(!folder.is_empty() && !is_root(&folder));
         let mut remembered = if mapping.same {
             before.remember(interaction.focused, &interaction.selected, before_up)
@@ -367,6 +372,7 @@ impl Calculation {
             before,
             rows: Some(rows),
             taken,
+            filter,
             end_revision,
             interaction,
             place,
@@ -389,6 +395,11 @@ impl Calculated {
             ReadKind::Go { route, .. } => route,
             ReadKind::Again => Route::Stay,
         })
+    }
+
+    /// Whether the rows are another folder's, or the folder opened anew.
+    pub(super) fn is_other(&self) -> bool {
+        !self.mapping.same
     }
 
     pub(crate) fn items(&self) -> usize {

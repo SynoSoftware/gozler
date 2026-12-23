@@ -64,6 +64,8 @@ pub(crate) enum Glyph {
     Favicon,
     /// A folder in a window: Explore.
     FileExplorer,
+    /// A funnel: a panel's filter.
+    Filter,
     /// A closed folder: Copy folder, the Folders kind, the folders of the
     /// status bar's totals and the Include page's folder group.
     Folder,
@@ -157,7 +159,7 @@ pub(crate) enum Glyph {
 }
 
 impl Glyph {
-    pub(crate) const ALL: [Glyph; 67] = [
+    pub(crate) const ALL: [Glyph; 68] = [
         Glyph::Accept,
         Glyph::Add,
         Glyph::Back,
@@ -184,6 +186,7 @@ impl Glyph {
         Glyph::Export,
         Glyph::Favicon,
         Glyph::FileExplorer,
+        Glyph::Filter,
         Glyph::Folder,
         Glyph::FolderOpen,
         Glyph::Forward,
@@ -257,6 +260,7 @@ impl Glyph {
             Glyph::Export => '\u{EDE1}',
             Glyph::Favicon => '\u{E737}',
             Glyph::FileExplorer => '\u{EC50}',
+            Glyph::Filter => '\u{E71C}',
             Glyph::Folder => '\u{E8B7}',
             Glyph::FolderOpen => '\u{E838}',
             Glyph::Forward => '\u{E72A}',
