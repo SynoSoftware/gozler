@@ -1,6 +1,7 @@
-//! What files dragged over the results list do when they are dropped
-//! (DESIGN.md: Dragging): the engine copies or moves them into the folder row
-//! under the pointer, and the effect follows File Explorer's rules.
+//! What files dragged over the results list or a panel do when they are
+//! dropped (DESIGN.md: Dragging): the engine copies or moves them into the
+//! folder row under the pointer, or the folder that the panel shows, and the
+//! effect follows File Explorer's rules.
 //!
 //! Paths are compared as text, ignoring case as Windows does, so the choice
 //! reads no disk and runs on every `DragOver`.
@@ -194,6 +195,23 @@ impl DropMenu {
         [DropEffect::Copy, DropEffect::Move]
             .into_iter()
             .find(|effect| chosen == Some(id_of(*effect)))
+    }
+}
+
+/// The folder at `path`, for a drop into a panel, whose rows are no results.
+pub(crate) fn folder_item(path: &[u16]) -> ResultItem {
+    let text = String::from_utf16(path);
+    ResultItem {
+        path_u16: text.is_err().then(|| path.to_vec()),
+        path: text.unwrap_or_else(|_| String::from_utf16_lossy(path)),
+        size: None,
+        mtime_ft: None,
+        created_ft: None,
+        is_dir: true,
+        attributes: None,
+        counts: None,
+        identity: None,
+        writes: None,
     }
 }
 

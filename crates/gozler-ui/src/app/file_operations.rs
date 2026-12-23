@@ -50,7 +50,7 @@ const REPORT_COLUMNS: usize = 2;
 const DRAG_SCROLL: usize = 2;
 /// A row each tenth of a second, so a long queue scrolls quickly and a
 /// short hold moves it a row or two.
-const DRAG_SCROLL_MS: u32 = 100;
+pub(super) const DRAG_SCROLL_MS: u32 = 100;
 
 /// `IDCANCEL`, which `Esc` sends through `IsDialogMessageW`.
 const ESCAPE: u16 = 2;

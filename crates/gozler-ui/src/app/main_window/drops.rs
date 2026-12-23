@@ -1,6 +1,7 @@
 //! Drag feedback may be replaced; accepted source intake keeps its operation id.
 
 use super::*;
+use crate::app::file_operations::DRAG_SCROLL_MS;
 use crate::app::work::drops::{Answer, Evaluated, Evaluation, Expired};
 
 pub(super) struct Dropping {
@@ -17,12 +18,13 @@ pub(super) struct DragIn {
     evaluated: Option<(EffectKey, Evaluated)>,
     pub(super) target: Option<DropFolder>,
     pub(super) over: Option<((i32, i32), DropKeys, SourceEffects)>,
-    pub(super) scrolling: Option<ScrollEdge>,
+    pub(super) scrolling: Option<(List, ScrollEdge)>,
 }
 
 #[derive(PartialEq)]
 struct EffectKey {
-    row: u64,
+    list: List,
+    row: Option<u64>,
     folder: ResultItem,
     keys: DropKeys,
     allowed: SourceEffects,
@@ -62,7 +64,7 @@ impl MainWindow {
                 }
                 changed.then(|| {
                     (
-                        drag.target.take().map(|target| target.row),
+                        drag.target.take().and_then(|target| target.lit_row()),
                         drag.scrolling.take().is_some(),
                     )
                 })
@@ -205,21 +207,21 @@ impl DropHandler for MainWindow {
                 .as_ref()
                 .and_then(|(_, answer)| answer.effect);
         }
-        let list = self.controls().search.list;
-        let accepts = self.model.borrow().mode() == Mode::Search
-            && !self.modal_running.get()
-            && self.file_operations.get().is_some();
-        let row = (accepts && list.hwnd().screen_rect().contains(point) && !self.on_header(point))
-            .then(|| list.row_at(point))
-            .flatten();
-        let shown = row.and_then(|row| {
-            self.model
-                .borrow()
-                .shown_row(List::Search, row)
-                .cloned()
-                .map(|folder| (row, folder))
+        let accepts = !self.modal_running.get() && self.file_operations.get().is_some();
+        let list = List::ALL.into_iter().find(|list| {
+            let control = self.list_control(*list);
+            accepts && control.hwnd().is_visible() && control.hwnd().screen_rect().contains(point)
         });
-        let edge = list.drag_scroll_edge(point).filter(|_| accepts);
+        let over = list.and_then(|list| {
+            let control = self.list_control(list);
+            (!control.header().screen_rect().contains(point))
+                .then(|| self.drop_folder(list, control.row_at(point)))
+                .flatten()
+        });
+        let edge = list.and_then(|list| {
+            let edge = self.list_control(list).drag_scroll_edge(point)?;
+            Some((list, edge))
+        });
         let (effect, changed, scrolling) = {
             let mut drag_in = self.drag_in.borrow_mut();
             let drag = drag_in.as_mut()?;
@@ -229,11 +231,12 @@ impl DropHandler for MainWindow {
                     .as_ref()
                     .and_then(|(_, answer)| answer.effect);
             }
-            let effect = match (shown.as_ref(), drag.dragged.as_ref()) {
-                (Some((row, folder)), Some(dragged)) => {
+            let effect = match (over.as_ref(), drag.dragged.as_ref()) {
+                (Some(over), Some(dragged)) => {
                     let key = EffectKey {
-                        row: *row,
-                        folder: folder.clone(),
+                        list: over.list,
+                        row: over.row,
+                        folder: over.folder.clone(),
                         keys,
                         allowed,
                     };
@@ -253,7 +256,7 @@ impl DropHandler for MainWindow {
                         {
                             let id = self.created().work.borrow_mut().drops.evaluate(Evaluation {
                                 dragged: Arc::clone(dragged),
-                                folder: folder.clone(),
+                                folder: over.folder.clone(),
                                 keys,
                                 allowed,
                             });
@@ -264,11 +267,9 @@ impl DropHandler for MainWindow {
                 }
                 _ => None,
             };
-            let target = shown
-                .filter(|_| effect.is_some())
-                .map(|(row, folder)| DropFolder { row, folder });
-            let before = drag.target.as_ref().map(|target| target.row);
-            let after = target.as_ref().map(|target| target.row);
+            let target = over.filter(|_| effect.is_some());
+            let before = drag.target.as_ref().and_then(DropFolder::lit_row);
+            let after = target.as_ref().and_then(DropFolder::lit_row);
             drag.target = target;
             drag.over = Some((point, keys, allowed));
             let scrolling = std::mem::replace(&mut drag.scrolling, edge);
@@ -289,9 +290,9 @@ impl DropHandler for MainWindow {
         {
             return effect;
         }
-        let window = list.hwnd().parent();
+        let window = self.controls().search.list.hwnd().parent();
         match (scrolling, edge) {
-            (None, Some(_)) => window.set_timer(Timer::DropScroll.id(), DROP_SCROLL_MS),
+            (None, Some(_)) => window.set_timer(Timer::DropScroll.id(), DRAG_SCROLL_MS),
             (Some(_), None) => window.kill_timer(Timer::DropScroll.id()),
             _ => {}
         }

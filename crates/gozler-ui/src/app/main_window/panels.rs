@@ -2638,6 +2638,7 @@ impl Panels {
                 }
             };
             info.set_overlay(window.row_overlay(is_link));
+            info.set_drop_target(window.is_drop_row(List::Panel(side), info.row()));
         }
     }
 

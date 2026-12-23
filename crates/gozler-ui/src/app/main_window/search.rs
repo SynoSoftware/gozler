@@ -482,21 +482,7 @@ impl Search {
                 row.is_some_and(|row| window.icons.is_link(row))
             };
             info.set_overlay(window.row_overlay(is_link));
-            // Rows that changed under the drag no longer show it.
-            let target = {
-                let model = window.model.borrow();
-                let drag_in = window.drag_in.borrow();
-                drag_in
-                    .as_ref()
-                    .and_then(|drag| drag.target.as_ref())
-                    .is_some_and(|target| {
-                        target.row == info.row()
-                            && model
-                                .shown_row(List::Search, target.row)
-                                .is_some_and(|row| row.path == target.folder.path)
-                    })
-            };
-            info.set_drop_target(target);
+            info.set_drop_target(window.is_drop_row(List::Search, info.row()));
         }
     }
 

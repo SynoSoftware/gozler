@@ -2237,6 +2237,31 @@ impl Panels {
         }
     }
 
+    /// The folder that files dropped on `row` of `side` go into, with the
+    /// row when it is that folder's: `..` and a folder row take them, and any
+    /// other place in a folder panel's list means the folder it shows.
+    pub(crate) fn drop_folder(
+        &self,
+        side: Side,
+        row: Option<u64>,
+    ) -> Option<(Option<u64>, Vec<u16>)> {
+        let panel = self.panel(side);
+        if panel.rows_pending() {
+            return None;
+        }
+        match row.and_then(|row| self.row(side, row)) {
+            Some(Row::Up) => Some((row, parent_of(&panel.folder).encode_utf16().collect())),
+            Some(Row::Entry(entry)) if entry.is_folder() => {
+                Some((row, panel.wide_path_of(&entry.name)))
+            }
+            Some(Row::Result(item)) if item.is_dir => Some((row, wide_path(item))),
+            _ if matches!(panel.view, View::Folder) => {
+                Some((None, panel.folder.encode_utf16().collect()))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn search(&self, side: Side) -> Option<&PanelSearch> {
         self.panel(side).search()
     }

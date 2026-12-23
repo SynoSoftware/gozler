@@ -39,7 +39,9 @@ use crate::core::commands::{
     SelectKey, State, TabStop, ViewKey,
 };
 use crate::core::dates::{DateFormat, Dates};
-use crate::core::drop_target::{Dragged, DropEffect, DropKeys, DropMenu, SourceEffects};
+use crate::core::drop_target::{
+    Dragged, DropEffect, DropKeys, DropMenu, SourceEffects, folder_item,
+};
 use crate::core::fetch::{
     ChunkAsk, DaemonFailure, Fetch, List, LocalService, Purpose, WriteFailure,
 };
@@ -166,9 +168,6 @@ const STATUS_POLL_MS: u32 = 2_000;
 const LIVE_MS: u32 = 3_000;
 const SELECTION_DELAY_MS: u32 = 150;
 const AGE_REFRESH_MS: u32 = 60_000;
-/// A row each tenth of a second, as the transfer queue
-/// scrolls while a row is dragged past its edge.
-const DROP_SCROLL_MS: u32 = 100;
 /// How long after the first unsaved change of the window's state `ui.json`
 /// is written: the most navigation a crash loses, and the least time
 /// between two writes while the person keeps navigating (DESIGN.md: Where
@@ -613,13 +612,20 @@ enum ModalStep {
     SelectionNotLoaded(CommandId, LoadFailure),
 }
 
-/// The folder row that dragged files would be dropped into. The drop goes
-/// to this entry even when a results page replaces the rows before it
-/// lands, because COM's wait loop can deliver one while `Drop` calls the
-/// source.
+/// The folder that dragged files would be dropped into: a folder row's, or
+/// without a row the one that the panel shows. The drop goes to this folder
+/// even when a results page or a listing replaces the rows before it lands,
+/// because COM's wait loop can deliver one while `Drop` calls the source.
 struct DropFolder {
-    row: u64,
+    list: List,
+    row: Option<u64>,
     folder: ResultItem,
+}
+
+impl DropFolder {
+    fn lit_row(&self) -> Option<(List, u64)> {
+        Some((self.list, self.row?))
+    }
 }
 
 impl MainWindow {
@@ -4032,18 +4038,44 @@ impl MainWindow {
     }
 
     /// Redraws the rows that a drop's highlight left or reached.
-    fn redraw_drop_rows(&self, rows: impl IntoIterator<Item = u64>) {
-        let list = self.controls().search.list;
-        for row in rows {
-            list.redraw_rows(row..row + 1);
+    fn redraw_drop_rows(&self, rows: impl IntoIterator<Item = (List, u64)>) {
+        for (list, row) in rows {
+            self.list_control(list).redraw_rows(row..row + 1);
         }
+    }
+
+    /// The folder that files dropped in `list` go into: `row`'s when it is a
+    /// folder, or else the folder that a folder panel shows.
+    fn drop_folder(&self, list: List, row: Option<u64>) -> Option<DropFolder> {
+        let model = self.model.borrow();
+        let (row, folder) = match list {
+            List::Search => (row, model.shown_row(list, row?)?.clone()),
+            List::Panel(side) => {
+                let (row, path) = model.panels().drop_folder(side, row)?;
+                (row, folder_item(&path))
+            }
+        };
+        Some(DropFolder { list, row, folder })
+    }
+
+    /// Whether `row` of `list` is the folder that the dragged files go into.
+    /// Rows that changed under the drag no longer are.
+    fn is_drop_row(&self, list: List, row: u64) -> bool {
+        let drag_in = self.drag_in.borrow();
+        (drag_in.as_ref())
+            .and_then(|drag| drag.target.as_ref())
+            .filter(|target| target.lit_row() == Some((list, row)))
+            .is_some_and(|target| {
+                self.drop_folder(list, Some(row))
+                    .is_some_and(|now| now.row == target.row && now.folder == target.folder)
+            })
     }
 
     /// Takes away what a drag that left or was dropped showed: the row's
     /// highlight and the scroll timer.
     fn end_drag_in(&self, drag: Option<&DragIn>) {
         let Some(drag) = drag else { return };
-        self.redraw_drop_rows(drag.target.as_ref().map(|target| target.row));
+        self.redraw_drop_rows(drag.target.as_ref().and_then(DropFolder::lit_row));
         if drag.scrolling.is_some() {
             let window = self.controls().search.list.hwnd().parent();
             window.kill_timer(Timer::DropScroll.id());
@@ -4061,7 +4093,7 @@ impl MainWindow {
             .borrow()
             .as_ref()
             .and_then(|drag| Some((drag.scrolling?, drag.over?)));
-        let Some((edge, (point, keys, allowed))) = state else {
+        let Some(((list, edge), (point, keys, allowed))) = state else {
             hwnd.kill_timer(Timer::DropScroll.id());
             return;
         };
@@ -4070,7 +4102,7 @@ impl MainWindow {
             self.drag_leave();
             return;
         }
-        self.controls().search.list.scroll_row(edge);
+        self.list_control(list).scroll_row(edge);
         self.drag_over(point, keys, allowed);
     }
 
