@@ -142,7 +142,7 @@ impl Wear {
 
 impl MainWindow {
     /// Starts the watch, or stops it, as the settings say; only the first
-    /// window watches. A change starts it again from now, so nothing from
+    /// window watches. A change starts it again from now, so no event from
     /// while it was off, or watched other limits, warns. With the copy
     /// warning off, the request asks for more copies than any folder has.
     pub(super) fn follow_wear(&self, hwnd: Hwnd) {

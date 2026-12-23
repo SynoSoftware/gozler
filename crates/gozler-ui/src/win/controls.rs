@@ -1441,6 +1441,13 @@ impl Tooltip {
         Ok(tooltip)
     }
 
+    /// Wraps the tips at the width of the parent window, for tips that hold
+    /// sentences instead of paths.
+    pub(crate) fn wrap(&self) {
+        let width = self.parent.screen_rect().width;
+        send(self.tip, TTM_SETMAXTIPWIDTH, 0, width.0 as isize);
+    }
+
     /// Shows `text` while the mouse rests on `control`, one of the
     /// tooltip's controls; an empty text shows no tip.
     pub(crate) fn set(&self, control: Hwnd, text: &str) {

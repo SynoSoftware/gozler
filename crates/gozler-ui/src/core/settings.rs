@@ -269,7 +269,7 @@ impl Default for WearAlarm {
                 WearLine::FileWrites => limit(true, 3_600),
                 WearLine::FileWritten => limit(false, 2),
                 WearLine::FolderWritten => limit(false, 10),
-                WearLine::ProgramWritten => limit(true, 8),
+                WearLine::ProgramWritten => limit(false, 8),
                 WearLine::DiskWeek => limit(true, 10),
             }),
             ntfs_memory: true,
@@ -1449,7 +1449,6 @@ mod tests {
             alarm.limits(),
             WearLimits {
                 file_writes: Some(3_600),
-                program_written: Some(8 << 30),
                 disk_week: Some(10),
                 ntfs_memory: true,
                 ..WearLimits::default()
@@ -1457,6 +1456,7 @@ mod tests {
         );
         assert_eq!(alarm.line(WearLine::FileWritten).value, 2);
         assert_eq!(alarm.line(WearLine::FolderWritten).value, 10);
+        assert_eq!(alarm.line(WearLine::ProgramWritten).value, 8);
     }
 
     /// A `ui.json` from before the driver's memory warning follows the

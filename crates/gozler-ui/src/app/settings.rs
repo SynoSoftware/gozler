@@ -2040,7 +2040,10 @@ impl<'a> SettingsDialog<'a> {
             tips.set(control, tip);
         }
         if page == SettingsPage::Index {
+            // Its tips hold paths, which stay on one line.
             let _ = self.index_tips.set(tips);
+        } else {
+            tips.wrap();
         }
     }
 

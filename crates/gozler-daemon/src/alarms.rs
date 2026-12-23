@@ -151,6 +151,9 @@ fn sample_programs(watched: &Watched) {
 fn sample_disks(watched: &Watched) {
     let limits = &watched.disk_week;
     if limits.is_off() {
+        // No sample follows the week now, so no disk counts as still over:
+        // the next window's first sample warns again.
+        state().disk_warnings.rearm(|_| Some((0, limits)));
         return;
     }
     // Read before the state is locked: a disk query can wait.
@@ -295,12 +298,12 @@ fn read_weeks() -> DiskWeeks {
 
 /// The programs, disks and the driver that crossed a limit and that
 /// `wanted` keeps by their number, as a reply to a request with `limits`
-/// sends them, and how many crossings the lists dropped. The driver's
-/// memory is a state, not an event, so `current` also keeps a crossing that
-/// is still over and that a window starting now has not seen: a window
-/// started after the crossing still hears of it. A client that does not see
-/// every file gets a program's file name and an opaque identifier, because
-/// the service sees every user's programs.
+/// sends them, and how many crossings the lists dropped. A disk's week and
+/// the driver's memory are states, not events, so `current` also keeps a
+/// crossing of theirs that is still over and that a window starting now has
+/// not seen: a window started after the crossing still hears of it. A client
+/// that does not see every file gets a program's file name and an opaque
+/// identifier, because the service sees every user's programs.
 pub(crate) fn reported(
     limits: &WearLimits,
     wanted: impl Fn(u64) -> bool,
@@ -325,7 +328,12 @@ pub(crate) fn reported(
     }
     if let Some(factor) = limits.disk_week {
         let limit = week_allowance(factor);
-        let reaches = |w: &&Warning<String>| wanted(w.number) && w.reading.value >= limit;
+        // The value is the crossing's own; `reading.limit` follows the week
+        // down, so it says which limit the disk is still over.
+        let reaches = |w: &&Warning<String>| {
+            (wanted(w.number) && w.reading.value >= limit)
+                || (current(w.number) && w.is_over() && w.reading.limit >= limit)
+        };
         for warning in state.disk_warnings.iter().filter(reaches) {
             let name = state.disks.get(&warning.subject);
             let what = Alarmed::DiskWeek {
@@ -352,6 +360,25 @@ pub(crate) fn reported(
 mod tests {
     use super::*;
     use gozler_core::alarm::NTFS_MEMORY_LEVELS;
+
+    /// A disk's week is a state too, but only while a window has it sampled:
+    /// after that, "still over" would warn a later window of an old week.
+    #[test]
+    fn a_disk_over_its_week_reaches_a_new_watcher_until_no_window_watches() {
+        let week = week_allowance(10);
+        let mut watched = Levels::default();
+        watched.add(Some(week));
+        let reading = watched.reading(week, false, 1).expect("the limit reached");
+        assert!(state().disk_warnings.check("disk".to_owned(), reading));
+        let asks = WearLimits {
+            disk_week: Some(10),
+            ..WearLimits::default()
+        };
+        let told = || reported(&asks, |_| false, |_| true, true).0.len();
+        assert_eq!(told(), 1);
+        sample_disks(&Watched::default());
+        assert_eq!(told(), 0);
+    }
 
     /// The driver's memory is a state: a window that starts after the
     /// crossing must still be told of it while it lasts, and a request that

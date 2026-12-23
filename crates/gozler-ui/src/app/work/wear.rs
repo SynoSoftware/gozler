@@ -42,7 +42,8 @@ impl Watch {
 
     /// Starts the watch from now, for folders copied into themselves `copies`
     /// times and for `limits`: run 0 asks the service for its run id and
-    /// highest number only, so nothing from before warns. A request that
+    /// highest number, and for a disk's week or a driver's memory that is
+    /// still over; no event from before warns. A request that
     /// still runs is dropped, never waited for, because its wait sees the
     /// cancel only at its next check of the token; the new request has its
     /// own connection and its own reply channel, so the old one's reply
@@ -65,7 +66,7 @@ impl Watch {
 
     /// Sends the request again after it failed, with the events the window
     /// has seen. Before the first reply that is run 0, which warns about
-    /// nothing from earlier, so a copy made while the first request failed
+    /// no earlier event, so a copy made while the first request failed
     /// does not warn.
     pub(in crate::app) fn retry(&mut self) {
         if let Some(task) = &mut self.task

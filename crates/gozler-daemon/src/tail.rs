@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use gozler_core::alarm::Watched;
+use gozler_core::disk::BUS_NVME;
 use gozler_core::include::VolumeRules;
 use gozler_core::index::settle::{Batch, OpenFiles, read_unread_links, settle_batch};
 use gozler_core::links::{ReparseTarget, parse_reparse_data};
@@ -344,6 +346,20 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
     ) else {
         return;
     };
+    let on_ssd = is_on_ssd(&state.guid);
+    if !on_ssd {
+        tracing::info!(
+            volume = %state.mount_prefix(),
+            "not on an SSD, so the wear alarm does not watch its files"
+        );
+    }
+    let watched = || {
+        if on_ssd {
+            crate::wear::watched()
+        } else {
+            Watched::default()
+        }
+    };
     let mut buf = vec![0u8; READ_BUFFER_BYTES];
     let mut disk = Disk::new(handle, state.mount_prefix());
     let mut open = OpenFiles::default();
@@ -359,6 +375,13 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
         pulse.beat();
         stop.load(Ordering::Relaxed)
     };
+    // Right after a rebuild, before any batch, reads the sizes of the files
+    // that programs hold open and stores them, marking those that changed
+    // "at least" (`OpenSizes::store`).
+    let store_open_sizes = |disk: &mut Disk<'_>, open: &mut OpenFiles| {
+        let sizes = open.read(state, disk, cancelled);
+        sizes.store(state, &watched(), gozler_winfs::system_time());
+    };
 
     'tail: while !stop.load(Ordering::Relaxed) {
         // Liveness stamp for the supervisor: as long as this loop is turning,
@@ -368,7 +391,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
         if pos.failures.is_none() && refreshed.elapsed() >= OPEN_REFRESH {
             refreshed = Instant::now();
             let sizes = open.read(state, &mut disk, cancelled);
-            let limits = crate::wear::watched();
+            let limits = watched();
             wake_on_warning(|| sizes.add(state, &limits, gozler_winfs::system_time()));
             read_unread_links(state, &mut disk, round, cancelled);
             round = round.wrapping_add(1);
@@ -389,7 +412,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                 return;
             };
             pos = fresh;
-            store_open_sizes(state, &mut disk, &mut open, cancelled);
+            store_open_sizes(&mut disk, &mut open);
             continue 'tail;
         }
         // A path that can no longer prove the index is in sync breaks out
@@ -426,7 +449,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                     // hold keeps the write hold to once a step.
                     let now = gozler_winfs::system_time();
                     if state.index().writes().needs_move(now) {
-                        let limits = crate::wear::watched();
+                        let limits = watched();
                         state.index_mut().move_hour(now, &limits);
                     }
                     if walk.records.is_empty() {
@@ -444,7 +467,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                     let batch = Batch {
                         replaying_walk: pos.replaying_walk(),
                         detects_repeats: !pos.replaying_build(),
-                        limits: crate::wear::watched(),
+                        limits: watched(),
                         ..Batch::of(&walk.records)
                     };
                     open.note(&batch);
@@ -541,22 +564,21 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
             return;
         };
         pos = fresh;
-        store_open_sizes(state, &mut disk, &mut open, cancelled);
+        store_open_sizes(&mut disk, &mut open);
     }
 }
 
-/// Right after a rebuild, before any batch, reads the sizes of the files
-/// that programs hold open and stores them, marking those that changed
-/// "at least" ([`OpenSizes::store`](gozler_core::index::settle::OpenSizes::store)).
-fn store_open_sizes(
-    state: &VolumeState,
-    disk: &mut Disk<'_>,
-    open: &mut OpenFiles,
-    cancelled: impl FnMut() -> bool,
-) {
-    let sizes = open.read(state, disk, cancelled);
-    let limits = crate::wear::watched();
-    sizes.store(state, &limits, gozler_winfs::system_time());
+/// Whether the volume at `guid` lies on an SSD: its storage reports no seek
+/// penalty, or does not say and is an NVMe disk. Only there does the wear
+/// alarm watch files and folders, because writes wear out an SSD and not a
+/// hard disk. Other storage that does not say, such as a disk behind some USB
+/// adapters, cannot be told from a hard disk and counts as one.
+fn is_on_ssd(guid: &str) -> bool {
+    let path: Vec<u16> = guid.trim_end_matches('\\').encode_utf16().collect();
+    gozler_winfs::volume_storage(&path).is_ok_and(|storage| match storage.seek_penalty {
+        Some(penalty) => !penalty,
+        None => (storage.device).is_some_and(|device| device.bus_type == BUS_NVME),
+    })
 }
 
 /// Runs `work`, which may number a warning, and wakes the held `Wear`
