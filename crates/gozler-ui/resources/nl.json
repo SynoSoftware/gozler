@@ -891,6 +891,8 @@
     "several_folders": "Meerdere mappen",
     "several_folders_inline": "meerdere mappen",
     "paused": "Gepauzeerd",
+    "copy_waits": "{0} reageert niet. Het kopiëren gaat verder zodra dat weer lukt.",
+    "transfer_waits": "{0} reageert niet. De overdracht gaat verder zodra dat weer lukt.",
     "percent": "{0}%",
     "per_second": "{0}/s",
     "items_per_second_one": "{0} item/s",

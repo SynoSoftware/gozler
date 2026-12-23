@@ -122,6 +122,18 @@ pub(crate) struct Started<T> {
     pub(crate) input: T,
 }
 
+/// The drive or the server that a path names, which answers or hangs as one.
+/// A mapped letter counts as itself, not as the server behind it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Location(String);
+
+impl Location {
+    pub(crate) fn of(path: &str) -> Location {
+        let name = path.split('\\').find(|part| !part.is_empty());
+        Location(name.unwrap_or_default().to_lowercase())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Replacement {
     Cancel,
@@ -153,6 +165,11 @@ impl<T> Slot<T> {
 
     pub(crate) fn is_running(&self) -> bool {
         self.executing.is_some()
+    }
+
+    /// Whether the executing call's input was replaced or cancelled.
+    pub(crate) fn runs_left(&self) -> bool {
+        self.executing.is_some() && self.executing != self.current
     }
 
     /// Retains one pending input, combining it with a superseded pending input

@@ -7,8 +7,9 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use gozler_winfs::{Access, Existing, Reparse, create_folder, open_entry, rename, system_time};
 
@@ -17,6 +18,7 @@ use crate::copy::{Copied, Copying, copy, is_folder_path};
 use crate::delete::walk;
 use crate::io_threads::IoThreads;
 use crate::listing::{BACKSLASH, LISTING_WORDS, join, read_names};
+use crate::location::{Location, Reach};
 use crate::moves::{Moving, move_by_rename};
 use crate::names::Names;
 use crate::operation::{
@@ -30,12 +32,18 @@ use crate::saved::{self, Restored, Saved};
 use crate::settings::{SpeedSettings, TransferLimit};
 use crate::taken::Taken;
 use crate::totals::{Counting, Gozlerd, Index};
-use crate::waits::{Plan, TransferId, wait, waits};
+use crate::waits::{Plan, STILL, TransferId, wait, waits};
 use crate::win32::{ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND};
 
 /// `ERROR_INVALID_NAME`: a new name that is empty or holds a separator,
 /// which would move the entry instead of renaming it.
 const ERROR_INVALID_NAME: u32 = 123;
+
+/// How often the queue looks for transfers that stand still.
+const TICK: Duration = Duration::from_secs(1);
+
+/// How often the queue tries a location that went away.
+const RETRY: Duration = Duration::from_secs(30);
 
 /// The queue the window talks to. Dropping it cancels every operation and
 /// joins every thread, so no engine thread outlives it.
@@ -62,6 +70,8 @@ struct Shared {
     /// saved, so it is offered as interrupted at the next start, which is
     /// the truth, and keeps the files it was writing for Continue to resume.
     closing: AtomicBool,
+    /// Ends the clock's sleep when the queue closes ([`Shared::tick`]).
+    closed: Condvar,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -114,6 +124,8 @@ struct Operations {
     /// last does not replace a newer one.
     taken_from: u64,
     priorities: Vec<Priority>,
+    /// The clock's thread runs ([`Shared::tick`]).
+    ticking: bool,
 }
 
 struct Priority {
@@ -155,9 +167,26 @@ enum Phase {
         plan: Plan,
     },
     Queued(Scheduled),
+    /// A location went away. The operation runs again, as Continue does,
+    /// when the location is back.
+    Away(Box<Away>),
     /// An ended operation holds no plan, so it makes nothing wait.
     Ended(Arc<Outcome>),
     Interrupted(Restored),
+}
+
+struct Away {
+    /// What the run did until the location went away.
+    outcome: Outcome,
+    /// Of that run, which the window shows while the operation waits.
+    progress: Arc<Progress>,
+    /// What went away.
+    locations: Vec<Location>,
+    /// When the operation first ran ([`Run::Continue`]).
+    started: Option<i64>,
+    tried: Instant,
+    /// A thread opens the roots now.
+    trying: bool,
 }
 
 struct Scheduled {
@@ -174,11 +203,45 @@ struct Part {
     pause: Arc<Pause>,
     state: PartState,
     on: Option<(OperationId, Wait)>,
+    watch: Watch,
+}
+
+/// Since when a transfer stands still.
+struct Watch {
+    beats: u64,
+    since: Instant,
+    /// Whether the root of each location of its plan opened, in that order;
+    /// empty until the queue opens them.
+    opened: Vec<Arc<AtomicBool>>,
+}
+
+impl Watch {
+    fn new(pause: &Pause, now: Instant) -> Watch {
+        Watch {
+            beats: pause.beats(),
+            since: now,
+            opened: Vec::new(),
+        }
+    }
+}
+
+/// What the clock found to do, outside the queue's lock.
+#[derive(Default)]
+struct Look {
+    /// Transfers that gave their devices back, whose gate closes.
+    still: Vec<(TransferId, Arc<Pause>)>,
+    /// What a still transfer keeps changed.
+    changed: bool,
+    roots: Vec<(Arc<IoThreads>, Location, Arc<AtomicBool>)>,
+    away: Vec<(OperationId, Arc<IoThreads>, Vec<Location>)>,
 }
 
 enum PartState {
     Ready(Box<Start>),
     Admitted,
+    /// It stands still and keeps only this plan. When its calls return, it
+    /// stops at its gate and is [`PartState::Waiting`].
+    Still(Plan),
     Waiting,
     Settling,
     Ended,
@@ -186,6 +249,8 @@ enum PartState {
 
 struct Completion {
     remaining: usize,
+    /// The locations that went away while a part ran, which stopped it.
+    lost: Vec<Location>,
     listed: Vec<Listed>,
     end: End,
     shortfalls: Shortfalls,
@@ -272,6 +337,7 @@ impl Queue {
                 }),
                 writing: Mutex::new(()),
                 closing: AtomicBool::new(false),
+                closed: Condvar::new(),
                 threads: Mutex::default(),
             }),
         };
@@ -524,15 +590,26 @@ impl Queue {
         self.shared.spawn(move || {
             // A dismissed batch rename gives its entries at temporary names
             // their old names back before its saved entry goes.
-            let mut restored = BTreeMap::new();
+            let mut outcomes = BTreeMap::new();
             for (id, phase) in left {
-                if let Phase::Interrupted(Restored {
-                    request: Request::Rename { entries, .. },
-                    ..
-                }) = &phase
-                {
-                    restored.insert(id, crate::renames::windows::restore_temporaries(entries));
+                let mut outcome = Outcome::ended(End::Cancelled);
+                match phase {
+                    Phase::Interrupted(Restored {
+                        request: Request::Rename { entries, .. },
+                        ..
+                    }) => {
+                        outcome.listed = crate::renames::windows::restore_temporaries(&entries);
+                    }
+                    Phase::Away(away) => {
+                        outcome = Outcome {
+                            end: End::Cancelled,
+                            succeeded: false,
+                            ..away.outcome
+                        };
+                    }
+                    _ => {}
                 }
+                outcomes.insert(id, outcome);
             }
             drop(removed);
             let written = shared.write_saved();
@@ -542,8 +619,8 @@ impl Queue {
                     if let Some(operation) = operations.by_id.get_mut(&id)
                         && matches!(operation.phase, Phase::Cancelling)
                     {
-                        let mut outcome = Outcome::ended(End::Cancelled);
-                        outcome.listed = restored.remove(&id).unwrap_or_default();
+                        let mut outcome = (outcomes.remove(&id))
+                            .unwrap_or_else(|| Outcome::ended(End::Cancelled));
                         if let Err(error) = &written {
                             outcome.listed.push(Listed {
                                 path: shared.saved_path.clone(),
@@ -558,7 +635,8 @@ impl Queue {
             }
             for part in cancelled {
                 drop(part.start);
-                shared.finish_part(part.id, Outcome::ended(End::Cancelled), part.completion);
+                let outcome = Outcome::ended(End::Cancelled);
+                shared.finish_part(part.id, outcome, part.completion, Vec::new());
             }
             shared.retake();
             (shared.wake)();
@@ -596,16 +674,7 @@ impl Queue {
             let Phase::Interrupted(restored) = &operation.phase else {
                 return Err(NotInterrupted);
             };
-            operation.continuing = Some(Rule {
-                choice: restored.request.policy(),
-                run: if matches!(restored.request, Request::Synchronize { .. }) {
-                    Run::First { started: None }
-                } else {
-                    Run::Continue {
-                        started: restored.started,
-                    }
-                },
-            });
+            operation.continuing = Some(run_again(&restored.request, restored.started));
             operation.phase = Phase::Preparing;
         }
         Shared::prepare(&self.shared, id);
@@ -656,6 +725,11 @@ impl Queue {
             let Some(operation) = operations.by_id.get_mut(&id) else {
                 return;
             };
+            if matches!(operation.phase, Phase::Away(_)) {
+                operation.paused = paused;
+                drop(operations);
+                return (self.shared.wake)();
+            }
             let Phase::Queued(run) = &operation.phase else {
                 return;
             };
@@ -785,6 +859,7 @@ impl Queue {
                 }
             }
         }
+        self.shared.closed.notify_all();
         let shared = Arc::clone(&self.shared);
         let (done, finished) = mpsc::channel();
         self.shared.spawn(move || {
@@ -835,6 +910,45 @@ impl Scheduled {
 }
 
 impl Operations {
+    /// Whether the clock has something to look at.
+    fn watches(&self) -> bool {
+        self.by_id.values().any(|operation| match &operation.phase {
+            Phase::Away(_) => true,
+            Phase::Queued(run) => run.parts.iter().any(Part::is_watched),
+            _ => false,
+        })
+    }
+
+    /// Finds the transfers that stand still at `now`, takes the devices from
+    /// them that others can use, and finds the locations to try again.
+    fn look(&mut self, now: Instant) -> Look {
+        let mut look = Look::default();
+        for (&id, operation) in &mut self.by_id {
+            match &mut operation.phase {
+                Phase::Queued(run) => {
+                    for (index, part) in run.parts.iter_mut().enumerate() {
+                        let id = TransferId {
+                            operation: id,
+                            index,
+                        };
+                        part.look(id, &operation.io, now, &mut look);
+                    }
+                }
+                Phase::Away(away)
+                    if !operation.paused
+                        && !away.trying
+                        && now.saturating_duration_since(away.tried) >= RETRY =>
+                {
+                    away.trying = true;
+                    let io = Arc::clone(&operation.io);
+                    look.away.push((id, io, away.locations.clone()));
+                }
+                _ => {}
+            }
+        }
+        look
+    }
+
     fn priority(
         &self,
         id: OperationId,
@@ -917,6 +1031,62 @@ impl Operations {
     }
 }
 
+impl Part {
+    fn is_watched(&self) -> bool {
+        !self.plan.locations.is_empty()
+            && matches!(self.state, PartState::Admitted | PartState::Still(_))
+    }
+
+    fn look(&mut self, id: TransferId, io: &Arc<IoThreads>, now: Instant, look: &mut Look) {
+        if !self.is_watched() {
+            return;
+        }
+        if self.pause.beats() != self.watch.beats {
+            self.watch = Watch::new(&self.pause, now);
+            return;
+        }
+        let still = now.saturating_duration_since(self.watch.since);
+        if still < STILL {
+            return;
+        }
+        if self.watch.opened.is_empty() {
+            for location in &self.plan.locations {
+                let opened = Arc::<AtomicBool>::default();
+                self.watch.opened.push(Arc::clone(&opened));
+                look.roots.push((Arc::clone(io), location.clone(), opened));
+            }
+            return;
+        }
+        let opened: Vec<bool> = (self.watch.opened.iter())
+            .map(|opened| opened.load(Ordering::Relaxed))
+            .collect();
+        let Some(kept) = self.plan.kept(still, &opened) else {
+            return;
+        };
+        match &self.state {
+            PartState::Still(plan) if *plan == kept => return,
+            PartState::Still(_) => {}
+            _ => look.still.push((id, Arc::clone(&self.pause))),
+        }
+        self.state = PartState::Still(kept);
+        look.changed = true;
+    }
+}
+
+/// How an operation that `started` then runs again after it was cut. A
+/// synchronization compares again, because the approval to delete was for the
+/// folders as they were.
+fn run_again(request: &Request, started: Option<i64>) -> Rule {
+    Rule {
+        choice: request.policy(),
+        run: if matches!(request, Request::Synchronize { .. }) {
+            Run::First { started: None }
+        } else {
+            Run::Continue { started }
+        },
+    }
+}
+
 impl Tracked {
     fn new(request: Arc<Request>, settings: SpeedSettings, phase: Phase) -> Tracked {
         Tracked {
@@ -951,7 +1121,10 @@ impl Shared {
                     if pause.is_quiet()
                         && let Some(operation) = operations.by_id.get_mut(&id.operation)
                         && let Phase::Queued(run) = &mut operation.phase
-                        && matches!(run.parts[id.index].state, PartState::Admitted)
+                        && matches!(
+                            run.parts[id.index].state,
+                            PartState::Admitted | PartState::Still(_)
+                        )
                     {
                         run.parts[id.index].state = PartState::Waiting;
                     }
@@ -961,6 +1134,129 @@ impl Shared {
                 (shared.wake)();
             });
         }
+    }
+
+    /// Starts the clock unless it runs or has nothing to look at. It ends by
+    /// itself when no transfer is left to look at.
+    fn tick(self: &Arc<Self>) {
+        {
+            let mut operations = self.lock();
+            if operations.ticking || !operations.watches() {
+                return;
+            }
+            operations.ticking = true;
+        }
+        let shared = Arc::clone(self);
+        self.spawn(move || {
+            loop {
+                let (look, starts) = {
+                    let operations = shared.lock();
+                    let is_open = |_: &mut Operations| !shared.closing.load(Ordering::Relaxed);
+                    let (mut operations, _) = (shared.closed)
+                        .wait_timeout_while(operations, TICK, is_open)
+                        .expect("no queue thread panics");
+                    if shared.closing.load(Ordering::Relaxed) || !operations.watches() {
+                        operations.ticking = false;
+                        return;
+                    }
+                    let look = operations.look(Instant::now());
+                    let starts = if look.changed {
+                        shared.schedule(&mut operations)
+                    } else {
+                        Vec::new()
+                    };
+                    (look, starts)
+                };
+                shared.follow(look, starts);
+            }
+        });
+    }
+
+    /// Does what the clock found. Each root opens on a thread of its own,
+    /// because the open hangs while the location does not answer.
+    fn follow(self: &Arc<Self>, look: Look, starts: Vec<Admitted>) {
+        for (io, location, opened) in look.roots {
+            self.spawn(move || {
+                let _entered = io.enter();
+                opened.store(location.opens(), Ordering::Relaxed);
+            });
+        }
+        for (id, io, locations) in look.away {
+            let shared = Arc::clone(self);
+            self.spawn(move || {
+                let entered = io.enter();
+                let back = locations.iter().all(Location::opens);
+                drop(entered);
+                shared.tried(id, back);
+            });
+        }
+        self.start(starts);
+        self.quiesce(look.still);
+        if look.changed {
+            (self.wake)();
+        }
+    }
+
+    /// Runs the operation `id` again when its locations are `back`.
+    fn tried(self: &Arc<Self>, id: OperationId, back: bool) {
+        let away = {
+            let mut operations = self.lock();
+            let Some(operation) = operations.by_id.get_mut(&id) else {
+                return;
+            };
+            let Phase::Away(away) = &mut operation.phase else {
+                return;
+            };
+            away.trying = false;
+            away.tried = Instant::now();
+            if !back || operation.paused {
+                return;
+            }
+            operation.continuing = Some(run_again(&operation.request, away.started));
+            operation.synchronize = None;
+            operation.progress = Arc::default();
+            let Phase::Away(away) = std::mem::replace(&mut operation.phase, Phase::Preparing)
+            else {
+                unreachable!("the phase was just matched");
+            };
+            away
+        };
+        Shared::prepare_after(self, id, Some(away));
+        (self.wake)();
+    }
+
+    /// Lets the operation `id` wait for the locations `lost` while it ran.
+    /// Gives the outcome back when the operation was cancelled.
+    fn wait_for_location(
+        self: &Arc<Self>,
+        id: OperationId,
+        outcome: Outcome,
+        lost: Vec<Location>,
+    ) -> Option<Outcome> {
+        {
+            let mut operations = self.lock();
+            let Some(operation) = operations.by_id.get_mut(&id) else {
+                return Some(outcome);
+            };
+            let Phase::Queued(run) = &operation.phase else {
+                return Some(outcome);
+            };
+            if operation.cancel.load(Ordering::Relaxed) {
+                return Some(outcome);
+            }
+            let (Run::First { started } | Run::Continue { started }) = run.rule.run;
+            operation.phase = Phase::Away(Box::new(Away {
+                outcome,
+                progress: Arc::clone(&operation.progress),
+                locations: lost,
+                started,
+                tried: Instant::now(),
+                trying: false,
+            }));
+        }
+        self.tick();
+        (self.wake)();
+        None
     }
 
     fn lock(&self) -> MutexGuard<'_, Operations> {
@@ -985,6 +1281,12 @@ impl Shared {
 
     /// Prepares the operation `id`, which is preparing, on its own thread.
     fn prepare(shared: &Arc<Shared>, id: OperationId) {
+        Shared::prepare_after(shared, id, None);
+    }
+
+    /// [`Shared::prepare`] for an operation that waited for a location, which
+    /// it waits for again when the location is gone once more.
+    fn prepare_after(shared: &Arc<Shared>, id: OperationId, away: Option<Box<Away>>) {
         let (request, settings, continuing, synchronize, cancel, io) = {
             let mut operations = shared.lock();
             let Some(operation) = operations.by_id.get_mut(&id) else {
@@ -1045,6 +1347,20 @@ impl Shared {
                     Err(refusal) => {
                         let mut outcome = Outcome::ended(End::Refused(refusal));
                         drop(operations);
+                        if let Some(away) = away
+                            && !away.locations.iter().all(Location::opens)
+                        {
+                            {
+                                let mut operations = thread.lock();
+                                if let Some(operation) = operations.by_id.get_mut(&id)
+                                    && matches!(operation.phase, Phase::Preparing)
+                                {
+                                    operation.phase = Phase::Away(away);
+                                }
+                            }
+                            thread.tick();
+                            return (thread.wake)();
+                        }
                         // A refused Continue ends, as any operation does.
                         if let Err(error) = thread.unsave(id) {
                             outcome.listed.push(Listed {
@@ -1111,6 +1427,7 @@ impl Shared {
         };
         let completion = Arc::new(Mutex::new(Completion {
             remaining: ready.work.len(),
+            lost: Vec::new(),
             listed: Vec::new(),
             end: End::Complete,
             shortfalls: Shortfalls::default(),
@@ -1138,6 +1455,7 @@ impl Shared {
             .map(|(plan, work)| Part {
                 plan,
                 pause: Arc::default(),
+                watch: Watch::new(&Pause::default(), Instant::now()),
                 state: PartState::Ready(Box::new(Start {
                     work,
                     failures: std::mem::take(&mut failures),
@@ -1181,7 +1499,7 @@ impl Shared {
                     let cancelled = operation.cancel.load(Ordering::Relaxed);
                     part.pause.set(operation.paused);
                     part.pause.yield_to_priority(
-                        matches!(part.state, PartState::Waiting)
+                        matches!(part.state, PartState::Waiting | PartState::Still(_))
                             || ((priority || operation.paused) && !cancelled),
                     );
                 }
@@ -1197,8 +1515,9 @@ impl Shared {
                             operation: id,
                             index,
                         };
-                        match part.state {
+                        match &part.state {
                             PartState::Admitted => running.push((key, &part.plan)),
+                            PartState::Still(kept) => running.push((key, kept)),
                             PartState::Ready(_) | PartState::Waiting => {
                                 let priority = operations
                                     .priorities
@@ -1247,6 +1566,7 @@ impl Shared {
             if blocker.is_some() {
                 continue;
             }
+            part.watch = Watch::new(&part.pause, Instant::now());
             match std::mem::replace(&mut part.state, PartState::Admitted) {
                 PartState::Waiting => part.pause.yield_to_priority(false),
                 PartState::Ready(mut start) => {
@@ -1291,6 +1611,7 @@ impl Shared {
     }
 
     fn start(self: &Arc<Self>, starts: Vec<Admitted>) {
+        self.tick();
         for admitted in starts {
             let Admitted {
                 id,
@@ -1298,10 +1619,15 @@ impl Shared {
                 pause,
                 completion,
             } = admitted;
-            let (settings, cancel, progress, io) = {
+            let (reach, settings, cancel, progress, io) = {
                 let operations = self.lock();
                 let operation = &operations.by_id[&id.operation];
+                let locations = match &operation.phase {
+                    Phase::Queued(run) => run.parts[id.index].plan.locations.clone(),
+                    _ => Vec::new(),
+                };
                 (
+                    Reach::new(locations),
                     operation.settings,
                     Arc::clone(&operation.cancel),
                     Arc::clone(&operation.progress),
@@ -1350,6 +1676,7 @@ impl Shared {
                                 cancel: &cancel,
                                 closing: &shared.closing,
                                 pause: &pause,
+                                reach: &reach,
                                 progress: &progress,
                                 io: &io,
                                 index: &*shared.index,
@@ -1360,7 +1687,7 @@ impl Shared {
                         ))),
                     },
                 };
-                shared.finish_part(id, outcome, completion);
+                shared.finish_part(id, outcome, completion, reach.into_lost());
             });
         }
     }
@@ -1438,6 +1765,7 @@ impl Shared {
         id: TransferId,
         outcome: Outcome,
         completion: Arc<Mutex<Completion>>,
+        lost: Vec<Location>,
     ) {
         let (starts, progress) = {
             let mut operations = self.lock();
@@ -1472,6 +1800,7 @@ impl Shared {
                 completion.end = outcome.end;
             }
             completion.remaining -= 1;
+            completion.lost.extend(lost);
             (completion.remaining == 0).then(|| {
                 let mut outcome = Outcome::new(
                     completion.end.clone(),
@@ -1481,12 +1810,22 @@ impl Shared {
                     completion.shortfalls,
                 );
                 outcome.renamed = std::mem::take(&mut completion.renamed);
-                outcome
+                (outcome, std::mem::take(&mut completion.lost))
             })
         };
-        let Some(mut outcome) = final_outcome else {
+        let Some((mut outcome, lost)) = final_outcome else {
             return;
         };
+        if !lost.is_empty() && outcome.end == End::Complete {
+            let Some(cancelled) = self.wait_for_location(id.operation, outcome, lost) else {
+                return;
+            };
+            outcome = Outcome {
+                end: End::Cancelled,
+                succeeded: false,
+                ..cancelled
+            };
+        }
         if !self.closing.load(Ordering::Relaxed)
             && let Err(error) = self.unsave(id.operation)
         {
@@ -1663,9 +2002,22 @@ fn snapshot(
                     .parts
                     .iter()
                     .filter(|part| !matches!(part.state, PartState::Ended))
-                    .all(|part| {
-                        !matches!(part.state, PartState::Admitted) || part.pause.snapshot().1
+                    .all(|part| match part.state {
+                        PartState::Admitted => part.pause.snapshot().1,
+                        PartState::Still(_) => false,
+                        _ => true,
                     });
+                // While another part of the operation moves, the operation
+                // does not wait.
+                let moves =
+                    (run.parts.iter()).any(|part| matches!(part.state, PartState::Admitted));
+                let waiting_for = (run.parts.iter())
+                    .filter(|_| !moves)
+                    .find_map(|part| match &part.state {
+                        PartState::Still(kept) => kept.locations.first(),
+                        _ => None,
+                    })
+                    .map(|location| location.name.clone());
                 let running = Running {
                     phase: run.phase,
                     items: progress.items(),
@@ -1675,11 +2027,27 @@ fn snapshot(
                     renames: operation.renames,
                     paused: operation.paused,
                     yielded,
+                    waiting_for,
                     current: progress.current().map(|file| current(&file)),
                 };
                 ((0, place), State::Running(running))
             }
         }
+        Phase::Away(away) => (
+            (1, u64::MAX),
+            State::Running(Running {
+                phase: crate::RunningPhase::Executing,
+                items: away.progress.items(),
+                bytes: away.progress.bytes(),
+                passed: away.progress.passed(),
+                total: operation.total,
+                renames: operation.renames,
+                paused: operation.paused,
+                yielded: false,
+                waiting_for: away.locations.first().map(|location| location.name.clone()),
+                current: None,
+            }),
+        ),
         Phase::Ended(outcome) => ((2, id.0), State::Ended(Arc::clone(outcome))),
         Phase::Interrupted(_) => ((2, id.0), State::Interrupted),
     };
@@ -1727,6 +2095,7 @@ struct Execution<'a> {
     cancel: &'a Arc<AtomicBool>,
     closing: &'a AtomicBool,
     pause: &'a Pause,
+    reach: &'a Reach,
     progress: &'a Progress,
     io: &'a IoThreads,
     index: &'a dyn Index,
@@ -1842,6 +2211,7 @@ fn run_synchronization(
         settings,
         cancel,
         pause,
+        reach,
         progress,
         ..
     } = *execution;
@@ -1882,7 +2252,7 @@ fn run_synchronization(
     progress.add_items(ready.failures.len() as u64);
     listed.extend(ready.failures);
     for (_, work) in ready.work {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.load(Ordering::Relaxed) || reach.is_lost() {
             break;
         }
         let Work::Transfer(transfer) = work else {
@@ -1914,7 +2284,8 @@ fn run_synchronization(
             }
         }
     }
-    let failed = !listed.is_empty();
+    // A location that went away left files uncopied without listing them.
+    let failed = !listed.is_empty() || reach.is_lost();
     let end = if cancel.load(Ordering::Relaxed) {
         End::Cancelled
     } else if review.mirrors() && !failed {
@@ -1940,6 +2311,7 @@ fn run_transfer(transfer: Transfer, rule: Rule, execution: &Execution<'_>) -> Re
         cancel,
         closing,
         pause,
+        reach,
         progress,
         io,
         index,
@@ -1956,6 +2328,11 @@ fn run_transfer(transfer: Transfer, rule: Rule, execution: &Execution<'_>) -> Re
         target: target_volume,
     } = transfer;
     let active = pause.enter(cancel);
+    let mut done = Copied {
+        listed: Vec::new(),
+        disk_full: None,
+        shortfalls: Shortfalls::default(),
+    };
     let target = destination.ready.get_or_init(pause, cancel, || {
         if cancel.load(Ordering::Relaxed) {
             return Err(End::Cancelled);
@@ -1996,11 +2373,18 @@ fn run_transfer(transfer: Transfer, rule: Rule, execution: &Execution<'_>) -> Re
                 .map_err(unreadable)?
         };
         Ok(Arc::new(Target::new(verbatim, names, made)))
-    })?;
+    });
+    let target = match target {
+        Ok(target) => target,
+        Err(End::Refused(Refusal::DestinationUnreadable(error))) if reach.loses(error) => {
+            return Ok(done);
+        }
+        Err(end) => return Err(end),
+    };
     if cancel.load(Ordering::Relaxed) {
         return Err(End::Cancelled);
     }
-    let mut listed = Vec::new();
+    let listed = &mut done.listed;
     for path in missing {
         progress.add_items(1);
         // After a crash Continue meets exactly the entries that already
@@ -2027,16 +2411,12 @@ fn run_transfer(transfer: Transfer, rule: Rule, execution: &Execution<'_>) -> Re
             rule,
             cancel,
             pause,
+            reach,
             progress,
         };
         listed.extend(move_by_rename(renamed, &target, &moves));
     }
-    let mut done = Copied {
-        listed,
-        disk_full: None,
-        shortfalls: Shortfalls::default(),
-    };
-    if !copied.is_empty() && !cancel.load(Ordering::Relaxed) {
+    if !copied.is_empty() && !cancel.load(Ordering::Relaxed) && !reach.is_lost() {
         let copying = Copying {
             plan,
             rule,
@@ -2045,6 +2425,7 @@ fn run_transfer(transfer: Transfer, rule: Rule, execution: &Execution<'_>) -> Re
             cancel,
             closing,
             pause,
+            reach,
             progress,
             io,
             index,
@@ -2074,6 +2455,7 @@ mod tests {
             }),
             writing: Mutex::default(),
             closing: AtomicBool::new(false),
+            closed: Condvar::new(),
             threads: Mutex::default(),
         }
     }
@@ -2135,6 +2517,7 @@ mod tests {
                     .collect(),
             ),
             pause: Arc::default(),
+            watch: Watch::new(&Pause::default(), Instant::now()),
             state: if running {
                 PartState::Admitted
             } else {
@@ -2171,6 +2554,7 @@ mod tests {
                 },
                 completion: Arc::new(Mutex::new(Completion {
                     remaining: 1,
+                    lost: Vec::new(),
                     listed: Vec::new(),
                     end: End::Complete,
                     shortfalls: Shortfalls::default(),
@@ -2651,5 +3035,132 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The location of `folder`, which stands for a volume.
+    fn location(folder: PathBuf, disk: u32) -> Location {
+        use std::os::windows::ffi::OsStrExt;
+        let path: Vec<u16> = folder.as_os_str().encode_wide().collect();
+        let mut root = crate::receive::verbatim(&path);
+        root.push(BACKSLASH);
+        Location {
+            root,
+            disks: vec![crate::volumes::Disk::Number(disk)],
+            name: folder,
+        }
+    }
+
+    fn woken(scratch: &crate::tests::Scratch) -> (Queue, Receiver<()>) {
+        let (wake, wakes) = mpsc::channel();
+        let index = Box::new(crate::tests::NoIndex);
+        let queue = Queue::with_index(scratch.saved(), index, move || {
+            let _ = wake.send(());
+        });
+        (queue, wakes)
+    }
+
+    /// A copy of `source` into the folder `to`, prepared, whose plan is
+    /// `plan`.
+    fn planned(
+        queue: &Queue,
+        wakes: &Receiver<()>,
+        [source, to]: [PathBuf; 2],
+        plan: Plan,
+    ) -> OperationId {
+        let request = Request::Copy {
+            policy: crate::Policy::default(),
+            sources: vec![source],
+            destination: crate::Destination::Folder(to),
+        };
+        let id = queue.prepare(request, SpeedSettings::automatic());
+        wait_for(queue, wakes, id, |state| {
+            matches!(state, State::Prepared(_))
+        });
+        let mut operations = queue.shared.lock();
+        let Phase::Prepared(ready) = &mut operations.by_id.get_mut(&id).unwrap().phase else {
+            panic!("prepared")
+        };
+        ready.work[0].0 = plan;
+        id
+    }
+
+    fn waits_for(state: &State) -> Option<&PathBuf> {
+        match state {
+            State::Running(running) => running.waiting_for.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// A call that hangs on a share must not hold the local disk: the next
+    /// copy there would wait for the share, as in Total Commander. The
+    /// stopped copy finishes when its call returns.
+    #[test]
+    fn a_copy_that_hangs_frees_the_disk_of_its_other_end() {
+        let scratch = crate::tests::Scratch::new("hangs");
+        let first = scratch.write(r"src\first.bin", b"first");
+        let second = scratch.write(r"src\second.bin", b"second");
+        let (queue, wakes) = woken(&scratch);
+        let share = scratch.path("no-answer");
+        let both = Plan::of(vec![
+            location(share.clone(), 1),
+            location(scratch.path("src"), 2),
+        ]);
+        let stuck = planned(&queue, &wakes, [first, scratch.path("one")], both);
+        let local = Plan::new(vec![crate::volumes::Disk::Number(2)]);
+        let next = planned(&queue, &wakes, [second, scratch.path("two")], local);
+        let (busy, holding) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *queue.shared.lock().by_id[&stuck]
+            .progress
+            .at_first_report
+            .lock()
+            .unwrap() = Some(Box::new(move || {
+            busy.send(()).unwrap();
+            let _ = released.recv_timeout(Duration::from_secs(60));
+        }));
+        queue.submit(stuck).unwrap();
+        holding.recv_timeout(Duration::from_secs(30)).unwrap();
+        queue.submit(next).unwrap();
+        wait_for(&queue, &wakes, next, |state| {
+            matches!(state, State::Ended(_))
+        });
+        let state = queue.operation(stuck).unwrap().state;
+        assert_eq!(waits_for(&state), Some(&share));
+        release.send(()).unwrap();
+        let ended = |state: &State| matches!(state, State::Ended(_));
+        let State::Ended(outcome) = wait_for(&queue, &wakes, stuck, ended) else {
+            panic!("ended")
+        };
+        assert_eq!(outcome.end, End::Complete);
+        assert!(scratch.path(r"one\first.bin").exists());
+    }
+
+    /// An unplugged drive must not list its files as failed or as copied:
+    /// the copy waits and goes on when the drive is back.
+    #[test]
+    fn a_copy_whose_drive_went_away_finishes_when_it_is_back() {
+        let scratch = crate::tests::Scratch::new("went-away");
+        let source = scratch.write(r"drive\a.bin", b"a");
+        let (queue, wakes) = woken(&scratch);
+        let drive = scratch.path("drive");
+        let plan = Plan::of(vec![location(drive.clone(), 1)]);
+        let id = planned(&queue, &wakes, [source, scratch.path("out")], plan);
+        std::fs::rename(&drive, scratch.path("unplugged")).unwrap();
+        queue.submit(id).unwrap();
+        let state = wait_for(&queue, &wakes, id, |state| {
+            waits_for(state).is_some() || matches!(state, State::Ended(_))
+        });
+        assert_eq!(waits_for(&state), Some(&drive));
+        std::fs::rename(scratch.path("unplugged"), &drive).unwrap();
+        if let Phase::Away(away) = &mut queue.shared.lock().by_id.get_mut(&id).unwrap().phase {
+            away.tried -= RETRY;
+        }
+        let ended = |state: &State| matches!(state, State::Ended(_));
+        let State::Ended(outcome) = wait_for(&queue, &wakes, id, ended) else {
+            panic!("ended")
+        };
+        assert_eq!((&outcome.end, outcome.items), (&End::Complete, 1));
+        assert!(outcome.listed.is_empty(), "{:?}", outcome.listed);
+        assert_eq!(std::fs::read(scratch.path(r"out\a.bin")).unwrap(), b"a");
     }
 }

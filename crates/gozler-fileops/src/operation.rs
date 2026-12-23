@@ -301,13 +301,16 @@ pub struct Running {
     pub paused: bool,
     /// Priority admission holds the run until the queue readmits it.
     pub yielded: bool,
+    /// The volume or share that does not answer or went away, while the run
+    /// waits for it.
+    pub waiting_for: Option<PathBuf>,
     /// The file most recently started; `None` before the first.
     pub current: Option<Current>,
 }
 
 impl Running {
     pub fn is_active(&self) -> bool {
-        !self.paused && !self.yielded
+        !self.paused && !self.yielded && self.waiting_for.is_none()
     }
 }
 
@@ -584,6 +587,9 @@ impl CurrentFile {
 pub(crate) struct Pause {
     /// Read on every block, chunk and entry; `state` decides.
     paused: AtomicBool,
+    /// Counts what the engine threads do, so the queue finds a transfer in
+    /// which every call hangs.
+    beats: AtomicU64,
     state: Mutex<PauseState>,
     resumed: Condvar,
     /// The engine threads waiting now, which a test waits for.
@@ -625,6 +631,15 @@ impl Drop for Activity<'_> {
 }
 
 impl Pause {
+    /// An engine thread finished a block, a chunk or an entry.
+    pub(crate) fn beat(&self) {
+        self.beats.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn beats(&self) -> u64 {
+        self.beats.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn set(&self, paused: bool) {
         let mut state = self.state.lock().expect("no engine thread panics");
         state.manual = paused;
@@ -647,6 +662,7 @@ impl Pause {
     /// Tracks a thread only while it can change files, excluding idle pool
     /// and ring workers so priority admission can observe quiescence.
     pub(crate) fn enter(&self, cancel: &AtomicBool) -> Activity<'_> {
+        self.beat();
         let mut state = self.state.lock().expect("no engine thread panics");
         #[cfg(test)]
         let held = state.yielded || (state.manual && !cancel.load(Ordering::Relaxed));
@@ -734,6 +750,7 @@ impl Pause {
     /// Cancellation bypasses manual Pause. A priority yield holds cleanup
     /// too, until the queue readmits the operation's disk plan.
     pub(crate) fn wait(&self, cancel: &AtomicBool) {
+        self.beat();
         if !self.is_paused() {
             return;
         }

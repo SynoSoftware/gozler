@@ -1,5 +1,5 @@
 use super::captions::JobProgress;
-use super::file_operations::QueueAction;
+use super::file_operations::{Gap, QueueAction};
 use super::glyph::Glyph;
 use super::layout::{COMPACT_GAP, Dip, Dpi, Px, Rect, icon};
 use gozler_fileops::OperationId;
@@ -12,6 +12,8 @@ pub(crate) struct Caption {
     pub(crate) activity: String,
     pub(crate) glyph: Option<Glyph>,
     pub(crate) progress: JobProgress,
+    /// The piece of the bar whose location does not answer.
+    pub(crate) gap: Option<Gap>,
     pub(crate) paused: bool,
     pub(crate) percent: String,
     pub(crate) byte_rate: String,
@@ -130,10 +132,17 @@ impl Layout {
                 placed
             })
         };
+        // The bar takes the room that the parts after it leave, so it is long
+        // enough to show its pieces and never costs a rate its place.
+        let after = [widths.percent, widths.byte_rate, widths.file_rate]
+            .into_iter()
+            .filter(|width| *width > Px(0))
+            .fold(Px(0), |sum, width| sum + width + gap);
+        let bar = (end - activity.right() - gap - after).clamp(px(Dip(64)), px(Dip(220)));
         let progress = widths
             .bar
             .then(|| {
-                place(px(Dip(64)), &|x, width| Rect {
+                place(bar, &|x, width| Rect {
                     x,
                     y: middle.y + Px((middle.height - px(Dip(10))).0 / 2),
                     width,
@@ -199,7 +208,8 @@ mod tests {
     /// first and never shows half of one.
     #[test]
     fn a_narrow_room_drops_the_rates_before_the_percent_and_the_bar() {
-        let whole = compute(500, true);
+        let whole = compute(364, true);
+        assert_eq!(whole.progress.unwrap().width, Px(64));
         assert!(whole.file_rate.is_some() && whole.progress.is_some());
         assert_eq!(whole.entry.right(), whole.file_rate.unwrap().right());
 
@@ -236,6 +246,7 @@ mod tests {
             activity: String::new(),
             glyph: None,
             progress: Default::default(),
+            gap: None,
             paused: false,
             percent: String::new(),
             byte_rate: String::new(),

@@ -1,15 +1,17 @@
 //! The Win32 parts of the transfer pane that the other controls
 //! lack (DESIGN.md: File operations): a path line that loses its middle, the
 //! queue list in tile view with the line where a dragged row goes, a progress
-//! bar's paused state, and the progress on the taskbar button.
+//! bar's paused state and the yellow piece over it, and the progress on the
+//! taskbar button.
 
 use super::controls::{ProgressBar, child, send, send_pointer};
-use super::gdi::{glyph_list, icons_shown, system_color};
+use super::gdi::{colored_glyph_list, icons_shown, severity_color, system_color};
 use super::notify::{InfoTip, Notification};
-use super::{Hwnd, wide};
-use crate::core::file_operations::Taskbar;
+use super::{Hwnd, place_children, wide};
+use crate::core::file_operations::{Gap, Taskbar};
 use crate::core::glyph::Glyph;
-use crate::core::layout::Px;
+use crate::core::layout::{Px, Rect};
+use gozler_core::alarm::Severity;
 use std::cell::Cell;
 use windows::Win32::Foundation::{LRESULT, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOWTEXT, MapWindowPoints};
@@ -74,8 +76,51 @@ pub(crate) fn show_paused(bar: ProgressBar, paused: bool) {
     let state = if paused { PBST_PAUSED } else { PBST_NORMAL };
     if send(bar.hwnd(), PBM_GETSTATE, 0, 0) != state as isize {
         super::present::mark_after(bar.hwnd(), || {
-            send(bar.hwnd(), PBM_SETSTATE, state as usize, 0)
+            send(bar.hwnd(), PBM_SETSTATE, state as usize, 0);
+            super::dark::progress_colours(bar.hwnd());
         });
+    }
+}
+
+/// The piece of a progress bar whose work waits for a location that does
+/// not answer: a second bar that lies over the first, yellow for the work
+/// that waits, and empty for the work that goes on again.
+#[derive(Clone, Copy)]
+pub(crate) struct GapBar(ProgressBar);
+
+impl GapBar {
+    /// Windows shows the control made first in front, so this comes before
+    /// the bar that it lies over.
+    pub(crate) fn create(parent: Hwnd) -> windows::core::Result<GapBar> {
+        let piece = ProgressBar::create(parent, 0)?;
+        piece.hwnd().set_visible(false);
+        Ok(GapBar(piece))
+    }
+
+    pub(crate) fn hwnd(self) -> Hwnd {
+        self.0.hwnd()
+    }
+
+    /// Shows `gap` over the bar that stands at `bar`; without either, it
+    /// hides.
+    pub(crate) fn show(self, bar: Option<Rect>, gap: Option<Gap>) {
+        let Some((bar, gap)) = bar.zip(gap).filter(|(_, gap)| gap.end > gap.start) else {
+            return self.hwnd().set_visible(false);
+        };
+        let at = |place: u64| {
+            let offset = u64::from(bar.width.0.max(0).unsigned_abs()) * place / Gap::WHOLE;
+            bar.x + Px(i32::try_from(offset).expect("a place in the bar is inside its width"))
+        };
+        let (start, end) = (at(gap.start), at(gap.end));
+        self.0
+            .set_measured(gap.stuck - gap.start, gap.end - gap.start);
+        show_paused(self.0, true);
+        let rect = Rect {
+            x: start,
+            width: end - start,
+            ..bar
+        };
+        place_children(&[(self.hwnd(), rect)], &[(self.hwnd(), true)]);
     }
 }
 
@@ -232,11 +277,18 @@ impl QueueList {
     }
 
     /// Gives the tiles `glyphs` as their icons, `side` pixels square, in
-    /// the text colour of now, in their order; [`Tile::icon`] indexes them.
-    /// An icon the font lacks shows no icon.
+    /// their order: all in the text colour of now, then all in yellow;
+    /// [`Tile::icon`] indexes them. An icon the font lacks shows no icon.
     pub(crate) fn set_icons(self, glyphs: &[Glyph], side: Px) {
+        let icons: Vec<_> = [
+            system_color(COLOR_WINDOWTEXT),
+            severity_color(Severity::Elevated),
+        ]
+        .into_iter()
+        .flat_map(|color| glyphs.iter().map(move |&glyph| (glyph, color)))
+        .collect();
         let images = icons_shown()
-            .then(|| glyph_list(glyphs, side, system_color(COLOR_WINDOWTEXT)))
+            .then(|| colored_glyph_list(&icons, side))
             .flatten()
             .unwrap_or_default();
         // The list shares the image list, which `glyph_list` keeps alive.

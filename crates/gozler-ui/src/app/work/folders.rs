@@ -1,11 +1,12 @@
-//! Panel disk work: fixed slots retain a blocked producer until its actual
-//! return, while each panel keeps only its newest pending folder request.
+//! Panel disk work: each panel shows only its newest folder request, and a
+//! drive or server that does not answer keeps no panel from another one.
 
 use crate::core::panel::{ReadAsk, ReadEvent, Side};
-use crate::core::work::{INLINE_ITEMS, Replacement, Retirement, Waiting};
+use crate::core::work::{INLINE_ITEMS, Location, Replacement, Retirement, Waiting};
 use crate::win::folder::{self, PanelEvent, ReadBack, Reading, Registration, Removal};
 use crate::win::wake::OpenWaker;
 use crate::win::work::Task;
+use crate::win::work::lanes::Lanes;
 use std::time::Instant;
 
 struct Watching {
@@ -18,10 +19,11 @@ struct Watching {
 
 pub(crate) struct Work {
     waker: OpenWaker,
-    readings: [Task<Reading, Registration>; 2],
+    readings: [Lanes<Reading, Registration>; 2],
     watching: [Option<Watching>; 2],
-    closing: [Option<Watching>; 2],
-    frees: [Task<(Side, String), Option<PanelEvent>>; 2],
+    /// The readings that a panel left and that still hold their folder open.
+    closing: Vec<Watching>,
+    frees: [Lanes<(Side, String), Option<PanelEvent>>; 2],
     labels: [Task<char, Option<PanelEvent>>; 26],
     retired: Retirement,
 }
@@ -30,13 +32,17 @@ impl Work {
     pub(crate) fn new(waker: OpenWaker) -> Self {
         Self {
             readings: std::array::from_fn(|_| {
-                Task::new(waker.clone(), Replacement::Cancel, folder::read)
-                    .with_size(|_| INLINE_ITEMS + 1)
+                Lanes::new(waker.clone(), |waker| {
+                    Task::new(waker, Replacement::Cancel, folder::read)
+                        .with_size(|_| INLINE_ITEMS + 1)
+                })
             }),
             watching: Default::default(),
-            closing: Default::default(),
+            closing: Vec::new(),
             frees: std::array::from_fn(|_| {
-                Task::new(waker.clone(), Replacement::Cancel, folder::free).background()
+                Lanes::new(waker.clone(), |waker| {
+                    Task::new(waker, Replacement::Cancel, folder::free).background()
+                })
             }),
             labels: std::array::from_fn(|_| {
                 Task::new(waker.clone(), Replacement::Cancel, folder::label).background()
@@ -48,6 +54,7 @@ impl Work {
 
     pub(crate) fn read(&mut self, side: Side, ask: ReadAsk) {
         self.cancel_read(side);
+        let location = Location::of(&ask.path);
         let (reading, back) = Reading::new(side, ask, self.waker.clone());
         self.watching[side.index()] = Some(Watching {
             back,
@@ -56,7 +63,7 @@ impl Work {
             vetoed: false,
             _registration: None,
         });
-        self.readings[side.index()].replace(reading);
+        self.readings[side.index()].replace(location, reading);
     }
 
     pub(crate) fn cancel_read(&mut self, side: Side) {
@@ -65,9 +72,7 @@ impl Work {
             if old.back.closed() {
                 self.retired.push(old, INLINE_ITEMS + 1);
             } else {
-                // A pending reading cannot open before its predecessor closes.
-                let earlier = self.closing[side.index()].replace(old);
-                self.retired.push(earlier, INLINE_ITEMS + 1);
+                self.closing.push(old);
             }
         }
         self.readings[side.index()].cancel();
@@ -97,7 +102,7 @@ impl Work {
     }
 
     pub(crate) fn read_free(&mut self, side: Side, folder: &str) {
-        self.frees[side.index()].replace((side, folder.to_owned()));
+        self.frees[side.index()].replace(Location::of(folder), (side, folder.to_owned()));
     }
 
     pub(crate) fn read_labels(&mut self) {
@@ -111,17 +116,16 @@ impl Work {
 
     pub(crate) fn drain(&mut self) -> Vec<PanelEvent> {
         let mut events = Vec::new();
+        for closed in self
+            .closing
+            .extract_if(.., |watching| watching.back.closed())
+        {
+            self.retired.push(closed, INLINE_ITEMS + 1);
+        }
         for side in Side::BOTH {
-            if self.closing[side.index()]
-                .as_ref()
-                .is_some_and(|watching| watching.back.closed())
-            {
-                self.retired
-                    .push(self.closing[side.index()].take(), INLINE_ITEMS + 1);
-            }
             // Completion admits the latest pending reading before its mailbox
             // is drained; the previous reading has already lost its receiver.
-            if let Some((_, registration)) = self.readings[side.index()].take() {
+            if let Some(registration) = self.readings[side.index()].take() {
                 if let Some(watching) = &mut self.watching[side.index()] {
                     watching._registration = Some(registration);
                 } else {
@@ -164,7 +168,7 @@ impl Work {
                     });
                 }
             }
-            if let Some((_, Some(event))) = self.frees[side.index()].take() {
+            if let Some(Some(event)) = self.frees[side.index()].take() {
                 events.push(event);
             }
         }
@@ -181,17 +185,17 @@ impl Work {
         notification: isize,
         removal: Removal,
     ) -> (Option<Side>, bool) {
-        for side in Side::BOTH {
-            if let Some(closing) = &mut self.closing[side.index()]
-                && closing.back.names(notification)
-            {
-                let closed = closing.back.closed();
-                if !closed {
-                    closing.back.stop();
-                    self.readings[side.index()].interrupt_io();
+        if let Some(closing) =
+            (self.closing.iter_mut()).find(|closing| closing.back.names(notification))
+        {
+            let closed = closing.back.closed();
+            if !closed {
+                closing.back.stop();
+                for readings in &self.readings {
+                    readings.interrupt_left();
                 }
-                return (None, removal != Removal::Query || closed);
             }
+            return (None, removal != Removal::Query || closed);
         }
         let Some(side) = Side::BOTH.into_iter().find(|side| {
             self.watching[side.index()]
@@ -267,8 +271,8 @@ impl Work {
 
     pub(crate) fn close(&mut self) -> Retirement {
         self.stop_all();
-        for closing in &mut self.closing {
-            self.retired.push(closing.take(), INLINE_ITEMS + 1);
+        for closing in self.closing.drain(..) {
+            self.retired.push(closing, INLINE_ITEMS + 1);
         }
         for task in &mut self.readings {
             self.retired.append(task.close_delivery());

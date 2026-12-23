@@ -363,6 +363,10 @@ Going to a name in a panel by typing its start, with or without `Alt`.
 **Drive menu**:
 The menu of drives and recent folders that `Alt+F1` and `Alt+F2` open.
 
+**Location**:
+The drive or the server that a path reaches, which answers or hangs as a
+whole. Not Location in Search's filters, which is the folder to search in.
+
 **Key bar**:
 The row of `F3` to `F8` buttons under the panels.
 

@@ -36,6 +36,7 @@ use crate::io_threads::IoThreads;
 use crate::listing::{
     BACKSLASH, FILES_PER_ITEM, LISTING_WORDS, is_folder, join, kind, list, read_names,
 };
+use crate::location::Reach;
 use crate::names::{Kind, Names, fold_into};
 use crate::operation::{Listed, Lookup, NoRoom, Pause, Progress, Reason, Shortfalls};
 use crate::place::{Placed, Placing, Target, place, remove_replaced};
@@ -67,6 +68,9 @@ pub(crate) struct Copying<'a> {
     /// (D13).
     pub(crate) closing: &'a AtomicBool,
     pub(crate) pause: &'a Pause,
+    /// Stops the copy when a location went away. Its files then did not
+    /// fail; the queue runs the copy again.
+    pub(crate) reach: &'a Reach,
     pub(crate) progress: &'a Progress,
     pub(crate) io: &'a IoThreads,
     /// Where the copy asks for the largest files (see [`Walk::hint`]).
@@ -161,7 +165,9 @@ pub(crate) fn copy(
         })
         .collect();
     let full = OnceLock::new();
-    let stopped = || copying.cancel.load(Ordering::Relaxed) || full.get().is_some();
+    let stopped = || {
+        copying.cancel.load(Ordering::Relaxed) || full.get().is_some() || copying.reach.is_lost()
+    };
     // The buffer exists only while the copy runs, and only when the ring has
     // files to copy, so a first run that the settings give the Windows
     // engine allocates nothing.
@@ -502,7 +508,13 @@ impl Walk<'_> {
     }
 
     fn stopped(&self) -> bool {
-        self.cancelled() || self.full.get().is_some()
+        self.cancelled() || self.full.get().is_some() || self.copying.reach.is_lost()
+    }
+
+    /// Whether a call failed because its entry is not there, on a location
+    /// that still is.
+    fn is_gone(&self, error: u32) -> bool {
+        is_gone(error) && !self.copying.reach.loses(error)
     }
 
     /// Stops the copy, because `file` found the destination disk full. The
@@ -522,7 +534,9 @@ impl Walk<'_> {
         if let Some(folder) = folder {
             folder.keep();
         }
-        if matches!(reason, Reason::Failed(_)) && self.stopped() {
+        if let Reason::Failed(error) = reason
+            && (self.stopped() || self.copying.reach.loses(error))
+        {
             return;
         }
         self.copying.progress.pass(bytes);
@@ -755,7 +769,7 @@ impl Walk<'_> {
             .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
         let (tag, entry) = match opened {
             Ok(opened) => opened,
-            Err(error) if is_gone(error.code) => return self.copying.progress.add_items(1),
+            Err(error) if self.is_gone(error.code) => return self.copying.progress.add_items(1),
             Err(error) => return self.fail(&path, error.code, Some(parent)),
         };
         let target = &parent.walk.target;
@@ -1103,6 +1117,7 @@ impl Walk<'_> {
                 }
                 loop {
                     let mut on_chunk = |copied: u64| {
+                        self.copying.pause.beat();
                         // The total also counts the alternate data streams.
                         let copied = copied.min(file.size);
                         progress.add_bytes(copied.saturating_sub(reported));
@@ -1190,7 +1205,7 @@ impl Walk<'_> {
                 }
             }
             // A file the walk listed that is gone since.
-            error if is_gone(error) && folder.is_some() => progress.pass(file.size),
+            error if folder.is_some() && self.is_gone(error) => progress.pass(file.size),
             error => self.list_entry(&file.path, Reason::Failed(error), file.size, folder_ref),
         }
     }
@@ -1272,8 +1287,11 @@ impl Walk<'_> {
             });
             let reason = match deleted {
                 Ok(true) => None,
-                Err(error) if is_gone(error) => None,
+                Err(error) if self.is_gone(error) => None,
                 Ok(false) => Some(Reason::SourceChanged),
+                // The copy stays, and the source too, until the move runs
+                // again.
+                Err(error) if self.copying.reach.loses(error) => return,
                 Err(error) => {
                     // What Replace wrote over is gone, so its copy stays.
                     if !made.replaced {

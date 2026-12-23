@@ -51,9 +51,9 @@ use windows::Win32::UI::Controls::{
     LVM_GETHEADER, LVM_GETVIEW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETTEXTBKCOLOR,
     LVM_SETTEXTCOLOR, LVP_COLUMNDETAIL, LVP_LISTITEM, NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR,
     ODS_DISABLED, ODS_GRAYED, ODS_HOTLIGHT, ODS_INACTIVE, ODS_NOACCEL, ODS_SELECTED, ODT_MENU,
-    OpenThemeData, PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBS_MARQUEE, PBS_NORMAL, SetWindowTheme,
-    THEME_PROPERTY_SYMBOL_ID, TMT_FILLCOLOR, TMT_TEXTCOLOR, TS_TRUE, TVM_SETBKCOLOR,
-    TVM_SETLINECOLOR, TVM_SETTEXTCOLOR,
+    OpenThemeData, PBM_GETSTATE, PBM_SETBARCOLOR, PBM_SETBKCOLOR, PBS_MARQUEE, PBS_NORMAL,
+    PBST_PAUSED, SetWindowTheme, THEME_PROPERTY_SYMBOL_ID, TMT_FILLCOLOR, TMT_TEXTCOLOR, TS_TRUE,
+    TVM_SETBKCOLOR, TVM_SETLINECOLOR, TVM_SETTEXTCOLOR,
 };
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -753,11 +753,20 @@ fn progress_style(bar: Hwnd) -> (PCWSTR, PCWSTR) {
     (family, w!("Progress"))
 }
 
-/// A progress bar's fill and track where Windows draws it without a visual
-/// style; elsewhere Windows ignores them, and they go back to its own.
-fn progress_colours(bar: Hwnd) {
+/// A progress bar's fill, yellow while it is paused, and its track, where
+/// Windows draws it without a visual style; elsewhere Windows ignores them,
+/// and they go back to its own.
+pub(super) fn progress_colours(bar: Hwnd) {
     let (fill, track) = match partial_palette() {
-        Some(_) => (rgb(60, 129, 160).0 as isize, rgb(61, 61, 61).0 as isize),
+        Some(_) => {
+            let paused = super::controls::send(bar, PBM_GETSTATE, 0, 0) == PBST_PAUSED as isize;
+            let fill = if paused {
+                super::gdi::severity_color(gozler_core::alarm::Severity::Elevated)
+            } else {
+                rgb(60, 129, 160)
+            };
+            (fill.0 as isize, rgb(61, 61, 61).0 as isize)
+        }
         None => (CLR_DEFAULT, CLR_DEFAULT),
     };
     super::controls::send(bar, PBM_SETBARCOLOR, 0, fill);

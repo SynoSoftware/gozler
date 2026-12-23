@@ -141,7 +141,7 @@ struct Counts {
 
 impl Operations {
     pub(super) fn record(&mut self, snapshot: &[Operation], now: Instant) -> bool {
-        let prior_bar = self.batch.bar();
+        let prior_bar = (self.batch.bar(), self.batch.gap());
         let prior_speed = self.transfer.as_ref().and_then(|op| self.speed(op.id()));
         self.batch.record(snapshot);
         let mut counts = Counts::default();
@@ -177,8 +177,9 @@ impl Operations {
         }
         let transfer = self.transfer_status(snapshot);
         let speed = transfer.as_ref().and_then(|op| self.speed(op.id()));
-        changed |=
-            transfer != self.transfer || speed != prior_speed || prior_bar != self.batch.bar();
+        changed |= transfer != self.transfer
+            || speed != prior_speed
+            || prior_bar != (self.batch.bar(), self.batch.gap());
         self.transfer = transfer;
         changed
     }
@@ -494,7 +495,7 @@ impl Operations {
             numbers,
             operation,
             self.speed(operation.id()),
-            self.batch.bar(),
+            &self.batch,
             self.reports
                 .values()
                 .filter(|op| self.batch.contains(op.id) || op.id == operation.id())
@@ -592,6 +593,7 @@ mod tests {
             renames: false,
             paused: false,
             yielded: false,
+            waiting_for: None,
             current: None,
         })
     }
@@ -1024,8 +1026,78 @@ mod tests {
             renames,
             paused,
             yielded: false,
+            waiting_for: None,
             current: None,
         })
+    }
+
+    /// The bar reads green, yellow, green, gray, and it keeps its places
+    /// when the location answers again.
+    #[test]
+    fn a_skipped_copy_keeps_its_piece_of_the_bar_in_queue_order() {
+        use file_operations::{Bar, Gap, Measure};
+        let stuck = |done, total| {
+            let State::Running(mut running) = measured(done, total, false, false) else {
+                panic!("measured returns running work")
+            };
+            running.waiting_for = Some(PathBuf::from(r"\\nas\media"));
+            running
+        };
+        let gap = |start, stuck, end, done| {
+            Some(Gap {
+                start,
+                stuck,
+                end,
+                done,
+            })
+        };
+        let next = |done| op(2, copy(), measured(done, 300, false, false));
+        let mut batch = file_operations::batch::Batch::default();
+        batch.record(&[op(1, copy(), State::Running(stuck(20, 100))), next(40)]);
+        assert_eq!(batch.gap(), gap(50, 250, 250, 350));
+        assert_eq!(
+            batch.bar(),
+            Bar::Measured(Measure {
+                done: 60,
+                total: 400
+            })
+        );
+        batch.record(&[op(1, copy(), measured(20, 100, false, false)), next(40)]);
+        assert_eq!(batch.gap(), gap(50, 50, 250, 350));
+
+        // No other copy can run, so all that is left waits.
+        let waiting = State::Waiting {
+            on: id(1),
+            reason: Wait::Disk,
+            total: Some(gozler_fileops::Total {
+                items: 300,
+                bytes: 300,
+            }),
+        };
+        let mut batch = file_operations::batch::Batch::default();
+        batch.record(&[
+            op(1, copy(), State::Running(stuck(20, 100))),
+            op(2, copy(), waiting),
+        ]);
+        assert_eq!(batch.gap(), gap(50, 1000, 1000, 1000));
+
+        // A size that is not known gets a short piece, and the bar still
+        // measures the other copy.
+        let mut unknown = stuck(20, 100);
+        unknown.total = None;
+        let mut batch = file_operations::batch::Batch::default();
+        batch.record(&[
+            op(1, copy(), State::Running(unknown)),
+            op(2, copy(), measured(190, 950, false, false)),
+        ]);
+        assert_eq!(batch.gap(), gap(0, 50, 50, 240));
+        assert_eq!(
+            batch.bar(),
+            Bar::Measured(Measure {
+                done: 190,
+                total: 950
+            })
+        );
     }
 
     #[test]

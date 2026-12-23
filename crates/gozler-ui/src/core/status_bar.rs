@@ -344,6 +344,7 @@ mod tests {
             activity: String::new(),
             glyph: None,
             progress: Default::default(),
+            gap: None,
             paused: false,
             percent: String::new(),
             byte_rate: String::new(),

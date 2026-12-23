@@ -27,6 +27,33 @@ pub(crate) fn is_gone(code: u32) -> bool {
     matches!(code, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)
 }
 
+/// Whether a failed call can mean that the volume or the share went away, or
+/// that the network to it did.
+pub(crate) fn is_unreachable(code: u32) -> bool {
+    matches!(
+        code,
+        15 // ERROR_INVALID_DRIVE
+            | 21 // ERROR_NOT_READY
+            | 53 // ERROR_BAD_NETPATH
+            | 55 // ERROR_DEV_NOT_EXIST
+            | 59 // ERROR_UNEXP_NET_ERR
+            | 64 // ERROR_NETNAME_DELETED
+            | 67 // ERROR_BAD_NET_NAME
+            | 121 // ERROR_SEM_TIMEOUT
+            | 433 // ERROR_NO_SUCH_DEVICE
+            | 1006 // ERROR_FILE_INVALID
+            | 1117 // ERROR_IO_DEVICE
+            | 1167 // ERROR_DEVICE_NOT_CONNECTED
+            | 1201 // ERROR_CONNECTION_UNAVAIL
+            | 1203 // ERROR_NO_NET_OR_BAD_PATH
+            | 1222 // ERROR_NO_NETWORK
+            | 1231 // ERROR_NETWORK_UNREACHABLE
+            | 1232 // ERROR_HOST_UNREACHABLE
+            | 1236 // ERROR_CONNECTION_ABORTED
+            | 1617 // ERROR_DEVICE_REMOVED
+    )
+}
+
 /// The units of a path without the `\\?\` prefix, its NUL included, that
 /// Windows takes.
 pub(crate) const MAX_PATH: usize = 260;

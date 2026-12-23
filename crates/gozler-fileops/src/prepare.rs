@@ -16,6 +16,7 @@ use crate::conflicts::Rule;
 use crate::copy::{Source, TargetVolume};
 use crate::identity::Identity;
 use crate::listing::BACKSLASH;
+use crate::location::Location;
 use crate::names::fold;
 use crate::operation::{
     Destination as Asked, End, Initialization, Listed, Pause, Prepared, Refusal, Request, Total,
@@ -243,8 +244,10 @@ fn rename(path: Vec<u16>, name: Vec<u16>) -> Result<Ready, Refusal> {
         .and_then(|entry| entry.final_path())
         .map(Identity::new)
         .map_err(|_| Refusal::SourceUnavailable)?;
+    let volume = identity.volume();
+    let location = Location::new(&path, volume, read_volume(volume).disks);
     Ok(one(
-        Plan::new(read_volume(identity.volume()).disks),
+        Plan::of(vec![location]),
         Work::Rename {
             path,
             from,
@@ -443,6 +446,8 @@ fn transfer(
     }
     let missing_count = received.missing.len() as u64;
     let mut missing = received.missing;
+    let given: Vec<u16> = asked.folder().as_os_str().encode_wide().collect();
+    let target_location = Location::new(&given, target_volume, target_storage.disks.clone());
     let work = pairs
         .into_iter()
         .map(|(volume, (renamed, copied))| {
@@ -456,14 +461,14 @@ fn transfer(
             } else {
                 Layout::TwoDisks
             };
-            let devices = Plan::new(
-                source_storage
-                    .disks
-                    .iter()
-                    .chain(&target_storage.disks)
-                    .cloned()
-                    .collect(),
-            );
+            let mut locations = vec![target_location.clone()];
+            if let Some(source) = renamed.iter().chain(&copied).next()
+                && volume != target_volume
+            {
+                let disks = source_storage.disks.clone();
+                locations.push(Location::new(&source.selected.path, &volume, disks));
+            }
+            let devices = Plan::of(locations);
             let mut target = target;
             if volume != target_volume {
                 target.clone_cluster = None;

@@ -6,8 +6,9 @@ use crate::core::model::ScopeCheck;
 use crate::core::results::{Mark, Marked, Remap, Remapped};
 use crate::core::search_list::{Keep, Kept};
 use crate::core::selection::{Filter, Filtered, Telling, Told};
-use crate::core::work::{INLINE_ITEMS, Replacement, Retirement, Waiting};
+use crate::core::work::{INLINE_ITEMS, Location, Replacement, Retirement, Waiting};
 use crate::win::wake::OpenWaker;
+use crate::win::work::lanes::Lanes;
 use crate::win::work::{OffThread, Task};
 use gozler_client::CancelToken;
 use std::time::Instant;
@@ -24,7 +25,7 @@ pub(in crate::app) struct Work {
     slots: Vec<Slot>,
     /// Search's live refresh, which only Search's list has.
     remapping: Task<Remap, Remapped>,
-    location: Task<String, (String, ScopeCheck)>,
+    location: Lanes<String, (String, ScopeCheck)>,
     folder: Option<String>,
     retired: Retirement,
 }
@@ -67,7 +68,9 @@ impl Work {
                 Remap::items,
                 |input, _| input.run(),
             ),
-            location: Task::new(waker, Replacement::Cancel, check_location).background(),
+            location: Lanes::new(waker, |waker| {
+                Task::new(waker, Replacement::Cancel, check_location).background()
+            }),
             folder: None,
             retired: Retirement::default(),
         }
@@ -78,7 +81,8 @@ impl Work {
             self.folder = folder.map(str::to_owned);
             match folder {
                 Some(folder) => {
-                    self.location.replace(folder.to_owned());
+                    self.location
+                        .replace(Location::of(folder), folder.to_owned());
                 }
                 None => self.location.cancel(),
             }
@@ -103,12 +107,12 @@ impl Work {
 
     pub(in crate::app) fn refresh_location(&mut self) {
         if let Some(folder) = &self.folder {
-            self.location.replace(folder.clone());
+            self.location.replace(Location::of(folder), folder.clone());
         }
     }
 
     pub(in crate::app) fn take_location(&mut self) -> Option<(String, ScopeCheck)> {
-        self.location.take().map(|(_, answer)| answer)
+        self.location.take()
     }
 
     pub(in crate::app) fn keep(&mut self, list: List, input: Keep) {

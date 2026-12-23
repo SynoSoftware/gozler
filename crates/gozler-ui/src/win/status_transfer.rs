@@ -1,4 +1,5 @@
 use super::controls::{GlyphLabel, Label, ProgressBar};
+use super::file_operations::GapBar;
 use super::gdi::{Font, TextMeter, icons_shown, system_color};
 use super::{Hwnd, move_children};
 use crate::core::captions::JobProgress;
@@ -55,6 +56,8 @@ pub(crate) struct Transfer {
     icon: GlyphLabel,
     name: Label,
     activity: Label,
+    /// The piece of `progress` whose location does not answer.
+    gap: GapBar,
     progress: ProgressBar,
     percent: Label,
     byte_rate: Label,
@@ -81,18 +84,22 @@ impl Transfer {
                 return Err(windows::core::Error::from_thread());
             }
         }
+        let gap = GapBar::create(parent)?;
         let progress = ProgressBar::create(parent, ControlId::StatusTransferProgress.id())?;
-        // SAFETY: the subclass keeps no data, and removes itself at
-        // WM_NCDESTROY.
-        unsafe {
-            if !SetWindowSubclass(progress.hwnd().0, Some(transparent_procedure), 0, 0).as_bool() {
-                return Err(windows::core::Error::from_thread());
+        for bar in [gap.hwnd(), progress.hwnd()] {
+            // SAFETY: the subclass keeps no data, and removes itself at
+            // WM_NCDESTROY.
+            unsafe {
+                if !SetWindowSubclass(bar.0, Some(transparent_procedure), 0, 0).as_bool() {
+                    return Err(windows::core::Error::from_thread());
+                }
             }
         }
         let transfer = Transfer {
             icon: GlyphLabel::create(parent, ControlId::StatusTransferIcon.id())?,
             name,
             activity: Label::create_right_line(parent, ControlId::StatusTransferActivity.id())?,
+            gap,
             progress,
             percent: Label::create_right_line(parent, ControlId::StatusTransferPercent.id())?,
             byte_rate: Label::create_right_line(parent, ControlId::StatusTransferByteRate.id())?,
@@ -112,11 +119,12 @@ impl Transfer {
         ]
     }
 
-    fn controls(self) -> [Hwnd; 7] {
+    fn controls(self) -> [Hwnd; 8] {
         [
             self.icon.hwnd(),
             self.name.hwnd(),
             self.activity.hwnd(),
+            self.gap.hwnd(),
             self.progress.hwnd(),
             self.percent.hwnd(),
             self.byte_rate.hwnd(),
@@ -293,6 +301,7 @@ impl Transfer {
             }
         }
         super::file_operations::show_paused(self.progress, caption.paused);
+        self.gap.show(layout.progress, caption.gap);
     }
 }
 
@@ -340,7 +349,7 @@ unsafe extern "system" fn state_procedure(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// The subclass of the progress bar, which lets the mouse through, so a
+/// The subclass of the progress bars, which lets the mouse through, so a
 /// click on the bar reaches the status bar as a click on the text beside it
 /// does (a static control answers the same).
 unsafe extern "system" fn transparent_procedure(

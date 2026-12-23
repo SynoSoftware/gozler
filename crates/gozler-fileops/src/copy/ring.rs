@@ -241,7 +241,7 @@ impl Ring {
                 return None;
             }
             // A file the walk listed that is gone since.
-            Err(error) if is_gone(error) && folder.is_some() => {
+            Err(error) if folder.is_some() && walk.is_gone(error) => {
                 walk.copying.progress.pass(file.size);
                 release(walk, handed);
                 return None;
@@ -809,7 +809,10 @@ impl Loop<'_, '_> {
                 continue;
             }
             match self.io.wait(WAIT_MS) {
-                Ok(Some(Completion::Done { slot, result })) => self.completed(slot, result),
+                Ok(Some(Completion::Done { slot, result })) => {
+                    self.walk.copying.pause.beat();
+                    self.completed(slot, result);
+                }
                 Ok(Some(Completion::Woken) | None) => {}
                 // Every file goes to the Windows engine instead.
                 Err(error) => self.stop(error.code),

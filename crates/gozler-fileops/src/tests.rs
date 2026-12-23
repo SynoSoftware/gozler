@@ -23,6 +23,7 @@ use crate::copy::{Copied, Copying, Source, TargetVolume, copy};
 use crate::identity::Identity;
 use crate::io_threads::IoThreads;
 use crate::listing::{FILES_PER_ITEM, LISTING_WORDS};
+use crate::location::Reach;
 use crate::names::Names;
 use crate::operation::{Found, Pause, Progress};
 use crate::place::Target;
@@ -621,6 +622,7 @@ fn copy_directly(
         cancel: &cancel,
         closing: &AtomicBool::new(false),
         pause: &Pause::default(),
+        reach: &Reach::default(),
         progress: &progress,
         io: &IoThreads::default(),
         index: &NoIndex,
@@ -661,6 +663,7 @@ fn copy_unlisted(
         cancel: &cancel,
         closing: &AtomicBool::new(false),
         pause: &Pause::default(),
+        reach: &Reach::default(),
         progress: &progress,
         io: &IoThreads::default(),
         index: &NoIndex,
@@ -1598,6 +1601,7 @@ fn a_paused_copy_waits_until_resumed_or_cancelled() {
                         cancel: &cancel,
                         closing: &AtomicBool::new(false),
                         pause,
+                        reach: &Reach::default(),
                         progress: &progress,
                         io: &IoThreads::default(),
                         index: &NoIndex,
@@ -1875,6 +1879,7 @@ fn continue_counts_the_bytes_of_done_files() {
         cancel: &cancel,
         closing: &AtomicBool::new(false),
         pause: &Pause::default(),
+        reach: &Reach::default(),
         progress: &progress,
         io: &IoThreads::default(),
         index: &NoIndex,
@@ -2235,6 +2240,7 @@ fn a_move_takes_back_the_copy_of_a_source_it_cannot_delete() {
                 cancel: &AtomicBool::new(false),
                 closing: &AtomicBool::new(false),
                 pause: &Pause::default(),
+                reach: &Reach::default(),
                 progress: &progress,
                 io: &IoThreads::default(),
                 index: &NoIndex,
@@ -2286,6 +2292,7 @@ fn a_move_keeps_a_source_that_changes_during_its_copy() {
         cancel: &cancel,
         closing: &AtomicBool::new(false),
         pause: &Pause::default(),
+        reach: &Reach::default(),
         progress: &progress,
         io: &IoThreads::default(),
         index: &NoIndex,
@@ -2617,6 +2624,7 @@ fn copy_ring(sources: &[PathBuf], destination: &Path, plan: CopyPlan) -> Copied 
         cancel: &cancel,
         closing: &AtomicBool::new(false),
         pause: &Pause::default(),
+        reach: &Reach::default(),
         progress: &progress,
         io: &IoThreads::default(),
         index: &NoIndex,
@@ -2797,6 +2805,7 @@ fn a_cancelled_ring_copy_leaves_no_partial_file() {
         cancel: &cancel,
         closing: &AtomicBool::new(false),
         pause: &Pause::default(),
+        reach: &Reach::default(),
         progress: &progress,
         io: &IoThreads::default(),
         index: &NoIndex,

@@ -22,16 +22,31 @@ it.
 
 ## Schedule
 
-**Scheduled:** a todo for when Gozler adds shares. Shares are not planned
-now (owner, 2026-10-28), so nothing here starts before then. Until then this
-plan records what that work must design for. On a local volume that answers, the copy engine already
+**Scheduled now** (owner, 2026-12-22), because panels are to show This PC,
+Network and connected devices. The owner's requirement: Total Commander hangs
+when the person connects to a network drive, changes folder on one that went
+offline, or copies to it, and Gozler must never hang there. The order is:
+
+1. Stage 1 for a panel's folder and free space and for Search's Location:
+   in the code, not yet run against a share.
+2. Stage 2, so a copy to a drive that went offline holds up nothing: in the
+   code, not yet run against a share.
+3. Stage 3, so Exit never waits for it.
+4. This PC and Network in the panels, then connected devices, as
+   `crates/gozler-ui/prototypes/panel-places.html` shows (approved by the
+   owner). The computers of a network appear as Windows finds them, off the
+   window's thread, and typing `\\server` opens a server that Windows did not
+   find.
+
+On a local volume that answers, the copy engine already
 finds where a path really goes from the final path of its open (D12), so a
 copy into `C:\temp`, a junction to `V:\temp`, already counts `V:`'s disk.
-Stage 0 first, because stages 1 and 2 use it; it
-touches only `gozler-core` and `gozler-winfs`. Stage 2 changes the queue and
-follows stage 0. Stages 1 and 3 come after stage 2 of `maintainability.md`,
-because that stage rewrites `win::work::Task` and the work owner's `close`,
-which they change too. Not started.
+Stage 0 comes before the rest of stage 1, which uses it; it
+touches only `gozler-core` and `gozler-winfs`. The part of stage 1 in the code
+takes a path's location from its text, so a mapped letter, a `subst` letter
+and a junction each count as their own location until stage 0 is in. `Lanes`
+holds whole `Task`s, so stage 2 of `maintainability.md` can still rewrite
+`Task` behind it.
 
 Each stage is its own commit. One implementer keeps its context through the
 stages and fixes the review's findings; the reviewer reads and reports.
@@ -41,8 +56,7 @@ stages and fixes the review's findings; the reviewer reads and reports.
 **Location:** the drive or the server that a path's work really reaches. A
 local drive is its volume; `\\nas\media` is the server `nas`; a mapped letter
 `Z:` for `\\nas\media` is `nas`; a `subst` letter is the location of its
-folder; `C:\Media`, a junction to `\\nas\media`, is `nas`. Stage 0 adds the
-word to `CONTEXT.md`.
+folder; `C:\Media`, a junction to `\\nas\media`, is `nas`.
 
 **Does not answer:** a location whose root Gozler has started to open, on a
 thread of its own, and the open has not returned. It answers again the
@@ -128,8 +142,20 @@ pins it), and the slots are per purpose, not per location:
   Search's list, and Show in Commander. Open on a file on the hung share
   makes the next Open in that list wait.
 
-The implementer first lists every `Task` whose call opens a path, because
-this list comes from reading the constructors, and adds any that it missed.
+**In the code** (`win::work::lanes`): a panel's folder reading, its free
+space, and the check of Search's Location. So the panel above opens `C:` at
+once.
+
+**Still one slot for each purpose:**
+
+- `app::work::shell`: Open, Open file location, Explore, Properties and Show in
+  Commander. Each task keeps its shell apartment between calls, and its
+  answers are told apart by the task's own ids, so lanes there need ids that
+  name the lane and must keep an idle apartment alive.
+- `app::work::links`: the link arrows of result rows, checked one after
+  another, so a row on a hung share delays the arrows of the rows after it.
+- `app::work::compare` and `multi_rename`'s dates: one call for each window,
+  whose own files are the only ones it reads.
 
 **Change.** A slot keeps its calls per location, not one in total. New input
 for another location starts at once. A call that the person has left keeps
@@ -150,7 +176,7 @@ returned does not delay new input for another location or for its own; a
 second call there that has not returned delays new input for that location
 only. The rest is code review and the checks after install.
 
-## Stage 2: a location that does not answer goes to the end of the queue
+## Stage 2: a copy never waits for a location it does not need
 
 **What the person sees now (read from code, not measured).**
 
@@ -175,92 +201,56 @@ transfer ends or pauses, and a pause releases them only after the transfer's
 Windows calls have returned (DESIGN.md "Device admission"). Nothing in the
 queue knows that a location stopped answering.
 
-**Change.** Nothing waits for a location that does not answer. All the work
-on it moves to the end of the queue and is tried again later, and the rest
-of the queue goes on.
+**Change.** A transfer that stands still gives its devices back, and a
+transfer whose location went away waits for it and then goes on by itself.
 
-- **A device is held only by a transfer that moves.** A transfer whose byte
-  and item counts have not changed for 3 seconds, the window's existing
-  slow limit, holds no device, so the next transfer on that device starts
-  at once. When the still transfer moves again, it finishes its current file
-  without admission and asks for admission before its next file, as Resume
-  does. Two transfers then share a device for at most one file. That costs
-  speed, not files, because the transfer limit protects speed. So a disk
-  that spins up, or a share that is only slow, costs a moment of shared
-  speed, and no time limit has to tell them apart from a hang.
-- **Which location does not answer.** When a transfer goes still, the queue
-  opens the root of its source and of its destination, each on a thread of
-  its own. A location does not answer while that open has not returned. A
-  local root returns in milliseconds, so the hung end is known almost at
-  once. A file that fails with an error that says its location went away,
-  such as a network name that no longer exists or a device that is gone,
-  marks that location at once, without a check first. These opens block
-  nothing.
-- **The whole location moves to the end of the queue.** Every transfer that
-  needs a location that does not answer or went away moves to the end of
-  the queue, in its order, and holds no device: the still transfer, the
-  transfers that wait, and new ones as they arrive. Each starts no more
-  files. The file it stopped in does not count as failed, and its report
-  lists what is not done: that file, and the files and folders it has not
-  reached. The other transfers of the same operation go on.
-- **A hung call's result still decides its file.** The call stays on its
-  thread, and when Windows returns it, its result counts: a file it
-  finished is done; a file that cannot be read is failed and listed; a
-  location that went away leaves the file not done. So a bad sector costs
-  one failed file, and nothing reads that sector again.
-- **A file that cannot be read fails once.** Its transfer lists it with the
-  reason, such as "The disk cannot read this file", and goes on with the
-  next file. The resume after a location answers again does not try it
-  again. A Continue after a restart walks the disk again and meets it once
-  more, as any new run would. A copy never fills an unreadable block with zeros,
-  because a file with a silent hole is worse than a listed failure. Its
-  unfinished output stays as "What a stopped operation leaves on disk"
-  says, and a move keeps its source.
-- **What the person sees.** Each of those transfers names the location in
-  its row, its selected progress and the status bar, such as "Copying to
-  \\\\nas\\media is waiting: the share does not answer", as a panel already
-  says "Waiting for \\\\nas\\media…". The words follow `docs/WRITING.md` and
-  go in every language catalogue.
-- **Tried again later.** A location that does not answer answers again the
-  moment its root open returns, such as when a disk ends its retries of a
-  bad sector. A location that went away is tried again every 30 seconds,
-  on a thread of its own. Then the location's transfers are ready again,
-  from their place at the end of the queue, and each
-  resumes as Continue does: the files it finished count as done, and its
-  unfinished file resumes at its last confirmed byte (D10). A transfer whose
-  hung call has not returned yet waits for that call alone, because both
-  would write the same file. The person can also choose Continue, which
-  tries the location at once, move the transfer up the queue, or Cancel it.
-  A transfer that the person paused stays paused.
-- **Pause, Cancel and Run now** act at once on a still transfer: the queue
-  records the choice and the row shows it. The call that hangs ends when
+- **Standing still.** Every engine thread counts a beat in its transfer's
+  `Pause` for each block, chunk and entry. The queue's clock looks once a
+  second. After 3 seconds without a beat (the window's slow limit) it opens
+  the root of each volume of the transfer, each on a thread of its own. A
+  volume whose root has not opened a second later does not answer.
+- **What a still transfer keeps.** It keeps the devices of the volumes that do
+  not answer, and gives back the others. So a stuck copy from `\\nas\media` to
+  `C:` keeps `nas` and frees `C:`: a copy from `C:` to `D:` starts, and the next
+  copy from `nas` waits instead of hanging too. After 15 seconds it gives back
+  every device whose volume answers, also when all of them do, because a bad
+  sector or a cached root can hide which one hangs. A USB stick that stalls
+  for a few seconds while it writes its cache keeps its turn, because a second
+  copy to it would only slow both.
+- **Moving again.** The transfer's gate closes when it is found still, as for
+  Run now. When Windows returns the call, its result decides its file, the
+  threads stop at the gate, and the transfer asks for its devices again before
+  its next file. Cancel and Pause show at once; the call that hangs ends when
   Windows returns it.
-- **New work.** Prepare finds the location of the sources and the
-  destination with stage 0's walk before its first open. An operation that
-  needs a location that does not answer or went away does not open it: it
-  goes to the end of the queue with the same notice. An open that hangs on
-  a location that nothing has tried yet stays on prepare's own thread, and
-  its operation goes still as a transfer does. So a copy into `C:\Media`, a
-  junction to a hung `\\nas\media`, names the NAS instead of showing
-  "Preparing…" until Windows gives up.
-- **Exit.** Work on a location that does not answer or went away stays in
-  `operations.json`, so the next start offers it as Interrupted, as D19
-  decides for every cut operation.
+- **Went away.** When a call fails with an error that can mean that the volume
+  is gone, or that the entry is gone, the engine opens the roots of the
+  transfer's volumes. When one does not open, the file is not listed as
+  failed, the transfer hands out no more files, and the operation waits: it
+  holds no device, and every 30 seconds the clock opens the roots. When they
+  open, the operation runs again as Continue does, so what it finished counts
+  as done. When every root opens, the file fails and is listed as today, so
+  one broken file never makes a transfer start again and again.
+- **A synchronization** that waited compares again and shows its preview,
+  because recovery never keeps the approval to delete.
+- **What the person sees.** The part of a progress bar that is stuck is
+  yellow, and its tooltip names the location that does not answer. A stuck
+  copy whose size the index does not know gets a yellow piece of a fixed
+  length (owner: guess it, and never walk a folder for a few pixels). The
+  owner approved the sketch `crates/gozler-ui/prototypes/copy-waits.html`;
+  "File operations" in `docs/DESIGN.md` has the rules.
+- **Exit** leaves the operation in `operations.json`, so the next start offers
+  it as Interrupted (D19).
 
-The stillness clock and the root opens live in the queue, beside device
-admission. Which transfers hold devices, and which errors mean that a
-location went away or that a file cannot be read, are pure functions beside
-`waits::waits`, so they are tested on every OS.
+**Not done here.** A new copy to a location that does not answer yet stays on
+"Preparing…" on a thread of its own until Windows gives up, and is then refused
+with its reason. It holds no device. Stage 0 is needed to name the location
+before that open, and for nothing else in this stage: a prepared transfer
+knows its volumes from the final paths of its ends (D12).
 
-**Proof.** Unit tests: a still transfer from `\\nas\media` to `C:` holds no
-device, so a transfer from `C:` to `D:` starts; when it moves again, it asks
-for admission before its next file; a location that does not answer moves
-every transfer that needs it to the end of the queue, in its order, while
-the operation's other transfers go on; a location-gone error does the same
-without failing the file; when the root opens, those transfers are ready
-again from the end of the queue; a hung call that returns a bad-sector
-error fails its file once, and the resumed transfer does not try it again.
-The rest is code review and the checks after install.
+**Proof.** Unit tests: which devices a still transfer keeps; a still transfer
+frees its other device and asks for it again when it moves; a transfer whose
+volume went away waits without a listed failure and finishes when the volume
+is back. The rest is code review and the checks after install.
 
 ## Stage 3: Exit never waits for a location
 
@@ -295,12 +285,12 @@ They go into `ui-after-install.md` when stage 1 starts.
 | # | Do | Expect |
 |---|---|---|
 | M1 | Open `\\nas\media` in a panel and make the NAS hang. Go to `C:`, then to `C:\Media` when it is a junction to the share | `C:` opens at once. `C:\Media` waits with "Waiting for \\\\nas\\media…". |
-| M2 | Queue a copy from the share to `C:`, then a copy from `C:` to `D:`, and make the NAS hang during the first | Within about 3 seconds the second copy runs. The first moves to the end of the queue, names `\\nas\media`, and its report lists what is not done. Within 30 seconds of the NAS answering, the first resumes by itself and finishes. |
+| M2 | Queue a copy from the share to `C:`, then a copy from `C:` to `D:`, and make the NAS hang during the first | Within about 5 seconds the second copy runs, and the first names `\\nas\media`. When the NAS answers, the first goes on by itself and finishes. |
 | M3 | During M2, Pause and then Cancel the stuck copy | Each shows at once. |
-| M4 | During M2, start another copy to the share, and one to `C:\Media` when it is a junction to the share | Each goes to the end of the queue at once, names `\\nas\media`, and resumes when the NAS answers. |
-| M5 | Disconnect the share during a copy to it; reconnect after 3 minutes | The copy goes to the end of the queue with no failures listed, and resumes by itself from the file it stopped at. |
+| M4 | During M2, start another copy from the share | It waits for the first copy and does not hang. A new copy whose destination is on the share stays on "Preparing…" until Windows gives up; other copies go on. |
+| M5 | Disconnect the share during a copy to it; reconnect after 3 minutes | The copy names the share and lists no failures. Within 30 seconds of the reconnection it goes on by itself; the files it finished are not copied again. |
 | M6 | Remove the USB drive during a copy to it; plug it back in | The same as M5. |
-| M7 | On a disk with a bad sector, copy a folder that holds the unreadable file, start a second copy on that disk, and open another folder of that disk in a panel | The second copy and the panel go on within about 3 seconds. The unreadable file fails once, with its reason, and the first copy finishes the rest of the folder without reading that file again. |
+| M7 | On a disk with a bad sector, copy a folder that holds the unreadable file, start a second copy on that disk, and open another folder of that disk in a panel | The panel opens at once, and the second copy starts within about 15 seconds. The unreadable file fails once, with its reason, and the first copy finishes the rest of the folder. |
 | M8 | Choose Exit during M2, and again during an export to the hung share. Start Gozler again | Each process ends within about 5 seconds. The next start opens its window at once with file operations, and offers the cut copy as Interrupted. |
 
 ## Not in this plan

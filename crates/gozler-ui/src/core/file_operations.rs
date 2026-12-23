@@ -287,6 +287,9 @@ pub(crate) struct Card {
     pub(crate) status: String,
     /// Stops bar animation for manual Pause and priority admission alike.
     pub(crate) paused: bool,
+    /// Why the operation cannot go on now, while its location does not
+    /// answer ([`stuck`]).
+    pub(crate) stuck: Option<String>,
     /// The current file's label.
     pub(crate) doing: String,
     /// The current file relative to [`Card::from`]; while there is none,
@@ -327,6 +330,13 @@ impl Measure {
         u64::try_from(u128::from(self.done.min(self.total)) * 100 / u128::from(self.total))
             .expect("a percentage is at most 100")
     }
+
+    /// The place in the bar that `done` reaches, of [`Gap::WHOLE`].
+    fn share(self) -> u64 {
+        let done = u128::from(self.done.min(self.total)) * u128::from(Gap::WHOLE);
+        u64::try_from(done / u128::from(self.total.max(1)))
+            .expect("a share is at most the whole bar")
+    }
 }
 
 /// Progress whose total may not yet be known.
@@ -336,6 +346,35 @@ pub(crate) enum Bar {
     Measured(Measure),
     /// The total is unknown, or combines incomparable units.
     Moving,
+}
+
+/// The piece of a progress bar that belongs to work whose location stopped
+/// answering, as places in the bar from 0 to [`Gap::WHOLE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Gap {
+    pub(crate) start: u64,
+    /// Where the work that waits ends; the work up to `end` goes on again.
+    pub(crate) stuck: u64,
+    pub(crate) end: u64,
+    /// Where the work done after the piece ends.
+    pub(crate) done: u64,
+}
+
+impl Gap {
+    pub(crate) const WHOLE: u64 = 1000;
+
+    /// Everything that `bar` has left waits.
+    pub(crate) fn rest(bar: Bar) -> Gap {
+        Gap {
+            start: match bar {
+                Bar::Measured(measure) => measure.share(),
+                Bar::Moving => 0,
+            },
+            stuck: Gap::WHOLE,
+            end: Gap::WHOLE,
+            done: Gap::WHOLE,
+        }
+    }
 }
 
 /// What the taskbar button shows.
@@ -359,6 +398,8 @@ pub(crate) struct Row {
     /// "Waiting for the copy to V:\Backup · 4,210 files, 18.4 GB".
     pub(crate) detail: RowLine,
     pub(crate) phase: RowPhase,
+    /// As [`Card::stuck`]; the row's icon is yellow meanwhile.
+    pub(crate) stuck: Option<String>,
 }
 
 /// A line of a row, whose paths lose their middle to fit the tile.
@@ -706,12 +747,18 @@ pub(crate) const ROW_GLYPHS: [Glyph; 6] = [
     Glyph::Folder,
 ];
 
-/// The index of `glyph` among [`ROW_GLYPHS`].
-pub(crate) fn icon_index(glyph: Glyph) -> usize {
-    ROW_GLYPHS
+/// The index of the icon of `row` in the queue list, which holds
+/// [`ROW_GLYPHS`] in the text's colour, then all of them in yellow.
+pub(crate) fn icon_index(row: &Row) -> usize {
+    let glyph = ROW_GLYPHS
         .iter()
-        .position(|g| *g == glyph)
-        .expect("every operation's glyph is a row glyph")
+        .position(|glyph| *glyph == row.glyph)
+        .expect("every operation's glyph is a row glyph");
+    if row.stuck.is_some() {
+        ROW_GLYPHS.len() + glyph
+    } else {
+        glyph
+    }
 }
 
 /// The words of one kind of operation.
@@ -1067,6 +1114,7 @@ fn card_for(
             _ => row.detail.whole(strings),
         },
         paused: false,
+        stuck: None,
         doing: strings.text("file_operations.file").to_owned(),
         file: String::new(),
         file_tip: String::new(),
@@ -1222,7 +1270,8 @@ fn card(
         glyph: glyph_of(&operation.request),
         title,
         status,
-        paused: !running.is_active(),
+        paused: held(running).is_some(),
+        stuck: stuck(strings, &operation.request, running),
         doing: strings.text("file_operations.file").to_owned(),
         file,
         file_tip,
@@ -1289,12 +1338,29 @@ fn held(running: &Running) -> Option<&'static str> {
     }
 }
 
+/// Why `running` cannot go on now: its location does not answer. A pause
+/// holds it first.
+fn stuck(strings: &Strings, request: &Request, running: &Running) -> Option<String> {
+    let location = running.waiting_for.as_ref()?;
+    held(running)
+        .is_none()
+        .then(|| not_answering(strings, request, location))
+}
+
+fn not_answering(strings: &Strings, request: &Request, location: &Path) -> String {
+    let key = match request {
+        Request::Copy { .. } => "file_operations.copy_waits",
+        _ => "file_operations.transfer_waits",
+    };
+    strings.format(key, &[&text_of(location)])
+}
+
 pub(crate) fn transfer_caption(
     strings: &Strings,
     numbers: &dyn Numbers,
     operation: &StatusOperation,
     speed: Option<Speed>,
-    bar: Bar,
+    batch: &batch::Batch,
     errors: u8,
     report: Option<OperationId>,
 ) -> super::status_transfer::Caption {
@@ -1365,10 +1431,11 @@ pub(crate) fn transfer_caption(
     } else {
         kind
     };
-    let active = matches!(operation, StatusOperation::Running {running,..} if running.is_active());
+    let active =
+        matches!(operation, StatusOperation::Running {running,..} if held(running).is_none());
     let (activity, status) = if active {
         let StatusOperation::Running { request, .. } = operation else {
-            unreachable!("only a running operation can be unpaused")
+            unreachable!("only a running operation is not held")
         };
         let sources = match &**request {
             Request::Copy { sources, .. } | Request::Move { sources, .. } => sources.as_slice(),
@@ -1403,7 +1470,7 @@ pub(crate) fn transfer_caption(
             strings.text(state).to_owned(),
         )
     };
-    let (progress, percent) = match bar {
+    let (progress, percent) = match batch.bar() {
         _ if matches!(
             operation,
             StatusOperation::Pending {
@@ -1426,6 +1493,17 @@ pub(crate) fn transfer_caption(
             strings.text("file_operations.total_unknown").to_owned(),
         ),
     };
+    let gap = batch.gap();
+    let progress = match (progress, gap) {
+        (JobProgress::Unmeasured, Some(gap)) if gap.end < Gap::WHOLE => JobProgress::Unmeasured,
+        (JobProgress::Unmeasured | JobProgress::Measured { .. }, Some(gap)) => {
+            JobProgress::Measured {
+                done: gap.done,
+                total: Gap::WHOLE,
+            }
+        }
+        (progress, _) => progress,
+    };
     let rate = speed.filter(|_| active);
     Caption {
         id: if ended {
@@ -1444,7 +1522,8 @@ pub(crate) fn transfer_caption(
             _ => Glyph::MoveToFolder,
         }),
         progress,
-        paused: matches!(operation, StatusOperation::Running { running, .. } if !running.is_active()),
+        gap,
+        paused: matches!(operation, StatusOperation::Running { running, .. } if held(running).is_some()),
         percent,
         byte_rate: rate.map_or_else(String::new, |s| bytes_per_second(strings, numbers, s.bytes)),
         file_rate: rate.map_or_else(String::new, |s| items_per_second(strings, numbers, s)),
@@ -1457,7 +1536,9 @@ pub(crate) fn transfer_caption(
         }),
         cancel: operation.can_cancel().then_some(QueueAction::Cancel),
         report: (ended && report.is_some()).then_some(QueueAction::Report),
-        summary_tip: activity,
+        summary_tip: batch.waits().map_or(activity, |(request, location)| {
+            not_answering(strings, request, location)
+        }),
     }
 }
 
@@ -1658,6 +1739,10 @@ fn row(
         },
         detail,
         phase,
+        stuck: match &operation.state {
+            State::Running(running) => stuck(strings, &operation.request, running),
+            _ => None,
+        },
     }
 }
 
@@ -1918,6 +2003,11 @@ impl StatusOperation {
                     matches!(&operation.state, State::Running(running) if running.paused && !running.yielded)
                 })
             })
+            .or_else(|| {
+                operations.iter().find(|operation| {
+                    matches!(&operation.state, State::Running(running) if running.waiting_for.is_some())
+                })
+            })
             .or_else(pending)
             .or_else(|| {
                 operations
@@ -2111,6 +2201,7 @@ pub(crate) fn status_widest(
                 renames: false,
                 paused: true,
                 yielded: false,
+                waiting_for: None,
                 current: None,
             };
             running_line(strings, numbers, request, &running, None).0
@@ -2969,6 +3060,7 @@ mod tests {
             renames: false,
             paused: false,
             yielded: false,
+            waiting_for: None,
             current: None,
         };
         let done = |running: Running| done_of(&running).map(|(of, _)| (of.items, of.bytes));
@@ -3008,6 +3100,7 @@ mod tests {
             renames: false,
             paused: false,
             yielded: false,
+            waiting_for: None,
             current: Some(gozler_fileops::Current {
                 source: PathBuf::from(r"C:\source\a.txt"),
                 destination: Some(PathBuf::from(r"D:\backup\a.txt")),
@@ -3066,6 +3159,7 @@ mod tests {
             renames: false,
             paused: false,
             yielded: true,
+            waiting_for: None,
             current: None,
         });
         assert_eq!(delete_key(made_room), None);
@@ -3086,6 +3180,7 @@ mod tests {
             title: RowLine::Plain(String::new()),
             detail: RowLine::Plain(String::new()),
             phase,
+            stuck: None,
         };
         let rows = Rows::from(vec![
             row(1, RowPhase::Running { paused: false }),

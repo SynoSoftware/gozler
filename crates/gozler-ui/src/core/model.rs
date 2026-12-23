@@ -6735,6 +6735,7 @@ pub(crate) mod tests {
                     renames: false,
                     paused: false,
                     yielded: false,
+                    waiting_for: None,
                     current: None,
                 },
             })

@@ -56,6 +56,7 @@ mod identity;
 mod io_threads;
 #[cfg(windows)]
 mod listing;
+mod location;
 #[cfg(windows)]
 mod moves;
 pub mod names;

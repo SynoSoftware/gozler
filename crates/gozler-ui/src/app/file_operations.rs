@@ -6,8 +6,8 @@
 use super::work::{CheckPurpose, DeleteAgain, QueueAccepted, QueueClient};
 use crate::core::captions::{ButtonIcon, DialogCaptions, DialogItem};
 use crate::core::file_operations::{
-    self, Bar, Detail, Failure, Layout, Metrics, QueueAction, ROW_GLYPHS, Report, Row, RowButtons,
-    RowLine, RowPhase, Rows, Taskbar, View, icon_index,
+    self, Bar, Detail, Failure, Gap, Layout, Metrics, QueueAction, ROW_GLYPHS, Report, Row,
+    RowButtons, RowLine, RowPhase, Rows, Taskbar, View, icon_index,
 };
 use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
@@ -23,8 +23,8 @@ use crate::win::controls::{
 use crate::win::dialog::{self, DialogMessage, DialogProc, Opened};
 use crate::win::drop_target::DropSource;
 use crate::win::file_operations::{
-    PathLabel, QUEUE_CHANGED, QueueList, QueueNotify, TaskbarProgress, Tile, show_drag_cursor,
-    show_paused,
+    GapBar, PathLabel, QUEUE_CHANGED, QueueList, QueueNotify, TaskbarProgress, Tile,
+    show_drag_cursor, show_paused,
 };
 use crate::win::gdi::{Font, TextMeter};
 use crate::win::menu::Menu;
@@ -106,12 +106,16 @@ struct Controls {
     cancel: Button,
     doing: Label,
     file: PathLabel,
+    /// The rest of `file_bar` while its location does not answer.
+    file_gap: GapBar,
     file_bar: ProgressBar,
     file_bar_moving: Cell<bool>,
     from_label: Label,
     from: PathLabel,
     to_label: Label,
     to: PathLabel,
+    /// The rest of `total_bar` while its location does not answer.
+    total_gap: GapBar,
     total_bar: ProgressBar,
     total_bar_moving: Cell<bool>,
     percent: Label,
@@ -791,6 +795,10 @@ impl Pane {
         let file = path(ControlId::FileOperationsFile)?;
         let from = path(ControlId::FileOperationsFrom)?;
         let to = path(ControlId::FileOperationsTo)?;
+        let file_gap = GapBar::create(hwnd)?;
+        let file_bar = bar(ControlId::FileOperationsFileBar)?;
+        let total_gap = GapBar::create(hwnd)?;
+        let total_bar = bar(ControlId::FileOperationsTotalBar)?;
         let tips = Tooltip::create(
             hwnd,
             &[
@@ -803,6 +811,10 @@ impl Pane {
                 file.hwnd(),
                 from.hwnd(),
                 to.hwnd(),
+                file_gap.hwnd(),
+                file_bar.hwnd(),
+                total_gap.hwnd(),
+                total_bar.hwnd(),
             ],
         )?;
         let c = Controls {
@@ -825,13 +837,15 @@ impl Pane {
             cancel,
             doing: label(ControlId::FileOperationsDoing)?,
             file,
-            file_bar: bar(ControlId::FileOperationsFileBar)?,
+            file_gap,
+            file_bar,
             file_bar_moving: Cell::new(false),
             from_label: label(ControlId::FileOperationsFromLabel)?,
             from,
             to_label: label(ControlId::FileOperationsToLabel)?,
             to,
-            total_bar: bar(ControlId::FileOperationsTotalBar)?,
+            total_gap,
+            total_bar,
             total_bar_moving: Cell::new(false),
             percent: right(ControlId::FileOperationsPercent)?,
             items: label(ControlId::FileOperationsItems)?,
@@ -1170,6 +1184,15 @@ impl Pane {
             Px(layout.report.width.0 * 40 / 100) - px(20, hwnd),
         ];
         c.report.set_column_widths(widths.into_iter().enumerate());
+        let stuck = card.filter(|card| card.stuck.is_some() && !report);
+        c.file_gap.show(
+            stuck.map(|_| layout.file_bar),
+            stuck.and_then(|card| card.file_bar).map(Gap::rest),
+        );
+        c.total_gap.show(
+            stuck.map(|_| layout.total_bar),
+            stuck.map(|card| Gap::rest(card.total_bar)),
+        );
         drop(view);
         if old_layout.list != layout.list {
             self.show_tiles(false, true);
@@ -1230,6 +1253,20 @@ impl Pane {
                 c.tips
                     .set(c.to.hwnd(), card.to.as_deref().unwrap_or_default());
             }
+            if old_card.map(|old| &old.stuck) != Some(&card.stuck) {
+                let tip = card.stuck.as_deref().unwrap_or_default();
+                for bar in [
+                    c.file_gap.hwnd(),
+                    c.file_bar.hwnd(),
+                    c.total_gap.hwnd(),
+                    c.total_bar.hwnd(),
+                ] {
+                    c.tips.set(bar, tip);
+                }
+            }
+            // The yellow piece covers a bar that has no total, so nothing
+            // moves under it.
+            let runs = !card.paused && card.stuck.is_none();
             if let Some(bar) = card.file_bar {
                 match bar {
                     Bar::Measured(measure) => {
@@ -1244,9 +1281,8 @@ impl Pane {
                         );
                     }
                     Bar::Moving => {
-                        let moving = !card.paused;
-                        if c.file_bar_moving.replace(moving) != moving {
-                            c.file_bar.set_moving(moving);
+                        if c.file_bar_moving.replace(runs) != runs {
+                            c.file_bar.set_moving(runs);
                         }
                         show_text(c.file_percent.hwnd(), "");
                     }
@@ -1265,9 +1301,8 @@ impl Pane {
                     );
                 }
                 Bar::Moving => {
-                    let moving = !card.paused;
-                    if c.total_bar_moving.replace(moving) != moving {
-                        c.total_bar.set_moving(moving);
+                    if c.total_bar_moving.replace(runs) != runs {
+                        c.total_bar.set_moving(runs);
                     }
                     show_text(
                         c.percent.hwnd(),
@@ -1470,7 +1505,7 @@ impl Pane {
                 if !list.set_tile(
                     pending.next,
                     &Tile {
-                        icon: icon_index(row.glyph),
+                        icon: icon_index(row),
                         title: &title,
                         detail: &detail,
                     },
@@ -2014,11 +2049,12 @@ impl WindowProc for Pane {
                         let row = tip.row().and_then(|row| view.as_ref()?.rows.get(row));
                         let strings = self.strings.borrow();
                         let text = row.map_or_else(String::new, |row| {
-                            format!(
-                                "{}\n{}",
-                                row.title.whole(&strings),
-                                row.detail.whole(&strings)
-                            )
+                            let title = row.title.whole(&strings);
+                            let detail = row.detail.whole(&strings);
+                            match &row.stuck {
+                                Some(stuck) => format!("{title}\n{detail}\n{stuck}"),
+                                None => format!("{title}\n{detail}"),
+                            }
                         });
                         Some(tip.set(&text))
                     }

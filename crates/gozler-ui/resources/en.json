@@ -891,6 +891,8 @@
     "several_folders": "Several folders",
     "several_folders_inline": "several folders",
     "paused": "Paused",
+    "copy_waits": "{0} isn't answering. The copy continues when it does.",
+    "transfer_waits": "{0} isn't answering. The transfer continues when it does.",
     "percent": "{0}%",
     "per_second": "{0}/s",
     "items_per_second_one": "{0} item/s",

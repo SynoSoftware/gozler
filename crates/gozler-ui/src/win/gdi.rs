@@ -189,10 +189,10 @@ pub(super) struct IconFont {
     /// button holds its image list without owning it, so each list lives as
     /// long as the thread.
     images: HashMap<(Glyph, i32, u32, u32), HIMAGELIST>,
-    /// By glyphs, side and colour: the image lists of toolbars and lists,
-    /// one image for each glyph. A control holds them without owning them,
-    /// so each lives as long as the thread.
-    lists: HashMap<(Vec<Glyph>, i32, u32), HIMAGELIST>,
+    /// By glyphs with their colours, and side: the image lists of toolbars
+    /// and lists, one image for each glyph. A control holds them without
+    /// owning them, so each lives as long as the thread.
+    lists: HashMap<(Vec<(Glyph, u32)>, i32), HIMAGELIST>,
     /// By glyph, side and colour: the icons of status bar parts and static
     /// controls, which hold an icon without owning it, so each lives as
     /// long as the thread.
@@ -408,8 +408,19 @@ pub(super) fn lone_button_images(glyph: Glyph, side: Px) -> Option<HIMAGELIST> {
 /// the icon font lacks gets a blank image, which keeps the others' indexes.
 /// `None` when GDI fails.
 pub(super) fn glyph_list(glyphs: &[Glyph], side: Px, color: COLORREF) -> Option<HIMAGELIST> {
+    let glyphs: Vec<_> = glyphs.iter().map(|&glyph| (glyph, color)).collect();
+    colored_glyph_list(&glyphs, side)
+}
+
+/// [`glyph_list`] of glyphs that each have their own colour.
+pub(super) fn colored_glyph_list(glyphs: &[(Glyph, COLORREF)], side: Px) -> Option<HIMAGELIST> {
     IconFont::with(|icons| {
-        let key = (glyphs.to_vec(), side.0, color.0);
+        let key = (
+            (glyphs.iter())
+                .map(|&(glyph, color)| (glyph, color.0))
+                .collect(),
+            side.0,
+        );
         if let Some(images) = icons.lists.get(&key) {
             return Some(*images);
         }
@@ -419,7 +430,7 @@ pub(super) fn glyph_list(glyphs: &[Glyph], side: Px, color: COLORREF) -> Option<
         if images.is_invalid() {
             return None;
         }
-        for &glyph in glyphs {
+        for &(glyph, color) in glyphs {
             let icon = glyph_coverage(icons, glyph, side)
                 .and_then(|coverage| Icon::colored(&coverage, side, color));
             let handle = icon.as_ref().map(|icon| icon.0).unwrap_or_default();

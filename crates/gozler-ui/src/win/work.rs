@@ -18,6 +18,7 @@ use windows::Win32::System::IO::CancelSynchronousIo;
 
 mod shell;
 
+pub(crate) mod lanes;
 pub(crate) mod watchdog;
 
 /// Constructed only inside a worker; neither UI code nor an inline CPU pass
@@ -202,6 +203,12 @@ impl<I: Send + 'static, O: Send + 'static> Task<I, O> {
     pub(crate) fn interrupt_io(&self) {
         if let Some(running) = &self.running {
             running.interrupt_io();
+        }
+    }
+
+    fn interrupt_left(&self) {
+        if self.slot.runs_left() {
+            self.interrupt_io();
         }
     }
 

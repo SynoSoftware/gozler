@@ -1,9 +1,11 @@
 //! Queue-wide work counters. Finished contributions stay until the next queue
 //! starts; retained reports never enter a fresh denominator.
 
-use super::{Bar, Measure, is_transfer, measure_of, moves_bytes};
+use super::{Bar, Gap, Measure, is_transfer, measure_of, moves_bytes};
 use gozler_fileops::{End, Operation, OperationId, Request, State};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unit {
@@ -22,6 +24,14 @@ pub(crate) struct Batch {
     work: HashMap<OperationId, Option<Contribution>>,
     seen: HashSet<OperationId>,
     active: bool,
+    /// Each operation that the queue skipped because its location did not
+    /// answer, and whether it still waits. One that goes on keeps its place
+    /// in the bar, so the bar does not jump.
+    skipped: BTreeMap<OperationId, bool>,
+    /// The first operation that waits, and the location it waits for.
+    waits: Option<(Arc<Request>, PathBuf)>,
+    /// An operation waits for its location, and no other can run.
+    stalled: bool,
 }
 
 impl Batch {
@@ -40,10 +50,33 @@ impl Batch {
             .collect();
         if !self.active && !new.is_empty() {
             self.work.clear();
+            self.skipped.clear();
         }
         self.active = transfers
             .iter()
             .any(|op| !matches!(op.state, State::Ended(_) | State::Interrupted));
+        self.waits = None;
+        let mut moves = false;
+        for op in &transfers {
+            let waiting_for = match &op.state {
+                State::Running(running) => running.waiting_for.as_ref(),
+                _ => None,
+            };
+            if let Some(location) = waiting_for {
+                self.skipped.insert(op.id, true);
+                if self.waits.is_none() {
+                    self.waits = Some((Arc::clone(&op.request), location.clone()));
+                }
+            } else if let Some(waits) = self.skipped.get_mut(&op.id) {
+                *waits = false;
+            }
+            moves |= match &op.state {
+                State::Running(running) => running.is_active(),
+                State::Preparing | State::Prepared(_) | State::Cancelling => true,
+                _ => false,
+            };
+        }
+        self.stalled = self.waits.is_some() && !moves;
         for op in &transfers {
             if !self.work.contains_key(&op.id) && !new.contains(&op.id) {
                 continue;
@@ -125,8 +158,12 @@ impl Batch {
         }
         let mut result = Measure { done: 0, total: 0 };
         let mut unit = None;
-        for contribution in self.work.values() {
+        for (id, contribution) in &self.work {
             let Some(contribution) = contribution else {
+                // The bar still measures the others while this one waits.
+                if self.skipped.get(id) == Some(&true) {
+                    continue;
+                }
                 return Bar::Moving;
             };
             if contribution.measure.total == 0 {
@@ -148,5 +185,72 @@ impl Batch {
         } else {
             Bar::Measured(result)
         }
+    }
+
+    /// The operation that waits for a location, and the location.
+    pub(crate) fn waits(&self) -> Option<(&Request, &Path)> {
+        let (request, location) = self.waits.as_ref()?;
+        Some((&**request, location.as_path()))
+    }
+
+    /// The skipped operations' piece of the bar, which follows the queue:
+    /// what was done up to them, what they still have to do, then what the
+    /// operations after them did.
+    pub(crate) fn gap(&self) -> Option<Gap> {
+        /// The least length of the piece that waits, so it stays visible,
+        /// and its length while the size is unknown, because no folder is
+        /// read to find it.
+        const SHORT: u64 = 50;
+        if !self.active {
+            return None;
+        }
+        let bar = self.bar();
+        if self.stalled {
+            return Some(Gap::rest(bar));
+        }
+        let first = *self.skipped.keys().next()?;
+        let Bar::Measured(all) = bar else {
+            return self.waits.is_some().then_some(Gap {
+                start: 0,
+                stuck: SHORT,
+                end: SHORT,
+                done: SHORT,
+            });
+        };
+        let (mut before, mut waits, mut resumed) = (0, 0, 0);
+        for (id, contribution) in &self.work {
+            let Some(Contribution { measure, .. }) = contribution else {
+                continue;
+            };
+            let skipped = self.skipped.get(id);
+            if *id < first || skipped.is_some() {
+                before += measure.done;
+            }
+            let left = measure.total.saturating_sub(measure.done);
+            match skipped {
+                Some(true) => waits += left,
+                Some(false) => resumed += left,
+                None => {}
+            }
+        }
+        let others = all.total.saturating_sub(waits);
+        if self.waits.is_some() {
+            waits = waits.max(others.saturating_mul(SHORT) / (Gap::WHOLE - SHORT));
+        }
+        let whole = others.saturating_add(waits);
+        let at = |place| {
+            Measure {
+                done: place,
+                total: whole,
+            }
+            .share()
+        };
+        Some(Gap {
+            start: at(before),
+            stuck: at(before + waits),
+            end: at(before + waits + resumed),
+            done: at(waits + resumed + all.done),
+        })
+        .filter(|gap| gap.end > gap.start)
     }
 }

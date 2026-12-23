@@ -12,6 +12,7 @@ use crate::conflicts::{Decision, Rule, Wanted, decide};
 use crate::copy::Source;
 use crate::delete::{Disposition, remove};
 use crate::listing::{LISTING_WORDS, join, kind, list, read_names};
+use crate::location::Reach;
 use crate::names::Kind;
 use crate::operation::{Listed, Pause, Progress, Reason};
 use crate::place::{Placed, Placing, Target, place};
@@ -23,6 +24,8 @@ pub(crate) struct Moving<'a> {
     pub(crate) rule: Rule,
     pub(crate) cancel: &'a AtomicBool,
     pub(crate) pause: &'a Pause,
+    /// Stops the move when a location went away.
+    pub(crate) reach: &'a Reach,
     pub(crate) progress: &'a Progress,
 }
 
@@ -43,7 +46,7 @@ pub(crate) fn move_by_rename(
     };
     for source in sources {
         moving.pause.wait(moving.cancel);
-        if run.cancelled() {
+        if run.stopped() {
             break;
         }
         let selected = source.selected;
@@ -96,8 +99,8 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn cancelled(&self) -> bool {
-        self.moving.cancel.load(Ordering::Relaxed)
+    fn stopped(&self) -> bool {
+        self.moving.cancel.load(Ordering::Relaxed) || self.moving.reach.is_lost()
     }
 
     fn list_entry(&mut self, path: &[u16], reason: Reason) {
@@ -106,6 +109,9 @@ impl Run<'_> {
     }
 
     fn fail(&mut self, path: &[u16], error: u32) {
+        if self.moving.reach.loses(error) {
+            return;
+        }
         self.list_entry(path, Reason::Failed(error));
     }
 
@@ -247,7 +253,7 @@ impl Run<'_> {
         }
         for child in children {
             self.moving.pause.wait(self.moving.cancel);
-            if self.cancelled() {
+            if self.stopped() {
                 return false;
             }
             let child = match child {
@@ -264,7 +270,9 @@ impl Run<'_> {
                 .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
             let (tag, entry) = match opened {
                 Ok(opened) => opened,
-                Err(error) if is_gone(error.code) => continue,
+                Err(error) if is_gone(error.code) && !self.moving.reach.loses(error.code) => {
+                    continue;
+                }
                 Err(error) => {
                     self.fail(&path, error.code);
                     emptied = false;

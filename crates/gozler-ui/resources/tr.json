@@ -891,6 +891,8 @@
     "several_folders": "Birkaç klasör",
     "several_folders_inline": "birkaç klasör",
     "paused": "Duraklatıldı",
+    "copy_waits": "{0} yanıt vermiyor. Yanıt verdiğinde kopyalama devam eder.",
+    "transfer_waits": "{0} yanıt vermiyor. Yanıt verdiğinde aktarım devam eder.",
     "percent": "%{0}",
     "per_second": "{0}/sn",
     "items_per_second_one": "{0} öğe/sn",

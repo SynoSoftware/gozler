@@ -16,6 +16,7 @@ use super::{Comparison, ComparisonEntry, ComparisonSummary, SyncAction};
 use crate::delete::{Disposition, remove};
 use crate::identity::{Identity, PathTrie};
 use crate::listing::{self, BACKSLASH, LISTING_WORDS, join};
+use crate::location::Location;
 use crate::names::fold;
 use crate::operation::{Destination, End, Listed, Pause, Reason, Refusal, Request, Total};
 use crate::receive::{plain, verbatim};
@@ -287,13 +288,13 @@ impl Root {
 
 impl Roots {
     pub(crate) fn open(
-        source: &Path,
-        destination: &Path,
+        source_path: &Path,
+        destination_path: &Path,
         mirror: bool,
     ) -> Result<(Plan, Self), Refusal> {
         let read = || {
-            let source = Root::open(source)?;
-            let destination = Root::open(destination)?;
+            let source = Root::open(source_path)?;
+            let destination = Root::open(destination_path)?;
             Ok::<_, u32>((source, destination))
         };
         let (source, destination) = read().map_err(Refusal::ComparisonFailed)?;
@@ -304,13 +305,16 @@ impl Roots {
         if sources.covers(&destination.resolved) || destinations.covers(&source.resolved) {
             return Err(Refusal::SynchronizationRootsOverlap);
         }
-        let disks = read_volume(source.resolved.volume())
-            .disks
-            .into_iter()
-            .chain(read_volume(destination.resolved.volume()).disks)
-            .collect();
+        let locations = [
+            (source_path, source.resolved.volume()),
+            (destination_path, destination.resolved.volume()),
+        ]
+        .map(|(path, volume)| {
+            let path: Vec<u16> = path.as_os_str().encode_wide().collect();
+            Location::new(&path, volume, read_volume(volume).disks)
+        });
         Ok((
-            Plan::new(disks),
+            Plan::of(locations.into()),
             Self {
                 source,
                 destination,

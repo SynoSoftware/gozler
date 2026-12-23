@@ -891,6 +891,8 @@
     "several_folders": "Varias carpetas",
     "several_folders_inline": "varias carpetas",
     "paused": "En pausa",
+    "copy_waits": "{0} no responde. La copia continuará cuando responda.",
+    "transfer_waits": "{0} no responde. La transferencia continuará cuando responda.",
     "percent": "{0} %",
     "per_second": "{0}/s",
     "items_per_second_one": "{0} elemento/s",
