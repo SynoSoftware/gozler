@@ -574,6 +574,20 @@ impl RowPhase {
         };
         RowButtons { run, end }
     }
+
+    /// What the `Delete` key does to the row. It only takes work off the
+    /// queue that has not started: a stray key must not leave a copy half
+    /// done, and Dismiss cannot be undone, so those need the button or the
+    /// menu.
+    pub(crate) fn delete_key(self) -> Option<QueueAction> {
+        match self {
+            RowPhase::Waiting | RowPhase::Starting => Some(QueueAction::Cancel),
+            RowPhase::Running { .. }
+            | RowPhase::Interrupted
+            | RowPhase::Completed { .. }
+            | RowPhase::Cancelling => None,
+        }
+    }
 }
 
 /// The queue's header buttons for the selected row.
@@ -3022,6 +3036,45 @@ mod tests {
         );
         assert_eq!(relative_to(r"C:\a.txt", r"C:\"), "a.txt");
         assert_eq!(relative_to(r"D:\a.txt", r"C:\Photos"), r"D:\a.txt");
+    }
+
+    /// A copy that makes room for another one looks as if it waits, but it
+    /// has started, so a stray `Delete` would leave it half done.
+    #[test]
+    fn delete_never_cancels_a_copy_that_has_started() {
+        let delete_key = |state| {
+            let operation = Operation {
+                id: OperationId::for_tests(1),
+                request: Arc::new(Request::Copy {
+                    policy: gozler_fileops::Policy::default(),
+                    sources: vec![PathBuf::from(r"C:\f\a")],
+                    destination: Destination::Folder(PathBuf::from(r"D:\Backup")),
+                }),
+                folder: SourcesFolder::Shared(r"C:\f".into()),
+                state,
+            };
+            row(&english(), &English, &operation, &[], None)
+                .phase
+                .delete_key()
+        };
+        let made_room = State::Running(Running {
+            phase: gozler_fileops::RunningPhase::Executing,
+            items: 1,
+            bytes: 50,
+            passed: 0,
+            total: None,
+            renames: false,
+            paused: false,
+            yielded: true,
+            current: None,
+        });
+        assert_eq!(delete_key(made_room), None);
+        let not_started = State::Waiting {
+            on: OperationId::for_tests(2),
+            reason: gozler_fileops::Wait::Disk,
+            total: None,
+        };
+        assert_eq!(delete_key(not_started), Some(QueueAction::Cancel));
     }
 
     #[test]

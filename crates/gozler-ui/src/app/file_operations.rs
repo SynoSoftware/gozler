@@ -1999,12 +1999,10 @@ impl WindowProc for Pane {
                         None
                     }
                     QueueNotify::DeleteKey => {
-                        // Dismiss cannot be undone, so only the button
-                        // dismisses, not a key pressed by mistake.
-                        if let Some((id, buttons)) = self.selected_buttons()
-                            && buttons.end == QueueAction::Cancel
+                        if let Some((id, Some(action))) =
+                            self.selected_row(|row, _| (row.id, row.phase.delete_key()))
                         {
-                            self.act(id, QueueAction::Cancel);
+                            self.act(id, action);
                         }
                         None
                     }
