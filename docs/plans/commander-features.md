@@ -34,15 +34,17 @@ The command bar request changes the inherited decision in `DESIGN.md`'s
 "Not planned" section. Other entries below remain proposals where they
 extend that list. On delivery, update the corresponding design and help;
 until then, the existing behavior sections describe the shipped app.
-Shares, FTP and archives as folders remain outside this roadmap. A typed
+FTP and archives as folders remain outside this roadmap. This PC, Network and
+connected devices are scheduled (owner, 2026-12-22); see
+[locations that do not answer](locations-that-do-not-answer.md). A typed
 command does not itself add browsing support for another kind of location.
 
 ## Existing behavior to build on
 
-- Commander already browses folders, opens drive and recent-folder menus,
+- Commander already browses folders, opens drive and favorites menus,
   searches names through the service, and has quick search that focuses a
-  matching row. It does not yet have a command bar, per-panel Back/Forward
-  history, favorites or tabs.
+  matching row. Each panel has Back and Forward, a filter and tabs. It does
+  not yet have a command bar.
 - Copy, Move, rename through Move, Delete, New folder, Synchronize, View,
   selection masks and ordinary list selection already have owners. Extend
   them rather than adding another file-operation engine or selection model.
@@ -50,14 +52,8 @@ command does not itself add browsing support for another kind of location.
   already reopen their saved folders. File operations already have progress,
   pause/resume, cancellation, reports and recovery after interruption.
   These are existing capabilities, not new backlog entries.
-- `F4 Edit` is present but disabled. It is a planned placeholder, not a
-  working editor command.
-- Search already has clipboard commands. Commander currently leaves
-  `Ctrl+C`, `Ctrl+X` and `Ctrl+V` to text boxes; adding them for panel entries
-  is an extension of the existing commands, not a second clipboard path.
-- Commander can drag entries out but accepts no incoming drop. Its context
-  menu has Open, View, Copy, Move, Delete and Properties, without a distinct
-  Rename or Open with command. It has no built-in ZIP creation/extraction.
+- Commander's context menu has no Open with command. It has no built-in ZIP
+  creation/extraction.
 
 ## Everyday-user assessment
 
@@ -70,20 +66,14 @@ not an observed user study or a live visual/accessibility test.
 The first roadmap overemphasized specialist commands. The strongest gaps
 are completing familiar operations and reducing repeated navigation:
 
-- **"Let me move this the usual way."** Panel clipboard commands, a named
-  Rename action and incoming drag-and-drop remove daily detours. Reuse the
-  working engines behind them.
-- **"Let me get back to where I was."** Back/Forward, visible history,
-  favorites and tabs serve repeated work better than another search command.
-- **"Let me find the file in this folder."** A local quick filter complements
-  quick search and indexed recursive search; its scope must be clear.
-- **"Let me use the file."** Open with, Edit, New file, ZIP extraction and
+- **"Let me get back to where I was."** Favorites serve repeated work better
+  than another search command.
+- **"Let me use the file."** Open with, New file, ZIP extraction and
   ZIP creation complete common handoffs to editors and other people.
 
 The command bar remains first because the owner specifically requested it.
-For a broad Windows audience without that requirement, clipboard, Rename
-and navigation would lead. Tabs move ahead of bulk rename, checksums and
-branch view. All orders after the command bar remain recommendations.
+For a broad Windows audience without that requirement, favorites would
+lead. All orders after the command bar remain recommendations.
 
 ### Recovery is a product decision
 
@@ -110,13 +100,13 @@ extension of this roadmap.
 | Order | User task | First useful scope | Reference |
 |---|---|---|---|
 | 1 | Run a command here | Command bar, terminal launch, recall, completion and focused-name/path insertion | Owner request; TC command-line commands |
-| 2 | Copy or move the familiar way | Panel Cut/Copy/Paste, Copy name/path, and Paste on the empty-area menu | Windows clipboard; `cm_CopyToClipboard`, `cm_CopyNamesToClip` |
-| 3 | Rename this file | A visible Rename command and F2 in a panel, selecting the name without its extension; use the existing rename operation | Windows F2; `cm_RenameSingleFile` |
-| 4 | Return to a folder | Per-panel Back/Forward, history menu and saved favorites; visible navigation commands as well as keys | `cm_DirectoryHotlist`, `cm_DirectoryHistory`, `cm_GotoPreviousDir` |
-| 5 | Narrow this folder | Quick filter with visible scope, counts and Esc to restore the listing | `cm_QuickFilter` |
-| 6 | Drop files here | Receive files from Explorer and the other panel, on a folder or the shown folder's empty area | TC drag-and-drop; existing Search drop owner |
-| 7 | Keep several places open | Native folder tabs on either side, with each tab's navigation/view state | Windows tabs; TC folder tabs |
-| 8 | Open or create a document | Open with, Show in File Explorer, working F4 Edit and New text file | Windows app chooser; `cm_Edit`, `cm_EditNewFile` |
+| 2 | Copy or move the familiar way | Done: Cut, Copy, Paste, Copy path and Copy name (DESIGN.md: Copy, Commands in Commander mode) | Windows clipboard; `cm_CopyToClipboard`, `cm_CopyNamesToClip` |
+| 3 | Rename this file | Rename in the row with F2 (DESIGN.md: Rename) | Windows F2; `cm_RenameSingleFile` |
+| 4 | Return to a folder | Done (DESIGN.md: Back and Forward, Favorites) | `cm_DirectoryHotlist`, `cm_DirectoryHistory`, `cm_GotoPreviousDir` |
+| 5 | Narrow this folder | Done (DESIGN.md: Filter) | `cm_QuickFilter` |
+| 6 | Drop files here | Done (DESIGN.md: Dragging) | TC drag-and-drop; existing Search drop owner |
+| 7 | Keep several places open | Done (DESIGN.md: Tabs) | Windows tabs; TC folder tabs |
+| 8 | Open or create a document | Open with and New text file. Explore and F4 Edit are done (DESIGN.md: Commands in Commander mode) | Windows app chooser; `cm_Edit`, `cm_EditNewFile` |
 | 9 | Unpack a download or send a bundle | Extract ZIP to a chosen folder and create a ZIP from selected entries | Windows ZIP workflow; TC pack/unpack commands |
 | 10 | Arrange the two working folders | Swap panels and show the active folder in the other panel | `cm_Exchange`, `cm_MatchSrc` |
 | 11 | Select and reselect entries | Select with the mouse, and the selection commands in a search panel, as [Selection commands](#selection-commands) says. The other selection commands are done (DESIGN.md: Selecting entries) | Configuration > Operation: Select by clicking on icon, rubber band selection |
@@ -125,9 +115,9 @@ extension of this roadmap.
 | 14 | Check a download or copied bundle | Create/verify checksum files and report mismatches or unreadable files | `cm_CRCcreate`, `cm_CRCcheck` |
 | 15 | Find descendants in one list | Indexed branch view with truthful completeness | `cm_DirBranch` |
 
-The first complete everyday-use milestone is clipboard, Rename,
-navigation, filtering and incoming drops, alongside the requested command
-bar. Tabs, document actions and ZIP workflows follow. The specialist
+The first complete everyday-use milestone, clipboard, Rename, navigation,
+filtering and incoming drops, is done but for the requested command bar,
+and so are tabs. Document actions and ZIP workflows follow. The specialist
 entries remain useful, but do not displace these basics.
 
 ## First delivery: the command bar
@@ -182,35 +172,8 @@ only of the new bar and its history state for later owner review.
 
 ## Boundaries for the following features
 
-- **Navigation:** keep history with the panel, and later with its tab;
-  favorite folders are shared saved choices. New navigation after Back
-  replaces the forward branch. Going Back restores the prior location,
-  focus and view where they still exist. Commander currently uses Alt+Left
-  to show Search; introducing Back must update that reservation and keep
-  Show Search available through its existing command.
-- **Clipboard and Rename:** keep text editing separate from entry actions.
-  Capture entry identities once, use the existing clipboard and operation
-  owners, and expose the same commands in menus and keys. A one-entry Rename
-  keeps its parent fixed, preserves focus on success and reports a collision
-  without replacing another file. F6 retains its existing Move behavior.
-- **Incoming drops:** extend Search's existing OLE intake and operation
-  routing. The pointer chooses the destination panel; a folder row targets
-  that folder and empty space targets the shown folder. Do not use whichever
-  panel happened to be active before the drag. Keep source lifetime,
-  copy/move feedback, cancellation and late hover results under their
-  existing owners. A search panel's empty area is not an implicit destination.
-- **Quick filter:** narrow the current folder's entries, rather than start
-  a recursive service search. Keep quick search's focus-only behavior
-  distinct. Preserve selection by entry identity across filter changes;
-  commands target only visible selected entries, or the visible focused
-  row when none are selected there. Counts distinguish visible selection
-  from retained hidden marks, so Delete cannot include unseen entries.
-  Large passes use the work owner and superseded results cannot change
-  a newer view.
 - **Document actions:** reuse launch and file-operation owners. Open with
-  uses Windows' app chooser, while F4 uses the chosen editor. Show in File
-  Explorer is an escape route for shell-specific tasks; it does not require
-  hosting every shell extension in this process. New file creation must not
+  uses Windows' app chooser. New file creation must not
   overwrite an existing name. Keep each command's input and target explicit.
 - **ZIP:** begin with create/extract commands, not archives as navigable
   panels or a plugin system. Select a supported platform or installed-tool
@@ -227,10 +190,6 @@ only of the new bar and its history state for later owner review.
   validation, execution, partial failure and recovery, including a rename
   that crosses another selected name. Do not implement rename integrity
   in the dialog.
-- **Tabs:** use the native tab control and existing panel state. A tab owns
-  its view and pending-result identity; closing it invalidates late replies.
-  Preserve the existing operation and clipboard lifetimes independently
-  of tabs.
 - **Comparison and checksums:** comparison launch reuses the process owner.
   Hashing uses background file reads with cancellation and reports partial
   failure. Metadata equality does not establish equal file contents;

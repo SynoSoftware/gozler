@@ -8,6 +8,7 @@ use super::super::dialogs::{NewFolder, SelectFiles, TransferMode, TransferStart}
 use super::super::icons::Changed;
 use super::super::work::{Load, Loaded, Save, Source};
 use super::favorites::{self, FAVORITE_IDS};
+use super::rename::{Renaming, cleared};
 use super::selection::{Origin, Scroll};
 use super::{MainWindow, MeasuredColumn, ModalStep, Selected, Timer, command_title, measure_fits};
 use crate::core::captions::{self, DialogCaptions, PanelCaptions};
@@ -204,6 +205,7 @@ impl PanelControls {
         };
         controls.list.focus_on_click()?;
         controls.list.ask_before_selecting()?;
+        controls.list.allow_name_edits()?;
         Ok(controls)
     }
 
@@ -333,6 +335,7 @@ pub(super) struct Panels {
     pub(super) sides: [PanelControls; 2],
     /// Search stays visible until both panels have their initial listings.
     entering: RefCell<Option<Entering>>,
+    pub(super) renaming: Renaming,
 }
 
 struct Entering {
@@ -352,6 +355,7 @@ impl Panels {
                 PanelControls::create(parent, Side::Right)?,
             ],
             entering: RefCell::new(None),
+            renaming: Renaming::default(),
         })
     }
 }
@@ -372,7 +376,9 @@ impl Panels {
         if self.tabs_clicked(window, event) {
             return true;
         }
-        if let Some(side) = self.panel_search(event.sender()) {
+        if self.name_box(event.sender()).is_some() {
+            self.name_typed(window, hwnd, event.sender());
+        } else if let Some(side) = self.panel_search(event.sender()) {
             let search = self.panel(side).search;
             if search.changed(event) {
                 self.on_panel_search_text(window, hwnd, side);
@@ -531,9 +537,14 @@ impl Panels {
         scroll: Scroll,
         keep_action: bool,
     ) {
+        let count = window.model.borrow().panels().panel(side).count();
+        let paused = (shown != place || self.panel(side).list.count() != count)
+            .then(|| self.pause_name_edit(side))
+            .flatten();
+        let unselected = paused.as_ref().map(|_| cleared(shown));
         window.show_native_place(
             List::Panel(side),
-            shown,
+            unselected.as_ref().unwrap_or(shown),
             place,
             Origin::Remap {
                 keep_action,
@@ -541,6 +552,9 @@ impl Panels {
             },
         );
         self.show_panel_sort(window, side);
+        if let Some(edit) = paused {
+            self.resume_name_edit(window, side, edit);
+        }
     }
 
     /// Shows everything of `side` but its rows: the drive button, the path
@@ -1699,6 +1713,7 @@ impl Panels {
             .or(self.panel_search(target))
             .or(self.panel_filter(target))
             .or(self.panel_look_in(target))
+            .or(self.name_box(target))
         else {
             return false;
         };
@@ -2153,6 +2168,11 @@ impl Panels {
                 }
                 None
             }
+            ListNotify::NameEdited(typed) => {
+                self.name_edited(window, hwnd, side, typed);
+                // The row keeps its name until the rename has run.
+                Some(LRESULT(0))
+            }
             ListNotify::BeginDrag => {
                 self.close_quick_search_of(window, side);
                 window.drag_selected(hwnd, List::Panel(side));
@@ -2428,11 +2448,7 @@ impl Panels {
             Some((name, folder)) if moves && !text.is_empty() => {
                 let start = units(&text);
                 text.push_str(name);
-                let stem = match name.rfind('.') {
-                    Some(dot) if dot > 0 && !folder => &name[..dot],
-                    _ => name,
-                };
-                (start, start + units(stem))
+                (start, start + units(panel::stem(name, *folder)))
             }
             _ => (0, units(&text)),
         };

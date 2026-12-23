@@ -20,8 +20,8 @@ use super::panel::same_folder;
 use super::text::{Numbers, Strings, bytes, name_of, without_access_key};
 use gozler_fileops::names::fold;
 use gozler_fileops::{
-    Destination, End, Listed, Lookup, NoRoom, Operation, OperationId, Outcome, Reason, Refusal,
-    Request, Running, Shortfalls, SourcesFolder, State, Total,
+    Destination, End, InUse, Listed, Lookup, NoRoom, Operation, OperationId, Outcome, Reason,
+    Refusal, Request, Running, Shortfalls, SourcesFolder, State, Total,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -717,24 +717,37 @@ pub(crate) fn glyph_of(request: &Request) -> Glyph {
     }
 }
 
-/// The entry and its new name when `request` moves one entry to a new name
-/// in its own folder, which renames it, as `F6` with a new name does
-/// (DESIGN.md: Copy and Move).
+/// The entry and its new name when `request` renames one entry in its own
+/// folder: a move to a new name, as `F6` with one makes (DESIGN.md: Copy and
+/// Move), or a batch of that entry alone whose new name is kept as asked, as
+/// Rename makes (DESIGN.md: Rename). A batch that numbers a taken name can
+/// give another name, so it does not read as one.
 fn renamed(request: &Request) -> Option<(String, String)> {
-    let Request::Move {
-        sources,
-        destination: Destination::Named { folder, name },
-        ..
-    } = request
-    else {
-        return None;
-    };
-    let [source] = sources.as_slice() else {
-        return None;
-    };
-    let source = text_of(source);
-    (same_folder(parent_of(&source), &text_of(folder)))
-        .then(|| (source, name.to_string_lossy().into_owned()))
+    match request {
+        Request::Move {
+            sources,
+            destination: Destination::Named { folder, name },
+            ..
+        } => {
+            let [source] = sources.as_slice() else {
+                return None;
+            };
+            let source = text_of(source);
+            (same_folder(parent_of(&source), &text_of(folder)))
+                .then(|| (source, name.to_string_lossy().into_owned()))
+        }
+        Request::Rename {
+            entries,
+            in_use: InUse::Fail,
+        } => {
+            let [entry] = entries.as_slice() else {
+                return None;
+            };
+            let name = text_of(&entry.name);
+            (!name.contains('\\')).then(|| (text_of(&entry.path), name))
+        }
+        _ => None,
+    }
 }
 
 /// The icons the queue list shows, in the order [`icon_index`] numbers.
@@ -2898,8 +2911,8 @@ mod tests {
         );
     }
 
-    /// `F6` renames by moving the entry to a new name in its own folder, and
-    /// the window has no other rename, so only that move can read as one.
+    /// `F6` renames by moving the entry to a new name in its own folder, so
+    /// that move reads as a rename and no other does.
     /// A cancelled rename did nothing, and Keep both may have written a
     /// numbered name that the window does not know, so neither line names
     /// the new name.
@@ -2947,6 +2960,40 @@ mod tests {
                 r"Moved 1 item to D:\g\report-old.pdf"
             );
         }
+    }
+
+    /// Rename of one entry names both names, as `F6`'s does. Multi-Rename can
+    /// number a taken name, so its line counts and never names a name that
+    /// the entry may not have.
+    #[test]
+    fn only_a_rename_that_keeps_the_typed_name_says_it() {
+        let line = |in_use| {
+            let request = Request::Rename {
+                entries: vec![gozler_fileops::Rename::new(
+                    PathBuf::from(r"C:\f\report.pdf"),
+                    PathBuf::from("report-old.pdf"),
+                )],
+                in_use,
+            };
+            let ended = StatusOperation::Ended {
+                id: OperationId::for_tests(1),
+                request: Arc::new(request),
+                outcome: Arc::new(Outcome {
+                    succeeded: true,
+                    end: End::Complete,
+                    items: 1,
+                    completed: 1,
+                    bytes: 0,
+                    listed: Vec::new(),
+                    shortfalls: Shortfalls::default(),
+                    renamed: Vec::new(),
+                }),
+                numbered: false,
+            };
+            status_line(&english(), &English, &ended, None).0
+        };
+        assert_eq!(line(InUse::Fail), "Renamed report.pdf to report-old.pdf");
+        assert_eq!(line(InUse::Number), "Renamed 1 item");
     }
 
     /// An operation stays in the queue until the window reports it, and a

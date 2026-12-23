@@ -33,7 +33,7 @@ const SMALL_WORDS: [&str; 19] = [
 ];
 
 /// The longest name Windows takes, in UTF-16 units.
-const LONGEST_NAME: usize = 255;
+pub(crate) const LONGEST_NAME: usize = 255;
 
 /// The dialog's fields: everything that makes the new names, as a saved
 /// rename holds them.
@@ -675,7 +675,7 @@ fn checked(made: &str, depth: impl FnOnce() -> usize) -> Result<String, Invalid>
             out.push_str(name);
             continue;
         }
-        let name = typed::folder_name(name).map_err(|refusal| match refusal {
+        let name = typed::entry_name(name).map_err(|refusal| match refusal {
             Refusal::Characters => Invalid::Characters,
             Refusal::Reserved(name) => Invalid::Reserved(name),
         })?;

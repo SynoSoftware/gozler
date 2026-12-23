@@ -592,6 +592,11 @@ impl MainWindow {
     }
 
     pub(super) fn selection_changed(&self, list: List, change: RowsChange) -> bool {
+        if let List::Panel(side) = list
+            && self.controls().panels.edits_name(side)
+        {
+            return false;
+        }
         let mut native = self.native_selection(list).borrow_mut();
         if native.applying {
             // A change between two slices of the writes is the person's: a

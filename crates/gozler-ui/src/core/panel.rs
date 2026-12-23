@@ -1842,6 +1842,15 @@ pub(crate) fn join(folder: &str, name: &str) -> String {
     }
 }
 
+/// `name` without its extension, which only a file has; a name that starts
+/// with its only dot has none.
+pub(crate) fn stem(name: &str, is_folder: bool) -> &str {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && !is_folder => &name[..dot],
+        _ => name,
+    }
+}
+
 /// The name at the end of `path`.
 pub(crate) fn last_name(path: &str) -> &str {
     path.trim_end_matches('\\')
@@ -3093,6 +3102,18 @@ impl Panels {
             Row::Entry(_) => panel.chosen_entry(row),
             Row::Result(item) => Some(ChosenEntry::of_result(item)),
         }
+    }
+
+    /// The row of `side` that shows the entry `path`: any row of a folder
+    /// panel, but only the focused one of a search panel, whose rows have no
+    /// index by name.
+    pub(crate) fn row_showing(&self, side: Side, path: &[u16]) -> Option<u64> {
+        let panel = self.panel(side);
+        if self.focused(side).is_some_and(|entry| entry.path == path) {
+            return panel.focused;
+        }
+        let name = path.strip_prefix(panel.wide_path_of(&[]).as_slice())?;
+        panel.row_of(&Name::of(name.iter().copied().collect()), None)
     }
 
     /// Whether `row` of `side` can be selected: a folder panel's entry,

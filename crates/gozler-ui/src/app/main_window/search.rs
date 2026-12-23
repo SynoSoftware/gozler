@@ -435,6 +435,7 @@ impl Search {
             ListNotify::Focused
             | ListNotify::Unfocused
             | ListNotify::Clicked
+            | ListNotify::NameEdited(_)
             | ListNotify::Other => None,
         }
     }

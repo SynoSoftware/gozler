@@ -800,11 +800,35 @@ impl DialogProc for Transfer {
 }
 
 /// What a message box says about a typed name that Windows refuses.
-fn refusal_text(refusal: &Refusal, characters: &str, reserved: &str) -> String {
+pub(super) fn refusal_text(refusal: &Refusal, characters: &str, reserved: &str) -> String {
     match refusal {
         Refusal::Characters => characters.to_owned(),
         Refusal::Reserved(name) => reserved.replace("{0}", name),
     }
+}
+
+/// Takes out of `name` the characters that no name holds, as they are typed;
+/// whether it held one, which the caller's balloon then explains, as File
+/// Explorer does.
+pub(super) fn refuse_characters(name: Edit) -> bool {
+    let text = name.text();
+    if text.chars().all(typed::allowed_in_name) {
+        return false;
+    }
+    // The caret stays after the characters before it that are kept.
+    let caret = name.selection().1;
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let refused_before = char::decode_utf16(units[..caret.min(units.len())].iter().copied())
+        .filter(|c| c.as_ref().is_ok_and(|c| !typed::allowed_in_name(*c)))
+        .count();
+    let kept: String = text
+        .chars()
+        .filter(|c| typed::allowed_in_name(*c))
+        .collect();
+    name.hwnd().set_text(&kept);
+    let caret = caret - refused_before;
+    name.select(caret, caret);
+    true
 }
 
 /// Commander mode's New folder…: the new folder's name (DESIGN.md: New folder).
@@ -851,31 +875,6 @@ impl<'a> NewFolder<'a> {
             NewFolder::name(dialog).is_none_or(|name| typed::trimmed(&name.text()).is_empty());
         dialog::set_ok_enabled(dialog, !empty);
     }
-
-    /// Takes out the characters that no name holds as they are typed, and
-    /// says why in the balloon, as File Explorer does.
-    fn refuse_characters(&self, name: Edit) {
-        let text = name.text();
-        if text.chars().all(typed::allowed_in_name) {
-            return;
-        }
-        // The caret stays after the characters before it that are kept.
-        let caret = name.selection().1;
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let refused_before = char::decode_utf16(units[..caret.min(units.len())].iter().copied())
-            .filter(|c| c.as_ref().is_ok_and(|c| !typed::allowed_in_name(*c)))
-            .count();
-        let kept: String = text
-            .chars()
-            .filter(|c| typed::allowed_in_name(*c))
-            .collect();
-        name.hwnd().set_text(&kept);
-        let caret = caret - refused_before;
-        name.select(caret, caret);
-        if let Some(balloon) = self.balloon.get() {
-            balloon.show(name.hwnd(), &self.characters);
-        }
-    }
 }
 
 impl DialogProc for NewFolder<'_> {
@@ -893,8 +892,11 @@ impl DialogProc for NewFolder<'_> {
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
         match message {
             DialogMessage::Edited { .. } => {
-                if let Some(name) = NewFolder::name(dialog) {
-                    self.refuse_characters(name);
+                if let Some(name) = NewFolder::name(dialog)
+                    && refuse_characters(name)
+                    && let Some(balloon) = self.balloon.get()
+                {
+                    balloon.show(name.hwnd(), &self.characters);
                 }
                 NewFolder::update_ok(dialog);
                 true
@@ -904,7 +906,7 @@ impl DialogProc for NewFolder<'_> {
                     return true;
                 };
                 // A pasted name reaches here with any character.
-                let text = match typed::folder_name(&name.text()) {
+                let text = match typed::entry_name(&name.text()) {
                     Ok(chosen) => match (self.shown_name)(&chosen) {
                         Some(shown) => self.exists.replace("{0}", &shown),
                         None => {

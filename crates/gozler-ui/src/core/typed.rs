@@ -20,7 +20,7 @@ pub(crate) enum Refusal {
     Reserved(String),
 }
 
-/// Whether a name may hold `c`, as New folder's box checks it while the
+/// Whether a name may hold `c`, as New folder's box and Rename's check it while the
 /// person types.
 pub(crate) fn allowed_in_name(c: char) -> bool {
     !c.is_control() && !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
@@ -32,8 +32,8 @@ pub(crate) fn trimmed(name: &str) -> &str {
     name.trim_end_matches(['.', ' '])
 }
 
-/// New folder's name, trimmed.
-pub(crate) fn folder_name(typed: &str) -> Result<String, Refusal> {
+/// The name typed for a new folder or a renamed entry, trimmed.
+pub(crate) fn entry_name(typed: &str) -> Result<String, Refusal> {
     if !typed.chars().all(allowed_in_name) {
         return Err(Refusal::Characters);
     }
@@ -146,13 +146,13 @@ mod tests {
     /// changed or refused before it reaches the engine.
     #[test]
     fn a_name_is_trimmed_and_a_device_or_a_character_is_refused() {
-        assert_eq!(folder_name("Photos. . "), Ok("Photos".to_owned()));
+        assert_eq!(entry_name("Photos. . "), Ok("Photos".to_owned()));
         assert_eq!(
-            folder_name("Nul.txt"),
+            entry_name("Nul.txt"),
             Err(Refusal::Reserved("Nul.txt".to_owned()))
         );
-        assert_eq!(folder_name("COM10"), Ok("COM10".to_owned()));
-        assert_eq!(folder_name("a?b"), Err(Refusal::Characters));
+        assert_eq!(entry_name("COM10"), Ok("COM10".to_owned()));
+        assert_eq!(entry_name("a?b"), Err(Refusal::Characters));
         assert_eq!(
             resolve(r"D:\Backup\lpt1\x", None),
             Err(Refusal::Reserved("lpt1".to_owned()))

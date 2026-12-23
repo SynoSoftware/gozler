@@ -4,6 +4,7 @@
 //! The trampoline decodes every message whose parameters carry a pointer, so
 //! no handler outside this module dereferences one.
 
+use super::controls::ListView;
 use super::keys::key_of;
 use super::menu::Accelerators;
 use super::notify::{Command, Notification};
@@ -32,7 +33,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL,
-    VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT,
+    VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DBT_DEVICEQUERYREMOVE,
@@ -52,11 +53,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE,
     WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_DROPFILES,
     WM_ENABLE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_HOTKEY, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NOTIFY,
-    WM_PARENTNOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP,
-    WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WM_HOTKEY, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
+    WM_NOTIFY, WM_PARENTNOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETICON,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
     WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT,
     WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
 };
@@ -725,6 +726,17 @@ fn run_messages(
             {
                 SHIFT_PRESSES.set(SHIFT_PRESSES.get().wrapping_add(1));
             }
+            // The box that edits a name in a list takes each key but Tab
+            // itself: a command's key, such as F8, would act on the list
+            // behind it, and `IsDialogMessageW` would take its Enter and Esc.
+            if (WM_KEYFIRST..=WM_KEYLAST).contains(&msg.message)
+                && msg.wParam.0 != usize::from(VK_TAB.0)
+                && ListView::is_name_box(Hwnd(msg.hwnd))
+            {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                continue;
+            }
             if accelerators().translate(main, &msg) {
                 continue;
             }
@@ -1386,6 +1398,12 @@ fn held(key: VIRTUAL_KEY) -> bool {
 /// was read, as it is while a click gives a control the focus.
 pub(crate) fn left_button_down() -> bool {
     held(VK_LBUTTON)
+}
+
+/// Whether the left or the right mouse button was down when the message
+/// being handled was read, as while a click moves the focus.
+pub(crate) fn click_held() -> bool {
+    held(VK_LBUTTON) || held(VK_RBUTTON)
 }
 
 /// Whether the left or the right mouse button is down now, whichever

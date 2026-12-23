@@ -107,7 +107,10 @@ impl ListView {
     }
 
     /// Opens the list's own box over the name of `row`, which the list
-    /// focuses and selects alone. The list needs the focus.
+    /// focuses and selects alone. The list needs the focus. When the box
+    /// closes, the parent gets [`ListNotify::NameEdited`].
+    ///
+    /// [`ListNotify::NameEdited`]: crate::win::notify::ListNotify::NameEdited
     pub(crate) fn edit_name(self, row: u64) -> Option<Edit> {
         // The box shows only in a list that draws.
         present::release(self.0);

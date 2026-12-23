@@ -73,6 +73,8 @@ pub(crate) enum CommandId {
     /// Compare by content (DESIGN.md: Compare by content).
     Compare,
     MultiRename,
+    /// Commander mode's Rename, in the row (DESIGN.md: Rename).
+    Rename,
     Back,
     Forward,
     /// Commander mode's filter of the panel's folder; [`Self::Filters`] is
@@ -117,7 +119,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    pub(crate) const ALL: [CommandId; 83] = [
+    pub(crate) const ALL: [CommandId; 84] = [
         CommandId::Open,
         CommandId::OpenFileLocation,
         CommandId::ShowInCommander,
@@ -164,6 +166,7 @@ impl CommandId {
         CommandId::Update,
         CommandId::Compare,
         CommandId::MultiRename,
+        CommandId::Rename,
         CommandId::Back,
         CommandId::Forward,
         CommandId::FilterFolder,
@@ -438,6 +441,14 @@ impl CommandId {
                 None,
                 Some(G::Rename),
                 Both,
+            ),
+            C::Rename => (
+                "command.rename",
+                const { &[Keystroke::plain(Key::Function(2))] },
+                rename,
+                None,
+                Some(G::Rename),
+                COMMANDER,
             ),
             C::Synchronize => (
                 "command.synchronize",
@@ -967,6 +978,9 @@ pub(crate) enum Focus {
     PanelSearch {
         text_selected: bool,
     },
+    /// The box in a panel's row in which Rename edits the name, which takes
+    /// every key but `Tab` itself (DESIGN.md: Rename).
+    NameBox,
     /// The box of a panel's filter (DESIGN.md: Filter).
     PanelFilter {
         text_selected: bool,
@@ -1057,6 +1071,13 @@ fn transfer(state: &State) -> bool {
     file_operation(state) && !(state.model.mode() == Mode::Commander && both_search)
 }
 
+/// Rename edits the focused entry's name, whatever is selected
+/// (DESIGN.md: Rename).
+fn rename(state: &State) -> bool {
+    operations_available(state)
+        && panel_of(state).is_some_and(|side| state.model.panels().focused(side).is_some())
+}
+
 /// Cut acts on the chosen entries while a list has the focus, as Copy
 /// does (DESIGN.md: C8); a text box cuts its own text.
 fn cut(state: &State) -> bool {
@@ -1102,7 +1123,7 @@ fn copy(state: &State) -> bool {
         | Focus::PanelSearch { text_selected }
         | Focus::PanelFilter { text_selected } => text_selected,
         Focus::List | Focus::Panel => files(state),
-        Focus::RangeFilter | Focus::LookIn | Focus::Other => false,
+        Focus::RangeFilter | Focus::NameBox | Focus::LookIn | Focus::Other => false,
     }
 }
 
@@ -1517,6 +1538,7 @@ pub(crate) fn control_key(focus: Focus, key: Keystroke) -> Option<KeyAction> {
             | Focus::PathBox { .. }
             | Focus::PanelSearch { .. }
             | Focus::PanelFilter { .. }
+            | Focus::NameBox
             | Focus::LookIn => KeyAction::Panel(PanelKey::OtherPanel),
             _ => KeyAction::MoveTab {
                 backward: key.shift,
@@ -1652,7 +1674,7 @@ fn focus_keys(focus: Focus) -> impl Iterator<Item = &'static (Keystroke, KeyActi
                 )]
             }
         }
-        Focus::Value { .. } | Focus::Other => &[],
+        Focus::Value { .. } | Focus::NameBox | Focus::Other => &[],
     };
     let select: &'static [(Keystroke, KeyAction)] = match focus {
         Focus::List | Focus::Panel => SELECT_KEYS,
@@ -1697,6 +1719,8 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
             Keystroke::ctrl(Key::Letter(b'V')),
             KeyAction::Run(CommandId::Paste),
         ),
+        // Total Commander's rename in the row, beside File Explorer's `F2`.
+        (shift(Key::Function(6)), KeyAction::Run(CommandId::Rename)),
         (
             Keystroke::plain(Key::NumPlus),
             KeyAction::Run(CommandId::SelectFiles),
@@ -2049,6 +2073,7 @@ impl MenuItem {
                 | C::CopyToFolder
                 | C::MoveToFolder
                 | C::MultiRename
+                | C::Rename
                 | C::Delete
                 | C::Paste
                 | C::SearchInThisFolder
@@ -2366,6 +2391,7 @@ fn every_menu() -> Vec<Menu> {
                 run(&[
                     C::CopyToFolder,
                     C::MoveToFolder,
+                    C::Rename,
                     C::MultiRename,
                     C::NewFolder,
                     C::Delete,
@@ -2615,7 +2641,12 @@ pub(crate) fn panel_row_menu(folder: bool) -> Vec<Vec<MenuItem>> {
     }));
     let mut files = run(&[C::Cut, C::Copy, C::CopyAsPath, C::CopyName]);
     files.extend(folder.then_some(MenuItem::PasteInto));
-    files.extend(run(&[C::CopyToFolder, C::MoveToFolder, C::Delete]));
+    files.extend(run(&[
+        C::CopyToFolder,
+        C::MoveToFolder,
+        C::Rename,
+        C::Delete,
+    ]));
     vec![open, files, run(&[C::Explore, C::Properties])]
 }
 
@@ -2983,6 +3014,7 @@ mod tests {
             Focus::PanelSearch {
                 text_selected: false,
             },
+            Focus::NameBox,
             Focus::LookIn,
         ] {
             for key in [tab, back] {

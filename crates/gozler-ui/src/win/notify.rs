@@ -25,11 +25,11 @@ use windows::Win32::UI::Controls::{
     HDN_DIVIDERDBLCLICKW, HDN_ENDDRAG, HDN_ITEMCHANGEDW, LVIF_IMAGE, LVIF_STATE, LVIF_TEXT,
     LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED, LVIS_OVERLAYMASK,
     LVIS_SELECTED, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW, LVM_GETSUBITEMRECT, LVM_GETTEXTBKCOLOR,
-    LVM_GETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINRDRAG, LVN_COLUMNCLICK, LVN_GETDISPINFOW,
-    LVN_GETINFOTIPW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_ODCACHEHINT,
-    LVN_ODFINDITEMW, LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS,
-    NM_RCLICK, NM_SETFOCUS, NMHDR, NMHEADERW, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW,
-    NMLVDISPINFOW, NMLVGETINFOTIPW, NMLVODSTATECHANGE, NMMOUSE,
+    LVM_GETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINRDRAG, LVN_COLUMNCLICK, LVN_ENDLABELEDITW,
+    LVN_GETDISPINFOW, LVN_GETINFOTIPW, LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ITEMCHANGING,
+    LVN_ODCACHEHINT, LVN_ODFINDITEMW, LVN_ODSTATECHANGED, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK,
+    NM_KILLFOCUS, NM_RCLICK, NM_SETFOCUS, NMHDR, NMHEADERW, NMLISTVIEW, NMLVCACHEHINT,
+    NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVGETINFOTIPW, NMLVODSTATECHANGE, NMMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
@@ -141,6 +141,10 @@ pub(crate) enum ListNotify<'a> {
     /// order after this notification, so the handler reads it later.
     ColumnDragEnded,
     ColumnWidthChanged(usize),
+    /// The box of [`ListView::edit_name`] closes: with the text in it after
+    /// `Enter` or when it lost the focus, or `None` after `Esc` or when the
+    /// person typed nothing.
+    NameEdited(Option<String>),
     Other,
 }
 
@@ -254,6 +258,12 @@ impl ListView {
                     } else {
                         ListNotify::Other
                     }
+                }
+                LVN_ENDLABELEDITW => {
+                    let text = (*pointer.cast::<NMLVDISPINFOW>()).item.pszText;
+                    ListNotify::NameEdited(
+                        (!text.is_null()).then(|| String::from_utf16_lossy(text.as_wide())),
+                    )
                 }
                 LVN_ITEMACTIVATE => ListNotify::Activated,
                 LVN_BEGINDRAG | LVN_BEGINRDRAG => ListNotify::BeginDrag,

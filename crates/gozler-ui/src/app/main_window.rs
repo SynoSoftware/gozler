@@ -128,6 +128,7 @@ mod inspector;
 mod key_bar;
 mod multi_rename;
 mod panels;
+mod rename;
 mod search;
 mod selection;
 mod settings;
@@ -594,6 +595,8 @@ enum ModalStep {
     Paired(crate::core::work::Id, LocalService, bool),
     /// A panel's folder could not be opened.
     PanelRefused(panels::Refused),
+    /// Rename's typed name cannot be the entry's.
+    NameRefused(rename::NameRefused),
     /// Gives `Enter` to the first row of `ask`'s search, which `Enter` in
     /// the search box waited for, while the list still shows it.
     EnterFirst(ChunkAsk),
@@ -1967,6 +1970,7 @@ impl MainWindow {
             },
             Some(control) if control == controls.search.list.hwnd() => Focus::List,
             Some(control) if self.controls().panels.panel_list(control).is_some() => Focus::Panel,
+            Some(control) if controls.panels.name_box(control).is_some() => Focus::NameBox,
             // An open list takes Enter itself, to close.
             Some(control)
                 if self
@@ -2106,6 +2110,7 @@ impl MainWindow {
             // Any key or command closes the box first, so F5 after a
             // quick search copies the focused row.
             self.controls().panels.close_quick_search(self);
+            self.controls().panels.finish_name_edit();
         }
         let active = match list {
             List::Panel(side) => side,
@@ -2183,6 +2188,7 @@ impl MainWindow {
                     Focus::List
                     | Focus::RangeFilter
                     | Focus::Panel
+                    | Focus::NameBox
                     | Focus::LookIn
                     | Focus::Other => {
                         return self.copy(hwnd, list, ClipboardFormat::Files);
@@ -2205,6 +2211,7 @@ impl MainWindow {
                     Focus::List
                     | Focus::RangeFilter
                     | Focus::Panel
+                    | Focus::NameBox
                     | Focus::LookIn
                     | Focus::Other => {
                         return match mode {
@@ -2312,6 +2319,7 @@ impl MainWindow {
                 CommandId::MoveToFolder => return self.copy_to_folder(hwnd, true, list),
                 CommandId::Synchronize => return self.synchronize_folders(hwnd, None),
                 CommandId::MultiRename => return self.multi_rename_selected(list),
+                CommandId::Rename => return controls.panels.rename(self, active),
                 CommandId::Delete => return self.delete_selected(hwnd, list),
                 CommandId::NewFolder => {
                     return self.controls().panels.new_folder(self, hwnd, active);
@@ -2601,6 +2609,14 @@ impl MainWindow {
     /// ([`ColumnSizing::scroll_bar_changed`]).
     pub(super) fn set_count(&self, list: List, count: u64) {
         let control = self.list_control(list);
+        // A list with other rows, such as a search's, no longer shows the
+        // entry whose name is edited. A folder's listing closed the box and
+        // opens it again (`Panels::show_place`).
+        if let List::Panel(side) = list
+            && control.count() != count
+        {
+            self.controls().panels.pause_name_edit(side);
+        }
         control.set_count(count);
         let columns = match list {
             List::Search => self.model.borrow().columns().to_vec(),
@@ -2914,6 +2930,9 @@ impl MainWindow {
                 }
                 ModalStep::PanelRefused(refused) => {
                     self.controls().panels.refuse(self, hwnd, refused)
+                }
+                ModalStep::NameRefused(refused) => {
+                    (self.controls().panels).show_name_refused(self, hwnd, refused)
                 }
                 ModalStep::EnterFirst(ask) => {
                     let shown =
