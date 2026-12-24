@@ -208,15 +208,17 @@ pub(crate) enum WearLine {
     FileWritten,
     FolderWritten,
     ProgramWritten,
+    DiskDay,
     DiskWeek,
 }
 
 impl WearLine {
-    pub(crate) const ALL: [WearLine; 5] = [
+    pub(crate) const ALL: [WearLine; 6] = [
         WearLine::FileWrites,
         WearLine::FileWritten,
         WearLine::FolderWritten,
         WearLine::ProgramWritten,
+        WearLine::DiskDay,
         WearLine::DiskWeek,
     ];
 
@@ -227,19 +229,20 @@ impl WearLine {
             WearLine::FileWritten => "file_written",
             WearLine::FolderWritten => "folder_written",
             WearLine::ProgramWritten => "program_written",
+            WearLine::DiskDay => "disk_day",
             WearLine::DiskWeek => "disk_week",
         }
     }
 
     /// The numbers its box takes: writes an hour, GB of 2^30 bytes an
-    /// hour, or times a typical user's week.
+    /// hour, or times the disk's usual day or a typical user's week.
     pub(crate) fn range(self) -> OutOfRange {
         let max = match self {
             WearLine::FileWrites => WearLimits::MOST_WRITES,
             WearLine::FileWritten | WearLine::FolderWritten | WearLine::ProgramWritten => {
                 WearLimits::MOST_GB
             }
-            WearLine::DiskWeek => WearLimits::MOST_FACTOR,
+            WearLine::DiskDay | WearLine::DiskWeek => WearLimits::MOST_FACTOR,
         };
         OutOfRange { min: 1, max }
     }
@@ -276,6 +279,7 @@ impl Default for WearAlarm {
                 WearLine::FileWritten => limit(false, 2),
                 WearLine::FolderWritten => limit(false, 10),
                 WearLine::ProgramWritten => limit(false, 8),
+                WearLine::DiskDay => limit(true, 2),
                 WearLine::DiskWeek => limit(true, 10),
             }),
             ntfs_memory: true,
@@ -304,11 +308,15 @@ impl<'de> Deserialize<'de> for WearAlarm {
                 *alarm.line_mut(line) = limit;
             }
         }
-        // A file from before the warning follows the weekly disk line, which
+        // A file from before a warning follows the weekly disk line, which
         // earlier installers used for the alerts choice.
+        let alerts = alarm.line(WearLine::DiskWeek).on;
+        if !saved.contains_key(WearLine::DiskDay.key()) {
+            alarm.line_mut(WearLine::DiskDay).on = alerts;
+        }
         alarm.ntfs_memory = (saved.get(NTFS_MEMORY_KEY))
             .and_then(Value::as_bool)
-            .unwrap_or(alarm.line(WearLine::DiskWeek).on);
+            .unwrap_or(alerts);
         Ok(alarm)
     }
 }
@@ -338,6 +346,7 @@ impl WearAlarm {
             file_written: gb(WearLine::FileWritten),
             folder_written: gb(WearLine::FolderWritten),
             program_written: gb(WearLine::ProgramWritten),
+            disk_day: on(WearLine::DiskDay).map(|limit| limit.value),
             disk_week: on(WearLine::DiskWeek).map(|limit| limit.value),
             ntfs_memory: self.ntfs_memory,
         }
@@ -1476,6 +1485,7 @@ mod tests {
             alarm.limits(),
             WearLimits {
                 file_writes: Some(3_600),
+                disk_day: Some(2),
                 disk_week: Some(10),
                 ntfs_memory: true,
                 ..WearLimits::default()
@@ -1486,21 +1496,21 @@ mod tests {
         assert_eq!(alarm.line(WearLine::ProgramWritten).value, 8);
     }
 
-    /// A `ui.json` from before the driver's memory warning follows the
-    /// weekly disk line, which the installer's alerts choice set; a plain
-    /// default would turn on a warning that the person declined at install.
+    /// A `ui.json` from before the disk's day and the driver's memory
+    /// warnings follows the weekly disk line, which the installer's alerts
+    /// choice set; a plain default would turn on a warning that the person
+    /// declined at install.
     #[test]
-    fn a_saved_alarm_without_the_drivers_memory_follows_the_weekly_disk_line() {
+    fn a_saved_alarm_without_the_newer_warnings_follows_the_weekly_disk_line() {
         let load = |disk_week_on| {
             let saved = serde_json::json!({
                 "disk_week": { "on": disk_week_on, "value": 10 },
             });
-            serde_json::from_value::<WearAlarm>(saved)
-                .unwrap()
-                .ntfs_memory
+            let alarm = serde_json::from_value::<WearAlarm>(saved).unwrap();
+            (alarm.limits().disk_day, alarm.ntfs_memory)
         };
-        assert!(load(true));
-        assert!(!load(false));
+        assert_eq!(load(true), (Some(2), true));
+        assert_eq!(load(false), (None, false));
         let saved = serde_json::json!({ "ntfs_memory": false });
         assert!(
             !serde_json::from_value::<WearAlarm>(saved)

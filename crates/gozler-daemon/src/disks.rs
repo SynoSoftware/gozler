@@ -9,7 +9,7 @@
 //! the device descriptor, a query that does not read the media.
 //!
 //! Each disk is read on its own, so a disk that fails gives its reason and
-//! every other disk its values. The wear alarm's disk limit reads the disks
+//! every other disk its values. The wear alarm's disk limits read the disks
 //! too (`crate::alarms`). Each caller joins the read that runs, if one does
 //! ([`read_shared`]), so a disk that does not answer holds one thread, not
 //! one for each request and sample.
@@ -29,14 +29,20 @@ const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 
 /// The reply to [`Request::DiskHealth`]: every physical disk under a fixed
-/// volume, in the order of the disk numbers. It waits on each disk, so it
-/// runs on the blocking pool.
+/// volume, in the order of the disk numbers, each with the usual day that
+/// the wear alarm knows of it. It waits on each disk, so it runs on the
+/// blocking pool.
 ///
 /// [`Request::DiskHealth`]: gozler_core::proto::Request::DiskHealth
 pub(crate) fn health() -> Response {
     match &*read_shared() {
         Ok(disks) => Response::DiskHealth {
-            disks: disks.iter().map(|read| read.disk.clone()).collect(),
+            disks: (disks.iter())
+                .map(|read| Disk {
+                    usual: read.serial.as_deref().and_then(crate::alarms::usual_day),
+                    ..read.disk.clone()
+                })
+                .collect(),
         },
         Err(e) => crate::server::unsupported(&format!("could not list the volumes: {e}")),
     }
@@ -92,6 +98,7 @@ pub(crate) fn read_shared() -> Arc<Read> {
 
 /// A disk as the service read it.
 pub(crate) struct DiskRead {
+    /// Without its usual day, which [`health`] adds.
     pub(crate) disk: Disk,
     /// The serial number, which tells the disk from another of its model;
     /// `None` when its descriptor holds none or could not be read.
@@ -154,6 +161,7 @@ fn read(number: u32, mut mounts: Vec<String>) -> DiskRead {
         bus,
         used,
         written,
+        usual: None,
         unread,
     };
     DiskRead { disk, serial }

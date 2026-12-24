@@ -775,6 +775,7 @@ impl CaptionTable {
                         Control(C::SsdWearProgramWritten),
                         "settings_ssd_wear.program_written",
                     ),
+                    (Control(C::SsdWearDiskDay), "settings_ssd_wear.disk_day"),
                     (Control(C::SsdWearDiskWeek), "settings_ssd_wear.disk_week"),
                     (Control(C::SsdWearWarn), "settings_ssd_wear.warn"),
                     (Control(C::SsdWearNtfs), "settings_ssd_wear.ntfs"),
@@ -797,6 +798,10 @@ impl CaptionTable {
                     (
                         Control(C::SsdWearProgramWrittenUnit),
                         "settings_ssd_wear.gb_per_hour",
+                    ),
+                    (
+                        Control(C::SsdWearDiskDayUnit),
+                        "settings_ssd_wear.usual_days",
                     ),
                     (
                         Control(C::SsdWearDiskWeekUnit),

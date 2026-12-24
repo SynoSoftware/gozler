@@ -38,7 +38,7 @@ use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT,
     LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS,
-    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE,
+    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE,
     LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
     LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
@@ -2095,6 +2095,31 @@ impl ReportList {
             self.set_rows(rows, None);
             return;
         }
+        self.change_rows(shown, rows);
+    }
+
+    /// Changes the rows from `shown`, which the list holds, to `rows` in
+    /// place, also when their number or order changes, and moves the
+    /// selection to `selected`, the row that now shows what was selected.
+    /// For rows that the caller knows by more than their first cell.
+    pub(crate) fn move_rows<R: AsRef<[String]>>(
+        self,
+        shown: &[R],
+        rows: &[R],
+        selected: Option<usize>,
+    ) {
+        for index in (rows.len()..shown.len()).rev() {
+            send(self.0, LVM_DELETEITEM, index, 0);
+        }
+        self.change_rows(shown, rows);
+        if self.selected() != selected {
+            ListView(self.0).select_only(selected.map(|row| row as u64));
+        }
+    }
+
+    /// Sets the cells of `rows` that differ from `shown`, and adds the rows
+    /// after them.
+    fn change_rows<R: AsRef<[String]>>(self, shown: &[R], rows: &[R]) {
         for (index, (old, new)) in shown.iter().zip(rows).enumerate() {
             for (column, (old, new)) in old.as_ref().iter().zip(new.as_ref()).enumerate() {
                 if old != new {

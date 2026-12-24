@@ -411,14 +411,16 @@ pub(crate) fn settings_job(
 
 /// Settings > SSD wear's disk list (DESIGN.md: The SSD wear page): one row
 /// for each disk that reports its wear or the bytes written to it, such as
-/// "Samsung SSD 990 PRO 2TB (C:, D:)", "4% used" and "34.9 TB written". A
-/// disk that reports neither has no row, and a value that a disk does not
-/// report leaves its cell empty.
+/// "Samsung SSD 990 PRO 2TB (C:, D:)", "4%", "34.9 TB" and its usual day,
+/// "58 GB". A disk that reports neither has no row, and a value that a disk
+/// does not report leaves its cell empty. The usual day of a disk that
+/// reports its bytes comes later, so until then the cell says so.
 pub(crate) fn disk_rows(
     strings: &Strings,
     numbers: &dyn Numbers,
     disks: &[Disk],
-) -> Vec<[String; 3]> {
+) -> Vec<[String; 4]> {
+    let bytes = |bytes| text::bytes(strings, numbers, bytes);
     let reporting = disks
         .iter()
         .filter(|disk| disk.used.is_some() || disk.written.is_some());
@@ -433,9 +435,13 @@ pub(crate) fn disk_rows(
                 let used = numbers.integer(u64::from(used));
                 strings.format("settings_ssd_wear.used", &[&used])
             });
-            let written = (disk.written)
-                .map_or_else(String::new, |bytes| text::bytes(strings, numbers, bytes));
-            [name, used, written]
+            let written = disk.written.map_or_else(String::new, bytes);
+            let usual = match (disk.usual, disk.written) {
+                (Some(usual), _) => bytes(usual),
+                (None, Some(_)) => strings.text("settings_ssd_wear.usual_unknown").to_owned(),
+                (None, None) => String::new(),
+            };
+            [name, used, written, usual]
         })
         .collect()
 }
@@ -506,11 +512,12 @@ mod tests {
             bus: Some(17),
             used,
             written,
+            usual: None,
             unread: None,
         };
         let disks = [disk(0, Some(4), None), disk(1, None, None)];
         let rows = disk_rows(&english(), &English, &disks);
-        let expected = ["SSD (C:, D:)", "4%", ""].map(String::from);
+        let expected = ["SSD (C:, D:)", "4%", "", ""].map(String::from);
         assert_eq!(rows, [expected]);
     }
 

@@ -14,7 +14,7 @@ use crate::core::ids::{ControlId, DialogId, IconId};
 use crate::core::model::Column;
 use crate::core::startup::Request as StartupRequest;
 use crate::core::text::Strings;
-use crate::core::wear::Warnings;
+use crate::core::wear::{Line, Warnings};
 use crate::win::controls::ReportList;
 use crate::win::dialog::{self, DialogMessage, DialogProc, Opened};
 use crate::win::window;
@@ -58,7 +58,7 @@ enum Service {
 struct Shared {
     warnings: RefCell<Warnings>,
     dialog: Cell<Option<Hwnd>>,
-    /// Each row's cells as the list shows them.
+    /// Each line's cells as the list shows them.
     shown: RefCell<Vec<[String; 4]>>,
 }
 
@@ -66,8 +66,20 @@ impl Shared {
     /// What Show opens for the list's selected row; `None` while no row is
     /// selected, or the row names nothing that opens.
     fn selected(&self, dialog: Hwnd) -> Option<StartupRequest> {
-        let row = ReportList::of_dialog(dialog, ControlId::WearList.id())?.selected()?;
-        self.warnings.borrow().rows().get(row)?.show()
+        self.selected_line(dialog, |line| line.show())?
+    }
+
+    fn selected_line<R>(&self, dialog: Hwnd, read: impl FnOnce(&Line) -> R) -> Option<R> {
+        let line = ReportList::of_dialog(dialog, ControlId::WearList.id())?.selected()?;
+        self.warnings.borrow().lines().nth(line).as_ref().map(read)
+    }
+
+    /// Show is on while the selected row names what it opens.
+    fn enable_show(&self, dialog: Hwnd) {
+        let opens = self.selected(dialog).is_some();
+        if let Some(button) = dialog::item(dialog, ControlId::WearShow.id()) {
+            button.set_enabled(opens);
+        }
     }
 }
 
@@ -222,19 +234,23 @@ impl MainWindow {
     /// window's taskbar button.
     fn warn(&self, hwnd: Hwnd, reply: &WearReply) {
         let shared = &self.wear.shared;
+        let open = shared.dialog.get();
+        let selected = open.and_then(|dialog| shared.selected_line(dialog, |line| line.key()));
         let changed =
             (shared.warnings.borrow_mut()).take(&reply.events, &reply.alarms, Instant::now());
         if !changed {
             return;
         }
         let strings = self.model.borrow().strings().clone();
-        let cells: Vec<[String; 4]> = {
+        let (cells, selected): (Vec<[String; 4]>, _) = {
             let numbers = self.numbers.borrow();
             let warnings = shared.warnings.borrow();
-            let rows = warnings.rows().iter();
-            rows.map(|row| row.cells(&strings, &*numbers)).collect()
+            let cells = (warnings.lines()).map(|line| line.cells(&strings, &*numbers));
+            let selected = selected
+                .and_then(|selected| warnings.lines().position(|line| line.key() == selected));
+            (cells.collect(), selected)
         };
-        let (dialog, opened) = match shared.dialog.get() {
+        let (dialog, opened) = match open {
             Some(dialog) => (dialog, false),
             None => match self.wear.open(&strings, hwnd) {
                 Ok(dialog) => (dialog, true),
@@ -250,7 +266,8 @@ impl MainWindow {
         self.wear.set_lead(dialog, &strings);
         if let Some(list) = ReportList::of_dialog(dialog, ControlId::WearList.id()) {
             let shown = shared.shown.replace(cells.clone());
-            list.update_rows(&shown, &cells);
+            list.move_rows(&shown, &cells, selected);
+            shared.enable_show(dialog);
             // Again on the list's final size, which the dialog's layout
             // after `init` can change, before the window shows.
             if opened {
@@ -296,6 +313,7 @@ impl DialogProc for WearDialog {
     fn init(&self, dialog: Hwnd) -> Opened {
         if let Some(list) = ReportList::of_dialog(dialog, ControlId::WearList.id()) {
             list.set_columns(&COLUMNS);
+            list.show_info_tips();
         }
         window::set_icons(dialog, IconId::Gozler.id());
         Opened {
@@ -317,18 +335,20 @@ impl DialogProc for WearDialog {
             DialogMessage::DoubleClicked { id } if id == list => {
                 self.main.post(window::WEAR_SHOW);
             }
-            // Show is on while the selected row names what it opens.
-            DialogMessage::Edited { id } if id == list => {
-                let opens = self.shared.selected(dialog).is_some();
-                if let Some(button) = dialog::item(dialog, show) {
-                    button.set_enabled(opens);
-                }
-            }
+            DialogMessage::Edited { id } if id == list => self.shared.enable_show(dialog),
             // Close, Esc and the title bar's close button.
             DialogMessage::Command { id: 2 } => dialog.destroy(),
             _ => return false,
         }
         true
+    }
+
+    fn info_tip(&self, id: u16, row: usize) -> Option<String> {
+        if id != ControlId::WearList.id() {
+            return None;
+        }
+        let warnings = self.shared.warnings.borrow();
+        warnings.lines().nth(row)?.tip().map(str::to_owned)
     }
 
     fn closed(&self, dialog: Hwnd) {

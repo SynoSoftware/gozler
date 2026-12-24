@@ -33,5 +33,6 @@ pub use types::{
     PAGE_ROWS, PIPE_NAME, PROTO_VERSION, ProtoError, QueryResults, QueryTotals, RepeatingFolder,
     RepeatsAfter, Request, Response, ResultItem, ResultSnapshotId, Returns, Rows, SERVICE_NAME,
     SearchRequest, SnapshotRowsRequest, SortSnapshotRequest, Standing, Unread, UsedFile,
-    VolumeMemory, VolumeStatus, Want, WearLimits, WearReply, WearRequest, WritesStatus,
+    VolumeMemory, VolumeStatus, Want, WearLimits, WearReply, WearRequest, Writer, Writers,
+    WritesStatus,
 };

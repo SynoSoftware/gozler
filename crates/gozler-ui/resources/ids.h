@@ -542,6 +542,9 @@
 #define IDC_SSD_WEAR_DISK_WEEK_NUMBER 4321
 #define IDC_SSD_WEAR_DISK_WEEK_UNIT 4322
 #define IDC_SSD_WEAR_NTFS 4323
+#define IDC_SSD_WEAR_DISK_DAY 4324
+#define IDC_SSD_WEAR_DISK_DAY_NUMBER 4325
+#define IDC_SSD_WEAR_DISK_DAY_UNIT 4326
 
 // Settings > File operations: the speed settings of copies, moves and
 // deletes.

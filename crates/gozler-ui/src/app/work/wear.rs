@@ -42,8 +42,8 @@ impl Watch {
 
     /// Starts the watch from now, for folders copied into themselves `copies`
     /// times and for `limits`: run 0 asks the service for its run id and
-    /// highest number, and for a disk's week or a driver's memory that is
-    /// still over; no event from before warns. A request that
+    /// highest number, and for a disk's day or week or a driver's memory that
+    /// is still over; no event from before warns. A request that
     /// still runs is dropped, never waited for, because its wait sees the
     /// cancel only at its next check of the token; the new request has its
     /// own connection and its own reply channel, so the old one's reply

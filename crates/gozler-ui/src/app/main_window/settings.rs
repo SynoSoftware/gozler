@@ -671,7 +671,7 @@ impl SettingsBridge {
         &self,
         window: &MainWindow,
         strings: &Strings,
-    ) -> Vec<[String; 3]> {
+    ) -> Vec<[String; 4]> {
         match &*self.disks.borrow() {
             Some(Ok(disks)) => captions::disk_rows(strings, &*window.numbers.borrow(), disks),
             Some(Err(_)) | None => Vec::new(),

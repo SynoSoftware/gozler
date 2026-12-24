@@ -32,8 +32,14 @@ owner has run it, and file an issue for each item that fails.
 ## SSD wear and live values
 
 - The SSD wear window's four columns fit without a horizontal scroll bar.
-- Settings > SSD wear aligns the five limits and fits six disk rows below
-  the Disk, Used and Written headers.
+- Settings > SSD wear aligns the six limits and fits six disk rows below
+  the Disk, Used, Written and Usual day headers, in all four languages.
+- After the update, Usual day shows a figure at once on a PC that ran the
+  weekly disk limit for 3 days or more, because the service already saved its
+  daily totals. On a new PC it shows "Not known yet".
+- When a disk crosses its day limit, the warning lists the programs under the
+  disk, each with its file name. The tooltip shows a program's full path, and
+  Show opens its folder. The lead text shows all its lines.
 - Commander offers all eleven column choices. Name stays on and Path is
   disabled in a folder panel.
 - Search and folder panels refresh visible values without flashing or
