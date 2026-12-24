@@ -185,6 +185,10 @@ pub struct WearLimits {
     /// counts pipes and devices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_written: Option<u64>,
+    /// Bytes a disk wrote in the last 24 hours, as this many times its own
+    /// usual day ([`alarm::day_allowance`](crate::alarm::day_allowance)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_day: Option<u32>,
     /// Bytes a disk wrote in a week, as this many times a typical user's
     /// week (`alarm::TYPICAL_DAY`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,7 +205,7 @@ impl WearLimits {
     pub const MOST_WRITES: u32 = 1_000_000;
     /// The most GB of 2^30 bytes an hour that a limit on bytes takes.
     pub const MOST_GB: u32 = 100_000;
-    /// The most times a typical user's week that [`Self::disk_week`] takes.
+    /// The most times that [`Self::disk_day`] and [`Self::disk_week`] take.
     pub const MOST_FACTOR: u32 = 1_000;
 
     pub fn is_off(&self) -> bool {
@@ -218,6 +222,7 @@ impl WearLimits {
             file_written: bytes(self.file_written),
             folder_written: bytes(self.folder_written),
             program_written: bytes(self.program_written),
+            disk_day: self.disk_day.map(|l| l.clamp(1, Self::MOST_FACTOR)),
             disk_week: self.disk_week.map(|l| l.clamp(1, Self::MOST_FACTOR)),
             ntfs_memory: self.ntfs_memory,
         }
@@ -289,7 +294,7 @@ pub struct Alarm {
     /// count stopped at its highest value.
     pub at_least: bool,
     /// The request's own limit that `value` crossed, in the unit of
-    /// `value`: for a disk, the week's bytes that the factor allows.
+    /// `value`: for a disk, the bytes that the factor allows.
     pub limit: u64,
     /// When the service saw the crossing, as a FILETIME.
     pub time: i64,
@@ -322,10 +327,41 @@ pub enum Alarmed {
         mounts: Vec<String>,
         since: i64,
     },
+    /// [`WearLimits::disk_day`]: the disk's model and mount points, the
+    /// bytes it writes on its usual day, and what wrote most in the day.
+    /// Only a request with the limit on can cause it.
+    DiskDay {
+        model: Option<String>,
+        mounts: Vec<String>,
+        usual: u64,
+        writers: Writers,
+    },
     /// [`WearLimits::ntfs_memory`]: the bytes `ntfs.sys` holds are in
     /// [`Alarm::value`], and the level reached in [`Alarm::limit`]. Only a
     /// request with the limit on can cause it.
     NtfsMemory,
+}
+
+/// The programs that wrote the most in the day of an [`Alarmed::DiskDay`],
+/// the largest writer first. Their counters hold writes to every drive and
+/// to pipes, so they explain the disk's bytes and do not add up to them. A
+/// program that ran only between two samples is not counted.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Writers {
+    /// When the counting began, a FILETIME: later than a day before the
+    /// crossing, the programs' bytes are those since then.
+    pub since: i64,
+    pub programs: Vec<Writer>,
+}
+
+/// A program in [`Writers`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Writer {
+    /// As in [`Alarmed::ProgramWritten`], with `subject`.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<u64>,
+    pub written: u64,
 }
 
 /// Which programs use what a [`Request::Holders`] asked about, as far as the
@@ -467,6 +503,12 @@ pub struct Disk {
     pub used: Option<u8>,
     /// The bytes the computer wrote to the disk over its life.
     pub written: Option<u64>,
+    /// The bytes the disk writes on its usual day
+    /// ([`DiskWrites::usual_day`](crate::alarm::DiskWrites::usual_day)).
+    /// `None` until it is known, which `unread` does not explain, and from a
+    /// service that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usual: Option<u64>,
     /// Why `used` or `written` is `None`; `None` when both are known.
     pub unread: Option<Unread>,
 }

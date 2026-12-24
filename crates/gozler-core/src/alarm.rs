@@ -3,9 +3,10 @@
 //!
 //! The files and folders are judged from each volume's table of writes
 //! (`index::alarms`). This module holds what no volume holds: each
-//! program's bytes over the last hour ([`Programs`]), from the write
-//! counters the service samples every 5 minutes, and each disk's bytes over
-//! the last week ([`DiskWeeks`]), from the lifetime total the disk reports.
+//! program's bytes over the last hour and the last day ([`Programs`]), from
+//! the write counters the service samples every 5 minutes, and each disk's
+//! bytes over the last day and the last week ([`DiskWrites`]), from the
+//! lifetime total the disk reports.
 //! Every time comes in as an argument, a FILETIME; nothing here reads a
 //! clock or the system.
 
@@ -27,8 +28,9 @@ use crate::proto::{Alarm, Alarmed, WearLimits};
 /// here is 2^30 bytes, as the window shows sizes.
 pub const TYPICAL_DAY: u64 = 20 << 30;
 
-/// One day and one week, in FILETIME ticks of 100 ns.
-pub const DAY_TICKS: i64 = 24 * 60 * 60 * 10_000_000;
+/// One hour, one day and one week, in FILETIME ticks of 100 ns.
+pub const HOUR_TICKS: i64 = 60 * 60 * 10_000_000;
+pub const DAY_TICKS: i64 = 24 * HOUR_TICKS;
 pub const WEEK_TICKS: i64 = 7 * DAY_TICKS;
 
 /// The pool tag under which `ntfs.sys` can hold memory that it does not
@@ -81,20 +83,52 @@ pub fn ntfs_severity(bytes: u64) -> Severity {
 /// The most crossings a list of [`Warnings`] keeps.
 const WARNINGS: usize = 64;
 
-/// The most programs [`Programs`] keeps; a program past them is not judged
-/// until one leaves the hour.
+/// The minutes between two samples of the programs' counters and the disks'
+/// totals. A program that ends sooner can be missed ([`Programs::sample`]).
+pub const SAMPLE_MINUTES: u64 = 5;
+
+/// The most programs [`Programs`] keeps.
 const MOST_PROGRAMS: usize = 4096;
 
-/// The daily samples [`DiskWeeks`] keeps for each disk: one more than a
+/// The steps of one hour that make a program's last day.
+const HOURS: usize = 24;
+
+/// The daily samples [`DiskWrites`] keeps for each disk: one more than a
 /// week, so the sample from 7 days ago is still there.
 const SAMPLES: usize = 8;
 
-/// The most disks [`DiskWeeks`] keeps.
+/// The fewest whole days that make a disk's usual day. The first days of a
+/// new PC or disk are installs and restored files, so a day judged against
+/// fewer would nearly always warn.
+pub const LEAST_DAYS: usize = 3;
+
+/// The least bytes that a disk's day must reach to be more than usual. A
+/// disk that writes little would otherwise warn at each large download.
+pub const DAY_FLOOR: u64 = 5 * TYPICAL_DAY;
+
+/// The most disks [`DiskWrites`] keeps.
 const MOST_DISKS: usize = 64;
 
 /// The week's bytes that `factor` times a typical user writes.
 pub fn week_allowance(factor: u32) -> u64 {
     u64::from(factor) * 7 * TYPICAL_DAY
+}
+
+/// The day's bytes at which a disk that writes `usual` on its usual day
+/// reaches `factor` times it.
+pub fn day_allowance(factor: u32, usual: u64) -> u64 {
+    usual.saturating_mul(u64::from(factor)).max(DAY_FLOOR)
+}
+
+/// How many times its usual day a disk wrote: the highest factor whose
+/// [`day_allowance`] `written` reaches. A day is judged by this and not by
+/// its bytes, because the usual day moves: a limit in bytes would rise with
+/// it and warn again of the same day.
+pub fn times_usual(written: u64, usual: u64) -> u64 {
+    if written < DAY_FLOOR {
+        return 0;
+    }
+    written / usual.max(1)
 }
 
 /// One limit of the wear alarm as the windows watch it: each window's
@@ -150,6 +184,8 @@ pub struct Watched {
     pub file_written: Levels,
     pub folder_written: Levels,
     pub program_written: Levels,
+    /// In times the disk's usual day ([`times_usual`]).
+    pub disk_day: Levels,
     /// In bytes a week ([`week_allowance`]).
     pub disk_week: Levels,
 }
@@ -161,6 +197,7 @@ impl Watched {
         self.file_written.add(limits.file_written);
         self.folder_written.add(limits.folder_written);
         self.program_written.add(limits.program_written);
+        self.disk_day.add(limits.disk_day.map(u64::from));
         self.disk_week.add(limits.disk_week.map(week_allowance));
     }
 }
@@ -178,6 +215,14 @@ pub struct Reading {
     pub time: i64,
 }
 
+/// A limit crossed, as it is saved for the next run of the service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Crossing {
+    /// When, a FILETIME.
+    pub time: i64,
+    pub limit: u64,
+}
+
 /// A limit that `subject` crossed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Warning<S> {
@@ -186,12 +231,14 @@ pub struct Warning<S> {
     pub reading: Reading,
     /// The service's sequence number of the crossing.
     pub number: u64,
-    /// The subject is still over the limit, so it does not warn again.
+    /// The crossing stands, so the subject does not warn again: the subject
+    /// is still over the limit, or, for a disk's day, the crossing is less
+    /// than a day old ([`Warnings::expire`]).
     over: bool,
 }
 
 impl<S> Warning<S> {
-    /// Whether the subject is still over the limit it crossed.
+    /// Whether the crossing stands.
     pub fn is_over(&self) -> bool {
         self.over
     }
@@ -264,13 +311,11 @@ impl<S: PartialEq> Warnings<S> {
         let Some(numbers) = self.numbers else {
             return false;
         };
+        if !self.is_new(&subject, reading.limit) {
+            return false;
+        }
         let at = self.list.iter().position(|w| w.subject == subject);
-        if let Some(at) = at {
-            let stored = &self.list[at];
-            if stored.over && stored.reading.limit >= reading.limit {
-                return false;
-            }
-        } else if self.list.len() == WARNINGS {
+        if at.is_none() && self.list.len() == WARNINGS {
             let weakest = (0..self.list.len())
                 .min_by_key(|&at| {
                     let w = &self.list[at];
@@ -295,6 +340,49 @@ impl<S: PartialEq> Warnings<S> {
             None => self.list.push(warning),
         }
         true
+    }
+
+    /// Whether `subject` at `limit` is a new crossing: it is not already
+    /// over a limit as high.
+    pub fn is_new(&self, subject: &S, limit: u64) -> bool {
+        !(self.list.iter()).any(|w| w.subject == *subject && w.over && w.reading.limit >= limit)
+    }
+
+    /// Takes over a crossing of `limit` at `time` that an earlier run of the
+    /// service recorded, so the subject does not warn again. It has no
+    /// number, because its numbers started again.
+    pub fn restore(&mut self, subject: S, crossing: Crossing) {
+        self.list.push(Warning {
+            subject,
+            reading: Reading {
+                value: 0,
+                at_least: false,
+                limit: crossing.limit,
+                time: crossing.time,
+            },
+            number: 0,
+            over: true,
+        });
+    }
+
+    /// The crossing of `subject` that stands.
+    pub fn standing(&self, subject: &S) -> Option<Crossing> {
+        let warning = (self.list.iter()).find(|w| w.subject == *subject && w.over)?;
+        Some(Crossing {
+            time: warning.reading.time,
+            limit: warning.reading.limit,
+        })
+    }
+
+    /// Lets each subject that crossed its limit `ticks` or more before
+    /// `now` warn again, also while it is still over. A time after `now`,
+    /// from a clock set back, counts as that old.
+    pub fn expire(&mut self, now: i64, ticks: i64) {
+        for warning in &mut self.list {
+            if !(0..ticks).contains(&now.saturating_sub(warning.reading.time)) {
+                warning.over = false;
+            }
+        }
     }
 
     /// Lets each subject that `value` now reads under every limit it
@@ -347,31 +435,62 @@ pub struct Process<'a> {
     pub written: u64,
 }
 
-/// The bytes each program wrote in each step of the last hour, by the full
-/// path of the program, summed over its processes. A program keeps its row
-/// after its processes exit, until its steps leave the hour.
+/// The bytes each program wrote in each step of the last hour and of the
+/// last day, by the full path of the program, summed over its processes. A
+/// program keeps its row after its processes exit, until its steps leave the
+/// day.
 #[derive(Default)]
 pub struct Programs {
     /// Each process at the last sample, with its counter then.
     seen: HashMap<(u32, i64), u64>,
-    rows: HashMap<String, [u64; STEPS]>,
+    rows: HashMap<String, ProgramRow>,
     /// The step the last hour ends in: a FILETIME divided by
     /// [`STEP_TICKS`].
     step: i64,
     /// When the last sample was taken; `None` before the first.
     sampled: Option<i64>,
+    /// When the counting of the rows began; `None` before the first sample.
+    since: Option<i64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ProgramRow {
+    hour: [u64; STEPS],
+    day: [u64; HOURS],
+}
+
+impl ProgramRow {
+    fn day_bytes(&self) -> u64 {
+        self.day.iter().sum()
+    }
+}
+
+/// The slot of `step` in a row of `N` steps.
+fn slot<const N: usize>(step: i64) -> usize {
+    step.rem_euclid(N as i64) as usize
+}
+
+/// Empties the slots of the steps after `from` up to `to`.
+fn pass<const N: usize>(slots: &mut [u64; N], from: i64, to: i64) {
+    for passed in 1..=(to - from).min(N as i64) {
+        slots[slot::<N>(from + passed)] = 0;
+    }
+}
+
+/// The one-hour step that holds the 5-minute `step`.
+fn hour_of(step: i64) -> i64 {
+    step.div_euclid(STEPS as i64)
 }
 
 impl Programs {
     /// Adds what each of `processes` wrote since the last sample to its
-    /// program's step of `now`. A process that the last sample did not see
+    /// program's steps of `now`. A process that the last sample did not see
     /// and that started before it gives only its counter, as the base of
     /// the next sample: its counter holds the bytes of its whole life. A
     /// process that ran only between two samples is missed.
     pub fn sample<'a>(&mut self, now: i64, processes: impl IntoIterator<Item = Process<'a>>) {
         let step = now.div_euclid(STEP_TICKS);
         self.move_to(step);
-        let slot = step.rem_euclid(STEPS as i64) as usize;
         let mut seen = HashMap::with_capacity(self.seen.len());
         for process in processes {
             let id = (process.id, process.created);
@@ -387,74 +506,159 @@ impl Programs {
             if grew == 0 {
                 continue;
             }
-            if let Some(row) = self.rows.get_mut(process.image) {
-                row[slot] = row[slot].saturating_add(grew);
-            } else if self.rows.len() < MOST_PROGRAMS {
-                let mut row = [0; STEPS];
-                row[slot] = grew;
-                self.rows.insert(process.image.to_owned(), row);
+            if let Some(row) = self.row(process.image, grew) {
+                for bytes in [
+                    &mut row.hour[slot::<STEPS>(step)],
+                    &mut row.day[slot::<HOURS>(hour_of(step))],
+                ] {
+                    *bytes = bytes.saturating_add(grew);
+                }
             }
         }
         self.seen = seen;
         self.sampled = Some(now);
+        self.since.get_or_insert(now);
     }
 
-    /// Ends the hour in `step`, emptying each step it leaves, and drops the
-    /// programs that wrote nothing in the hour. A step more than an hour
-    /// before the last one means that the clock was set back, so every
-    /// program's hour starts again.
+    /// The row of `program`, which now wrote `grew` bytes. In a full table a
+    /// new program takes the row of the one that wrote least in the day,
+    /// and gets none when it wrote less than that one, so many small
+    /// programs cannot hide a large writer.
+    fn row(&mut self, program: &str, grew: u64) -> Option<&mut ProgramRow> {
+        if !self.rows.contains_key(program) {
+            if self.rows.len() == MOST_PROGRAMS {
+                let (least, bytes) = (self.rows.iter())
+                    .map(|(program, row)| (program, row.day_bytes()))
+                    .min_by_key(|&(_, bytes)| bytes)
+                    .expect("a full table holds programs");
+                if grew <= bytes {
+                    return None;
+                }
+                let least = least.clone();
+                self.rows.remove(&least);
+            }
+            self.rows.insert(program.to_owned(), ProgramRow::default());
+        }
+        self.rows.get_mut(program)
+    }
+
+    /// Ends the hour and the day in `step`, emptying each step they leave,
+    /// and drops the programs that wrote nothing in the day. A step more
+    /// than an hour before the last one means that the clock was set back,
+    /// so the counting starts again.
     fn move_to(&mut self, step: i64) {
         if step > self.step {
-            for passed in 1..=(step - self.step).min(STEPS as i64) {
-                let slot = (self.step + passed).rem_euclid(STEPS as i64) as usize;
-                for row in self.rows.values_mut() {
-                    row[slot] = 0;
-                }
+            for row in self.rows.values_mut() {
+                pass(&mut row.hour, self.step, step);
+                pass(&mut row.day, hour_of(self.step), hour_of(step));
             }
             self.step = step;
-            self.rows
-                .retain(|_, row| row.iter().any(|&bytes| bytes > 0));
+            self.rows.retain(|_, row| row.day_bytes() > 0);
         } else if step <= self.step - STEPS as i64 {
             self.rows.clear();
+            self.since = None;
             self.step = step;
         }
     }
 
-    /// The bytes `program` wrote in the last hour; `None` when it wrote none.
-    pub fn written(&self, program: &str) -> Option<u64> {
-        self.rows.get(program).map(|row| row.iter().sum())
+    /// The bytes `program` wrote in the last hour.
+    pub fn written(&self, program: &str) -> u64 {
+        (self.rows.get(program)).map_or(0, |row| row.hour.iter().sum())
     }
 
     /// Each program and the bytes it wrote in the last hour.
     pub fn hour(&self) -> impl Iterator<Item = (&str, u64)> {
         self.rows
             .iter()
-            .map(|(program, row)| (program.as_str(), row.iter().sum()))
+            .map(|(program, row)| (program.as_str(), row.hour.iter().sum()))
+    }
+
+    /// The `most` programs that wrote the most in the last day, the largest
+    /// writer first, each with its bytes.
+    pub fn top_of_day(&self, most: usize) -> Vec<(&str, u64)> {
+        let mut programs: Vec<(&str, u64)> = (self.rows.iter())
+            .map(|(program, row)| (program.as_str(), row.day_bytes()))
+            .collect();
+        programs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        programs.truncate(most);
+        programs
+    }
+
+    /// When the counting began, a FILETIME: the last day is whole once this
+    /// is a day ago. `None` before the first sample.
+    pub fn since(&self) -> Option<i64> {
+        self.since
     }
 }
 
-/// The bytes a disk wrote over a week or less.
+/// The bytes a disk wrote since a sample of its lifetime total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Week {
+pub struct Span {
     pub written: u64,
-    /// When the sample that `written` counts from was taken, a FILETIME at
-    /// most [`WEEK_TICKS`] before the reading.
+    /// When the sample that `written` counts from was taken, a FILETIME.
     pub since: i64,
 }
 
+/// What a disk wrote lately, as [`DiskWrites::add`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Recent {
+    /// Over a day or less.
+    pub day: Span,
+    /// Over a week or less.
+    pub week: Span,
+    /// [`DiskWrites::usual_day`].
+    pub usual: Option<u64>,
+}
+
 /// Each disk's lifetime total of bytes written, once a day for the last 8
-/// days, which the service keeps across restarts. A disk is known by
-/// [`disk_key`].
+/// days, which the service keeps across restarts, and once an hour for the
+/// last day, which it does not. A disk is known by [`disk_key`].
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DiskWeeks {
+pub struct DiskWrites {
     disks: Vec<DiskSamples>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct DiskSamples {
     key: String,
-    /// Oldest first.
+    /// One a day, oldest first.
     samples: Vec<Sample>,
+    /// One an hour, oldest first, none older than a day. They are not
+    /// saved, so the registry is not written every hour.
+    #[serde(skip)]
+    hours: Vec<Sample>,
+    /// The crossing of its day limit that stands, in times its usual day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    crossed: Option<Crossing>,
+}
+
+impl DiskSamples {
+    /// What the disk wrote since the oldest sample at most `ticks` before
+    /// `now`, at a lifetime total of `written`.
+    fn span(&self, now: i64, written: u64, ticks: i64) -> Span {
+        let oldest = (self.samples.iter().chain(&self.hours))
+            .filter(|sample| now - sample.time <= ticks)
+            .min_by_key(|sample| sample.time)
+            .expect("the newest daily sample is at most a day old");
+        Span {
+            written: written - oldest.written,
+            since: oldest.time,
+        }
+    }
+
+    /// The middle one of the days between the daily samples, and the higher
+    /// of the two middle ones. An average would rise with one bad day and
+    /// hide the next.
+    fn usual_day(&self) -> Option<u64> {
+        let mut days: Vec<u64> = (self.samples.windows(2))
+            .map(|pair| pair[1].written.saturating_sub(pair[0].written))
+            .collect();
+        if days.len() < LEAST_DAYS {
+            return None;
+        }
+        days.sort_unstable();
+        Some(days[days.len() / 2])
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -463,7 +667,12 @@ struct Sample {
     written: u64,
 }
 
-impl DiskWeeks {
+/// Whether the newest of `samples` is at least `every` before `now`.
+fn is_due(samples: &[Sample], now: i64, every: i64) -> bool {
+    (samples.last()).is_none_or(|last| now - last.time >= every)
+}
+
+impl DiskWrites {
     /// The samples saved as [`Self::to_json`] wrote them, past the most
     /// disks and samples cut off. A sample before 1601, which no FILETIME
     /// is, is dropped, so [`Self::add`] can subtract any sample's time from
@@ -472,33 +681,59 @@ impl DiskWeeks {
     /// # Errors
     ///
     /// The text is not the JSON of the samples.
-    pub fn from_json(json: &str) -> Result<DiskWeeks, serde_json::Error> {
-        let mut weeks: DiskWeeks = serde_json::from_str(json)?;
-        weeks.disks.truncate(MOST_DISKS);
-        for disk in &mut weeks.disks {
+    pub fn from_json(json: &str) -> Result<DiskWrites, serde_json::Error> {
+        let mut writes: DiskWrites = serde_json::from_str(json)?;
+        writes.disks.truncate(MOST_DISKS);
+        for disk in &mut writes.disks {
             disk.samples.retain(|sample| sample.time >= 0);
             disk.samples.sort_unstable_by_key(|sample| sample.time);
             let extra = disk.samples.len().saturating_sub(SAMPLES);
             disk.samples.drain(..extra);
         }
-        Ok(weeks)
+        Ok(writes)
     }
 
     pub fn to_json(&self) -> String {
         serde_json::to_string(self).expect("the samples are plain numbers and strings")
     }
 
+    /// The bytes the disk of `key` writes on its usual day: the middle one
+    /// of its last 7 days, or `None` while fewer than 3 are known. A day is
+    /// never shorter than 24 hours, and longer when nothing read the disk
+    /// for a while, so the usual day can only be too high.
+    pub fn usual_day(&self, key: &str) -> Option<u64> {
+        (self.disks.iter())
+            .find(|disk| disk.key == key)?
+            .usual_day()
+    }
+
+    /// Each disk whose crossing of its day limit stood, by its key.
+    pub fn crossings(&self) -> impl Iterator<Item = (&str, Crossing)> {
+        (self.disks.iter()).filter_map(|disk| Some((disk.key.as_str(), disk.crossed?)))
+    }
+
+    /// Keeps the crossing of its day limit that stands for the disk of
+    /// `key`. Answers whether that changed, so that it needs saving.
+    pub fn set_crossing(&mut self, key: &str, crossed: Option<Crossing>) -> bool {
+        let Some(disk) = self.disks.iter_mut().find(|disk| disk.key == key) else {
+            return false;
+        };
+        std::mem::replace(&mut disk.crossed, crossed) != crossed
+    }
+
     /// Reads that the disk of `key` has written `written` bytes over its
-    /// life at `now`, and answers what it wrote since the oldest sample at
-    /// most a week old, and whether the samples changed so that they need
-    /// saving. A day after the newest sample, `now` becomes a sample.
+    /// life at `now`, and answers what it wrote lately, and whether the
+    /// daily samples changed so that they need saving. A day after the
+    /// newest daily sample, `now` becomes one, and an hour after the newest
+    /// hourly sample, one of those.
     ///
-    /// The week can only count low: it starts at most a week ago, and a
-    /// disk with a shorter history counts from its first sample. A total
-    /// below a sample, from another disk with the same key or a reset
-    /// counter, drops the disk's samples, and so does a sample after `now`,
-    /// from a clock set back.
-    pub fn add(&mut self, key: &str, now: i64, written: u64) -> (Week, bool) {
+    /// The day and the week can only count low: each starts at a sample
+    /// inside it, and a disk with a shorter history counts from its first
+    /// sample. A total below a daily sample, from another disk with the same
+    /// key or a reset counter, drops the disk's samples, and so does a daily
+    /// sample after `now`, from a clock set back. An hourly sample that is
+    /// wrong in one of these ways drops only the hourly ones.
+    pub fn add(&mut self, key: &str, now: i64, written: u64) -> (Recent, bool) {
         let at = match self.disks.iter().position(|disk| disk.key == key) {
             Some(at) => at,
             None => {
@@ -511,33 +746,42 @@ impl DiskWeeks {
                 self.disks.push(DiskSamples {
                     key: key.to_owned(),
                     samples: Vec::with_capacity(SAMPLES),
+                    hours: Vec::new(),
+                    crossed: None,
                 });
                 self.disks.len() - 1
             }
         };
-        let samples = &mut self.disks[at].samples;
-        let count = samples.len();
-        if samples.iter().any(|s| s.written > written || s.time > now) {
-            samples.clear();
+        let disk = &mut self.disks[at];
+        let count = disk.samples.len();
+        let is_wrong = |sample: &Sample| sample.written > written || sample.time > now;
+        if disk.samples.iter().any(is_wrong) {
+            disk.samples.clear();
+            disk.hours.clear();
         }
-        let due = samples
-            .last()
-            .is_none_or(|last| now - last.time >= DAY_TICKS);
+        // The clock can have been wrong for a moment after the last daily
+        // sample, so a wrong hour says nothing against the days.
+        if disk.hours.iter().any(is_wrong) {
+            disk.hours.clear();
+        }
+        let sample = Sample { time: now, written };
+        let due = is_due(&disk.samples, now, DAY_TICKS);
         if due {
-            if samples.len() == SAMPLES {
-                samples.remove(0);
+            if disk.samples.len() == SAMPLES {
+                disk.samples.remove(0);
             }
-            samples.push(Sample { time: now, written });
+            disk.samples.push(sample);
         }
-        let oldest = samples
-            .iter()
-            .find(|s| now - s.time <= WEEK_TICKS)
-            .expect("the newest sample is at most a day old");
-        let week = Week {
-            written: written - oldest.written,
-            since: oldest.time,
+        disk.hours.retain(|s| now - s.time <= DAY_TICKS);
+        if is_due(&disk.hours, now, HOUR_TICKS) {
+            disk.hours.push(sample);
+        }
+        let recent = Recent {
+            day: disk.span(now, written, DAY_TICKS),
+            week: disk.span(now, written, WEEK_TICKS),
+            usual: disk.usual_day(),
         };
-        (week, due || samples.len() != count)
+        (recent, due || disk.samples.len() != count)
     }
 }
 
@@ -646,12 +890,12 @@ mod tests {
         let step = |n: i64| 1_000 * STEP_TICKS + n * STEP_TICKS;
         // The first sample is the base: 50 GB of the process's past life.
         programs.sample(step(0), [process(50 * GB)]);
-        assert_eq!(programs.written(image), None);
+        assert_eq!(programs.written(image), 0);
         // 1 GB in each of the next 12 steps: 12 GB in the hour.
         for n in 1..=12 {
             programs.sample(step(n), [process(50 * GB + n as u64 * GB)]);
         }
-        assert_eq!(programs.written(image), Some(12 * GB));
+        assert_eq!(programs.written(image), 12 * GB);
         // A process that starts after the last sample counts from 0.
         let other = Process {
             id: 41,
@@ -660,10 +904,48 @@ mod tests {
             written: 2 * GB,
         };
         programs.sample(step(13), [process(63 * GB), other]);
-        assert_eq!(programs.written(image), Some(14 * GB));
+        assert_eq!(programs.written(image), 14 * GB);
         // Two steps with no writes push two steps out of the hour.
         programs.sample(step(15), [process(63 * GB), other]);
-        assert_eq!(programs.written(image), Some(12 * GB));
+        assert_eq!(programs.written(image), 12 * GB);
+    }
+
+    /// A large writer that comes when small programs fill the table, as a
+    /// build's scripts do, must still get a row; and the day must hold what
+    /// the hour already left. Without either, the warning names the wrong
+    /// programs.
+    #[test]
+    fn a_large_writer_leads_the_day_although_small_programs_filled_the_table_first() {
+        let mut programs = Programs::default();
+        let step = |n: i64| (1_000 + n) * STEP_TICKS;
+        let names: Vec<String> = (0..MOST_PROGRAMS).map(|n| format!("{n}.exe")).collect();
+        let small = (names.iter().zip(1..)).map(|(name, id)| Process {
+            id,
+            created: step(0),
+            image: name,
+            written: 1,
+        });
+        let large = Process {
+            id: 0,
+            created: step(1),
+            image: "copy.exe",
+            written: 70 * GB,
+        };
+        programs.sample(step(0), []);
+        programs.sample(step(1), small);
+        programs.sample(step(2), [large]);
+        assert_eq!(programs.written("copy.exe"), 70 * GB);
+        // 20 hours later the hour is empty and the day still holds it.
+        programs.sample(step(20 * 12), []);
+        assert_eq!(programs.written("copy.exe"), 0);
+        assert_eq!(programs.top_of_day(1), [("copy.exe", 70 * GB)]);
+        // A day after the write it is gone.
+        programs.sample(step(25 * 12), []);
+        assert!(programs.top_of_day(1).is_empty());
+    }
+
+    fn day(d: f64) -> i64 {
+        (d * DAY_TICKS as f64) as i64
     }
 
     /// The week must start at most 7 days back, so a burst written 7.5
@@ -672,29 +954,126 @@ mod tests {
     /// bytes the person wrote before the week.
     #[test]
     fn the_week_never_counts_bytes_from_before_the_week() {
-        let mut weeks = DiskWeeks::default();
-        let day = |d: f64| (d * DAY_TICKS as f64) as i64;
-        weeks.add("disk", day(0.0), 0);
+        let mut writes = DiskWrites::default();
+        writes.add("disk", day(0.0), 0);
         // 100 GB at day 0.5, then 10 GB a day, read daily.
         for d in 1..=7 {
-            weeks.add("disk", day(d as f64), 100 * GB + (d - 1) * 10 * GB);
+            writes.add("disk", day(d as f64), 100 * GB + (d - 1) * 10 * GB);
         }
         // At day 7, the day-0 sample is exactly a week old and still counts.
-        let (at_seven, _) = weeks.add("disk", day(7.0), 160 * GB);
-        assert_eq!(at_seven.written, 160 * GB);
+        let (at_seven, _) = writes.add("disk", day(7.0), 160 * GB);
+        assert_eq!(at_seven.week.written, 160 * GB);
         // At day 7.6 the burst is past the week: the week starts at day 1.
-        let (week, _) = weeks.add("disk", day(7.6), 166 * GB);
+        let (recent, _) = writes.add("disk", day(7.6), 166 * GB);
         assert_eq!(
-            week,
-            Week {
+            recent.week,
+            Span {
                 written: 66 * GB,
                 since: day(1.0)
             }
         );
         // A new disk under the key, with a lower total, starts again.
-        let (fresh, saved) = weeks.add("disk", day(7.7), 5 * GB);
-        assert_eq!(fresh.written, 0);
+        let (fresh, saved) = writes.add("disk", day(7.7), 5 * GB);
+        assert_eq!(fresh.week.written, 0);
         assert!(saved);
+    }
+
+    /// The seven days of a real disk, of which one wrote 148 GB against 51
+    /// to 73 GB on the others. At 2 times the usual day only that one may
+    /// warn; an average, or a usual day known too early, would miss it or
+    /// warn on another.
+    #[test]
+    fn only_the_day_far_above_the_usual_one_reaches_twice_it() {
+        const MB: u64 = 1 << 20;
+        let days = [58.2, 51.4, 72.0, 58.3, 56.5, 147.9, 73.0].map(|gb| (gb * 1_024.0) as u64 * MB);
+        let mut writes = DiskWrites::default();
+        let mut total = 0;
+        writes.add("disk", 0, total);
+        let mut over = Vec::new();
+        for (n, written) in days.into_iter().enumerate() {
+            // Read just before the day's sample, against the days before.
+            total += written;
+            let (recent, _) = writes.add("disk", day((n + 1) as f64) - 1, total);
+            assert_eq!(recent.usual.is_some(), n >= 3);
+            if recent
+                .usual
+                .is_some_and(|usual| times_usual(recent.day.written, usual) >= 2)
+            {
+                over.push(n);
+            }
+            writes.add("disk", day((n + 1) as f64), total);
+        }
+        assert_eq!(over, [5]);
+        // A disk that writes 3 GB a day does not warn at a 60 GB download.
+        assert_eq!(times_usual(60 << 30, 3 << 30), 0);
+        assert_eq!(times_usual(100 << 30, 3 << 30), 33);
+    }
+
+    /// The hourly samples are gone after a restart. The day then starts at
+    /// a daily sample inside it; taken from an older one, it would count
+    /// writes from before the day and warn of them.
+    #[test]
+    fn a_day_read_after_a_restart_counts_no_bytes_from_before_the_day() {
+        let mut writes = DiskWrites::default();
+        writes.add("disk", day(0.0), 0);
+        writes.add("disk", day(1.0), 200 * GB);
+        for hour in 1..=20 {
+            writes.add(
+                "disk",
+                day(1.0) + hour * HOUR_TICKS,
+                200 * GB + hour as u64 * GB,
+            );
+        }
+        // With the hours, the day rolls: at day 2.5 it starts at day 1.5.
+        let (rolling, _) = writes.add("disk", day(2.5), 230 * GB);
+        assert_eq!(rolling.day.written, 18 * GB);
+        let json = writes.to_json();
+        let mut restarted = DiskWrites::from_json(&json).expect("the saved samples parse");
+        let (recent, _) = restarted.add("disk", day(2.6), 232 * GB);
+        assert_eq!(recent.day.written, 2 * GB);
+    }
+
+    /// A clock that runs ahead for a moment after a start leaves an hourly
+    /// sample in the future. When that sample dropped the saved days too, the
+    /// disk had no usual day, and so no warning, for three days.
+    #[test]
+    fn an_hour_from_a_wrong_clock_does_not_drop_the_saved_days() {
+        let mut writes = DiskWrites::default();
+        for d in 0..=4 {
+            writes.add("disk", day(d as f64), d * 50 * GB);
+        }
+        writes.add("disk", day(4.4), 210 * GB);
+        let (recent, saved) = writes.add("disk", day(4.2), 211 * GB);
+        assert_eq!(recent.usual, Some(50 * GB));
+        assert_eq!(recent.day.written, 11 * GB);
+        assert!(!saved);
+    }
+
+    /// The crossing of a disk's day outlives the service. Without that, each
+    /// restart within the day warns again, and can no longer name the
+    /// programs. It ends after a day, so a disk that stays over its limit
+    /// does not stay silent.
+    #[test]
+    fn a_day_that_warned_warns_again_after_a_day_and_not_after_a_restart() {
+        let mut writes = DiskWrites::default();
+        writes.add("disk", day(0.0), 0);
+        let crossing = Crossing {
+            time: day(0.5),
+            limit: 2,
+        };
+        assert!(writes.set_crossing("disk", Some(crossing)));
+        assert!(!writes.set_crossing("disk", Some(crossing)));
+        let restarted = DiskWrites::from_json(&writes.to_json()).expect("the saved samples parse");
+        let mut warnings = Warnings::allocate();
+        for (key, crossing) in restarted.crossings() {
+            warnings.restore(key.to_owned(), crossing);
+        }
+        let disk = "disk".to_owned();
+        warnings.expire(day(1.4), DAY_TICKS);
+        assert!(!warnings.is_new(&disk, 2));
+        assert!(warnings.is_new(&disk, 3));
+        warnings.expire(day(1.5), DAY_TICKS);
+        assert!(warnings.is_new(&disk, 2));
     }
 
     /// The memory figure turns elevated where the warning starts and

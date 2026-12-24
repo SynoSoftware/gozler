@@ -44,7 +44,7 @@ use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
 use crate::win::gdi::{Font, TextMeter};
 use crate::win::shortcut::{self, Capture};
 use crate::win::{self, Hwnd};
-use gozler_core::alarm::{NTFS_MEMORY_LEVELS, TYPICAL_DAY, week_allowance};
+use gozler_core::alarm::{DAY_FLOOR, LEAST_DAYS, NTFS_MEMORY_LEVELS, TYPICAL_DAY, week_allowance};
 use gozler_core::include::IndexSettings;
 use gozler_core::index::repeats::EVENT_COPIES;
 use gozler_core::proto::CallerSees;
@@ -308,7 +308,7 @@ const SPEED_BLOCKS: [(ControlId, SpeedField<RingBlock>); 2] = [
 
 /// Each line of the SSD wear page's alarm: its check box, its number box
 /// and the catalogue key of the tooltip that both show.
-const WEAR_LINES: [(WearLine, ControlId, ControlId, &str); 5] = [
+const WEAR_LINES: [(WearLine, ControlId, ControlId, &str); 6] = [
     (
         WearLine::FileWrites,
         ControlId::SsdWearFileWrites,
@@ -332,6 +332,12 @@ const WEAR_LINES: [(WearLine, ControlId, ControlId, &str); 5] = [
         ControlId::SsdWearProgramWritten,
         ControlId::SsdWearProgramWrittenNumber,
         "settings_ssd_wear.program_written_tip",
+    ),
+    (
+        WearLine::DiskDay,
+        ControlId::SsdWearDiskDay,
+        ControlId::SsdWearDiskDayNumber,
+        "settings_ssd_wear.disk_day_tip",
     ),
     (
         WearLine::DiskWeek,
@@ -1831,9 +1837,10 @@ impl<'a> SettingsDialog<'a> {
             SettingsPage::SsdWear => {
                 if let Some(list) = self.disk_list() {
                     list.set_columns(&[
-                        (text("settings_ssd_wear.disk_column"), 52, false),
-                        (text("settings_ssd_wear.used_column"), 20, true),
-                        (text("settings_ssd_wear.written_column"), 28, true),
+                        (text("settings_ssd_wear.disk_column"), 53, false),
+                        (text("settings_ssd_wear.used_column"), 12, true),
+                        (text("settings_ssd_wear.written_column"), 16, true),
+                        (text("settings_ssd_wear.usual_column"), 19, true),
                     ]);
                 }
             }
@@ -1979,14 +1986,21 @@ impl<'a> SettingsDialog<'a> {
         let warn_tip = self
             .strings
             .format("settings_ssd_wear.tooltip", &[&EVENT_COPIES.to_string()]);
-        // A typical user's figures, as the service compares with them.
+        // The figures the service compares with: a typical user's day and
+        // week, the least bytes of a day that warns, and the days that make
+        // a usual day.
         let gb = |bytes: u64| (bytes >> 30).to_string();
-        let figures = [gb(TYPICAL_DAY), gb(week_allowance(1))];
-        let typical = [figures[0].as_str(), figures[1].as_str()];
+        let figures = [
+            gb(TYPICAL_DAY),
+            gb(week_allowance(1)),
+            gb(DAY_FLOOR),
+            LEAST_DAYS.to_string(),
+        ];
+        let figures = figures.each_ref().map(String::as_str);
         let mut wear_tips: Vec<(ControlId, String)> = Vec::new();
         if page == SettingsPage::SsdWear {
             for (_, check, number, key) in WEAR_LINES {
-                let tip = self.strings.format(key, &typical);
+                let tip = self.strings.format(key, &figures);
                 wear_tips.push((check, tip.clone()));
                 wear_tips.push((number, tip));
             }

@@ -22,7 +22,7 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use gozler_core::alarm::{Warning, Watched, week_allowance};
+use gozler_core::alarm::{Warning, Watched, day_allowance, week_allowance};
 use gozler_core::index::alarms::Crossed;
 use gozler_core::proto::{
     Alarm, Alarmed, MAX_SERVER_FRAME, RepeatsAfter, Response, WearLimits, WearReply, WearRequest,
@@ -277,6 +277,9 @@ fn own_limit(limits: &WearLimits, what: &Alarmed) -> Option<u64> {
         Alarmed::FileWritten { .. } => limits.file_written,
         Alarmed::FolderWritten { .. } => limits.folder_written,
         Alarmed::ProgramWritten { .. } => limits.program_written,
+        Alarmed::DiskDay { usual, .. } => {
+            (limits.disk_day).map(|factor| day_allowance(factor, *usual))
+        }
         Alarmed::DiskWeek { .. } => limits.disk_week.map(week_allowance),
         // The level reached stays: the request names none.
         Alarmed::NtfsMemory => None,
@@ -290,11 +293,22 @@ fn path_bytes(alarm: &Alarm) -> usize {
         | Alarmed::FileWritten { path }
         | Alarmed::FolderWritten { path } => path.as_deref().map_or(0, str::len),
         Alarmed::ProgramWritten { path, .. } => path.len(),
-        Alarmed::DiskWeek { model, mounts, .. } => {
-            model.as_deref().map_or(0, str::len) + mounts.iter().map(String::len).sum::<usize>()
+        Alarmed::DiskDay {
+            model,
+            mounts,
+            writers,
+            ..
+        } => {
+            let programs = writers.programs.iter().map(|writer| writer.path.len());
+            disk_bytes(model.as_deref(), mounts) + programs.sum::<usize>()
         }
+        Alarmed::DiskWeek { model, mounts, .. } => disk_bytes(model.as_deref(), mounts),
         Alarmed::NtfsMemory => 0,
     }
+}
+
+fn disk_bytes(model: Option<&str>, mounts: &[String]) -> usize {
+    model.map_or(0, str::len) + mounts.iter().map(String::len).sum::<usize>()
 }
 
 /// How a held wear request ended.
