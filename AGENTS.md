@@ -135,6 +135,22 @@ button says what it does when the caption alone cannot. People click a
 familiar word without reading it, and a longer caption also widens every
 button that shares its row.
 
+## The engine
+
+**Owner ruling: speed is never traded for safety.** In `gozler-fileops`, speed
+and a correct result come first, and they come together: an operation that
+does the wrong thing is a defect to fix. A protection on top of a correct
+result that slows the work has no place: the Recycle Bin, a verify pass, a
+second look at each file. So a change, a fix or a proposal adds no file system
+operation for each file, and no round trip for each file on a share, to the
+path that copies, moves or deletes. A check costs the person nothing when it
+runs once for an operation, once for a folder, or only on Retry, Continue or
+Cancel. When the only fix for a defect costs an operation for each file, bring
+it to the owner with that cost. "Owner decisions" in `docs/DESIGN.md`, under
+"The copy, move and delete engine", lists the protections the owner chose to
+keep. `tests/calls_per_file.rs` and `tests/fake_drives.rs` in the crate count
+the operations for each file, and only the owner raises their limits.
+
 ## Code style
 
 The best code is the simplest correct code whose intent and ownership are
