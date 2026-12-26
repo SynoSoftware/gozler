@@ -9,7 +9,7 @@ use std::sync::{Condvar, Mutex};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lane {
     Workers,
-    /// The one thread that copies large files one at a time.
+    /// The threads that copy large files, of which there are few.
     Large,
 }
 
@@ -18,19 +18,61 @@ pub(crate) struct Pool<'a, W> {
     /// One per lane, so a push wakes one thread that can take it.
     workers_ready: Condvar,
     large_ready: Condvar,
+    /// Wakes the thread that starts the workers ([`Pool::wants_worker`]).
+    worker_wanted: Condvar,
+    /// [`Pool::with_large_alone`].
+    large_alone: bool,
     /// Whether the walk stops: cancelled, or a full disk.
     stopped: &'a (dyn Fn() -> bool + Sync),
 }
+
+/// The packages of files that wait for each worker at most: enough that no
+/// worker runs out while the thread that lists their folder does one itself.
+const PACKAGES_PER_WORKER: usize = 4;
 
 struct Pending<W> {
     /// The workers' items that wait behind none: [`Pool::push_first`] and
     /// [`Pool::promote`] put them here.
     first: Vec<W>,
-    workers: Vec<W>,
+    /// Packages of files of a listed folder.
+    files: Vec<W>,
+    /// The other items of the workers, which lead to more work: the selected
+    /// entries and the folders to list.
+    folders: Vec<W>,
     /// The large files, the biggest taken first.
     large: BinaryHeap<Ranked<W>>,
-    /// Threads holding an item.
+    working: Turns,
+    working_large: Turns,
+}
+
+/// The threads of one lane.
+struct Turns {
+    /// Those that hold an item.
     busy: usize,
+    /// How many may hold one. It can fall below `busy`; then no thread takes
+    /// an item until enough of them are done.
+    at_once: usize,
+}
+
+impl<W> Pending<W> {
+    fn turns(&mut self, lane: Lane) -> &mut Turns {
+        match lane {
+            Lane::Workers => &mut self.working,
+            Lane::Large => &mut self.working_large,
+        }
+    }
+
+    fn is_quiet(&self) -> bool {
+        self.working.busy == 0 && self.working_large.busy == 0
+    }
+
+    fn is_done(&self) -> bool {
+        self.first.is_empty()
+            && self.files.is_empty()
+            && self.folders.is_empty()
+            && self.large.is_empty()
+            && self.is_quiet()
+    }
 }
 
 /// A large item ordered by its size alone.
@@ -60,60 +102,148 @@ impl<W> Ord for Ranked<W> {
 }
 
 impl<'a, W> Pool<'a, W> {
-    pub(crate) fn new(items: Vec<W>, stopped: &'a (dyn Fn() -> bool + Sync)) -> Self {
+    /// The queue of `workers` threads, which start with `items`, and of one
+    /// thread for large items. [`Pool::set_at_once`] changes both numbers.
+    pub(crate) fn new(
+        items: Vec<W>,
+        workers: usize,
+        stopped: &'a (dyn Fn() -> bool + Sync),
+    ) -> Self {
         Pool {
             pending: Mutex::new(Pending {
                 first: Vec::new(),
-                workers: items,
+                files: Vec::new(),
+                folders: items,
                 large: BinaryHeap::new(),
-                busy: 0,
+                working: Turns {
+                    busy: 0,
+                    at_once: workers,
+                },
+                working_large: Turns {
+                    busy: 0,
+                    at_once: 1,
+                },
             }),
             workers_ready: Condvar::new(),
             large_ready: Condvar::new(),
+            worker_wanted: Condvar::new(),
+            large_alone: false,
             stopped,
         }
     }
 
-    /// The next item of `lane`: for the workers, the first items before the
-    /// others, each the latest queued first, so the walk goes deep before it
-    /// goes wide and fewer folders are in flight; for the large lane, the
-    /// biggest. `None` when the walk is done or stopped. Call
+    /// With `alone`, no worker holds an item while a large file is copied, and
+    /// none takes one while a large file waits: a drive that seeks is fastest
+    /// with one stream, and the large files do not pile up behind the walk.
+    pub(crate) fn with_large_alone(self, alone: bool) -> Self {
+        Pool {
+            large_alone: alone,
+            ..self
+        }
+    }
+
+    /// The next item of `lane`: for the workers, the first items, then the
+    /// files, then the others, each the latest queued first, so the walk goes
+    /// deep before it goes wide and fewer folders are in flight; for the large
+    /// lane, the biggest. `None` when the walk is done or stopped. Call
     /// [`Pool::finish`] when the item is done.
     pub(crate) fn next(&self, lane: Lane) -> Option<W> {
         let mut pending = self.pending.lock().expect("no worker panics");
         loop {
-            let done = pending.first.is_empty()
-                && pending.workers.is_empty()
-                && pending.large.is_empty()
-                && pending.busy == 0;
-            if (self.stopped)() || done {
+            if (self.stopped)() || pending.is_done() {
                 self.wake_all();
                 return None;
             }
+            let is_free = !self.large_alone
+                || match lane {
+                    Lane::Workers => pending.large.is_empty() && pending.working_large.busy == 0,
+                    Lane::Large => pending.working.busy == 0,
+                };
+            let turns = pending.turns(lane);
+            let has_turn = is_free && turns.busy < turns.at_once;
             let item = match lane {
-                Lane::Workers => pending.first.pop().or_else(|| pending.workers.pop()),
+                _ if !has_turn => None,
+                Lane::Workers => (pending.first.pop())
+                    .or_else(|| pending.files.pop())
+                    .or_else(|| pending.folders.pop()),
                 Lane::Large => pending.large.pop().map(|ranked| ranked.item),
             };
             if let Some(item) = item {
-                pending.busy += 1;
+                pending.turns(lane).busy += 1;
                 return Some(item);
             }
-            let ready = match lane {
-                Lane::Workers => &self.workers_ready,
-                Lane::Large => &self.large_ready,
-            };
-            pending = ready.wait(pending).expect("no worker panics");
+            pending = (self.ready(lane).wait(pending)).expect("no worker panics");
+        }
+    }
+
+    fn ready(&self, lane: Lane) -> &Condvar {
+        match lane {
+            Lane::Workers => &self.workers_ready,
+            Lane::Large => &self.large_ready,
+        }
+    }
+
+    /// Lets `number` threads of `lane` hold an item at once. Those that hold
+    /// one now finish it, also when they are more.
+    pub(crate) fn set_at_once(&self, lane: Lane, number: usize) {
+        let mut pending = self.pending.lock().expect("no worker panics");
+        let before = std::mem::replace(&mut pending.turns(lane).at_once, number);
+        if number > before {
+            self.ready(lane).notify_all();
+            self.worker_wanted.notify_all();
+        }
+    }
+
+    /// Whether a thread of `lane` holds an item.
+    pub(crate) fn is_busy(&self, lane: Lane) -> bool {
+        let mut pending = self.pending.lock().expect("no worker panics");
+        pending.turns(lane).busy > 0
+    }
+
+    /// Whether more workers hold an item than may.
+    pub(crate) fn has_too_many(&self) -> bool {
+        let pending = self.pending.lock().expect("no worker panics");
+        pending.working.busy > pending.working.at_once
+    }
+
+    /// Waits until more workers than `started` may work, or returns `false`
+    /// once the walk is done or stopped.
+    pub(crate) fn wants_worker(&self, started: usize) -> bool {
+        let mut pending = self.pending.lock().expect("no worker panics");
+        loop {
+            if (self.stopped)() || pending.is_done() {
+                return false;
+            }
+            if pending.working.at_once > started {
+                return true;
+            }
+            pending = (self.worker_wanted.wait(pending)).expect("no worker panics");
         }
     }
 
     pub(crate) fn push(&self, item: W) {
         let mut pending = self.pending.lock().expect("no worker panics");
-        pending.workers.push(item);
+        pending.folders.push(item);
         self.workers_ready.notify_one();
     }
 
+    /// Queues a package of files, or gives it back when enough of them wait.
+    /// The thread that lists their folder then does the package itself before
+    /// it reads on, so the memory does not grow with the folder, and no
+    /// thread waits.
+    #[must_use]
+    pub(crate) fn push_files(&self, item: W) -> Option<W> {
+        let mut pending = self.pending.lock().expect("no worker panics");
+        if pending.files.len() >= pending.working.at_once * PACKAGES_PER_WORKER {
+            return Some(item);
+        }
+        pending.files.push(item);
+        self.workers_ready.notify_one();
+        None
+    }
+
     /// Queues an item that the workers take before every item queued with
-    /// [`Pool::push`].
+    /// [`Pool::push`] and [`Pool::push_files`].
     pub(crate) fn push_first(&self, item: W) {
         let mut pending = self.pending.lock().expect("no worker panics");
         pending.first.push(item);
@@ -127,24 +257,24 @@ impl<'a, W> Pool<'a, W> {
         self.large_ready.notify_one();
     }
 
-    /// Moves the queued items that `wanted` names to the first items, in
-    /// their order.
+    /// Moves the items queued with [`Pool::new`] and [`Pool::push`] that
+    /// `wanted` names to the first items, in their order.
     pub(crate) fn promote(&self, mut wanted: impl FnMut(&W) -> bool) {
         let mut pending = self.pending.lock().expect("no worker panics");
-        let (promoted, rest): (Vec<W>, Vec<W>) = std::mem::take(&mut pending.workers)
+        let (promoted, rest): (Vec<W>, Vec<W>) = std::mem::take(&mut pending.folders)
             .into_iter()
             .partition(|item| wanted(item));
-        pending.workers = rest;
+        pending.folders = rest;
         for _ in 0..promoted.len() {
             self.workers_ready.notify_one();
         }
         pending.first.extend(promoted);
     }
 
-    pub(crate) fn finish(&self) {
+    pub(crate) fn finish(&self, lane: Lane) {
         let mut pending = self.pending.lock().expect("no worker panics");
-        pending.busy -= 1;
-        if pending.busy == 0 {
+        pending.turns(lane).busy -= 1;
+        if pending.is_quiet() {
             self.wake_all();
         }
     }
@@ -153,12 +283,15 @@ impl<'a, W> Pool<'a, W> {
     fn wake_all(&self) {
         self.workers_ready.notify_all();
         self.large_ready.notify_all();
+        self.worker_wanted.notify_all();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
 
     /// The large lane takes the biggest file first, whatever the order the
     /// walk found them in, and the workers take a promoted item before the
@@ -167,7 +300,7 @@ mod tests {
     #[test]
     fn the_biggest_large_file_and_the_promoted_items_go_first() {
         let never = || false;
-        let pool = Pool::new(vec!["a", "b", "c"], &never);
+        let pool = Pool::new(vec!["a", "b", "c"], 1, &never);
         for (name, size) in [("small", 40), ("biggest", 900), ("middle", 300)] {
             pool.push_large(name, size);
         }
@@ -176,15 +309,96 @@ mod tests {
         let mut large = Vec::new();
         for _ in 0..3 {
             large.push(pool.next(Lane::Large).expect("a large item"));
-            pool.finish();
+            pool.finish(Lane::Large);
         }
         assert_eq!(large, ["biggest", "middle", "small"]);
         let mut workers = Vec::new();
         for _ in 0..4 {
             workers.push(pool.next(Lane::Workers).expect("an item"));
-            pool.finish();
+            pool.finish(Lane::Workers);
         }
         assert_eq!(workers, ["a", "d", "c", "b"]);
         assert_eq!(pool.next(Lane::Workers), None);
+    }
+
+    /// Only the packages of files that wait count toward the limit. Without
+    /// it, the memory of a copy grows with the folder. With the folders in
+    /// it, a tree of many folders gives every package back, and the one
+    /// thread that lists a folder of photos copies all of them.
+    #[test]
+    fn a_push_over_the_limit_gives_the_package_back_however_many_folders_wait() {
+        let never = || false;
+        let pool = Pool::new(vec!["folder"; 100], 2, &never);
+        for _ in 0..8 {
+            assert_eq!(pool.push_files("files"), None);
+        }
+        assert_eq!(pool.push_files("over"), Some("over"));
+        assert_eq!(pool.next(Lane::Workers), Some("files"));
+        assert_eq!(pool.push_files("room again"), None);
+    }
+
+    /// On a hard disk, a second file beside a large one takes 40 % of its
+    /// speed. The workers must go on once the large file is done.
+    #[test]
+    fn a_large_file_that_must_be_alone_waits_for_the_workers_and_stops_them() {
+        let never = || false;
+        let pool = Pool::new(vec!["b", "a"], 2, &never).with_large_alone(true);
+        assert_eq!(pool.next(Lane::Workers), Some("a"));
+        pool.push_large("large", 900);
+        let (pool, order) = (&pool, &Mutex::new(Vec::new()));
+        std::thread::scope(|scope| {
+            for lane in [Lane::Workers, Lane::Large] {
+                scope.spawn(move || {
+                    while let Some(item) = pool.next(lane) {
+                        order.lock().expect("no thread panics").push(item);
+                        pool.finish(lane);
+                    }
+                });
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            let started = order.lock().expect("no thread panics").clone();
+            pool.finish(Lane::Workers);
+            assert!(started.is_empty(), "{started:?} ran beside a worker");
+        });
+        let order = order.lock().expect("no thread panics");
+        assert_eq!(*order, ["large", "b"]);
+    }
+
+    /// A raised number that starts nobody leaves the copy at the old speed. A
+    /// lowered one that is not kept leaves the drive as busy as before.
+    #[test]
+    fn a_running_walk_takes_more_workers_and_then_fewer() {
+        let never = || false;
+        let pool = Pool::new(vec!["item"; 6], 1, &never);
+        let together = AtomicUsize::new(0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let mut started = 0;
+            while pool.wants_worker(started) {
+                scope.spawn(|| {
+                    while pool.next(Lane::Workers).is_some() {
+                        pool.set_at_once(Lane::Workers, 3);
+                        together.fetch_add(1, Relaxed);
+                        while together.load(Relaxed) < 3 && Instant::now() < deadline {
+                            std::thread::yield_now();
+                        }
+                        pool.finish(Lane::Workers);
+                    }
+                });
+                started += 1;
+            }
+            assert_eq!(started, 3);
+        });
+        assert_eq!(together.load(Relaxed), 6);
+        assert!(Instant::now() < deadline, "three workers never met");
+
+        let pool = Pool::new(vec!["item"; 3], 2, &never);
+        assert!(pool.next(Lane::Workers).is_some());
+        assert!(pool.next(Lane::Workers).is_some());
+        assert!(!pool.has_too_many());
+        pool.set_at_once(Lane::Workers, 1);
+        assert!(pool.has_too_many());
+        pool.finish(Lane::Workers);
+        assert!(!pool.has_too_many());
     }
 }

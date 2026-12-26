@@ -1,14 +1,14 @@
 //! Each running process's write counter, for the wear alarm's limit on what
-//! one program writes.
+//! one program writes, and this process's count of I/O calls, for the tests
+//! that limit them.
 
-use core::mem::zeroed;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Threading::{
-    GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 
 use crate::error::{WinError, last_error};
@@ -79,20 +79,35 @@ pub(crate) fn open_process(id: u32, access: u32) -> Result<OwnedHandle, WinError
     Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
+/// How many I/O calls this process has made since it started: reads, writes
+/// and all others, such as opens and renames, on any handle and also inside
+/// Windows' own copy function. Windows leaves out the size, dates and
+/// attributes read from a file that is already open.
+pub fn own_process_calls() -> u64 {
+    // SAFETY: the pseudo-handle from GetCurrentProcess is always valid and
+    // is never closed.
+    let process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
+    let counters = io_counters(process).expect("this process can always be queried");
+    counters.ReadOperationCount + counters.WriteOperationCount + counters.OtherOperationCount
+}
+
+/// The I/O counters of `process`, whose handle needs
+/// `PROCESS_QUERY_LIMITED_INFORMATION`; `None` when they cannot be read.
+fn io_counters(process: BorrowedHandle<'_>) -> Option<IO_COUNTERS> {
+    let mut counters = IO_COUNTERS::default();
+    // SAFETY: `process` is open for the call, and `counters` is a live local.
+    let read = unsafe { GetProcessIoCounters(process.as_raw_handle(), &mut counters) };
+    (read != 0).then_some(counters)
+}
+
 /// The counter of process `id`, with its path read into `image`; `None`
 /// when the process cannot be opened or one of its values read.
 fn read(id: u32, image: &mut [u16]) -> Option<ProcessWrites> {
     let process = open_process(id, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-    let handle = process.as_raw_handle();
-    // Each of the three calls accepts a handle open with
+    let counters = io_counters(process.as_handle())?;
+    // Both calls below accept a handle open with
     // PROCESS_QUERY_LIMITED_INFORMATION.
-    // SAFETY: IO_COUNTERS is plain integers, for which all zero bytes are
-    // a valid value.
-    let mut counters: IO_COUNTERS = unsafe { zeroed() };
-    // SAFETY: `handle` is open, and `counters` is a live local.
-    if unsafe { GetProcessIoCounters(handle, &mut counters) } == 0 {
-        return None;
-    }
+    let handle = process.as_raw_handle();
     let [mut created, mut exited, mut kernel, mut user] = [FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,

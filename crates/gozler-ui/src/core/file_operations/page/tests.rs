@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::text::tests::{English, english};
-use gozler_fileops::Policy;
+use gozler_fileops::{NoFit, NoRoom, Policy};
 
 fn windows(code: u32) -> String {
     format!("Windows says {code}")
@@ -61,6 +61,7 @@ fn waiting(on: &[u64]) -> State {
         reason: Wait::Disk,
         total: None,
         short: None,
+        silent: None,
     }
 }
 
@@ -135,6 +136,7 @@ fn a_waiting_copy_that_no_longer_fits_says_so_and_lacks_its_cost() {
         reason: Wait::Disk,
         total: None,
         short: Some(PathBuf::from("F:")),
+        silent: None,
     };
     let operations = [
         copy(1, r"C:\Music", State::Running(running(1, None))),
@@ -156,6 +158,7 @@ fn a_copy_paused_before_its_turn_says_so_and_can_go_on() {
         reason: Wait::Paused,
         total: None,
         short: None,
+        silent: None,
     };
     let (_, _, sheet) = opened(&[copy(1, r"C:\Music", paused)]);
     assert_eq!(sheet.rows[0].cells[3], "Paused");
@@ -220,7 +223,7 @@ fn delete_cancels_what_waits_clears_what_ended_and_stops_nothing() {
     let targets = sheet.targets(Command::Delete, sheet.selected());
     assert_eq!(
         sheet.steps(Command::Delete, &targets),
-        [Step::Cancel(id(2)), Step::Clear(id(3))]
+        [Step::Withdraw(id(2)), Step::Clear(id(3))]
     );
     let strings = english();
     let question = sheet
@@ -293,6 +296,132 @@ fn a_cancelled_copy_keeps_its_bar_where_it_was() {
     assert_eq!(progress.operation.share, "38%");
 }
 
+/// A full bar beside a full disk says that everything was copied.
+#[test]
+fn a_copy_that_filled_the_disk_keeps_its_bar_where_it_was() {
+    let before = [copy(1, r"C:\a", State::Running(running(38, Some(100))))];
+    let (mut page, mut batch, _) = opened(&before);
+    let full = End::DiskFull(NoRoom {
+        path: PathBuf::from(r"D:\Backup\a"),
+        size: 62,
+        free: Some(0),
+    });
+    let after = [copy(1, r"C:\a", ended(full, &[(r"C:\a", Reason::NoSpace)]))];
+    let sheet = follow(&mut page, &mut batch, &after);
+    let progress = sheet.progress.expect("the page stayed open");
+    assert_eq!(progress.operation.share, "38%");
+}
+
+/// The bytes of the whole copy beside "1 item" say that the retry copied them.
+#[test]
+fn a_retry_that_ended_shows_only_its_own_bytes() {
+    let end = |bytes, listed| {
+        State::Ended(Arc::new(Outcome::new(
+            End::Complete,
+            1,
+            bytes,
+            listed,
+            Shortfalls::default(),
+        )))
+    };
+    let failed = || Listed::new(PathBuf::from(r"C:\Music\a"), Reason::Failed(32));
+    let with = |state: State| {
+        let retry = Retrying {
+            id: id(2),
+            how: Retry::Again,
+            files: [failed()].into(),
+            retried: matches!(state, State::Ended(_)).then_some(gozler_fileops::Retried {
+                done: 1,
+                failed: 0,
+                untried: 0,
+            }),
+            as_administrator: false,
+            state,
+        };
+        Operation {
+            retries: vec![retry],
+            ..copy(1, r"C:\Music", end(9 << 30, vec![failed()]))
+        }
+    };
+    let (mut page, mut batch, _) = opened(&[with(State::Running(running(1, Some(2048))))]);
+    let sheet = follow(&mut page, &mut batch, &[with(end(2048, Vec::new()))]);
+    let progress = sheet.progress.expect("the page stayed open");
+    assert_eq!(progress.operation.name, "1 item");
+    assert_eq!(progress.operation.amount, "2 KB");
+}
+
+/// Run first and Move down that the queue refuses do nothing at the press.
+#[test]
+fn nothing_goes_before_an_operation_whose_drive_went_away() {
+    let mut away = running(1, Some(9));
+    away.waiting_for = Some(PathBuf::from(r"\\nas\media"));
+    let operations = [
+        copy(1, r"C:\a", waiting(&[])),
+        copy(2, r"\\nas\media\b", State::Running(away)),
+    ];
+    let (mut page, mut batch, _) = opened(&operations);
+    page.change(Change::Select(vec![id(1)]), &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
+    let first = (sheet.buttons.iter()).find(|one| one.command == Command::First);
+    assert!(!first.expect("the page has Run first").enabled);
+    assert_eq!(move_step(&sheet.rows, id(1), false), None);
+}
+
+/// "Kept" says that the destination has the file, and this one is not there.
+#[test]
+fn an_item_left_out_of_a_copy_does_not_count_as_kept() {
+    let listed = [
+        (r"C:\f\a", Reason::Skipped(Skipped::Newer)),
+        (r"C:\f\b", Reason::LeftOut(NoFit::FileTooLarge)),
+    ];
+    let (_, _, sheet) = opened(&[copy(1, r"C:\f", ended(End::Complete, &listed))]);
+    assert_eq!(sheet.counts, "Finished · 1 kept · 1 not copied");
+}
+
+/// A sum that hides an unknown size tells the person that less is left.
+#[test]
+fn what_is_left_says_how_many_sizes_are_unknown() {
+    let mut blocked = running(0, Some(2048));
+    blocked.waiting_for = Some(PathBuf::from(r"\\nas\media"));
+    let mut unknown = running(0, None);
+    unknown.waiting_for = Some(PathBuf::from(r"\\nas\media"));
+    let operations = [
+        copy(1, r"\\nas\media\a", State::Running(blocked)),
+        copy(2, r"\\nas\media\b", State::Running(unknown)),
+    ];
+    let (mut page, mut batch, _) = opened(&operations);
+    page.change(Change::Select(vec![id(1), id(2)]), &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
+    let left = sheet.facts[1][3].as_ref().expect("a size is known");
+    assert_eq!(left.value, Value::Text("2 KB, 1 size unknown".to_owned()));
+    let silent = sheet.progress.and_then(|progress| progress.silent);
+    let amount = silent.expect("a drive does not answer").amount;
+    assert_eq!(amount, "2 KB blocked, 1 size unknown");
+}
+
+/// Without Continue only a Cancel would take a comparison that waits for the
+/// person off the queue.
+#[test]
+fn a_comparison_that_waits_for_the_person_can_go_on() {
+    let mirror = Operation {
+        request: Arc::new(Request::Synchronize {
+            source: PathBuf::from(r"C:\a"),
+            destination: PathBuf::from(r"D:\a"),
+            mirror: true,
+        }),
+        ..copy(1, r"C:\a", State::Compared(std::sync::Weak::new()))
+    };
+    let operations = [mirror];
+    let (mut page, mut batch, _) = opened(&operations);
+    page.change(Change::Select(vec![id(1)]), &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
+    let targets = sheet.targets(Command::Hold, sheet.selected());
+    assert_eq!(
+        sheet.steps(Command::Hold, &targets),
+        [Step::Continue(id(1))]
+    );
+}
+
 /// Another copy's bar and bytes beside "Cancelled" say that the cancelled one
 /// did work that it never did.
 #[test]
@@ -328,7 +457,7 @@ fn a_file_selected_in_a_replaced_list_stays_selected() {
     let row = (0..old.count())
         .find(|&row| {
             old.file(row)
-                .is_some_and(|(_, file)| file.path.ends_with("b"))
+                .is_some_and(|(_, file)| file.path.as_os_str() == second.0)
         })
         .expect("the list shows b");
     let after = [copy(1, r"C:\f", ended(End::Complete, &[second]))];
@@ -496,12 +625,12 @@ fn files_under_retry_say_so_in_place_and_no_button_takes_them() {
     let (mut page, mut batch, sheet) = opened(std::slice::from_ref(&operation));
     let before = sheet.lists.expect("a Failed tab has lists");
     assert!(!before.columns(false).contains(&failed::Column::Reason));
-    let row_of = |lists: &failed::Lists, name: &str| {
+    let row_of = |lists: &failed::Lists, path: &str| {
         (0..lists.count())
-            .find(|&row| (lists.file(row)).is_some_and(|(_, file)| file.path.ends_with(name)))
+            .find(|&row| (lists.file(row)).is_some_and(|(_, file)| file.path.as_os_str() == path))
             .expect("the list shows the file")
     };
-    let free = row_of(&before, "b");
+    let free = row_of(&before, r"C:\f\b");
     let files = Change::Files {
         lists: Arc::clone(&before),
         rows: Some(vec![free]),
@@ -539,7 +668,7 @@ fn files_under_retry_say_so_in_place_and_no_button_takes_them() {
     let strings = english();
     let words = words(&strings);
     let says = |row| lists.cell(&words, row, failed::Column::Reason);
-    assert_eq!(says(row_of(&lists, "a")), "Retrying");
+    assert_eq!(says(row_of(&lists, r"C:\f\tree\a")), "Retrying");
     assert_eq!(says(free), "In use");
 
     let all = lists.footer(&words, None, &local).tries;

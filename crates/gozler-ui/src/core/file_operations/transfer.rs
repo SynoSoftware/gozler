@@ -396,7 +396,7 @@ impl Plan {
         let mut busy: Vec<String> = Vec::new();
         let mut holders = Vec::new();
         for one in &sharing {
-            if one.waits.is_empty() || (first && one.yields) {
+            if one.waits.is_empty() || (first && (one.yields || one.follows)) {
                 continue;
             }
             holders.push(one.operation);
@@ -407,11 +407,15 @@ impl Plan {
             let names = named(words, &holders);
             return strings.format("transfer.in_use", &[&list(words, &busy), &names]);
         }
-        let others: Vec<&Operation> = (sharing.iter())
-            .filter(|one| !first || one.yields)
+        let yielding: Vec<&Operation> = (sharing.iter())
+            .filter(|one| first && one.yields)
             .map(|one| one.operation)
             .collect();
-        if others.is_empty() {
+        if !yielding.is_empty() {
+            let names = named(words, &yielding);
+            return words.count("transfer.goes_first", yielding.len() as u64, &[&names]);
+        }
+        if sharing.is_empty() {
             let mut needs = Vec::new();
             add_drives(
                 &mut needs,
@@ -419,12 +423,8 @@ impl Plan {
             );
             return strings.format("transfer.free", &[&list(words, &needs)]);
         }
-        let names = named(words, &others);
-        if first {
-            words.count("transfer.goes_first", others.len() as u64, &[&names])
-        } else {
-            strings.format("transfer.beside", &[&names])
-        }
+        let others: Vec<&Operation> = sharing.iter().map(|one| one.operation).collect();
+        strings.format("transfer.beside", &[&named(words, &others)])
     }
 
     pub(crate) fn lines(&self, words: &Words) -> Lines {

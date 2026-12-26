@@ -11,10 +11,16 @@ use core::mem::{offset_of, size_of, zeroed};
 use core::ptr;
 
 use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
-use windows_sys::Win32::Foundation::{ERROR_INVALID_DATA, GENERIC_READ, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_DATA, ERROR_SUCCESS, GENERIC_READ, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
     OPEN_EXISTING,
+};
+use windows_sys::Win32::Storage::Vhd::{
+    GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES, GetStorageDependencyInformation,
+    STORAGE_DEPENDENCY_INFO, STORAGE_DEPENDENCY_INFO_VERSION_2,
 };
 use windows_sys::Win32::System::Ioctl::{
     DEVICE_SEEK_PENALTY_DESCRIPTOR, DISK_EXTENT, DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE,
@@ -28,6 +34,7 @@ use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use crate::error::{WinError, last_error};
 use crate::file_id::FileHandle;
 use crate::ioctl::{ioctl_in_bytes, ioctl_in_place, ioctl_out};
+use crate::util::text_at;
 
 /// What a volume's storage says about itself. Each field is `None` when the
 /// storage does not answer its query, as a virtual or remote disk may not.
@@ -110,6 +117,48 @@ pub fn volume_storage(volume: &[u16]) -> Result<VolumeStorage, WinError> {
         device,
         disks,
     })
+}
+
+/// The bytes for the answer about a virtual disk: its files and their names.
+const HOST_ANSWER_BYTES: usize = 4096;
+
+/// The volume that holds the file of the virtual disk under `volume`, both as
+/// `\\?\Volume{GUID}` without a trailing backslash. `None` when `volume` is on
+/// no virtual disk, when Windows does not say, and when the file is on a
+/// share, which has no such volume. Of a differencing disk, whose files can
+/// lie on several volumes, it is the first that Windows names.
+pub fn host_volume(volume: &[u16]) -> Option<Vec<u16>> {
+    let path: Vec<u16> = volume.iter().copied().chain(Some(0)).collect();
+    let handle = open(&path, 0, "CreateFileW (host_volume)").ok()?;
+    // `u64`s align it for the pointers in the answer.
+    let mut answer = [0u64; HOST_ANSWER_BYTES / size_of::<u64>()];
+    let info = answer.as_mut_ptr().cast::<STORAGE_DEPENDENCY_INFO>();
+    // SAFETY: `info` points to `HOST_ANSWER_BYTES` live, writable and aligned
+    // bytes, more than the structure has; the size used may be null.
+    let status = unsafe {
+        (*info).Version = STORAGE_DEPENDENCY_INFO_VERSION_2;
+        GetStorageDependencyInformation(
+            handle.as_handle(),
+            GET_STORAGE_DEPENDENCY_FLAG_HOST_VOLUMES,
+            HOST_ANSWER_BYTES as u32,
+            info,
+            ptr::null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    // SAFETY: the buffer holds a whole first entry of version 2, which stays
+    // zero, so its name null, when Windows wrote no entry.
+    let name = unsafe { (*info).Anonymous.Version2Entries[0].HostVolumeName };
+    if name.is_null() {
+        return None;
+    }
+    // SAFETY: Windows ends the name with a NUL and keeps it in `answer`, which
+    // is live and which nothing changes.
+    let name = unsafe { text_at(name) };
+    name.starts_with(r"\\?\Volume{")
+        .then(|| name.trim_end_matches('\\').encode_utf16().collect())
 }
 
 /// [`VolumeStorage::seek_penalty`] of the open volume or disk `device`.

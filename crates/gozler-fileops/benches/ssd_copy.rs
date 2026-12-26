@@ -1,4 +1,4 @@
-//! Measures SSD copy overlap through [`gozler_fileops::Queue`] and its device admission.
+//! Measures SSD copies through [`gozler_fileops::Queue`] and its device admission.
 //! Run with `pwsh ./build.ps1 -Bench ssd_copy`; fixtures stay under target and
 //! are removed afterward. Small sources are warmed before each case; the
 //! default large-file engine bypasses the system cache. No privileges or
@@ -37,11 +37,11 @@ mod measure {
 
     use gozler_fileops::{
         Count, Destination, End, OperationId, Policy, Queue, Request, SpeedSettings, State,
-        TransferLimit,
     };
     use gozler_winfs::{own_process_cycles, volume_storage};
 
     const BIG: u64 = 1600 * 1024 * 1024;
+    const WORKERS: u32 = 16;
 
     #[derive(Clone, Copy)]
     enum Order {
@@ -54,79 +54,39 @@ mod measure {
 
     struct Case {
         name: &'static str,
-        limit: u32,
-        workers: u32,
         order: Order,
     }
 
-    const CASES: [Case; 6] = [
+    const CASES: [Case; 3] = [
         Case {
             name: "queued-small-first",
-            limit: 1,
-            workers: 16,
             order: Order::SmallFirst,
         },
         Case {
             name: "queued-large-first",
-            limit: 1,
-            workers: 16,
             order: Order::LargeFirst,
         },
         Case {
             name: "mixed-16",
-            limit: 1,
-            workers: 16,
             order: Order::Mixed,
-        },
-        Case {
-            name: "overlap-4",
-            limit: 2,
-            workers: 4,
-            order: Order::SmallFirst,
-        },
-        Case {
-            name: "overlap-8",
-            limit: 2,
-            workers: 8,
-            order: Order::SmallFirst,
-        },
-        Case {
-            name: "overlap-16",
-            limit: 2,
-            workers: 16,
-            order: Order::SmallFirst,
         },
     ];
 
-    const FOLLOWUP: [Case; 5] = [
+    const FOLLOWUP: [Case; 4] = [
         Case {
             name: "queued-small-first",
-            limit: 1,
-            workers: 16,
             order: Order::SmallFirst,
         },
         Case {
             name: "mixed-16",
-            limit: 1,
-            workers: 16,
             order: Order::Mixed,
         },
         Case {
-            name: "overlap-16",
-            limit: 2,
-            workers: 16,
-            order: Order::SmallFirst,
-        },
-        Case {
             name: "wide-walk",
-            limit: 1,
-            workers: 16,
             order: Order::WideWalk,
         },
         Case {
             name: "wide-listed",
-            limit: 1,
-            workers: 16,
             order: Order::WideListed,
         },
     ];
@@ -147,9 +107,9 @@ mod measure {
             }
         }
 
-        fn prepare(&self, sources: Vec<PathBuf>, out: &Path, workers: u32) -> OperationId {
+        fn prepare(&self, sources: Vec<PathBuf>, out: &Path) -> OperationId {
             let mut settings = SpeedSettings::automatic();
-            settings.workers.ssd = Count::new(workers).expect("the benchmark uses 4 to 16 workers");
+            settings.workers.ssd = Count::new(WORKERS).expect("16 is a valid count");
             let id = self.queue.prepare(
                 Request::Copy {
                     policy: Policy::default(),
@@ -283,19 +243,16 @@ mod measure {
         let out = work.join("out");
         fs::create_dir(&out).expect("create an empty destination");
         let engine = Engine::new(&work.join("queue.json"));
-        engine
-            .queue
-            .set_transfer_limit(TransferLimit::try_from(case.limit).expect("limit is 1 or 2"));
         let preparing = Instant::now();
         let (ids, small_id, large_id) = match case.order {
             Order::Mixed => (
-                vec![engine.prepare(vec![small.to_owned(), large.to_owned()], &out, case.workers)],
+                vec![engine.prepare(vec![small.to_owned(), large.to_owned()], &out)],
                 None,
                 None,
             ),
             Order::SmallFirst | Order::LargeFirst => {
-                let s = engine.prepare(vec![small.to_owned()], &out, case.workers);
-                let l = engine.prepare(vec![large.to_owned()], &out, case.workers);
+                let s = engine.prepare(vec![small.to_owned()], &out);
+                let l = engine.prepare(vec![large.to_owned()], &out);
                 let ids = match case.order {
                     Order::LargeFirst => vec![l, s],
                     _ => vec![s, l],
@@ -306,7 +263,6 @@ mod measure {
                 vec![engine.prepare(
                     vec![wide.expect("follow-up creates the wide tree").to_owned()],
                     &out,
-                    case.workers,
                 )],
                 None,
                 None,
@@ -320,11 +276,7 @@ mod measure {
                     .map(|entry| entry.expect("a fixture child").path())
                     .collect();
                 children.sort_unstable();
-                (
-                    vec![engine.prepare(children, &destination, case.workers)],
-                    None,
-                    None,
-                )
+                (vec![engine.prepare(children, &destination)], None, None)
             }
         };
         let prepared = preparing.elapsed().as_secs_f64();

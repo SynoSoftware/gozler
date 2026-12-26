@@ -84,6 +84,7 @@ pub(crate) fn read_names(
                 size: listed.size,
                 created: listed.created,
                 last_write: listed.last_write,
+                changed: listed.changed,
                 reparse_point: listed.reparse_tag.is_some(),
             };
             names.insert(&listed.name, Holder::Found(found));

@@ -6,7 +6,7 @@
 //! disk, so what happens to a selected file is known without gozlerd. Only
 //! what is below a selected folder comes from its index.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::ops::Add;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -18,64 +18,25 @@ use gozler_core::proto::{self, ClassTotals, CompareEntry, CompareRequest, Compar
 use gozler_core::types::Frn;
 use gozler_winfs::{Access, Reparse, WinError, free_space, open_entry, volume_total_bytes};
 
-use crate::conflicts::Policy;
-use crate::fit::{Need, NoFit, Space, fit, signed};
+use crate::conflicts::{Policy, time_there};
+use crate::copy::TargetVolume;
+use crate::fit::{Amount, Arrival, Need, NoFit, Space, fit, signed};
 use crate::identity::Identity;
 use crate::listing::{LISTING_WORDS, kind};
 use crate::location::Location;
 use crate::names::{Holder, Kind, Names, fold};
 use crate::operation::{
-    self, Destination as Asked, Device, Hold, Operation, Refusal, Request, State, Total,
+    self, Destination as Asked, Device, Hold, Operation, OperationId, Refusal, Request, State,
 };
-use crate::prepare::{decide_typed, locations};
+use crate::prepare::{copy_end, decide_typed, locations};
 use crate::receive::{Destination, Selected, receive};
 use crate::totals::{Index, entered};
-use crate::volumes::{max_file_size, read_volume};
-use crate::win32::FILE_SUPPORTS_BLOCK_REFCOUNTING;
+use crate::volumes::read_volume;
+use crate::waits::{CopyEnd, Paths, Plan};
 
 /// How long gozlerd may count for the dialog, in milliseconds: as long as a
 /// search, because the dialog cancels a comparison that it no longer needs.
 const COMPARE_MS: u32 = 10_000;
-
-/// A number of files or bytes, by what is known of it. Amounts add up, so
-/// the sum of several entries says the same of their sum.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Amount {
-    pub least: i64,
-    /// `None` when nothing bounds it.
-    pub most: Option<i64>,
-}
-
-impl Amount {
-    fn exactly(number: i64) -> Amount {
-        Amount {
-            least: number,
-            most: Some(number),
-        }
-    }
-
-    /// The number, when it is known exactly.
-    pub fn exact(self) -> Option<i64> {
-        self.most.filter(|&most| most == self.least)
-    }
-}
-
-impl Add for Amount {
-    type Output = Amount;
-
-    fn add(self, other: Amount) -> Amount {
-        Amount {
-            least: self.least.saturating_add(other.least),
-            most: (self.most.zip(other.most)).map(|(a, b)| a.saturating_add(b)),
-        }
-    }
-}
-
-impl std::iter::Sum for Amount {
-    fn sum<I: Iterator<Item = Amount>>(amounts: I) -> Amount {
-        amounts.fold(Amount::exactly(0), Add::add)
-    }
-}
 
 /// Numbers of files whose names the destination holds, by how the file there
 /// compares with the source.
@@ -155,10 +116,9 @@ fn replaced_bytes(compared: &Compared, policy: Policy) -> i64 {
         .fold(0, i64::saturating_add)
 }
 
-/// What the drive loses to a copy under `policy`: the bytes written less
-/// those of the files they replace.
-pub(crate) fn uses(compared: &Compared, policy: Policy) -> Amount {
-    writes(compared, policy) + Amount::exactly(-replaced_bytes(compared, policy))
+/// What the drive loses to an entry under `policy` ([`Arrival::uses`]).
+pub(crate) fn uses(compared: &Compared, policy: Policy, arrival: Arrival) -> Amount {
+    arrival.uses(writes(compared, policy), replaced_bytes(compared, policy))
 }
 
 /// How [`compare`] asks gozlerd.
@@ -241,10 +201,14 @@ pub struct Facts {
     /// destination cannot be used.
     pub drive: Option<Drive>,
     /// The disks and servers that the operation would use: those that hold
-    /// `entries`, and the destination's.
+    /// `entries`, and the destination's. Each part of it, one for each volume
+    /// that holds entries, names its own, so a disk can be there twice.
     pub devices: Vec<Device>,
     /// Why the operation would be refused before it looks at the space.
     pub refusal: Option<Refusal>,
+    /// The operations that would go first because it and they use the same
+    /// files.
+    pub follows: Vec<OperationId>,
 }
 
 /// The drive that a copy writes to. Each part that Windows does not tell is
@@ -272,8 +236,12 @@ pub struct Sharing<'a> {
     /// names in [`Facts::devices`]. Empty when there is room beside it.
     pub waits: Vec<&'a Path>,
     /// Run first makes this operation wait instead. A retry goes first all
-    /// the same, and one whose drive does not answer cannot make room.
+    /// the same, one whose drive does not answer cannot make room, and one
+    /// that works beside the new one need not.
     pub yields: bool,
+    /// It waits only because both use the same files. With Run first it does
+    /// not.
+    pub follows: bool,
 }
 
 /// What the dialog shows of one selected entry.
@@ -288,32 +256,26 @@ pub struct EntryFacts {
     home: bool,
     /// Another selected entry has the name and takes it first.
     shares_name: bool,
-    transfer: Transfer,
-    /// The size of a file, for the drive's limit.
+    arrival: Arrival,
+    /// The size of a file.
     file: Option<u64>,
+    /// The bytes of a file are those that a copy of it takes at the
+    /// destination ([`TargetVolume::bytes_of`]).
     compared: Compared,
-}
-
-/// How an entry gets to the destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Transfer {
-    Copied,
-    /// Within one volume that can share the blocks of a file, so it takes no
-    /// more than its size, and mostly nothing.
-    Cloned,
-    /// A move within one volume.
-    Renamed,
 }
 
 impl EntryFacts {
     /// Whether it gets a number under every rule that writes it, because it
     /// is copied into its own folder or another selected entry has its name.
     pub fn numbered(&self) -> bool {
-        self.shares_name || (self.home && self.transfer != Transfer::Renamed)
+        self.shares_name || (self.home && self.arrival != Arrival::Renamed)
     }
 
     /// The bytes of the entry and everything below it.
     pub fn size(&self) -> Amount {
+        if let Some(size) = self.file {
+            return Amount::exactly(signed(size));
+        }
         let compared = &self.compared;
         let known = [
             compared.missing,
@@ -365,31 +327,13 @@ impl EntryFacts {
         }
     }
 
-    /// The bytes that are copied under `policy`.
-    pub fn writes(&self, policy: Policy) -> Amount {
-        let skipped = self.shares_name && policy == Policy::Skip;
-        if skipped || self.transfer == Transfer::Renamed {
-            Amount::exactly(0)
-        } else {
-            writes(&self.compared, policy)
-        }
-    }
-
     /// What the drive loses under `policy`: the bytes written less those of
     /// the files they replace, so it can be negative.
     pub fn uses(&self, policy: Policy) -> Amount {
-        let mut written = self.writes(policy);
-        if self.transfer == Transfer::Cloned {
-            written.least = 0;
-        }
-        written + Amount::exactly(-replaced_bytes(&self.compared, policy))
-    }
-
-    fn need(&self, policy: Policy) -> Need {
-        let written = self.writes(policy) != Amount::exactly(0);
-        Need {
-            bytes: self.uses(policy).exact(),
-            file: self.file.filter(|_| written),
+        if self.shares_name && policy == Policy::Skip {
+            Amount::exactly(0)
+        } else {
+            uses(&self.compared, policy, self.arrival)
         }
     }
 }
@@ -402,7 +346,7 @@ impl Facts {
     pub fn fit(&self, policy: Policy, chosen: impl Fn(usize) -> bool) -> Vec<Option<NoFit>> {
         let needs = (self.entries.iter().enumerate()).map(|(at, entry)| {
             if chosen(at) {
-                entry.need(policy)
+                Need::new(entry.uses(policy), entry.file)
             } else {
                 Need::default()
             }
@@ -427,22 +371,36 @@ impl Facts {
                 continue;
             }
             let mut waits: Vec<&Path> = Vec::new();
-            let (mut works, mut answers) = (false, true);
+            let (mut works, mut holds, mut answers) = (false, false, true);
             for device in &operation.devices {
                 for need in (self.devices.iter()).filter(|need| need.disk == device.disk) {
-                    works |= device.hold == Hold::Held;
+                    works |= matches!(device.hold, Hold::Held | Hold::Beside);
+                    // This one waits for nobody there.
+                    if need.hold == Hold::Beside {
+                        continue;
+                    }
+                    holds |= device.hold == Hold::Held || device.blocks;
                     answers &= device.hold != Hold::Silent;
                     if device.blocks && !waits.contains(&need.name.as_path()) {
                         waits.push(&need.name);
                     }
                 }
             }
+            let follows = waits.is_empty() && self.follows.contains(&operation.id);
+            if follows {
+                waits = (self.devices.iter())
+                    .filter(|need| (operation.devices.iter()).any(|one| one.disk == need.disk))
+                    .map(|need| need.name.as_path())
+                    .collect();
+                waits.dedup();
+            }
             if works || !waits.is_empty() {
                 sharing.push(Sharing {
                     operation,
                     waits,
                     // Only its retries give an ended operation devices.
-                    yields: answers && !matches!(operation.state, State::Ended(_)),
+                    yields: holds && answers && !matches!(operation.state, State::Ended(_)),
+                    follows,
                 });
             }
         }
@@ -451,13 +409,14 @@ impl Facts {
 }
 
 /// [`crate::Queue::facts`]. `ahead` gives the bytes that the queue will still
-/// write to a volume, named by the volume part of an identity.
+/// write to a volume, named by the volume part of an identity. Returns with
+/// them the files that the operation would use, for [`Facts::follows`].
 pub(crate) fn facts(
     request: &Request,
     index: &dyn Index,
     ahead: &dyn Fn(&[u16]) -> u64,
     cancel: &Arc<AtomicBool>,
-) -> Facts {
+) -> (Facts, Paths) {
     let (sources, destination, moving) = match request {
         Request::Copy {
             sources,
@@ -469,7 +428,7 @@ pub(crate) fn facts(
             destination,
             ..
         } => (sources, destination, true),
-        _ => return Facts::default(),
+        _ => return Default::default(),
     };
     let decided = match destination {
         Asked::Typed(path) => decide_typed(sources, path),
@@ -491,6 +450,18 @@ pub(crate) fn facts(
         .map(|selected| new_name.as_deref().unwrap_or(selected.identity.name()))
         .collect();
     let mut meeting = Meeting::new(into.as_ref(), moving, cancel);
+    // As prepare sets it for its survey.
+    if let (Some(into), Some(target)) = (&into, &mut meeting.target) {
+        let there = into.identity.volume();
+        let others: BTreeSet<&[u16]> = (received.entries.iter())
+            .map(|entry| entry.identity.volume())
+            .filter(|volume| *volume != there)
+            .collect();
+        target.hour_apart = !others.is_empty() && {
+            let local_time = read_volume(there).local_time;
+            (others.iter()).any(|volume| read_volume(volume).local_time != local_time)
+        };
+    }
     let mut entries: Vec<EntryFacts> = (received.entries.iter().zip(&names))
         .map(|(selected, name)| meeting.meet(selected, name))
         .collect();
@@ -527,36 +498,77 @@ pub(crate) fn facts(
             entries[at].take(answer.unwrap_or_default(), into.is_some());
         }
     }
-    let target = (into.as_ref()).map(|into| target(into, &decided, &received.entries, moving));
-    let at_target = into.as_ref().map(|into| into.identity.volume());
-    let elsewhere = (received.entries.iter())
-        .map(|entry| (entry.path.as_slice(), entry.identity.volume()))
-        .filter(|&(_, volume)| Some(volume) != at_target);
-    let sources = locations(elsewhere, operation::Access::Read);
-    let devices = (sources.iter().chain(&target))
-        .flat_map(|location| location.devices(Hold::Awaited))
-        .collect();
-    Facts {
+    let mut paths = Paths::default();
+    if let Some(into) = &into {
+        for ((selected, name), entry) in received.entries.iter().zip(&names).zip(&entries) {
+            let name = (!entry.numbered()).then_some(*name);
+            paths.transfer(&selected.identity, moving, &into.identity, name);
+        }
+    }
+    let max_file = meeting.target.and_then(|target| target.max_file);
+    let target = into.as_ref().map(|into| {
+        let given: Vec<u16> = decided.folder().as_os_str().encode_wide().collect();
+        let volume = into.identity.volume();
+        copy_end(&given, volume, read_volume(volume), operation::Access::None)
+    });
+    let plans = match (&into, &target) {
+        (Some(into), Some(target)) => plans(into, target, &received.entries, moving),
+        _ => {
+            let sources = (received.entries.iter())
+                .map(|entry| (entry.path.as_slice(), entry.identity.volume()));
+            vec![Plan::of(locations(sources, operation::Access::Read))]
+        }
+    };
+    let devices = |locations: &[Location], hold| -> Vec<Device> {
+        (locations.iter())
+            .flat_map(|location| location.devices(hold))
+            .collect()
+    };
+    let facts = Facts {
         entries,
         drive: (into.as_ref().zip(target.as_ref()))
-            .map(|(into, target)| drive(into, target, ahead)),
-        devices,
+            .map(|(into, (location, _))| drive(into, location, max_file, ahead)),
+        devices: (plans.iter())
+            .flat_map(|plan| {
+                [
+                    devices(&plan.locations, Hold::Awaited),
+                    devices(&plan.beside, Hold::Beside),
+                ]
+            })
+            .flatten()
+            .collect(),
         refusal,
-    }
+        follows: Vec::new(),
+    };
+    (facts, paths)
 }
 
-/// The volume of the destination `into`, with what a copy of `entries`, or a
-/// move when it is `moving`, does there.
-fn target(into: &Destination, asked: &Asked, entries: &[Selected], moving: bool) -> Location {
-    let given: Vec<u16> = asked.folder().as_os_str().encode_wide().collect();
-    let volume = into.identity.volume();
-    let within = |entry: &Selected| entry.identity.volume() == volume;
-    let access = match (entries.iter().any(within), moving) {
-        (true, true) if entries.iter().all(within) => operation::Access::None,
-        (true, false) => operation::Access::Both,
-        _ => operation::Access::Write,
-    };
-    Location::new(&given, volume, read_volume(volume).disks, access)
+/// How a copy of `entries` to `into`, or a move when it is `moving`, uses its
+/// drives: a plan for each volume that holds some of them, as prepare makes
+/// them.
+fn plans(into: &Destination, target: &CopyEnd, entries: &[Selected], moving: bool) -> Vec<Plan> {
+    let mut volumes: BTreeMap<&[u16], &Selected> = BTreeMap::new();
+    for entry in entries {
+        volumes.entry(entry.identity.volume()).or_insert(entry);
+    }
+    let here = volumes.remove(into.identity.volume());
+    let mut plans: Vec<Plan> = (volumes.into_iter())
+        .map(|(volume, entry)| {
+            let source = copy_end(
+                &entry.path,
+                volume,
+                read_volume(volume),
+                operation::Access::Read,
+            );
+            Plan::copy(target.clone(), Some(source))
+        })
+        .collect();
+    if here.is_some() && !moving {
+        plans.push(Plan::copy(target.clone(), None));
+    } else if plans.is_empty() {
+        plans.push(Plan::beside(vec![target.0.clone()]));
+    }
+    plans
 }
 
 /// The destination while the selected entries meet its names, one after the
@@ -566,18 +578,18 @@ struct Meeting<'a> {
     /// Its names, and those that earlier entries took; `None` when they
     /// cannot be read.
     held: Option<Names>,
-    clones: bool,
+    /// What the volume of `into` can do.
+    target: Option<TargetVolume>,
     moving: bool,
 }
 
 impl<'a> Meeting<'a> {
     fn new(into: Option<&'a Destination>, moving: bool, cancel: &AtomicBool) -> Meeting<'a> {
         let stopped = || cancel.load(Ordering::Relaxed);
-        let flags = into.and_then(|into| into.entry.volume_flags().ok());
         Meeting {
             into,
             held: into.and_then(|into| into.names(&mut vec![0u64; LISTING_WORDS], stopped).ok()),
-            clones: flags.is_some_and(|flags| flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0),
+            target: into.map(TargetVolume::of),
             moving,
         }
     }
@@ -600,6 +612,9 @@ impl<'a> Meeting<'a> {
                 Kind::FolderLink => Standing::FolderLink,
             },
         };
+        let arrival = (self.target).map_or(Arrival::Copied, |target| {
+            target.arrival(self.moving, one_volume)
+        });
         let own = kind(selected.tag.attributes, selected.tag.reparse_tag);
         // A folder merges, and leaves its name to the folder there.
         if let Some(held) = &mut self.held
@@ -612,14 +627,16 @@ impl<'a> Meeting<'a> {
             there,
             home,
             shares_name: holder == Some(Some(Holder::Ours)),
-            transfer: match (self.moving, one_volume) {
-                (true, true) => Transfer::Renamed,
-                (false, true) if self.clones => Transfer::Cloned,
-                _ => Transfer::Copied,
-            },
+            arrival,
             file: selected.size(),
             compared: match own {
-                Kind::File => file_class(selected, if home { Some(None) } else { holder }),
+                Kind::File => {
+                    let bytes = (self.target)
+                        .map_or(selected.stat.size, |target| target.bytes_of(selected));
+                    let holder = if home { Some(None) } else { holder };
+                    let hour_apart = self.target.is_some_and(|target| target.hour_apart);
+                    file_class(selected, bytes, holder, hour_apart)
+                }
                 Kind::Folder | Kind::FolderLink => Compared {
                     complete: true,
                     ..Compared::default()
@@ -629,10 +646,16 @@ impl<'a> Meeting<'a> {
     }
 }
 
-/// The file `selected` in the class that what holds its name gives it, as
-/// gozlerd classes the files below a folder. `holder` is `None` when the
-/// names there are not known.
-fn file_class(selected: &Selected, holder: Option<Option<Holder>>) -> Compared {
+/// The file `selected`, of which a copy takes `bytes`, in the class that what
+/// holds its name gives it, as gozlerd classes the files below a folder.
+/// `holder` is `None` when the names there are not known. `hour_apart` is
+/// [`TargetVolume::hour_apart`].
+fn file_class(
+    selected: &Selected,
+    bytes: u64,
+    holder: Option<Option<Holder>>,
+    hour_apart: bool,
+) -> Compared {
     use std::cmp::Ordering::{Equal, Greater, Less};
 
     let mut compared = Compared {
@@ -647,7 +670,9 @@ fn file_class(selected: &Selected, holder: Option<Option<Holder>>) -> Compared {
         Some(Some(Holder::Found(found))) if found.kind != Kind::File => &mut compared.blocked,
         Some(Some(Holder::Found(found))) => {
             there_bytes = found.size;
-            match found.last_write.cmp(&selected.stat.last_write) {
+            let source = (size, selected.stat.last_write);
+            let last_write = time_there(source, (found.size, found.last_write), hour_apart);
+            match last_write.cmp(&selected.stat.last_write) {
                 Less => &mut compared.older,
                 Greater => &mut compared.newer,
                 Equal if found.size == size => &mut compared.same,
@@ -657,7 +682,7 @@ fn file_class(selected: &Selected, holder: Option<Option<Holder>>) -> Compared {
     };
     *class = ClassTotals {
         files: 1,
-        bytes: size,
+        bytes,
         there_bytes,
         largest: size,
     };
@@ -688,20 +713,10 @@ impl EntryFacts {
 /// The files below each of `folders` by gozlerd's totals, for a gozlerd that
 /// does not compare. `None` where it has none.
 fn below(folders: &[&Selected], asking: &Asking<'_>) -> Vec<Option<Compared>> {
-    let mut volumes: BTreeMap<&[u16], Vec<usize>> = BTreeMap::new();
-    for (at, folder) in folders.iter().enumerate() {
-        (volumes.entry(folder.identity.volume()).or_default()).push(at);
-    }
-    let mut found = vec![None; folders.len()];
-    for places in volumes.into_values() {
-        let identities: Vec<&Identity> = (places.iter()).map(|&at| &folders[at].identity).collect();
-        let totals = asking.index.below(&identities, asking.cancel);
-        for (at, total) in places.into_iter().zip(totals.into_iter().flatten()) {
-            found[at] = Some(total);
-        }
-    }
-    (found.into_iter())
-        .map(|total: Option<Total>| {
+    let identities: Vec<&Identity> = folders.iter().map(|folder| &folder.identity).collect();
+    let totals = asking.index.below(&identities, asking.cancel);
+    (totals.into_iter())
+        .map(|total| {
             total.map(|total| Compared {
                 missing: ClassTotals {
                     files: total.items,
@@ -715,7 +730,12 @@ fn below(folders: &[&Selected], asking: &Asking<'_>) -> Vec<Option<Compared>> {
         .collect()
 }
 
-fn drive(into: &Destination, location: &Location, ahead: &dyn Fn(&[u16]) -> u64) -> Drive {
+fn drive(
+    into: &Destination,
+    location: &Location,
+    max_file: Option<u64>,
+    ahead: &dyn Fn(&[u16]) -> u64,
+) -> Drive {
     let volume = into.identity.volume();
     let free = free_space(&into.verbatim).ok();
     Drive {
@@ -723,6 +743,100 @@ fn drive(into: &Destination, location: &Location, ahead: &dyn Fn(&[u16]) -> u64)
         size: volume_total_bytes(&String::from_utf16_lossy(&location.root)).ok(),
         free,
         room: free.map(|free| free.saturating_sub(ahead(volume))),
-        max_file: (into.entry.file_system_name().ok()).and_then(|name| max_file_size(&name)),
+        max_file,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SpeedSettings;
+    use crate::conflicts::{Rule, Run};
+    use crate::operation::Total;
+    use crate::prepare::{Preparation, Work, prepare};
+    use crate::tests::{NoIndex, Scratch, write_sparse};
+
+    /// gozlerd that knows the total of the folders named `known` only.
+    struct Partly;
+
+    impl Index for Partly {
+        fn below(&self, folders: &[&Identity], _: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+            let known: Vec<u16> = "known".encode_utf16().collect();
+            let total = Total {
+                items: 1,
+                bytes: 10,
+            };
+            (folders.iter())
+                .map(|folder| (folder.name() == known).then_some(total))
+                .collect()
+        }
+    }
+
+    fn copy(sources: Vec<PathBuf>, into: PathBuf) -> Request {
+        Request::Copy {
+            policy: Policy::default(),
+            sources,
+            destination: Asked::Folder(into),
+            left_out: Vec::new(),
+        }
+    }
+
+    /// `facts` of `request` for a drive with `room` bytes left.
+    fn with_room(request: &Request, index: &dyn Index, room: u64) -> Facts {
+        let (mut facts, _) = facts(request, index, &|_| 0, &Arc::default());
+        facts.drive.as_mut().expect("a destination").room = Some(room);
+        facts
+    }
+
+    /// The copy keeps the file sparse, so the dialog must not leave out one
+    /// that fits only by the space it takes. It still shows its full size.
+    #[test]
+    fn a_sparse_file_needs_only_the_space_that_it_takes() {
+        const MIB: u64 = 1024 * 1024;
+        let scratch = Scratch::new("sparse-fits");
+        let source = scratch.path("disk.img");
+        write_sparse(&source, 64 * MIB, &[(0, vec![1; 1024])]);
+        let request = copy(vec![source], scratch.path("out"));
+        let facts = with_room(&request, &NoIndex, 32 * MIB);
+        assert_eq!(facts.fit(Policy::default(), |_| true), [None]);
+        assert_eq!(facts.entries[0].size().exact(), Some(64 * MIB as i64));
+    }
+
+    /// A folder of unknown size must not hide the size of another: neither
+    /// the dialog nor the run would then see that the known one does not fit.
+    #[test]
+    fn an_unknown_folder_does_not_hide_the_size_of_a_known_one() {
+        let scratch = Scratch::new("partly-known");
+        let sources = ["unknown", "known"].map(|name| scratch.path(name));
+        for folder in &sources {
+            std::fs::create_dir(folder).expect("a folder");
+        }
+        let request = copy(sources.to_vec(), scratch.path("out"));
+        let only_unknown = [None, Some(NoFit::NoSpace)];
+
+        let facts = with_room(&request, &Partly, 5);
+        let sizes = [0, 1].map(|at| facts.entries[at].size());
+        assert_eq!(sizes, [Amount::default(), Amount::exactly(10)]);
+        assert_eq!(facts.fit(Policy::default(), |_| true), only_unknown);
+
+        let preparation = Preparation {
+            settings: &SpeedSettings::automatic(),
+            rule: Rule {
+                choice: Some(Policy::default()),
+                run: Run::First { started: None },
+            },
+            index: &Partly,
+            cancel: &Arc::default(),
+            pause: None,
+            retry: None,
+        };
+        let ready = prepare(&request, &preparation).expect("prepared");
+        assert_eq!(ready.prepared.total, None);
+        let [(_, Work::Transfer(transfer))] = &ready.work[..] else {
+            panic!("one copy")
+        };
+        let fits = transfer.destination.admit(None, &|_| u64::MAX);
+        let entries = fits.map(|fits| fits.entries);
+        assert_eq!(entries, Ok(only_unknown.to_vec()));
     }
 }

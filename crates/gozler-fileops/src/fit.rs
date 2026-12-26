@@ -1,7 +1,8 @@
-//! Which selected entries go to a drive, and what the operations of the queue
-//! will still write to it. Both work on plain numbers, so the dialog and the
-//! engine decide the same.
+//! What an entry takes of a drive, which selected entries go there, and what
+//! the operations of the queue will still write to it. All work on plain
+//! numbers, so the dialog and the engine decide the same.
 
+use std::ops::Add;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -18,15 +19,96 @@ pub enum NoFit {
     FileTooLarge,
 }
 
+/// A number of files or bytes, by what is known of it. Amounts add up, so
+/// the sum of several entries says the same of their sum. The default is a
+/// number of which nothing is known.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Amount {
+    pub least: i64,
+    /// `None` when nothing bounds it.
+    pub most: Option<i64>,
+}
+
+impl Amount {
+    pub(crate) fn exactly(number: i64) -> Amount {
+        Amount {
+            least: number,
+            most: Some(number),
+        }
+    }
+
+    /// The number, when it is known exactly.
+    pub fn exact(self) -> Option<i64> {
+        self.most.filter(|&most| most == self.least)
+    }
+}
+
+impl Add for Amount {
+    type Output = Amount;
+
+    fn add(self, other: Amount) -> Amount {
+        Amount {
+            least: self.least.saturating_add(other.least),
+            most: (self.most.zip(other.most)).map(|(a, b)| a.saturating_add(b)),
+        }
+    }
+}
+
+impl std::iter::Sum for Amount {
+    fn sum<I: Iterator<Item = Amount>>(amounts: I) -> Amount {
+        amounts.fold(Amount::exactly(0), Add::add)
+    }
+}
+
+/// How an entry gets to the destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    Copied,
+    /// Within one volume that can share the blocks of a file, so it takes no
+    /// more than its size, and mostly nothing.
+    Cloned,
+    /// A move within one volume.
+    Renamed,
+}
+
+impl Arrival {
+    /// What the drive loses to an entry whose files to write hold `bytes`: the
+    /// bytes written less the `replaced` bytes of the files that they replace,
+    /// so it can be negative.
+    pub(crate) fn uses(self, bytes: Amount, replaced: i64) -> Amount {
+        let written = match self {
+            Arrival::Copied => bytes,
+            Arrival::Cloned => Amount { least: 0, ..bytes },
+            Arrival::Renamed => Amount::exactly(0),
+        };
+        written + Amount::exactly(-replaced)
+    }
+}
+
 /// What an entry needs of a drive.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Need {
-    /// What the drive loses: the bytes written less the size of the files
-    /// that they replace, so it can be negative. `None` when it is not known
-    /// exactly.
-    pub(crate) bytes: Option<i64>,
+    /// What the drive loses ([`Arrival::uses`]).
+    pub(crate) bytes: Amount,
     /// The size of an entry that is a file and is written.
     pub(crate) file: Option<u64>,
+}
+
+impl Need {
+    /// Of an entry that takes `bytes`; `file` is its size when it is a file.
+    /// One that is not written meets no limit for a file.
+    pub(crate) fn new(bytes: Amount, file: Option<u64>) -> Need {
+        Need {
+            bytes,
+            file: file.filter(|_| bytes != Amount::exactly(0)),
+        }
+    }
+
+    /// The part of its bytes that is certain. Replaced files give their room
+    /// back only when the bytes written are known exactly.
+    pub(crate) fn known(self) -> i64 {
+        (self.bytes.exact()).unwrap_or(self.bytes.least.max(0))
+    }
 }
 
 /// What a drive has for a copy.
@@ -41,9 +123,10 @@ pub(crate) struct Space {
 
 /// Decides for each of `needs`, in their order, whether it goes: `None` when
 /// it does. An entry that does not go leaves its room to the ones after it.
-/// One of unknown size goes and takes no room, because leaving it out would
-/// be a guess. A folder is not refused for a file in it that is too large;
-/// the copy lists that file and copies the others.
+/// Only what is [known](Need::known) of its size counts, because leaving an
+/// entry out for the rest would be a guess. A folder is not refused for a
+/// file in it that is too large; the copy lists that file and copies the
+/// others.
 pub(crate) fn fit(needs: impl IntoIterator<Item = Need>, space: Space) -> Vec<Option<NoFit>> {
     let mut room = space.room.map(i128::from);
     (needs.into_iter())
@@ -53,8 +136,8 @@ pub(crate) fn fit(needs: impl IntoIterator<Item = Need>, space: Space) -> Vec<Op
             {
                 return Some(NoFit::FileTooLarge);
             }
-            if let (Some(bytes), Some(room)) = (need.bytes, room.as_mut()) {
-                let bytes = i128::from(bytes);
+            if let Some(room) = room.as_mut() {
+                let bytes = i128::from(need.known());
                 if bytes > *room {
                     return Some(NoFit::NoSpace);
                 }
@@ -106,7 +189,7 @@ mod tests {
 
     fn bytes(bytes: i64) -> Need {
         Need {
-            bytes: Some(bytes),
+            bytes: Amount::exactly(bytes),
             file: None,
         }
     }
@@ -141,7 +224,7 @@ mod tests {
     #[test]
     fn a_file_above_the_limit_of_the_drive_does_not_go() {
         let file = |size: u64| Need {
-            bytes: Some(size as i64),
+            bytes: Amount::exactly(size as i64),
             file: Some(size),
         };
         let space = Space {

@@ -50,7 +50,9 @@ impl Paths {
             Request::Copy { sources, .. }
             | Request::Move { sources, .. }
             | Request::Delete { sources } => sources,
-            Request::NewFolder { .. } | Request::Synchronize { .. } | Request::Rename { .. } => &[],
+            // Sync and Mirror of the Copy dialog act on one selected folder.
+            Request::Synchronize { source, .. } => std::slice::from_ref(source),
+            Request::NewFolder { .. } | Request::Rename { .. } => &[],
         }
     }
 

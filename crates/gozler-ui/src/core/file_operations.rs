@@ -362,8 +362,9 @@ pub(crate) enum Taskbar {
 pub(crate) struct Row {
     pub(crate) id: OperationId,
     pub(crate) glyph: Glyph,
-    /// A transfer that waits or runs, which the person can put elsewhere in
-    /// the queue.
+    /// A transfer that waits, which the person can put elsewhere in the
+    /// queue, or one that runs, which it can go before. Not one whose drive
+    /// went away, because the queue lets nothing go before that.
     pub(crate) movable: bool,
     /// Why the operation cannot go on now, while its location does not
     /// answer ([`stuck`]); the row's icon is yellow meanwhile.
@@ -1243,7 +1244,6 @@ pub(crate) enum Pending {
     /// Windows asks the person for administrator rights.
     Asking,
     Waiting,
-    Cancelling,
     Review,
 }
 
@@ -1253,7 +1253,6 @@ impl Pending {
             Pending::Preparing => "file_operations.preparing",
             Pending::Asking => "operations_page.asks",
             Pending::Waiting => "file_operations.waiting",
-            Pending::Cancelling => "file_operations.cancelling",
             Pending::Review => "sync.review",
         }
     }
@@ -1356,7 +1355,6 @@ impl StatusOperation {
                         | State::Prepared(_)
                         | State::Compared(_)
                         | State::Waiting { .. }
-                        | State::Cancelling
                 )
             })
         };
@@ -1390,7 +1388,6 @@ impl StatusOperation {
                     id: operation.id,
                     request: Arc::clone(&operation.request),
                     phase: match state {
-                        State::Cancelling => Pending::Cancelling,
                         State::Waiting { .. } => Pending::Waiting,
                         State::Compared(_) => Pending::Review,
                         _ if retries::asks(operation) => Pending::Asking,
@@ -1749,7 +1746,7 @@ impl ExitCounts {
         let mut counts = Self::default();
         for operation in &*retries::split(operations) {
             match operation.state {
-                State::Running(_) | State::Cancelling => counts.running += 1,
+                State::Running(_) => counts.running += 1,
                 State::Preparing
                 | State::Prepared(_)
                 | State::Compared(_)
@@ -1901,6 +1898,7 @@ pub(super) fn reason_text(
         Reason::Refused(refusal) => refusal_text(strings, numbers, refusal, windows_text),
         Reason::Skipped(_) => strings.text("file_operations.reason_skipped").to_owned(),
         Reason::SynchronizationChanged => strings.text("sync.changed").to_owned(),
+        Reason::ExtrasKept => strings.text("sync.extras_kept").to_owned(),
         Reason::SourceKept => strings
             .text("file_operations.reason_source_kept")
             .to_owned(),
@@ -1945,9 +1943,10 @@ impl failed::Cause {
             Reason::Skipped(Skipped::Newer) => Cause::Newer,
             Reason::Skipped(Skipped::Exists) | Reason::SourceKept => Cause::Exists,
             Reason::SourceChanged if matches!(request, Request::Delete { .. }) => Cause::Another,
-            Reason::Refused(_) | Reason::SynchronizationChanged | Reason::SourceChanged => {
-                Cause::Other(reason)
-            }
+            Reason::Refused(_)
+            | Reason::SynchronizationChanged
+            | Reason::ExtrasKept
+            | Reason::SourceChanged => Cause::Other(reason),
         }
     }
 }
@@ -2004,13 +2003,18 @@ pub(crate) fn refusal_text(
         Refusal::DestinationUnreadable(code) => {
             strings.format("file_operations.refused_unreadable", &[&windows_text(code)])
         }
-        Refusal::TooLittleSpace { needed, free } => strings.format(
-            "file_operations.refused_space",
-            &[
-                &bytes(strings, numbers, needed),
-                &bytes(strings, numbers, free),
-            ],
-        ),
+        Refusal::TooLittleSpace {
+            needed,
+            free,
+            at_least,
+        } => {
+            let mut needs = bytes(strings, numbers, needed);
+            if at_least {
+                needs = strings.format("cell.at_least", &[&needs]);
+            }
+            let free = bytes(strings, numbers, free);
+            strings.format("file_operations.refused_space", &[&needs, &free])
+        }
     }
 }
 
@@ -2352,6 +2356,7 @@ mod tests {
                 reason: Wait::Disk,
                 total,
                 short: None,
+                silent: None,
             },
             restored: false,
             editable: false,

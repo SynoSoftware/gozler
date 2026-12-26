@@ -28,11 +28,9 @@ use crate::receive::{failure, left, open_destination, plain, verbatim};
 use crate::waits::Plan;
 use crate::win32::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_PATH_NOT_FOUND, FILE_ATTRIBUTE_DIRECTORY,
+    ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, FILE_ATTRIBUTE_DIRECTORY,
 };
 
-/// `ERROR_NOT_SAME_DEVICE`: a new path on another volume.
-const ERROR_NOT_SAME_DEVICE: u32 = 17;
 /// `ERROR_INVALID_NAME`: a new name that names no entry, or one above the
 /// root.
 const ERROR_INVALID_NAME: u32 = 123;
@@ -156,6 +154,13 @@ pub(crate) fn prepare(
     let mut by_path: HashMap<Vec<u16>, Result<usize, u32>> = HashMap::new();
     let mut shown = Shown::default();
     let mut page = vec![0u64; LISTING_WORDS];
+    // The entries that Continue found at a temporary name and gives no step.
+    // They stay on record, so the name is known until each has its old one
+    // back.
+    let mut unplaced = Vec::new();
+    // The asked entries by their folded paths, built for the first entry that
+    // Continue does not find.
+    let mut asked_at: Option<HashMap<Vec<u16>, usize>> = None;
     for (index, rename) in asked.iter().enumerate() {
         if let Some(pause) = preparing.pause {
             pause.wait(preparing.cancel);
@@ -189,7 +194,24 @@ pub(crate) fn prepare(
                         continue;
                     }
                     None => {
-                        failures.push(failed(ERROR_FILE_NOT_FOUND));
+                        let asked_at = asked_at.get_or_insert_with(|| {
+                            let folded = |rename: &Rename| {
+                                let path: Vec<u16> =
+                                    rename.path.as_os_str().encode_wide().collect();
+                                fold(&verbatim(&path))
+                            };
+                            (asked.iter().enumerate())
+                                .map(|(index, rename)| (folded(rename), index))
+                                .collect()
+                        });
+                        match moved_along(asked, asked_at, &target, found) {
+                            Some(to) => done.push(Moved {
+                                entry: index,
+                                from: original,
+                                to,
+                            }),
+                            None => failures.push(failed(ERROR_FILE_NOT_FOUND)),
+                        }
                         continue;
                     }
                 }
@@ -199,7 +221,7 @@ pub(crate) fn prepare(
         let opened = open_entry(&at, Access::Inspect, Reparse::Open).and_then(|entry| {
             Ok((
                 entry.final_path()?,
-                entry.identity()?,
+                entry.current_identity()?,
                 entry.attribute_tag()?,
             ))
         });
@@ -207,6 +229,7 @@ pub(crate) fn prepare(
             Ok((identity, file, tag)) => (Identity::new(identity), file, tag),
             Err(error) => {
                 failures.push(failed(error.code));
+                unplaced.extend(at_temporary.then(|| rename.clone()));
                 continue;
             }
         };
@@ -221,10 +244,12 @@ pub(crate) fn prepare(
             Ok(folder) if fold(identity.volume()) == volumes[folder] => folder,
             Ok(_) => {
                 failures.push(failed(ERROR_NOT_SAME_DEVICE));
+                unplaced.extend(at_temporary.then(|| rename.clone()));
                 continue;
             }
             Err(code) => {
                 failures.push(failed(code));
+                unplaced.extend(at_temporary.then(|| rename.clone()));
                 continue;
             }
         };
@@ -289,7 +314,11 @@ pub(crate) fn prepare(
             }
             Decision::Duplicate => entry.failed = true,
         }
+        if entry.failed && entry.at_temporary {
+            unplaced.push(read[index].0.clone());
+        }
     }
+    resolved.extend(unplaced);
     let items = (renaming + done.len() + failures.len()) as u64;
     Ok(Ready {
         prepared: Prepared {
@@ -308,6 +337,7 @@ pub(crate) fn prepare(
         )],
         failures,
         claim: None,
+        paths: None,
         resolved: Some(Request::Rename {
             entries: resolved,
             in_use,
@@ -431,10 +461,11 @@ fn renamed_to(asked: &Path, name: &[u16]) -> PathBuf {
     }
 }
 
-/// Whether `path` names the entry that prepare read as `found`.
+/// Whether `path` names the entry that prepare read as `found`. FAT can give a
+/// renamed file another index, so an interrupted batch may not find it there.
 fn holds(path: &[u16], found: &Found) -> bool {
     open_entry(path, Access::Inspect, Reparse::Open)
-        .and_then(|entry| entry.identity())
+        .and_then(|entry| entry.current_identity())
         .is_ok_and(|file| file.volume_serial == found.volume && file.file_id == found.file)
 }
 
@@ -460,6 +491,34 @@ fn locate(original: &[u16], found: &Found, target: &[u16]) -> Option<Located> {
     holds(target, found).then(|| Located::Done(target.to_vec()))
 }
 
+/// Where an entry that Continue does not find is when the batch renamed it to
+/// `target` and then renamed a folder above it: below that folder's new name.
+/// `asked` are the batch's entries, also by their folded paths. `None` when it
+/// is not there either.
+fn moved_along(
+    asked: &[Rename],
+    asked_at: &HashMap<Vec<u16>, usize>,
+    target: &[u16],
+    found: &Found,
+) -> Option<Vec<u16>> {
+    let mut above = target;
+    while let Some(at) = above.iter().rposition(|&unit| unit == BACKSLASH) {
+        above = &above[..at];
+        let Some(folder) = asked_at.get(&fold(above)).map(|&index| &asked[index]) else {
+            continue;
+        };
+        let path: Vec<u16> = folder.path.as_os_str().encode_wide().collect();
+        let name: Vec<u16> = folder.name.as_os_str().encode_wide().collect();
+        let (into, name) = new_path(&path, &name)?;
+        let mut moved = join(&verbatim(&into), &name);
+        moved.extend_from_slice(&target[above.len()..]);
+        if holds(&moved, found) {
+            return Some(moved);
+        }
+    }
+    None
+}
+
 /// Renames the batch's entries in the planned order, and returns what it
 /// lists and what it renamed, in the order they happened. A cancel takes
 /// effect between two renames once no entry holds a temporary name.
@@ -483,7 +542,11 @@ pub(crate) fn run(
         progress.add_items(1);
     }
     let mut listed = Vec::new();
-    let mut circling = entries.iter().filter(|entry| entry.at_temporary).count();
+    // One that prepare could not place has no step, and the queue gives it
+    // its old name back after the batch.
+    let mut circling = (entries.iter())
+        .filter(|entry| entry.at_temporary && !entry.failed)
+        .count();
     for step in steps {
         pause.wait(cancel);
         if circling == 0 && cancel.load(Ordering::Relaxed) {

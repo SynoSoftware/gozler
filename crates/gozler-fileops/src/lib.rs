@@ -52,6 +52,7 @@
 #![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
 
 mod again;
+mod at_once;
 mod conflicts;
 #[cfg(windows)]
 mod copy;
@@ -95,10 +96,11 @@ mod waits;
 mod win32;
 
 pub use again::Retry;
+pub use at_once::{AtOnce, KnownDrives, Origin};
 pub use conflicts::Policy;
 #[cfg(windows)]
-pub use facts::{Amount, Classes, Drive, EntryFacts, Facts, Sharing};
-pub use fit::NoFit;
+pub use facts::{Classes, Drive, EntryFacts, Facts, Sharing};
+pub use fit::{Amount, NoFit};
 pub use operation::{
     Access, Current, Destination, Device, End, Hold, LeftOut, Listed, Lookup, NoRoom, Operation,
     OperationId, OrderRefused, Outcome, Place, Prepared, Reason, Refusal, Rename, Renamed, Request,
@@ -112,12 +114,12 @@ pub use queue::{
 };
 pub use renames::InUse;
 pub use settings::{
-    CopyWorkers, Count, DeleteWorkers, Engine, LargeFileLimit, Preset, RingBlock, RingBuffer,
-    RingHardDisk, RingSsd, SettingError, SpeedSettings, TransferLimit,
+    CopyWorkers, Count, DeleteWorkers, Engine, LargeFileLimit, RingBlock, RingBuffer, RingHardDisk,
+    RingSsd, SettingError, SpeedSettings,
 };
 #[cfg(windows)]
 pub use survey::{Measured, measure};
-pub use sync::{Comparison, ComparisonEntry, ComparisonSummary, SyncAction};
+pub use sync::{Comparison, ComparisonEntry, SyncAction};
 pub use taken::{Taken, TakenFolder};
 pub use volumes::Disk;
 

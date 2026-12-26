@@ -23,7 +23,7 @@ pub(super) fn uses(
                 continue;
             };
             let need = match used.hold {
-                Hold::Held => Need::Used {
+                Hold::Held | Hold::Beside => Need::Used {
                     flow: flow(used.access),
                     copied: None,
                 },
@@ -37,6 +37,7 @@ pub(super) fn uses(
             } else {
                 uses.push(Use {
                     device,
+                    in_queue: used.disk.clone(),
                     letters: letter(&shown).into_iter().collect(),
                     need,
                     operation: name(words, &operation.request),

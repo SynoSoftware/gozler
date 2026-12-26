@@ -1,8 +1,10 @@
 //! The speed settings: the values every copy, move and delete runs with.
 //!
 //! Each value is its own type whose constructor refuses a value out of its
-//! range, so a bad value from the Settings page or from `ui.json` never
-//! reaches an operation.
+//! range, so a bad value from `ui.json` or from a saved operation never
+//! reaches a copy.
+
+use crate::volumes::VolumeClass;
 
 /// A setting's value that its range refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -34,36 +36,6 @@ fn in_range(setting: &'static str, value: u32, min: u32, max: u32) -> Result<u32
 
 const MIB: u32 = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(try_from = "u32", into = "u32")]
-pub struct TransferLimit(u32);
-
-impl Default for TransferLimit {
-    fn default() -> Self {
-        Self(1)
-    }
-}
-
-impl TransferLimit {
-    pub fn get(self) -> u32 {
-        self.0
-    }
-}
-
-impl TryFrom<u32> for TransferLimit {
-    type Error = SettingError;
-
-    fn try_from(value: u32) -> Result<Self, Self::Error> {
-        in_range("transfers per device", value, 1, 3).map(Self)
-    }
-}
-
-impl From<TransferLimit> for u32 {
-    fn from(limit: TransferLimit) -> u32 {
-        limit.0
-    }
-}
-
 /// From this size, a file between two local volumes is large.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LargeFileLimit(u32);
@@ -88,8 +60,25 @@ pub enum Engine {
 }
 
 /// How many workers, or how many blocks in flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "u32", into = "u32")]
 pub struct Count(u32);
+
+impl TryFrom<u32> for Count {
+    type Error = SettingError;
+
+    fn try_from(count: u32) -> Result<Self, Self::Error> {
+        Count::new(count)
+    }
+}
+
+impl From<Count> for u32 {
+    fn from(count: Count) -> u32 {
+        count.0
+    }
+}
 
 impl Count {
     pub const MIN: u32 = 1;
@@ -102,16 +91,39 @@ impl Count {
     pub fn get(self) -> usize {
         self.0 as usize
     }
+
+    /// One for each logical processor.
+    fn per_processor() -> Self {
+        let processors = u32::try_from(processors()).unwrap_or(Self::MAX);
+        Self(processors.clamp(Self::MIN, Self::MAX))
+    }
+}
+
+fn processors() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 /// How many files the Windows copy function copies at once, for files that
-/// are not large, by the volume class at either end.
+/// are not large, by the volume class at either end. The share's number is
+/// also that of a disk that does not say what it is, and both are where the
+/// copy starts to search for the fastest number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyWorkers {
     pub ssd: Count,
     pub usb: Count,
     pub hard_disk: Count,
     pub share: Count,
+}
+
+impl CopyWorkers {
+    pub(crate) fn of(&self, class: VolumeClass) -> Count {
+        match class {
+            VolumeClass::Ssd => self.ssd,
+            VolumeClass::Usb => self.usb,
+            VolumeClass::HardDisk => self.hard_disk,
+            VolumeClass::Unknown | VolumeClass::Share => self.share,
+        }
+    }
 }
 
 /// The ring's block size.
@@ -179,9 +191,7 @@ pub enum DeleteWorkers {
 impl DeleteWorkers {
     pub fn get(self) -> usize {
         match self {
-            DeleteWorkers::PerProcessor => {
-                std::thread::available_parallelism().map_or(1, usize::from)
-            }
+            DeleteWorkers::PerProcessor => processors(),
             DeleteWorkers::Fixed(count) => count.get(),
         }
     }
@@ -201,19 +211,20 @@ pub struct SpeedSettings {
 }
 
 impl SpeedSettings {
-    /// The default preset: the Parallel copy preset's values, with the Ring
-    /// copy preset's ring values, which stage D's measurements on an SSD
-    /// confirmed (`docs/BENCHMARKS.md`).
+    /// The values that Gozler chooses for every operation (`docs/BENCHMARKS.md`
+    /// has the measurements). A share's number is the start of a search
+    /// (`at_once`).
     pub fn automatic() -> Self {
         SpeedSettings {
             large_file_limit: LargeFileLimit(32),
             large_between_ssds: Engine::Windows,
             hard_disk: Engine::Windows,
             workers: CopyWorkers {
-                ssd: Count(16),
+                // Small files cost the processor more than the SSD.
+                ssd: Count::per_processor(),
                 usb: Count(2),
-                hard_disk: Count(1),
-                share: Count(2),
+                hard_disk: Count(4),
+                share: Count(16),
             },
             ring_ssd: RingSsd {
                 block: RingBlock(8 * MIB),
@@ -229,80 +240,18 @@ impl SpeedSettings {
     }
 }
 
-/// The presets that the Settings page offers. Each sets every value; a
-/// value it does not use keeps the Automatic value. It is shown by what it
-/// does, not by the copier it comes from, because Gozler uses none of their
-/// code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Preset {
-    Automatic,
-    /// TinyTorrent2's `Payload::Move`, with BetterCopy's share workers and
-    /// rmbrr's delete workers.
-    ParallelCopy,
-    /// AngelCOPY's ring for large files between SSDs and FastCopy v5's
-    /// hard-disk mode for every file when a hard disk is at either end.
-    RingCopy,
-    /// AngelCOPY 1.6.0: its ring for large files between SSDs, and 16
-    /// workers for the other files whatever the disks.
-    RingForLargeFiles,
-    /// BetterCopy's: the Windows copy function, unbuffered from 256 MiB.
-    WindowsUnbufferedFrom256MiB,
-}
-
-impl Preset {
-    pub fn settings(self) -> SpeedSettings {
-        let parallel = CopyWorkers {
-            ssd: Count(16),
-            usb: Count(2),
-            hard_disk: Count(1),
-            share: Count(2),
-        };
-        let windows = |limit_mib| SpeedSettings {
-            large_file_limit: LargeFileLimit(limit_mib),
-            large_between_ssds: Engine::Windows,
-            hard_disk: Engine::Windows,
-            workers: parallel,
-            delete_workers: DeleteWorkers::PerProcessor,
-            ..SpeedSettings::automatic()
-        };
-        match self {
-            Preset::Automatic => SpeedSettings::automatic(),
-            Preset::ParallelCopy => windows(32),
-            Preset::RingCopy => SpeedSettings {
-                large_between_ssds: Engine::Ring,
-                hard_disk: Engine::Ring,
-                ..windows(32)
-            },
-            Preset::RingForLargeFiles => SpeedSettings {
-                large_between_ssds: Engine::Ring,
-                workers: CopyWorkers {
-                    ssd: Count(16),
-                    usb: Count(16),
-                    hard_disk: Count(16),
-                    share: Count(16),
-                },
-                delete_workers: DeleteWorkers::Fixed(Count(8)),
-                ..windows(32)
-            },
-            Preset::WindowsUnbufferedFrom256MiB => windows(256),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Each value just outside its range is refused, so no value read from
-    /// `ui.json` can reach an operation unchecked.
+    /// a saved operation can reach a copy unchecked.
     #[test]
     fn values_outside_their_ranges_are_refused() {
         assert!(LargeFileLimit::from_mib(0).is_err());
         assert!(LargeFileLimit::from_mib(1025).is_err());
         assert!(Count::new(0).is_err());
         assert!(Count::new(65).is_err());
-        assert!(TransferLimit::try_from(0).is_err());
-        assert!(TransferLimit::try_from(4).is_err());
         assert!(RingBlock::from_bytes(32 * 1024).is_err());
         assert!(RingBlock::from_bytes(128 * MIB).is_err());
         assert!(RingBuffer::from_mib(15).is_err());

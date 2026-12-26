@@ -20,20 +20,22 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILENAME_EXCED_RANGE, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE, RtlNtStatusToDosError,
-    UNICODE_STRING,
+    ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_NO_MORE_FILES,
+    ERROR_UNRECOGNIZED_VOLUME, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
+    FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
     FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
     FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
-    FileFullDirectoryInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
-    VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    FileFullDirectoryInfo, FileIdInfo, FileStandardInfo, FlushFileBuffers,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
+    VOLUME_NAME_NT,
 };
 
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -152,6 +154,22 @@ unsafe impl Sync for Entry {}
 /// Opens the entry at `path`, a full path with the `\\?\` or `\\?\UNC\`
 /// prefix and without a NUL.
 pub fn open_entry(path: &[u16], access: Access, reparse: Reparse) -> Result<Entry, WinError> {
+    open(path, access, reparse, SHARE_ALL)
+}
+
+/// Opens the entry at `path` itself, as [`open_entry`] does, so that nobody can
+/// rename, replace or delete it until the handle closes. Fails with
+/// `ERROR_SHARING_VIOLATION` when another handle already may.
+pub fn hold_entry(path: &[u16], access: Access) -> Result<Entry, WinError> {
+    open(
+        path,
+        access,
+        Reparse::Open,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )
+}
+
+fn open(path: &[u16], access: Access, reparse: Reparse, share: u32) -> Result<Entry, WinError> {
     let path: Vec<u16> = path.iter().copied().chain(Some(0)).collect();
     // Backup semantics also open folders.
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
@@ -164,7 +182,7 @@ pub fn open_entry(path: &[u16], access: Access, reparse: Reparse) -> Result<Entr
         CreateFileW(
             path.as_ptr(),
             access.rights(),
-            SHARE_ALL,
+            share,
             ptr::null(),
             OPEN_EXISTING,
             flags,
@@ -293,9 +311,34 @@ impl Entry {
         })
     }
 
+    /// What tells the entry from another one while an operation runs. FAT,
+    /// exFAT and the drives of some programs have no [`Entry::identity`], and
+    /// there it is the 64-bit file index. A later file can get the same index,
+    /// so a saved one is no ground to delete a file.
+    pub fn current_identity(&self) -> Result<FileIdentity, WinError> {
+        if let Ok(identity) = self.identity() {
+            return Ok(identity);
+        }
+        // SAFETY: `info` is a plain struct the call fills, and the handle is
+        // live.
+        let info = unsafe {
+            let mut info: BY_HANDLE_FILE_INFORMATION = zeroed();
+            if GetFileInformationByHandle(self.0.as_handle(), &mut info) == 0 {
+                return Err(last_error("GetFileInformationByHandle"));
+            }
+            info
+        };
+        Ok(FileIdentity {
+            volume_serial: info.dwVolumeSerialNumber.into(),
+            file_id: (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow),
+        })
+    }
+
     /// The entry's normalized full path, without a NUL: from the volume's
     /// GUID path on a local volume (`\\?\Volume{...}\a\b`), or as
     /// `\\?\UNC\server\share\a\b` on a share, which has no volume GUID path.
+    /// A drive that a program such as rclone makes can have neither, and gives
+    /// `\\?\GLOBALROOT\Device\name\a\b`, which opens like the others.
     /// Two spellings of one entry, by case, short names, mount points or
     /// junctions above it, give one path.
     pub fn final_path(&self) -> Result<Vec<u16>, WinError> {
@@ -303,6 +346,10 @@ impl Entry {
         let guid = final_path(handle, VOLUME_NAME_GUID | FILE_NAME_NORMALIZED);
         let mut path = match guid {
             Ok(path) => path,
+            Err(error) if error.code == ERROR_UNRECOGNIZED_VOLUME => {
+                let device = final_path(handle, VOLUME_NAME_NT | FILE_NAME_NORMALIZED)?;
+                r"\\?\GLOBALROOT".encode_utf16().chain(device).collect()
+            }
             Err(error) => {
                 // Only a share answers without a GUID path; a local volume's
                 // drive-letter path would compare unequal to its GUID path.
@@ -338,6 +385,32 @@ impl Entry {
             {
                 return Err(last_error("GetFileInformationByHandleEx (FileBasicInfo)"));
             }
+            Ok(EntryStat {
+                size: self.standard_info()?.EndOfFile.max(0).unsigned_abs(),
+                created: basic.CreationTime,
+                last_write: basic.LastWriteTime,
+            })
+        }
+    }
+
+    /// Waits until the file's data and its entry are on the disk. The entry was
+    /// opened with [`Access::Write`].
+    pub fn flush(&self) -> Result<(), WinError> {
+        // SAFETY: the handle is live.
+        if unsafe { FlushFileBuffers(self.0.as_handle()) } == 0 {
+            return Err(last_error("FlushFileBuffers"));
+        }
+        Ok(())
+    }
+
+    /// How many names the file has: more than one with another hard link.
+    pub fn link_count(&self) -> Result<u32, WinError> {
+        Ok(self.standard_info()?.NumberOfLinks)
+    }
+
+    fn standard_info(&self) -> Result<FILE_STANDARD_INFO, WinError> {
+        // SAFETY: as in `attribute_tag`, for this class's struct.
+        unsafe {
             let mut standard: FILE_STANDARD_INFO = zeroed();
             if GetFileInformationByHandleEx(
                 self.0.as_handle(),
@@ -350,11 +423,7 @@ impl Entry {
                     "GetFileInformationByHandleEx (FileStandardInfo)",
                 ));
             }
-            Ok(EntryStat {
-                size: standard.EndOfFile.max(0).unsigned_abs(),
-                created: basic.CreationTime,
-                last_write: basic.LastWriteTime,
-            })
+            Ok(standard)
         }
     }
 
@@ -401,10 +470,11 @@ impl Entry {
         };
         if ok == 0 {
             let error = last_error("GetFileInformationByHandleEx (FileFullDirectoryInfo)");
-            return if error.code == ERROR_NO_MORE_FILES {
-                Ok(None)
-            } else {
-                Err(error)
+            // An empty root folder that lists no `.`, as on FAT32, answers its
+            // first listing with `ERROR_FILE_NOT_FOUND`.
+            return match error.code {
+                ERROR_NO_MORE_FILES | ERROR_FILE_NOT_FOUND => Ok(None),
+                _ => Err(error),
             };
         }
         // SAFETY: the same `len` bytes of `buf`, now borrowed for reading for

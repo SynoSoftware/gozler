@@ -4,6 +4,7 @@
 //! fits on the drive. Copy and move keep no file list: the run walks the disk.
 //! Synchronization opens its roots here and compares after admission.
 
+use std::cell::{LazyCell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStrExt;
@@ -11,12 +12,15 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gozler_winfs::{Access, Reparse, cluster_size, free_space, open_entry, windows_build};
+use gozler_winfs::{
+    Access, Entry, Reparse, allocated_size, cluster_size, free_space, open_entry, windows_build,
+};
 
 use crate::again::{Branch, Rerun};
+use crate::at_once::Drives;
 use crate::conflicts::{Before, Rule};
 use crate::copy::{Source, TargetVolume};
-use crate::fit::{Claim, NoFit, Space, fit};
+use crate::fit::{Arrival, Claim, NoFit, Space, fit};
 use crate::identity::Identity;
 use crate::listing::{BACKSLASH, join, name_of};
 use crate::location::Location;
@@ -27,16 +31,18 @@ use crate::operation::{
 };
 use crate::place::{Below, Target};
 use crate::queue::Session;
-use crate::receive::{Destination, Selected, left, plain, receive, verbatim};
-use crate::ring_plan::Layout;
+use crate::receive::{
+    Destination, Selected, can_be_one, file_identity, left, plain, receive, upward, verbatim,
+};
 use crate::settings::SpeedSettings;
 use crate::survey::{Surveyed, Surveying, survey};
 use crate::totals::Index;
-use crate::volumes::{CopyPlan, max_file_size, read_volume};
-use crate::waits::Plan;
+use crate::volumes::{CopyPlan, Local, Volume, drives, max_file_size, read_volume};
+use crate::waits::{CopyEnd, Paths, Plan};
 use crate::win32::{
-    COPY_FILE_22H2_BUILD, ERROR_INVALID_NAME, FILE_ATTRIBUTE_DIRECTORY,
-    FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_REPARSE_POINTS, FILE_SUPPORTS_SPARSE_FILES,
+    COPY_FILE_22H2_BUILD, ERROR_INVALID_NAME, ERROR_NOT_SAME_DEVICE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_SPARSE_FILE, FILE_NAMED_STREAMS, FILE_SUPPORTS_BLOCK_REFCOUNTING,
+    FILE_SUPPORTS_ENCRYPTION, FILE_SUPPORTS_REPARSE_POINTS, FILE_SUPPORTS_SPARSE_FILES,
 };
 
 /// A prepared operation.
@@ -49,6 +55,8 @@ pub(crate) struct Ready {
     /// What it takes of the destination's drive; `None` when it writes to
     /// none, or when that is not known.
     pub(crate) claim: Option<Claim>,
+    /// The files that a copy, a move or a synchronization uses.
+    pub(crate) paths: Option<Paths>,
     /// The request with prepare's decisions, which the queue keeps and saves
     /// instead of the asked one, so Continue after a crash writes where the
     /// run wrote: the destination of a [`Asked::Typed`] one, or a batch
@@ -100,6 +108,8 @@ pub(crate) struct Transfer {
     pub(crate) places: Vec<usize>,
     pub(crate) moving: bool,
     pub(crate) plan: CopyPlan,
+    pub(crate) local: Local,
+    pub(crate) drives: Drives,
     pub(crate) target: TargetVolume,
 }
 
@@ -129,9 +139,18 @@ impl Gone {
     }
 }
 
-/// The destination as the run writes to it, and what keeps each entry of
-/// [`TransferDestination::entries`] from going there.
-type Fitted = (Arc<Target>, Arc<[Option<NoFit>]>);
+/// The destination as the run writes to it, and which of
+/// [`TransferDestination::entries`] go there.
+type Fitted = (Arc<Target>, Arc<Fits>);
+
+/// What [`TransferDestination::admit`] decided.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Fits {
+    /// What keeps each entry from going.
+    pub(crate) entries: Vec<Option<NoFit>>,
+    /// [`crate::copy::Copying::roomy`].
+    pub(crate) roomy: bool,
+}
 
 pub(crate) struct TransferDestination {
     pub(crate) received: Destination,
@@ -152,7 +171,7 @@ impl TransferDestination {
         &self,
         max_file: Option<u64>,
         ahead: &dyn Fn(&[u16]) -> u64,
-    ) -> Result<Vec<Option<NoFit>>, Refusal> {
+    ) -> Result<Fits, Refusal> {
         let free = free_space(&self.received.verbatim).ok();
         let room = free.map(|free| free.saturating_sub(ahead(self.received.identity.volume())));
         let needs = self.entries.iter().map(|entry| entry.need);
@@ -162,12 +181,121 @@ impl TransferDestination {
             && fits.iter().all(|fit| *fit == Some(NoFit::NoSpace))
         {
             let needed = (self.entries.iter())
-                .filter_map(|entry| u64::try_from(entry.need.bytes?).ok())
+                .filter_map(|entry| u64::try_from(entry.need.known()).ok())
                 .fold(0, u64::saturating_add);
-            return Err(Refusal::TooLittleSpace { needed, free });
+            let at_least = (self.entries.iter()).any(|entry| entry.need.bytes.exact().is_none());
+            return Err(Refusal::TooLittleSpace {
+                needed,
+                free,
+                at_least,
+            });
         }
-        Ok(fits)
+        let whole = (self.entries.iter()).try_fold(0u64, |sum, entry| {
+            Some(sum.saturating_add(entry.total?.bytes))
+        });
+        Ok(Fits {
+            entries: fits,
+            // Without a total it tries: a disk that fills makes that copy start
+            // again without the old file.
+            roomy: room.is_some_and(|room| whole.is_none_or(|whole| whole <= room)),
+        })
     }
+}
+
+/// The serial number of the volume that holds `entry`, which tells apart the
+/// volumes of one share.
+fn volume_serial(entry: &Entry) -> Option<u64> {
+    Some(entry.current_identity().ok()?.volume_serial)
+}
+
+/// Finds the selected entries that stand in the destination already although
+/// their paths do not show it: a share gives a folder a second name, as
+/// `\\PC\Data` for `D:\Data`. Such an entry goes into its own folder
+/// ([`Source::own_folder`]), where a Replace would delete the source itself.
+struct OneFolder<'a> {
+    destination: &'a Destination,
+    /// The destination's identity, read for the first entry that needs it.
+    target: OnceCell<Option<gozler_winfs::FileIdentity>>,
+    /// Whether each folder that holds a source is the destination, so each is
+    /// opened once.
+    holders: HashMap<Identity, bool>,
+}
+
+impl OneFolder<'_> {
+    /// Whether `selected` stands in the destination under `name`, whose
+    /// folded form is `folded`, the name it is to get there.
+    fn holds(&mut self, selected: &Selected, name: &[u16], folded: &[u16]) -> bool {
+        let destination = self.destination;
+        let (from, to) = (&selected.identity, &destination.identity);
+        if !can_be_one(from, to)
+            || !destination.missing.is_empty()
+            || folded != fold(from.name()).as_slice()
+        {
+            return false;
+        }
+        let Some(folder) = from.parent() else {
+            // A selected share: the folder of its name in the destination
+            // can be the share itself.
+            let there = file_identity(&to.child(name));
+            return there.is_some() && there == file_identity(from);
+        };
+        let target = *(self.target).get_or_init(|| destination.entry.current_identity().ok());
+        target.is_some()
+            && *(self.holders.entry(folder))
+                .or_insert_with_key(|folder| file_identity(folder) == target)
+    }
+}
+
+/// Whether the destination is a selected folder, or in one, although the paths
+/// do not show it ([`can_be_one`]). A copy into such a folder would copy what
+/// it wrote, without an end. It asks the drives once for each folder above the
+/// destination, and once for each folder that holds a selected folder.
+fn is_inside(destination: &Destination, selected: &[Selected]) -> bool {
+    let to = &destination.identity;
+    let mut shares = Vec::new();
+    let mut holders: HashMap<Identity, Vec<Vec<u16>>> = HashMap::new();
+    for folder in selected.iter().filter(|selected| selected.folder()) {
+        let from = &folder.identity;
+        if !can_be_one(from, to) {
+            continue;
+        }
+        match from.parent() {
+            Some(holder) => holders.entry(holder).or_default().push(fold(from.name())),
+            None => shares.push(from),
+        }
+    }
+    if shares.is_empty() && holders.is_empty() {
+        return false;
+    }
+    let shares: Vec<_> = shares.into_iter().filter_map(file_identity).collect();
+    let holders: Vec<_> = (holders.into_iter())
+        .filter_map(|(holder, names)| Some((file_identity(&holder)?, names)))
+        .collect();
+    // A folder that does not exist yet has no identity.
+    let exists = (destination.missing.iter()).try_fold(to.clone(), |folder, _| folder.parent());
+    let mut below: Option<Vec<u16>> = None;
+    for (folder, identity) in exists.iter().flat_map(upward) {
+        let holds = |below: &Vec<u16>| {
+            (holders.iter())
+                .any(|(holder, names)| Some(*holder) == identity && names.contains(below))
+        };
+        if identity.is_some_and(|identity| shares.contains(&identity))
+            || below.as_ref().is_some_and(holds)
+        {
+            return true;
+        }
+        below = Some(fold(folder.name()));
+    }
+    false
+}
+
+/// Whether `selected` is on another volume than the one with the serial number
+/// `destination`. Not when Windows does not say.
+fn is_elsewhere(selected: &Selected, destination: Option<u64>) -> bool {
+    let source = open_entry(&selected.verbatim, Access::Inspect, Reparse::Open).ok();
+    (source.as_ref().and_then(volume_serial))
+        .zip(destination)
+        .is_some_and(|(source, destination)| source != destination)
 }
 
 /// `source`, of which prepare counted `entry`, as an entry that finds no room.
@@ -320,8 +448,16 @@ pub(crate) fn prepare(request: &Request, preparing: &Preparation<'_>) -> Result<
             destination,
             mirror,
         } => {
-            let (plan, roots) = crate::sync::windows::Roots::open(source, destination, *mirror)?;
-            Ok(one(plan, Work::Compare(Box::new(roots))))
+            let (plan, roots) = crate::sync::windows::Roots::open(
+                source,
+                destination,
+                *mirror,
+                preparing.settings,
+            )?;
+            Ok(Ready {
+                paths: Some(roots.paths()),
+                ..one(plan, Work::Compare(Box::new(roots)))
+            })
         }
         Request::Delete { sources } => {
             if let Some(retry) = preparing.retry {
@@ -350,6 +486,7 @@ pub(crate) fn prepare(request: &Request, preparing: &Preparation<'_>) -> Result<
                     },
                 )],
                 claim: None,
+                paths: None,
                 resolved: None,
             })
         }
@@ -448,6 +585,7 @@ fn delete_again(retry: &Rerun) -> Ready {
         )],
         failures: Vec::new(),
         claim: None,
+        paths: None,
         resolved: None,
     }
 }
@@ -502,8 +640,22 @@ pub(crate) fn locations<'a>(
     let mut seen = BTreeSet::new();
     entries
         .filter(|&(_, volume)| seen.insert(volume))
-        .map(|(path, volume)| Location::new(path, volume, read_volume(volume).disks, access))
+        .map(|(path, volume)| copy_end(path, volume, read_volume(volume), access).0)
         .collect()
+}
+
+/// The volume `volume`, which holds `path`, with how fast it is, as `storage`
+/// says.
+pub(crate) fn copy_end(
+    path: &[u16],
+    volume: &[u16],
+    storage: Volume,
+    access: operation::Access,
+) -> CopyEnd {
+    (
+        Location::new(path, volume, storage.disks, access),
+        storage.class,
+    )
 }
 
 fn one(plan: Plan, work: Work) -> Ready {
@@ -515,6 +667,7 @@ fn one(plan: Plan, work: Work) -> Ready {
         work: vec![(plan, work)],
         failures: Vec::new(),
         claim: None,
+        paths: None,
         resolved: None,
     }
 }
@@ -537,7 +690,7 @@ fn rename(path: Vec<u16>, name: Vec<u16>) -> Result<Ready, Refusal> {
     let disks = read_volume(volume).disks;
     let location = Location::new(&path, volume, disks, operation::Access::None);
     Ok(one(
-        Plan::of(vec![location]),
+        Plan::beside(vec![location]),
         Work::Rename {
             path,
             from,
@@ -670,6 +823,11 @@ fn name_at(entry: &Left, own: &[u16]) -> Vec<u16> {
     given.map_or_else(|| own.to_vec(), |name| name.encode_wide().collect())
 }
 
+/// `name` in the folder `below` of the destination, folded.
+fn folded_path(name: &[u16], below: &Below) -> Vec<u16> {
+    (below.names.iter().rev()).fold(fold(name), |path, folder| join(&fold(folder), &path))
+}
+
 /// The copy or the move of `asked`, each to its [`Place`] in the tree of the
 /// folder `root`.
 fn transfer(
@@ -689,6 +847,9 @@ fn transfer(
     let paths: Vec<&Path> = asked.iter().map(|entry| entry.path.as_path()).collect();
     let (received, destination) = receive(&paths, Some(root), cancel, pause)?;
     let destination = destination.expect("a destination was given");
+    if is_inside(&destination, &received.entries) {
+        return Err(Refusal::DestinationInsideSource);
+    }
     let mut aiming = Aiming::new(&destination);
     let mut failures: Vec<Listed> = (received.failures.iter())
         .map(|&(index, error)| asked[index].clone().listed(Reason::Failed(error)))
@@ -725,14 +886,23 @@ fn transfer(
     // Each name is folded once, because a selection can hold 100,000 (#138).
     // An entry's name stands below the names of the folders it goes into.
     let folded: Vec<Vec<u16>> = (aimed.iter())
-        .map(|(_, name, below)| {
-            (below.names.iter().rev()).fold(fold(name), |path, folder| join(&fold(folder), &path))
-        })
+        .map(|(_, name, below)| folded_path(name, below))
+        .collect();
+    // Continue meets the names of the entries that already moved as well.
+    let moved: Vec<Vec<u16>> = (missing.iter())
+        .map(|gone| folded_path(&gone.name, &gone.below))
         .collect();
     let mut named: HashMap<&[u16], usize> = HashMap::new();
-    for path in &folded {
+    for path in folded.iter().chain(&moved) {
         *named.entry(path.as_slice()).or_default() += 1;
     }
+    // On a share the read is a round trip, so only a retried move makes it, once.
+    let target_serial = LazyCell::new(|| volume_serial(&destination.entry));
+    let mut one_folder = OneFolder {
+        destination: &destination,
+        target: OnceCell::new(),
+        holders: HashMap::new(),
+    };
     for ((selected, name, below), folded) in aimed.into_iter().zip(&folded) {
         if let Some(pause) = pause {
             pause.wait(cancel);
@@ -742,13 +912,23 @@ fn transfer(
         }
         let own_folder = if below.names.is_empty() {
             selected.stays_in(&destination.identity, folded)
+                || one_folder.holds(&selected, &name, folded)
         } else {
             let folder = (below.names.iter()).fold(destination.identity.clone(), |folder, name| {
                 folder.child(name)
             });
             selected.stays_in(&folder, name_of(folded))
         };
-        let same_volume = selected.identity.volume() == destination.identity.volume();
+        // A share can hold folders of more than one volume, and Windows then
+        // refuses the rename between them. The first run learns that from the
+        // refusal. A later one asks, because the entry can have failed for
+        // another reason since.
+        let mut renames = moving && selected.identity.volume() == destination.identity.volume();
+        if renames && let Some(retry) = retry {
+            let refused = Reason::Failed(ERROR_NOT_SAME_DEVICE);
+            renames = retry.files[selected.index].reason != refused
+                && !is_elsewhere(&selected, *target_serial);
+        }
         let shares = selection.as_ref().is_some_and(|selection| {
             selection.shares(&asked[selected.index].path, &below.names, &name)
         });
@@ -769,7 +949,8 @@ fn transfer(
             own_folder,
             before,
         };
-        if moving && same_volume {
+        // A move of an entry into its own folder has nothing to copy.
+        if renames || (moving && own_folder) {
             renamed.push(source);
         } else {
             copied.push(source);
@@ -789,56 +970,54 @@ fn transfer(
     }
     let target_volume = destination.identity.volume();
     let target_storage = &volumes[target_volume];
-    let volume_flags = destination.entry.volume_flags().ok();
-    let flags = volume_flags.unwrap_or(0);
-    let clones = flags & FILE_SUPPORTS_BLOCK_REFCOUNTING != 0;
-    let sparse_files = flags & FILE_SUPPORTS_SPARSE_FILES != 0;
-    let sparse = sparse_files && windows_build() >= COPY_FILE_22H2_BUILD;
-    let file_system = destination.entry.file_system_name().unwrap_or_default();
-    let volume_root: Vec<u16> = target_volume
-        .iter()
-        .copied()
-        .chain(Some(BACKSLASH))
-        .collect();
+    // The survey takes the selection for one source; each transfer below
+    // has its own.
     let target = TargetVolume {
-        sparse_copy: sparse,
-        sparse_files,
-        fat: file_system.to_ascii_uppercase().contains("FAT"),
-        max_file: max_file_size(&file_system),
-        // Flags that cannot be read refuse no link.
-        links: volume_flags.is_none_or(|flags| flags & FILE_SUPPORTS_REPARSE_POINTS != 0),
-        // A cluster size that cannot be read leaves the ring's copy.
-        clone_cluster: clones.then(|| cluster_size(&volume_root).ok()).flatten(),
+        hour_apart: (volumes.values()).any(|volume| volume.local_time != target_storage.local_time),
+        ..TargetVolume::of(&destination)
     };
 
     let surveying = Surveying {
         rule,
-        sparse_stays: sparse,
+        moving,
+        target: &target,
         index,
         cancel,
         pause,
     };
-    let sources: Vec<(&Source, bool)> = (renamed.iter().map(|source| (source, false)))
-        .chain(copied.iter().map(|source| (source, true)))
-        .collect();
-    let mut surveyed =
+    let renames = (renamed.iter()).map(|source| (source, Arrival::Renamed));
+    let copies = copied.iter().map(|source| {
+        let same_volume = source.selected.identity.volume() == target_volume;
+        (source, target.arrival(false, same_volume))
+    });
+    let sources: Vec<(&Source, Arrival)> = renames.chain(copies).collect();
+    let surveyed =
         survey(&sources, &destination, &surveying).map_err(Refusal::DestinationUnreadable)?;
-    if clones {
-        // A clone takes almost nothing, and a refused one takes the size.
-        for (&(source, copies), entry) in sources.iter().zip(&mut surveyed) {
-            if copies && source.selected.identity.volume() == target_volume {
-                entry.need.bytes = None;
-            }
-        }
+
+    let mut paths = Paths::default();
+    for source in renamed.iter().chain(&copied) {
+        let into = (source.below.names.iter())
+            .fold(destination.identity.clone(), |into, name| into.child(name));
+        let numbered = source.shared || (source.own_folder && !moving);
+        let name = (!numbered).then_some(&source.name[..]);
+        paths.transfer(&source.selected.identity, moving, &into, name);
     }
 
+    // What a move only renames goes with a part that copies: the first part
+    // to start decides which entries have room, and must not do so while the
+    // copy still waits for its turn.
+    let copies_from = copied
+        .first()
+        .map(|source| source.selected.identity.clone());
     let mut entries = Vec::with_capacity(surveyed.len());
     let mut pairs: BTreeMap<Vec<u16>, Pair> = BTreeMap::new();
     for ((source, copies), entry) in (renamed.into_iter().map(|source| (source, false)))
         .chain(copied.into_iter().map(|source| (source, true)))
         .zip(surveyed)
     {
-        let volume = source.selected.identity.volume();
+        let own = &source.selected.identity;
+        let from = (copies_from.as_ref()).filter(|_| !copies).unwrap_or(own);
+        let volume = from.volume();
         if !pairs.contains_key(volume) {
             pairs.insert(volume.to_vec(), Pair::default());
         }
@@ -860,7 +1039,7 @@ fn transfer(
         &given,
         target_volume,
         target_storage.disks.clone(),
-        operation::Access::Write,
+        operation::Access::None,
     );
     let writable: Vec<Surveyed> = (entries.iter().copied())
         .filter(|entry| {
@@ -868,53 +1047,6 @@ fn transfer(
         })
         .collect();
     let claim = claim(&writable, &destination, &target_location);
-    let work = pairs
-        .into_iter()
-        .map(|(volume, pair)| {
-            let source_storage = &volumes[&volume];
-            let layout = if source_storage
-                .disks
-                .iter()
-                .any(|disk| target_storage.disks.contains(disk))
-            {
-                Layout::OneDisk
-            } else {
-                Layout::TwoDisks
-            };
-            let access = match (volume == target_volume, pair.copied.is_empty()) {
-                (false, _) => operation::Access::Write,
-                (true, false) => operation::Access::Both,
-                (true, true) => operation::Access::None,
-            };
-            let mut locations = vec![Location {
-                access,
-                ..target_location.clone()
-            }];
-            if let Some(source) = pair.renamed.iter().chain(&pair.copied).next()
-                && volume != target_volume
-            {
-                let disks = source_storage.disks.clone();
-                let path = &source.selected.path;
-                locations.push(Location::new(path, &volume, disks, operation::Access::Read));
-            }
-            let devices = Plan::of(locations);
-            let mut target = target;
-            if volume != target_volume {
-                target.clone_cluster = None;
-            }
-            (
-                devices,
-                pair,
-                CopyPlan::new(
-                    source_storage.class.max(target_storage.class),
-                    settings,
-                    layout,
-                ),
-                target,
-                std::mem::take(&mut missing),
-            )
-        })
-        .collect::<Vec<_>>();
     let prepared = Prepared {
         entries: entries.len(),
         // The run counts each selected entry that no longer exists as an item
@@ -931,28 +1063,58 @@ fn transfer(
         entries,
         ready: Initialization::default(),
     });
-    let work = work
+    let target_volume = destination.received.identity.volume();
+    let work = pairs
         .into_iter()
-        .map(|(devices, pair, plan, target, missing)| {
-            (
-                devices,
-                Work::Transfer(Box::new(Transfer {
-                    destination: Arc::clone(&destination),
-                    missing,
-                    renamed: pair.renamed,
-                    copied: pair.copied,
-                    places: pair.places,
-                    moving,
-                    plan,
-                    target,
-                })),
-            )
+        .map(|(volume, pair)| {
+            let source_storage = &volumes[&volume];
+            let devices = if let Some(source) = pair.copied.first() {
+                let elsewhere = (volume != target_volume).then(|| {
+                    let disks = source_storage.disks.clone();
+                    let path = &source.selected.path;
+                    let location = Location::new(path, &volume, disks, operation::Access::Read);
+                    (location, source_storage.class)
+                });
+                Plan::copy((target_location.clone(), target_storage.class), elsewhere)
+            } else {
+                Plan::beside(vec![target_location.clone()])
+            };
+            let mut target = target;
+            if volume != target_volume {
+                target.clone_cluster = None;
+            }
+            target.hour_apart = source_storage.local_time != target_storage.local_time;
+            let transfer = Transfer {
+                destination: Arc::clone(&destination),
+                // The first pair lists them for the whole transfer.
+                missing: std::mem::take(&mut missing),
+                renamed: pair.renamed,
+                copied: pair.copied,
+                places: pair.places,
+                moving,
+                plan: CopyPlan::between(
+                    [source_storage.class, target_storage.class],
+                    settings,
+                    source_storage.layout(target_storage),
+                ),
+                local: Local {
+                    source: source_storage.is_local(),
+                    destination: target_storage.is_local(),
+                },
+                drives: Drives::of(
+                    drives(&volume, source_storage, &settings.workers),
+                    drives(target_volume, target_storage, &settings.workers),
+                ),
+                target,
+            };
+            (devices, Work::Transfer(Box::new(transfer)))
         })
         .collect();
     Ok(Ready {
         prepared,
         failures,
         claim,
+        paths: Some(paths),
         resolved: None,
         work,
     })
@@ -967,12 +1129,67 @@ struct Pair {
     places: Vec<usize>,
 }
 
+/// Whether `file_system` is FAT, FAT32 or exFAT.
+pub(crate) fn is_fat(file_system: &str) -> bool {
+    file_system.to_ascii_uppercase().contains("FAT")
+}
+
+impl TargetVolume {
+    /// What the volume of `destination` can do.
+    pub(crate) fn of(destination: &Destination) -> TargetVolume {
+        let flags = destination.entry.volume_flags().ok();
+        let supports = |flag| flags.is_some_and(|flags| flags & flag != 0);
+        let sparse_files = supports(FILE_SUPPORTS_SPARSE_FILES);
+        let file_system = destination.entry.file_system_name().unwrap_or_default();
+        let cluster = || {
+            let mut root = destination.identity.volume().to_vec();
+            root.push(BACKSLASH);
+            cluster_size(&root).ok()
+        };
+        TargetVolume {
+            sparse_copy: sparse_files && windows_build() >= COPY_FILE_22H2_BUILD,
+            sparse_files,
+            fat: is_fat(&file_system),
+            max_file: max_file_size(&file_system),
+            // Flags that cannot be read refuse nothing.
+            links: flags.is_none() || supports(FILE_SUPPORTS_REPARSE_POINTS),
+            encrypts: flags.is_none() || supports(FILE_SUPPORTS_ENCRYPTION),
+            streams: flags.is_none() || supports(FILE_NAMED_STREAMS),
+            // A cluster size that cannot be read leaves the ring's copy.
+            clone_cluster: (supports(FILE_SUPPORTS_BLOCK_REFCOUNTING).then(cluster)).flatten(),
+            hour_apart: false,
+        }
+    }
+
+    /// How an entry gets there, which is on the `same_volume` or not.
+    pub(crate) fn arrival(&self, moving: bool, same_volume: bool) -> Arrival {
+        match (moving, same_volume) {
+            (true, true) => Arrival::Renamed,
+            (false, true) if self.clone_cluster.is_some() => Arrival::Cloned,
+            _ => Arrival::Copied,
+        }
+    }
+
+    /// The bytes that a copy of `file` takes there: its allocated size when a
+    /// sparse file stays sparse, and otherwise its full size.
+    pub(crate) fn bytes_of(&self, file: &Selected) -> u64 {
+        let size = file.stat.size;
+        if self.sparse_copy && file.tag.attributes & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
+            allocated_size(&file.verbatim).unwrap_or(size)
+        } else {
+            size
+        }
+    }
+}
+
 /// What `entries` take of the drive that holds `destination`, which is at
-/// `location`. An entry of which the bytes are not known claims nothing.
+/// `location`, as far as it is [known](crate::fit::Need::known).
 fn claim(entries: &[Surveyed], destination: &Destination, location: &Location) -> Option<Claim> {
-    let known = (entries.iter()).filter_map(|entry| Some((entry.need.bytes?, entry.total?.bytes)));
-    let (net, gross) = known.fold((0i64, 0u64), |(net, gross), (bytes, total)| {
-        (net.saturating_add(bytes), gross.saturating_add(total))
+    let (net, gross) = (entries.iter()).fold((0i64, 0u64), |(net, gross), entry| {
+        let known = entry.need.known();
+        // What is known of an entry without a total stands for its total.
+        let total = (entry.total).map_or(u64::try_from(known).unwrap_or(0), |total| total.bytes);
+        (net.saturating_add(known), gross.saturating_add(total))
     });
     let net = u64::try_from(net).ok().filter(|&net| net > 0)?;
     Some(Claim {

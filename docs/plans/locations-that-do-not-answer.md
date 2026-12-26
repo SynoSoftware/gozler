@@ -78,7 +78,7 @@ the same sector, so the failure is final.
 | TinyTorrent2 | Gozler today |
 |---|---|
 | One worker per drive or server | The queue's device admission (D14) counts each physical disk once and each share by its server. A copy from `C:` to `D:` never waits for a share. |
-| Jobs on one disk take turns | The same: Transfers per device, default 1. |
+| Jobs on one disk take turns | The same. |
 | Find where a folder really is, without opening through a link (step 7) | Partly. A transfer's devices come from the final path of each end (`identity`, D12), so a junction to a share counts as the share, but only after an open through the link returns. While the share hangs, that open hangs on the operation's own prepare thread (stage 0). |
 | Save the work before it changes a file | `operations.json`, Interrupted, Continue and Dismiss (D19). |
 | A notice that names the share, and work that resumes when it returns | A panel says "Waiting for \\\\nas\\media…" after 3 seconds (`core::work::SLOW`). A transfer has neither yet (stage 2). |

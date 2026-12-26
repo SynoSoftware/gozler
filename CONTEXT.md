@@ -472,8 +472,8 @@ Synchronization that also permanently deletes the reviewed destination-only
 entries after the required additions and updates succeed.
 
 **Device admission**:
-Permission for a transfer to use all its physical storage devices together,
-within each device's transfer limit.
+Permission for a transfer to use all its physical storage devices together.
+A device takes one transfer at a time.
 
 **Queue**:
 The accepted transfers waiting for device admission, in the person's chosen

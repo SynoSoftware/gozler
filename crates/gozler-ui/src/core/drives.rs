@@ -3,13 +3,15 @@
 //! go faster. The window reads the disks and places the cards; this module
 //! decides what is read and what a card says.
 
+use super::commands::{Mark, MenuNode};
 use super::glyph::Glyph;
 use super::text::{Numbers, Strings};
 use gozler_core::alarm::disk_key;
 use gozler_core::disk::BUS_NVME;
+use gozler_fileops::{AtOnce, Count, Origin};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU64;
 use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
@@ -110,6 +112,8 @@ fn either<T>(a: Option<T>, b: Option<T>, join: impl FnOnce(T, T) -> T) -> Option
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Use {
     pub(crate) device: Device,
+    /// The same device as the queue names it.
+    pub(crate) in_queue: gozler_fileops::Disk,
     /// The drive letters that the operation names there. They show until
     /// [`Layout`] tells every letter.
     pub(crate) letters: Vec<char>,
@@ -431,6 +435,8 @@ impl Name {
 pub(crate) struct Card {
     /// Tells the cards apart from one second to the next.
     pub(crate) device: Device,
+    /// [`Use::in_queue`].
+    pub(crate) in_queue: gozler_fileops::Disk,
     /// `None` until Windows described the disk, and for a volume whose disks
     /// cannot be read, which only its letters name.
     pub(crate) name: Option<Name>,
@@ -498,7 +504,14 @@ impl Card {
         }
     }
 
-    pub(crate) fn tip(&self, strings: &Strings, numbers: &dyn Numbers) -> String {
+    /// `at_once` is how many files the drive copies at once, once a copy used
+    /// it.
+    pub(crate) fn tip(
+        &self,
+        strings: &Strings,
+        numbers: &dyn Numbers,
+        at_once: Option<AtOnce>,
+    ) -> String {
         let mut title = self.full_title(strings);
         if let Some(model) = &self.model {
             title.push_str(strings.text("file_operations.separator"));
@@ -518,6 +531,14 @@ impl Card {
                 None => strings.format("drives.peak", &[&peak, unit]),
             });
         }
+        lines.extend(at_once.map(|at_once| {
+            let files = strings.count("drives.at_once", at_once.number as u64, numbers, &[]);
+            match at_once.origin {
+                Origin::Set => files,
+                Origin::Detected => strings.format("drives.detected", &[&files]),
+                Origin::Detecting => strings.format("drives.detecting", &[&files]),
+            }
+        }));
         lines.extend(self.users.iter().cloned());
         lines.join("\n")
     }
@@ -552,6 +573,66 @@ impl Card {
     }
 }
 
+/// The numbers of files at once that a card's menu offers.
+const OFFERED: [usize; 6] = [1, 2, 4, 8, 16, 32];
+/// The menu's items that are no number; a number is its own ID.
+const FILES_TITLE: u16 = Count::MAX as u16 + 1;
+const DETECT: u16 = Count::MAX as u16 + 2;
+
+/// The menu of a card: how many files the drive copies at once, with the
+/// drive's own number and its default also when [`OFFERED`] lacks them.
+pub(crate) struct FilesMenu {
+    pub(crate) items: Vec<MenuNode>,
+    /// The ID of each item, whether it is enabled, and whether it has the dot.
+    pub(crate) states: Vec<(u16, bool, bool)>,
+}
+
+/// What the person picked in a [`FilesMenu`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FilesChoice {
+    Number(Count),
+    Detect,
+}
+
+impl FilesMenu {
+    pub(crate) fn new(at_once: AtOnce, strings: &Strings, numbers: &dyn Numbers) -> FilesMenu {
+        let item = |id, text, mark| MenuNode::Item {
+            id,
+            text,
+            mark,
+            glyph: None,
+        };
+        let title = strings.text("drives.menu_files").to_owned();
+        let mut items = vec![item(FILES_TITLE, title, Mark::None)];
+        let mut states = vec![(FILES_TITLE, false, false)];
+        let offered: BTreeSet<usize> = (OFFERED.into_iter())
+            .chain([at_once.number])
+            .chain(at_once.default)
+            .collect();
+        for number in offered {
+            let mut text = numbers.integer(number as u64);
+            if at_once.default == Some(number) {
+                text = strings.format("drives.menu_default", &[&text]);
+            }
+            let id = number as u16;
+            items.push(item(id, text, Mark::Radio));
+            states.push((id, true, number == at_once.number));
+        }
+        items.push(MenuNode::Separator);
+        let detect = strings.text("drives.menu_detect").to_owned();
+        items.push(item(DETECT, detect, Mark::None));
+        states.push((DETECT, at_once.origin != Origin::Detecting, false));
+        FilesMenu { items, states }
+    }
+
+    pub(crate) fn choice(id: u16) -> Option<FilesChoice> {
+        match id {
+            DETECT => Some(FilesChoice::Detect),
+            _ => Count::new(u32::from(id)).ok().map(FilesChoice::Number),
+        }
+    }
+}
+
 /// What the last place of the row says of the cards that have no place: how
 /// many there are, and in its tooltip which.
 pub(crate) fn more(strings: &Strings, numbers: &dyn Numbers, rest: &[Card]) -> [String; 2] {
@@ -576,6 +657,8 @@ enum Source {
 #[derive(Debug)]
 struct Tracked {
     device: Device,
+    /// [`Use::in_queue`].
+    in_queue: gozler_fileops::Disk,
     /// `None` once the queue has no work for it any more. The card stays where
     /// it is.
     need: Option<Need>,
@@ -589,13 +672,14 @@ struct Tracked {
 }
 
 impl Tracked {
-    fn new(device: Device) -> Tracked {
+    fn new(device: Device, in_queue: gozler_fileops::Disk) -> Tracked {
         let source = match device {
             Device::Disk(_) => Source::Windows(None),
             Device::Server(_) | Device::Volume(_) => Source::Gozler(None),
         };
         Tracked {
             device,
+            in_queue,
             need: None,
             waits: false,
             letters: Vec::new(),
@@ -741,6 +825,7 @@ impl Known {
         };
         Card {
             device: one.device.clone(),
+            in_queue: one.in_queue.clone(),
             name: self.name(&one.device),
             letters: letters
                 .filter(|letters| !letters.is_empty())
@@ -799,6 +884,7 @@ impl Drives {
         }
         for Use {
             device,
+            in_queue,
             letters,
             need,
             operation,
@@ -807,7 +893,8 @@ impl Drives {
             let place = self.tracked.iter().position(|one| one.device == *device);
             let place = place.unwrap_or_else(|| {
                 self.stale = true;
-                self.tracked.push(Tracked::new(device.clone()));
+                self.tracked
+                    .push(Tracked::new(device.clone(), in_queue.clone()));
                 self.tracked.len() - 1
             });
             let one = &mut self.tracked[place];
@@ -940,6 +1027,7 @@ mod tests {
             let mut drives = Drives::default();
             let used = Use {
                 device: Device::Disk(1),
+                in_queue: gozler_fileops::Disk::Number(1),
                 letters: vec!['D'],
                 need: Need::Used {
                     flow: Some(Flow::Write),
@@ -1058,11 +1146,48 @@ mod tests {
         assert_eq!(copying.second(megabytes(600), 600, 30), State::Room);
     }
 
+    /// Detecting can end at any number, and a menu without the drive's own
+    /// one would show no dot and hide the way back to the default.
+    #[test]
+    fn the_menu_has_the_number_in_use_and_the_default_whatever_they_are() {
+        let at_once = AtOnce {
+            number: 3,
+            default: Some(12),
+            origin: Origin::Detecting,
+        };
+        let menu = FilesMenu::new(at_once, &english(), &English);
+        let texts: Vec<&str> = (menu.items.iter())
+            .filter_map(|item| match item {
+                MenuNode::Item { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        let expected = [
+            "Files at once",
+            "1",
+            "2",
+            "3",
+            "4",
+            "8",
+            "12 (default)",
+            "16",
+            "32",
+            "&Detect",
+        ];
+        assert_eq!(texts, expected);
+        let dots = menu.states.iter().filter(|(_, _, dot)| *dot);
+        assert_eq!(dots.copied().collect::<Vec<_>>(), [(3, true, true)]);
+        let off = menu.states.iter().filter(|(_, enabled, _)| !enabled);
+        let off: Vec<_> = off.map(|&(id, ..)| FilesMenu::choice(id)).collect();
+        assert_eq!(off, [None, Some(FilesChoice::Detect)]);
+    }
+
     /// Without them a drive that has no card looks as if nothing used it.
     #[test]
     fn the_last_place_counts_and_names_the_drives_without_a_card() {
         let uses = ['C', 'D', 'E'].map(|letter| Use {
             device: Device::Volume(format!("{letter}:")),
+            in_queue: gozler_fileops::Disk::Volume(vec![letter as u16]),
             letters: vec![letter],
             need: Need::Awaited,
             operation: "Copy Music".to_owned(),

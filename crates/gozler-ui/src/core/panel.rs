@@ -930,6 +930,9 @@ pub(crate) struct Panel {
     awaited_place: Option<(Place, RowSelection)>,
     /// What Restore selection selects again (DESIGN.md: Selecting entries).
     remembered: Option<Paths>,
+    /// The copy, move or delete whose sources take the place of `remembered`
+    /// once the queue shows it.
+    remembering: Option<OperationId>,
     /// The copy, move or delete whose unfinished entries are selected
     /// again when it ends, while nothing was selected since and the panel
     /// still shows the folder of the `navigation` it started in.
@@ -1045,6 +1048,7 @@ impl Panel {
             awaited: None,
             awaited_place: None,
             remembered: None,
+            remembering: None,
             reselect: None,
             interaction_revision: 0,
             navigation: 0,
@@ -2502,7 +2506,7 @@ impl Panels {
     /// `Enter` or a double-click on `row` of `side`, as in Total Commander:
     /// `..` shows the parent folder with the folder the panel came from
     /// focused, and a folder, also a search panel's, shows that folder.
-    /// Settings > Context menu's open commands do not apply (DESIGN.md:
+    /// Settings > Search's open commands do not apply (DESIGN.md:
     /// Searching, "where Open goes").
     pub(crate) fn enter(&mut self, side: Side, row: u64) -> Entered {
         enum Target {
@@ -2937,6 +2941,29 @@ impl Panels {
         let panel = self.panel_mut(side);
         let old = panel.remembered.replace(paths);
         panel.retired.push(old, work::INLINE_ITEMS + 1);
+        panel.remembering = None;
+    }
+
+    /// Restore selection selects the sources of `operation`, which was just
+    /// submitted, in `side` as soon as the queue shows it
+    /// ([`Panels::accept_sources`]).
+    pub(crate) fn remember_sources(&mut self, side: Side, operation: OperationId) {
+        self.panel_mut(side).remembering = Some(operation);
+    }
+
+    /// Remembers the sources that a panel waits for, once `request_of` has
+    /// the request of their operation. The queue holds the only copy, because
+    /// it can have 100,000 paths.
+    pub(crate) fn accept_sources(
+        &mut self,
+        request_of: impl Fn(OperationId) -> Option<Arc<Request>>,
+    ) {
+        for side in Side::BOTH {
+            let request = self.panel(side).remembering.and_then(&request_of);
+            if let Some(request) = request {
+                self.remember(side, Paths::Sources(request));
+            }
+        }
     }
 
     pub(crate) fn remembers(&self, side: Side) -> bool {
@@ -3620,6 +3647,21 @@ pub(crate) mod tests {
         assert_eq!(answer.named(), Some((3, 1)));
         let place = panels.accept_matching(Side::Left, answer).unwrap();
         assert_eq!(place.selected.as_ref(), &[1..2]);
+    }
+
+    /// The queue shows an operation only some time after the press, so asking
+    /// it once at the press would leave Restore selection with nothing.
+    #[test]
+    fn restore_selection_waits_until_the_queue_shows_the_operation() {
+        let mut panels = showing(r"C:\d", vec![file("a.txt", 1, 0)]);
+        panels.remember_sources(Side::Left, OperationId::for_tests(1));
+        panels.accept_sources(|_| None);
+        assert!(!panels.remembers(Side::Left));
+        let request = Arc::new(Request::Delete {
+            sources: vec![PathBuf::from(r"C:\d\a.txt")],
+        });
+        panels.accept_sources(|_| Some(Arc::clone(&request)));
+        assert!(panels.remembers(Side::Left));
     }
 
     /// The entries a copy did not finish are the sources at or above a

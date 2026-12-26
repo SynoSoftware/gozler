@@ -177,11 +177,8 @@ impl Cost {
                 Policy::UpdateNewer => "cost.older_unknown",
                 _ => "cost.changed_unknown",
             };
-            return Line::signed(
-                Sign::Info,
-                words.text(unknown),
-                words.text("cost.unknown_tip"),
-            );
+            let text = self.with_staying(words, vec![words.text(unknown)], moves);
+            return Line::signed(Sign::Info, text, words.text("cost.unknown_tip"));
         }
         let text = self.with_staying(words, parts, moves);
         if gone.newer.least > 0 {
@@ -397,6 +394,15 @@ mod tests {
         let says = line(kept.clone(), false);
         assert_eq!(says.text, "82 older files, over 6 newer stay");
         assert_eq!(says.sign, None);
+        // An unknown number of older files hides no known one.
+        let unknown = Cost {
+            replaces: classes(between(0, None), exactly(0)),
+            ..kept.clone()
+        };
+        assert_eq!(
+            line(unknown, false).text,
+            "Older files, number not known, over 6 newer stay"
+        );
         // A move says it in a line of its own.
         assert_eq!(line(kept.clone(), true).text, "82 older files");
         assert_eq!(

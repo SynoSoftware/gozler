@@ -14,3 +14,16 @@ pub(crate) fn from_wide_nul(buf: &[u16]) -> String {
     let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     String::from_utf16_lossy(&buf[..end])
 }
+
+/// The text at `text`.
+///
+/// # Safety
+///
+/// `text` points to UTF-16 units that end in NUL and stay live and unchanged
+/// during the call.
+pub(crate) unsafe fn text_at(text: *const u16) -> String {
+    // SAFETY: the caller promises a NUL, and no unit after it is read.
+    let length = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
+    // SAFETY: the `length` units before that NUL are live.
+    String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, length) })
+}

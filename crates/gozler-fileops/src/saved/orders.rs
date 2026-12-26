@@ -43,6 +43,8 @@ pub(crate) struct Orders {
     selected: Vec<SavedPath>,
     /// The run is a [`Run::Continue`].
     continues: bool,
+    /// Its `ended`.
+    ended: Option<i64>,
 }
 
 /// Orders that passed the check.
@@ -61,10 +63,15 @@ impl Orders {
         (run, started): (Run, i64),
         settings: &SpeedSettings,
     ) -> Option<Orders> {
+        let (continues, ended) = match run {
+            Run::First { .. } => (false, None),
+            Run::Continue { ended, .. } => (true, ended),
+        };
         Some(Orders {
             retry: SavedRetry::new("", retry, request, (started, settings))?,
             selected: saved_paths(&retry.selected),
-            continues: matches!(run, Run::Continue { .. }),
+            continues,
+            ended,
         })
     }
 
@@ -86,7 +93,10 @@ impl Orders {
         }
         let started = Some(restored.started);
         let run = if self.continues {
-            Run::Continue { started }
+            Run::Continue {
+                started,
+                ended: self.ended,
+            }
         } else {
             Run::First { started }
         };

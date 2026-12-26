@@ -118,7 +118,6 @@ struct RawFullDirEntry {
     #[allow(dead_code)]
     last_access_time: I64,
     last_write_time: I64,
-    #[allow(dead_code)]
     change_time: I64,
     end_of_file: I64,
     #[allow(dead_code)]
@@ -141,6 +140,10 @@ pub struct FolderEntry {
     pub created: i64,
     /// The last write time as a `FILETIME` value.
     pub last_write: i64,
+    /// When the entry last changed in any way, such as by a write or a rename,
+    /// as a `FILETIME` value; 0 on a file system that keeps no such time, such
+    /// as FAT.
+    pub changed: i64,
     /// The reparse tag of a reparse point. MS-FSCC puts it in `EaSize` when
     /// `FILE_ATTRIBUTE_REPARSE_POINT` is set.
     pub reparse_tag: Option<u32>,
@@ -181,6 +184,7 @@ pub fn walk_full_listing_buffer(buf: &[u8]) -> Result<Vec<FolderEntry>, LayoutWa
                 },
                 created: raw.creation_time.get(),
                 last_write: raw.last_write_time.get(),
+                changed: raw.change_time.get(),
                 reparse_tag: (attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
                     .then_some(raw.ea_size.get()),
             });
@@ -273,7 +277,7 @@ mod tests {
             };
             buf.extend_from_slice(&next.to_le_bytes());
             buf.extend_from_slice(&0u32.to_le_bytes());
-            for time in [e.mtime - 1, 0, e.mtime, 0] {
+            for time in [e.mtime - 1, 0, e.mtime, e.mtime + 1] {
                 buf.extend_from_slice(&time.to_le_bytes());
             }
             buf.extend_from_slice(&e.size.to_le_bytes());
@@ -323,6 +327,7 @@ mod tests {
                     size: 0,
                     created: 133_799_999_999_999_999,
                     last_write: 133_800_000_000_000_000,
+                    changed: 133_800_000_000_000_001,
                     reparse_tag: Some(0xA000_0003),
                 },
                 FolderEntry {
@@ -331,6 +336,7 @@ mod tests {
                     size: 4096,
                     created: 133_799_999_999_999_999,
                     last_write: 133_800_000_000_000_000,
+                    changed: 133_800_000_000_000_001,
                     reparse_tag: None,
                 },
             ]

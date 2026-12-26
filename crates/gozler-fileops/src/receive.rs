@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gozler_winfs::{Access, AttributeTag, Entry, EntryStat, Reparse, open_entry};
+use gozler_winfs::{Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, open_entry};
 
 use crate::identity::{Identity, PathTrie, outermost};
 use crate::listing::{BACKSLASH, LISTING_WORDS, file_size, list, read_names};
@@ -99,7 +99,8 @@ impl Destination {
 pub(crate) struct Received {
     /// The outermost selected entries, in selection order.
     pub(crate) entries: Vec<Selected>,
-    /// The indices of the sources that no longer exist.
+    /// The indices of the sources that no longer exist, each on a volume that
+    /// opens: on a drive that is unplugged nothing is known to be gone.
     pub(crate) missing: Vec<usize>,
     /// The indices of the sources whose identity cannot be read, with
     /// Windows' error. The operation does not touch them.
@@ -122,6 +123,11 @@ pub(crate) fn receive(
         .collect();
     let mut listed = read_listed(&paths, cancel, pause);
     let mut selected = Vec::new();
+    let mut roots: HashMap<Vec<u16>, bool> = HashMap::new();
+    let mut is_there = |verbatim: &[u16]| {
+        *(roots.entry(volume_root(verbatim)))
+            .or_insert_with_key(|root| open_entry(root, Access::Inspect, Reparse::Follow).is_ok())
+    };
     for (index, (path, from_listing)) in paths.into_iter().zip(&mut listed).enumerate() {
         if let Some(pause) = pause {
             pause.wait(cancel);
@@ -145,7 +151,9 @@ pub(crate) fn receive(
                 tag,
                 stat,
             }),
-            Err(error) if is_gone(error.code) => received.missing.push(index),
+            Err(error) if is_gone(error.code) && is_there(&verbatim) => {
+                received.missing.push(index);
+            }
             Err(error) => received.failures.push((index, error.code)),
         }
     }
@@ -311,6 +319,40 @@ pub(crate) fn open_destination(
     })
 }
 
+/// Whether `from` and `to` can be one folder although their paths do not show
+/// it: a share gives a folder a second name, as `\\PC\Data` for `D:\Data`. Two
+/// local volumes are never one folder, and within one volume the paths decide.
+/// So only a transfer with a share asks the drives ([`file_identity`]), and
+/// the start of every other one waits for nothing.
+pub(crate) fn can_be_one(from: &Identity, to: &Identity) -> bool {
+    const LOCAL: &str = r"\\?\Volume{";
+    let is_local = |identity: &Identity| {
+        (identity.volume().iter().copied().take(LOCAL.len())).eq(LOCAL.encode_utf16())
+    };
+    from.volume() != to.volume() && !(is_local(from) && is_local(to))
+}
+
+/// The identity of what `identity` names, which tells one entry that has two
+/// names. `None` when Windows gives none.
+pub(crate) fn file_identity(identity: &Identity) -> Option<FileIdentity> {
+    let mut path = identity.units().to_vec();
+    // A volume opens as its root folder only with a backslash at its end.
+    if path.len() == identity.volume().len() {
+        path.push(BACKSLASH);
+    }
+    let entry = open_entry(&path, Access::Inspect, Reparse::Follow).ok()?;
+    entry.current_identity().ok()
+}
+
+/// `folder` and each folder above it, the nearest first, each with its
+/// [`file_identity`].
+pub(crate) fn upward(folder: &Identity) -> impl Iterator<Item = (Identity, Option<FileIdentity>)> {
+    std::iter::successors(Some(folder.clone()), Identity::parent).map(|folder| {
+        let identity = file_identity(&folder);
+        (folder, identity)
+    })
+}
+
 /// Whether the verbatim path is a volume's root, which has no folder above
 /// it: `\\?\C:\`, `\\?\UNC\server\share`, or `\\?\Volume{…}\`.
 fn is_volume_root(verbatim: &[u16]) -> bool {
@@ -321,6 +363,22 @@ fn is_volume_root(verbatim: &[u16]) -> bool {
     }
     let rest = trimmed.strip_prefix(&units(r"\\?\")[..]).unwrap_or(trimmed);
     !rest.contains(&BACKSLASH)
+}
+
+/// The root of the verbatim path's volume, with the backslash that opens it
+/// as a folder.
+fn volume_root(verbatim: &[u16]) -> Vec<u16> {
+    let mut root = verbatim;
+    while !is_volume_root(root)
+        && let Some(at) = root.iter().rposition(|&unit| unit == BACKSLASH)
+    {
+        root = &root[..at];
+    }
+    let mut root = root.to_vec();
+    if root.last() != Some(&BACKSLASH) {
+        root.push(BACKSLASH);
+    }
+    root
 }
 
 /// `path` with the prefix that lets Windows take it longer than `MAX_PATH`.

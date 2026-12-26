@@ -8,7 +8,7 @@ use super::drives::DriveCards;
 use crate::app::work::{CheckPurpose, QueueClient};
 use crate::core::captions::ButtonIcon;
 use crate::core::commands::{Key, Keystroke, Mark, MenuNode};
-use crate::core::drives::{Card, Measure};
+use crate::core::drives::{Card, FilesChoice, FilesMenu, Measure};
 use crate::core::file_operations::failed::{Column, Lists};
 use crate::core::file_operations::page::{COLUMNS, Change, Command, Line, Sheet, Tab, Value};
 use crate::core::file_operations::retries::{Chosen, Tries};
@@ -35,7 +35,7 @@ use crate::win::notify::{self, ControlEvent, ListNotify, Notification};
 use crate::win::toolbar::{Tool, Toolbar};
 use crate::win::window::{self, Message, WindowProc};
 use crate::win::{self, Hwnd};
-use gozler_fileops::{OperationId, OrderRefused, Retry};
+use gozler_fileops::{Disk, OperationId, OrderRefused, Retry};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -94,6 +94,8 @@ pub(crate) enum PageAction {
     Clear(Arc<Lists>, Option<Vec<usize>>),
     Retry(Chosen, Retry),
     Move(OperationId, Option<OperationId>),
+    /// How many files a drive copies at once.
+    FilesAtOnce(Disk, FilesChoice),
     Log(String),
 }
 
@@ -392,7 +394,7 @@ impl Page {
             back,
             title: line()?,
             counts: line()?,
-            drives: DriveCards::create(hwnd)?,
+            drives: DriveCards::create(hwnd, self.queue.engine())?,
             whole,
             warning_icon: GlyphLabel::create(hwnd, 0)?,
             warning: line()?,
@@ -1262,8 +1264,11 @@ impl Page {
     /// Runs `command` on what the list selects now, which can be ahead of the
     /// sheet.
     fn run(&self, command: Command) {
-        let selected = self.selected_operations();
-        let targets = self.with_sheet(|sheet| sheet.targets(command, &selected));
+        self.run_on(command, &self.selected_operations());
+    }
+
+    fn run_on(&self, command: Command, selected: &HashSet<OperationId>) {
+        let targets = self.with_sheet(|sheet| sheet.targets(command, selected));
         let Some(targets) = targets.filter(|targets| !targets.is_empty()) else {
             return;
         };
@@ -1367,7 +1372,7 @@ impl Page {
                 self.turn(tabs[(shown + if key.shift { 2 } else { 1 }) % 3]);
             }
             Key::Up | Key::Down if on_queue && only(false, true) => {
-                self.step(key.key == Key::Up);
+                self.step(self.only(), key.key == Key::Up);
             }
             Key::Enter if on_queue && only(true, false) => self.run(Command::First),
             // `IsDialogMessageW` would take it from the lists.
@@ -1393,8 +1398,8 @@ impl Page {
         selected.next().filter(|_| selected.next().is_none())
     }
 
-    fn step(&self, up: bool) {
-        let before = self.only().and_then(|id| {
+    fn step(&self, only: Option<OperationId>, up: bool) {
+        let before = only.and_then(|id| {
             let before = self.with_sheet(|sheet| file_operations::move_step(&sheet.rows, id, up));
             Some((id, before.flatten()?))
         });
@@ -1416,6 +1421,36 @@ impl Page {
         };
         (self.queue.check_move(purpose, id, before))
             .map_or(Ok(false), |answer| answer.map(|()| true))
+    }
+
+    /// Opens the menu of the drive card at `point`, in client coordinates,
+    /// below the card, so its numbers stay in sight.
+    fn show_files_menu(&self, hwnd: Hwnd, point: (i32, i32)) {
+        let row = self.layout.get().drives;
+        let Some(at) = (0..row.cards).find(|&at| row.place(at).contains(point)) else {
+            return;
+        };
+        let Some(disk) = self.controls().drives.drive(at) else {
+            return;
+        };
+        // A drive that only a delete uses has no number.
+        let Some(at_once) = self.queue.engine().at_once(&disk) else {
+            return;
+        };
+        let menu = self.with_words(|words| FilesMenu::new(at_once, words.strings, words.numbers));
+        let current = menu.states.iter().position(|(_, _, current)| *current);
+        let (page, card) = (hwnd.screen_rect(), row.place(at));
+        let below = ((page.x + card.x).0, (page.y + card.bottom()).0);
+        let chosen = Menu::track_popup_highlighted(
+            hwnd,
+            &menu.items,
+            below,
+            &menu.states,
+            current.unwrap_or(0),
+        );
+        if let Some(choice) = chosen.and_then(FilesMenu::choice) {
+            self.post(PageAction::FilesAtOnce(disk, choice));
+        }
     }
 
     fn show_menu(&self, hwnd: Hwnd, from: Hwnd, point: Option<(i32, i32)>) {
@@ -1488,13 +1523,15 @@ impl Page {
         let chosen = Menu::track_popup_live(hwnd, &items, point, &states, None, |menu| {
             self.order_menu.set(only.zip(menu));
         });
+        // The queue went on meanwhile and can have cleared the selection, so
+        // the choice acts on the rows that the menu was opened on.
         match chosen {
-            Some(MOVE_UP) => self.step(true),
-            Some(MOVE_DOWN) => self.step(false),
+            Some(MOVE_UP) => self.step(only, true),
+            Some(MOVE_DOWN) => self.step(only, false),
             Some(id) => {
                 let at = usize::from(id - FIRST_BUTTON) + 1;
                 if let Some(button) = buttons.get(at) {
-                    self.run(button.command);
+                    self.run_on(button.command, &selected);
                 }
             }
             None => {}
@@ -1887,8 +1924,18 @@ impl WindowProc for Page {
                 Some(LRESULT(0))
             }
             Message::Notify(notification) => self.on_notify(hwnd, notification),
+            Message::LeftButtonDown { point } => {
+                self.show_files_menu(hwnd, point);
+                Some(LRESULT(0))
+            }
             Message::ContextMenu { from, point } => {
-                self.show_menu(hwnd, from, point);
+                if from == hwnd {
+                    if let Some(point) = point.and_then(|_| hwnd.cursor_point()) {
+                        self.show_files_menu(hwnd, point);
+                    }
+                } else {
+                    self.show_menu(hwnd, from, point);
+                }
                 Some(LRESULT(0))
             }
             Message::MouseMove { point } => {

@@ -37,6 +37,7 @@ use crate::core::commands::{
     SelectKey, State, TabStop, ViewKey,
 };
 use crate::core::dates::{DateFormat, Dates};
+use crate::core::drives::FilesChoice;
 use crate::core::drop_target::{
     Dragged, DropEffect, DropKeys, DropMenu, SourceEffects, folder_item,
 };
@@ -2739,6 +2740,9 @@ impl MainWindow {
     pub(super) fn note_saved_state(&self, hwnd: Hwnd) {
         let changed = {
             let mut model = self.model.borrow_mut();
+            if let Some(operations) = self.file_operations.get() {
+                model.set_known_drives(operations.engine().known_drives());
+            }
             model.saved_state_changed()
         };
         if changed {
@@ -4366,24 +4370,24 @@ impl MainWindow {
         let strings = self.model.borrow().strings().clone();
         let queue = self.created().work.borrow_mut().queue.adopt(restored);
         let operations = FileOperations::new(hwnd, queue, strings);
-        operations.set_transfer_limit(self.model.borrow().choices().transfers_per_device);
+        let known = self.model.borrow().known_drives().clone();
+        operations.engine().know_drives(known);
         let _ = self.file_operations.set(operations);
         self.controls().key_bar.update_key_bar(self);
         // Enrichment may have woken before adoption; explicitly read the restored state.
         hwnd.post(QUEUE_CHANGED);
     }
 
-    /// Prepares `request` in the queue, with the speed settings; `None` in
-    /// a window that owns no file operations.
+    /// Prepares `request` in the queue; `None` in a window that owns no file
+    /// operations.
     fn start_operation(
         &self,
         request: Request,
         source: Option<FilesSource>,
     ) -> Option<OperationId> {
         let operations = self.file_operations.get()?;
-        let settings = self.model.borrow().choices().speed.settings();
         let kind = source.as_ref().map(FilesSource::kind);
-        let id = operations.start(request, settings, source);
+        let id = operations.start(request, source);
         self.model.borrow_mut().file_operation_started(id, kind);
         Some(id)
     }
@@ -4394,17 +4398,14 @@ impl MainWindow {
     /// entries the operation does not finish (DESIGN.md: Selecting
     /// entries).
     fn remember_operation(&self, side: Side, id: Option<OperationId>, reselect: bool) {
-        let operation = (self.file_operations.get())
-            .zip(id)
-            .and_then(|(operations, id)| operations.operation(id));
-        let Some(operation) = operation else {
+        let Some(id) = id else {
             return;
         };
         let mut model = self.model.borrow_mut();
         let panels = model.panels_mut();
-        panels.remember(side, Paths::Sources(operation.request));
+        panels.remember_sources(side, id);
         if reselect {
-            panels.reselect_after(side, operation.id);
+            panels.reselect_after(side, id);
         }
     }
 
@@ -4458,6 +4459,8 @@ impl MainWindow {
             model.set_local_drives(operations.local_drives());
             model.observe_operations(snapshot, Arc::clone(&taken), Instant::now());
             let noted = model.note_destinations();
+            let request_of = |id| Some(operations.operation(id)?.request);
+            model.panels_mut().accept_sources(request_of);
             drop(model);
             if let Some(noted) = noted {
                 self.apply(hwnd, noted);
@@ -4740,6 +4743,16 @@ impl MainWindow {
                     operations.move_before(id, before);
                 }
             }
+            PageAction::FilesAtOnce(disk, choice) => {
+                if let Some(operations) = self.file_operations.get() {
+                    let queue = operations.engine();
+                    match choice {
+                        FilesChoice::Number(files) => queue.set_at_once(&disk, files),
+                        FilesChoice::Detect => queue.detect_at_once(&disk),
+                    }
+                    self.note_saved_state(hwnd);
+                }
+            }
             PageAction::Log(text) => self.log_error(text),
             PageAction::Retry(files, how) => self.press_retry(files, how),
             PageAction::Run(..) | PageAction::Clear(..) => match self.page_question(&action) {
@@ -4764,6 +4777,7 @@ impl MainWindow {
             PageAction::Change(_)
             | PageAction::Close
             | PageAction::Move(..)
+            | PageAction::FilesAtOnce(..)
             | PageAction::Retry(..)
             | PageAction::Log(_) => None,
         }
@@ -4792,7 +4806,8 @@ impl MainWindow {
                     self.defer(hwnd, ModalStep::Synchronize(id));
                     continue;
                 }
-                Step::Cancel(id) => {
+                // One that has started has no files to come any more.
+                Step::Cancel(id) | Step::Withdraw(id) => {
                     self.abandon_drop(id);
                     self.cancel_paste(Some(id));
                 }
@@ -4896,16 +4911,12 @@ impl MainWindow {
 
     fn accept_transfer(&self, destination: PathBuf, moves: bool) -> Option<OperationId> {
         let operations = self.file_operations.get()?;
-        let settings = self.model.borrow().choices().speed.settings();
-        Some(operations.accept(
-            Self::transfer_request(
-                Vec::new(),
-                destination,
-                moves,
-                self.model.borrow().choices().copy_policy,
-            ),
-            settings,
-        ))
+        Some(operations.accept(Self::transfer_request(
+            Vec::new(),
+            destination,
+            moves,
+            self.model.borrow().choices().copy_policy,
+        )))
     }
 
     fn resolve_transfer(
@@ -5027,8 +5038,7 @@ impl MainWindow {
                 let source = going
                     .into_one()
                     .expect("Sync and Mirror require one folder");
-                let settings = self.model.borrow().choices().speed.settings();
-                let id = operations.synchronize_to(source, destination, mirror, settings);
+                let id = operations.synchronize_to(source, destination, mirror);
                 let mut model = self.model.borrow_mut();
                 model.file_operation_started(id, None);
                 model.expect_destination(id);
@@ -5590,6 +5600,9 @@ impl MainWindow {
             let mut model = self.model.borrow_mut();
             model.set_viewer(self.viewers.state());
             model.set_compare(self.compare_windows.state());
+            if let Some(operations) = self.file_operations.get() {
+                model.set_known_drives(operations.engine().known_drives());
+            }
             model.settings_changes(scope)
         };
         if let Some(changes) = changes {

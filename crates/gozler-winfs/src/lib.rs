@@ -157,11 +157,13 @@ pub use ring::{
 #[cfg(windows)]
 pub use storage::{
     DiskPerformance, StorageDevice, VolumeStorage, disk_descriptor, disk_performance,
-    disk_seek_penalty, nvme_health_log, volume_storage, windows_build,
+    disk_seek_penalty, host_volume, nvme_health_log, volume_storage, windows_build,
 };
 
 #[cfg(windows)]
-pub use entry::{Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, open_entry};
+pub use entry::{
+    Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, hold_entry, open_entry,
+};
 
 #[cfg(windows)]
 pub use file_id::{
@@ -200,7 +202,7 @@ pub use holders::{
 };
 
 #[cfg(windows)]
-pub use processes::{ProcessWrites, process_writes};
+pub use processes::{ProcessWrites, own_process_calls, process_writes};
 
 #[cfg(windows)]
 pub use programs::{ProgramFacts, end_program, program_facts};

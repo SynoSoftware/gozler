@@ -7,6 +7,7 @@ pub(crate) const ERROR_PATH_NOT_FOUND: u32 = 3;
 pub(crate) const ERROR_ACCESS_DENIED: u32 = 5;
 pub(crate) const ERROR_NOT_ENOUGH_MEMORY: u32 = 8;
 pub(crate) const ERROR_INVALID_DATA: u32 = 13;
+pub(crate) const ERROR_NOT_SAME_DEVICE: u32 = 17;
 pub(crate) const ERROR_WRITE_FAULT: u32 = 29;
 pub(crate) const ERROR_SHARING_VIOLATION: u32 = 32;
 pub(crate) const ERROR_LOCK_VIOLATION: u32 = 33;
@@ -27,6 +28,7 @@ pub(crate) const ERROR_CANCELLED: u32 = 1223;
 pub(crate) const ERROR_REQUEST_ABORTED: u32 = 1235;
 pub(crate) const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 pub(crate) const ERROR_REPARSE_POINT_ENCOUNTERED: u32 = 4395;
+pub(crate) const ERROR_ENCRYPTION_FAILED: u32 = 6000;
 
 /// Whether a failed open or delete means that the entry is not there.
 pub(crate) fn is_gone(code: u32) -> bool {
@@ -68,6 +70,7 @@ pub(crate) const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 pub(crate) const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 pub(crate) const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 pub(crate) const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+pub(crate) const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 pub(crate) const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 pub(crate) const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
 pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -77,6 +80,8 @@ pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
 pub(crate) const FILE_SUPPORTS_SPARSE_FILES: u32 = 0x40;
 pub(crate) const FILE_SUPPORTS_REPARSE_POINTS: u32 = 0x80;
+pub(crate) const FILE_SUPPORTS_ENCRYPTION: u32 = 0x2_0000;
+pub(crate) const FILE_NAMED_STREAMS: u32 = 0x4_0000;
 pub(crate) const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 
 /// The first Windows build whose `CopyFile2` takes
@@ -84,10 +89,6 @@ pub(crate) const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 /// that carry `ioDesiredSize`. Microsoft does not document what an older
 /// Windows does with either, so neither is passed there.
 pub(crate) const COPY_FILE_22H2_BUILD: u32 = 22621;
-
-/// `ioDesiredSize` for an unbuffered `CopyFile2` (D9): the size that used
-/// the fewest CPU cycles in stage D's measurement (`docs/BENCHMARKS.md`).
-pub(crate) const IO_DESIRED_SIZE: u32 = 32 * 1024 * 1024;
 
 /// `IsReparseTagNameSurrogate`: the tag of a junction, a symbolic link or a
 /// mount point, which name another entry. A cloud placeholder's tag is not

@@ -16,7 +16,7 @@ use crate::core::work;
 use crate::win::controls::{CheckBox, Edit, ListColumn, ListView};
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
 use crate::win::{self, Hwnd};
-use gozler_fileops::{End, OperationId, Request, State};
+use gozler_fileops::{End, OperationId, Request, State, SyncAction};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -27,13 +27,18 @@ const POLL: usize = 1;
 const COLUMNS: usize = 2;
 
 impl MainWindow {
+    /// Opens the Synchronize dialog: on the comparison of `continuing`, which
+    /// Continue on the File operations page asked for, or on the panels'
+    /// folders.
     pub(super) fn synchronize_folders(&self, hwnd: Hwnd, continuing: Option<OperationId>) {
         let Some(operations) = self.file_operations.get() else {
             return;
         };
         let recovered = continuing.and_then(|id| operations.operation(id));
         let (source, destination, mirror) = match recovered.as_ref() {
-            Some(operation) if matches!(operation.state, State::Interrupted) => {
+            Some(operation)
+                if matches!(operation.state, State::Interrupted | State::Compared(_)) =>
+            {
                 let Request::Synchronize {
                     source,
                     destination,
@@ -203,7 +208,7 @@ impl Synchronize<'_> {
         let ready = match &*self.preview.borrow() {
             Preview::Comparing {
                 shown: Some(shown), ..
-            } if !slow => shown.summary().conflicts == 0,
+            } if !slow => !shown.has_conflicts(),
             Preview::Committing { .. } => !slow,
             preview => preview.can_commit(),
         };
@@ -320,9 +325,9 @@ impl Synchronize<'_> {
                 let count = comparison.len() as u64;
                 let summary =
                     synchronize::summary(&self.strings, &*self.main.numbers.borrow(), &comparison);
-                let hint = if comparison.summary().conflicts > 0 {
+                let hint = if comparison.has_conflicts() {
                     "sync.conflicts"
-                } else if comparison.summary().deletions > 0 {
+                } else if !comparison.with_action(SyncAction::Delete).is_empty() {
                     "sync.delete_hint"
                 } else {
                     "sync.ready"
@@ -370,7 +375,6 @@ impl Synchronize<'_> {
                     let key = match state {
                         State::Waiting { .. } => "file_operations.waiting",
                         State::Running(ref running) if running.paused => "file_operations.paused",
-                        State::Cancelling => "file_operations.cancelling",
                         _ => "sync.comparing",
                     };
                     Self::set_text(dialog, C::SyncSummary, self.strings.text(key));
@@ -414,6 +418,7 @@ impl DialogProc for Synchronize<'_> {
         if let Some(id) = self.continuing {
             self.preview.replace(Preview::Comparing { id, shown: None });
             self.started.set(Some(Instant::now()));
+            // The queue ignores it for one whose comparison is there already.
             self.operations.step(Step::Continue(id));
             dialog.set_timer(POLL, 200);
             self.poll(dialog);

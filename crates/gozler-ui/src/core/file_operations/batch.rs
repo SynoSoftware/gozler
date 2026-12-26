@@ -69,7 +69,7 @@ impl Batch {
             }
             moves |= match &op.state {
                 State::Running(running) => running.is_active(),
-                State::Preparing | State::Prepared(_) | State::Cancelling => true,
+                State::Preparing | State::Prepared(_) => true,
                 _ => false,
             };
         }
@@ -91,11 +91,19 @@ impl Batch {
                             measure: Measure { done, total: done },
                         });
                     }
-                    if let Some(contribution) = work {
-                        if outcome.end == End::Cancelled {
-                            contribution.measure.total = contribution.measure.done;
-                        } else {
-                            contribution.measure.done = contribution.measure.total;
+                    if let Some(Contribution { unit, measure }) = work {
+                        match outcome.end {
+                            End::Complete => measure.done = measure.total,
+                            End::Cancelled => measure.total = measure.done,
+                            // What it left is not done, and Retry can still
+                            // do it, so it stays in the total.
+                            End::DiskFull(_) | End::Refused(_) => {
+                                let reached = match unit {
+                                    Unit::Bytes => outcome.bytes,
+                                    Unit::Items => outcome.items,
+                                };
+                                measure.done = measure.done.max(reached).min(measure.total);
+                            }
                         }
                     }
                 }
@@ -115,22 +123,18 @@ impl Batch {
                 State::Preparing
                 | State::Prepared(_)
                 | State::Compared(_)
-                | State::Waiting { .. }
-                | State::Cancelling => {
+                | State::Waiting { .. } => {
                     let total = match &op.state {
                         State::Prepared(p) => p.total,
                         State::Waiting { total, .. } => *total,
                         _ => None,
                     };
                     let contribution = self.work.entry(op.id).or_insert(None);
-                    if let Some(total) = total.filter(|total| {
-                        total.bytes == 0
-                            || matches!(
-                                *op.request,
-                                Request::Copy { .. } | Request::Synchronize { .. }
-                            )
-                    }) {
-                        let bytes = total.bytes > 0 && matches!(*op.request, Request::Copy { .. });
+                    if let Some(total) = total {
+                        // An entry that a move only renames has no bytes in
+                        // the total, so these units are those of the run.
+                        let bytes =
+                            total.bytes > 0 && !matches!(*op.request, Request::Synchronize { .. });
                         contribution.get_or_insert(Contribution {
                             unit: if bytes { Unit::Bytes } else { Unit::Items },
                             measure: Measure {

@@ -128,6 +128,9 @@ pub(crate) struct Operations {
     phases: HashMap<OperationId, Phase>,
     sources: HashMap<OperationId, Source>,
     reports: HashMap<OperationId, Operation>,
+    /// The cancelled operations that ended for the person with nothing to
+    /// list. The threads of one can still end with a failure.
+    cut_short: HashSet<OperationId>,
     reports_changed: bool,
     meters: HashMap<OperationId, Meter>,
     counts: Counts,
@@ -165,7 +168,6 @@ impl Operations {
                 | State::Compared(_)
                 | State::Waiting { .. } => counts.queued += 1,
                 State::Running(running) if running.is_active() => counts.running += 1,
-                State::Cancelling => counts.running += 1,
                 State::Interrupted => counts.interrupted += 1,
                 _ => {}
             }
@@ -208,14 +210,7 @@ impl Operations {
             }
         )));
         let active = self.counts.running.saturating_sub(u64::from(
-            matches!(operation, StatusOperation::Running { running, .. } if running.is_active())
-                || matches!(
-                    operation,
-                    StatusOperation::Pending {
-                        phase: Pending::Cancelling,
-                        ..
-                    }
-                ),
+            matches!(operation, StatusOperation::Running { running, .. } if running.is_active()),
         ));
         [
             ("file_operations.queued", queued),
@@ -251,6 +246,7 @@ impl Operations {
             })
             .collect();
         self.phases.retain(|id, _| present.contains(id));
+        self.cut_short.retain(|id| present.contains(id));
         // An operation stays in the queue while it lists files, so one that
         // left it was cleared.
         let reports = self.reports.len();
@@ -278,6 +274,11 @@ impl Operations {
                     self.reports_changed = true;
                 }
                 State::Ended(outcome) if !phase.ended() => {
+                    if outcome.end == gozler_fileops::End::Cancelled
+                        && !file_operations::reports(outcome)
+                    {
+                        self.cut_short.insert(id);
+                    }
                     let took = took(request, outcome);
                     *phase = if took { Phase::Kept } else { Phase::Released };
                     self.last_ended = Some((id, Completion::of(request, outcome)));
@@ -306,18 +307,27 @@ impl Operations {
                     }
                 }
                 // Clear or a retry took files off the list.
-                State::Ended(outcome) => {
-                    if let Some(report) = self.reports.get_mut(&id)
-                        && !matches!(&report.state,
+                State::Ended(outcome) => match self.reports.get_mut(&id) {
+                    Some(report) => {
+                        if !matches!(&report.state,
                             State::Ended(known) if Arc::ptr_eq(known, outcome))
-                    {
-                        *report = operation.clone();
-                        self.reports_changed = true;
-                        if outcome.listed.is_empty() {
-                            self.reports.remove(&id);
+                        {
+                            *report = operation.clone();
+                            self.reports_changed = true;
+                            if outcome.listed.is_empty() {
+                                self.reports.remove(&id);
+                            }
                         }
                     }
-                }
+                    // A cancelled operation ends at the press. What failed in
+                    // it arrives when its threads have ended.
+                    None if file_operations::reports(outcome) && self.cut_short.remove(&id) => {
+                        self.reports.insert(id, operation.clone());
+                        self.reports_changed = true;
+                        (seen.failing).extend(Failing::of(id, request, outcome));
+                    }
+                    None => {}
+                },
                 _ => {}
             }
             self.accept_retries(operation, &mut seen);
@@ -614,6 +624,7 @@ mod tests {
             reason: Wait::Disk,
             total: None,
             short: None,
+            silent: None,
         }
     }
 
@@ -994,6 +1005,7 @@ mod tests {
                 bytes: 300,
             }),
             short: None,
+            silent: None,
         };
         let mut batch = file_operations::batch::Batch::default();
         batch.record(&[
@@ -1021,6 +1033,41 @@ mod tests {
         );
     }
 
+    /// A move that waits must not hide how far the queue is, and bytes that a
+    /// full disk refused must not count as done.
+    #[test]
+    fn queue_progress_counts_a_waiting_move_and_only_bytes_that_arrived() {
+        use file_operations::{Bar, Measure};
+        let waiting = || State::Waiting {
+            on: vec![id(1)],
+            reason: Wait::Disk,
+            total: Some(gozler_fileops::Total {
+                items: 1,
+                bytes: 100,
+            }),
+            short: None,
+            silent: None,
+        };
+        let measures = |done| Bar::Measured(Measure { done, total: 200 });
+        let mut batch = file_operations::batch::Batch::default();
+        batch.record(&[
+            op(1, copy(), measured(40, 100, false, false)),
+            op(2, move_to(), waiting()),
+        ]);
+        assert_eq!(batch.bar(), measures(40));
+        let full = End::DiskFull(gozler_fileops::NoRoom {
+            path: PathBuf::from(r"D:\b\a"),
+            size: 40,
+            free: Some(0),
+        });
+        let full = Outcome::new(full, 1, 60, Vec::new(), Shortfalls::default());
+        batch.record(&[
+            op(1, copy(), State::Ended(Arc::new(full))),
+            op(2, move_to(), waiting()),
+        ]);
+        assert_eq!(batch.bar(), measures(60));
+    }
+
     #[test]
     fn queue_progress_keeps_finished_work_and_resets_for_a_new_queue() {
         use file_operations::{Bar, Measure};
@@ -1033,6 +1080,7 @@ mod tests {
                 bytes: 100,
             }),
             short: None,
+            silent: None,
         };
         batch.record(&[
             op(1, copy(), measured(40, 100, false, false)),
