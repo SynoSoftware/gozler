@@ -1,120 +1,59 @@
-use super::{ReportList, icons_shown, send, send_pointer};
-use crate::core::layout::{self, Px};
-use crate::core::unlock::{ICONS, Icon, Row};
-use crate::win::gdi::{colored_glyph_list, severity_color};
-use crate::win::{Hwnd, present, wide};
-use std::cell::RefCell;
+use super::cell_list::CellList;
+use super::{send, send_pointer};
+use crate::core::glyph::Icon;
+use crate::core::layout::Px;
+use crate::core::unlock::Row;
+use crate::win::{Hwnd, present};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, I_IMAGENONE, ImageList_Destroy, LIST_VIEW_ITEM_STATE_FLAGS, LVIF_IMAGE, LVIF_TEXT,
-    LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_DELETEITEM,
-    LVM_ENSUREVISIBLE, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_INSERTITEMW,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMW,
-    LVS_EX_CHECKBOXES, LVS_EX_SUBITEMIMAGES, LVSIL_SMALL, LVSIL_STATE,
+    HIMAGELIST, ImageList_Destroy, LIST_VIEW_ITEM_STATE_FLAGS, LVIR_BOUNDS, LVIS_FOCUSED,
+    LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETITEMRECT,
+    LVM_GETITEMSTATE, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
+    LVS_EX_CHECKBOXES, LVSIL_STATE,
 };
-use windows::core::PWSTR;
 
-/// A [`ReportList`] whose rows have check boxes and whose cells can show an
-/// icon before their text, such as the programs of the Unlock dialog. Its
-/// template gives it `LVS_SHAREIMAGELISTS`, because `win::gdi` keeps the
-/// icons, so [`CheckList::close`] frees the images of the check boxes.
+/// A [`CellList`] whose rows have check boxes, such as the programs of the
+/// Unlock dialog. It shares its image lists, so [`CheckList::close`] frees
+/// the images of the check boxes.
 pub(crate) struct CheckList {
-    list: ReportList,
-    /// The rows that the list holds.
-    shown: RefCell<Vec<Row>>,
+    cells: CellList<3>,
 }
 
 impl CheckList {
-    /// The list view `id` of a dialog, with `columns` as
-    /// [`ReportList::set_columns`] takes them, and the tooltips that the
-    /// dialog's `DialogProc::info_tip` gives.
+    /// The list view `id` of a dialog, as [`CellList::of_dialog`] makes it.
     pub(crate) fn of_dialog(
         dialog: Hwnd,
         id: u16,
-        columns: &[(&str, i32, bool)],
+        columns: &[(&str, i32, bool); 3],
+        icons: [&'static [Icon]; 3],
     ) -> Option<CheckList> {
-        let list = ReportList::of_dialog(dialog, id)?;
-        list.set_columns(columns);
-        list.show_info_tips();
+        let cells = CellList::of_dialog(dialog, id, columns, icons)?;
         // After the visual style, which the check boxes' images are made of.
-        let extended = LVS_EX_CHECKBOXES | LVS_EX_SUBITEMIMAGES;
         send(
-            list.0,
+            cells.hwnd(),
             LVM_SETEXTENDEDLISTVIEWSTYLE,
-            extended as usize,
-            extended as isize,
+            LVS_EX_CHECKBOXES as usize,
+            LVS_EX_CHECKBOXES as isize,
         );
-        let list = CheckList {
-            list,
-            shown: RefCell::default(),
-        };
-        list.set_icons();
-        Some(list)
+        Some(CheckList { cells })
     }
 
     pub(crate) fn hwnd(&self) -> Hwnd {
-        self.list.0
+        self.cells.hwnd()
     }
 
-    /// Draws the icons at the list's DPI in the system colours of now, so
-    /// the owner calls this again when those change.
     pub(crate) fn set_icons(&self) {
-        let icons: Vec<_> = (ICONS.iter())
-            .map(|&(glyph, severity)| (glyph, severity_color(severity)))
-            .collect();
-        let images = colored_glyph_list(&icons, layout::icon::TEXT_HEIGHT.to_px(self.hwnd().dpi()))
-            .filter(|_| icons_shown())
-            .unwrap_or_default();
-        // The list does not repaint its items for a new image list.
-        present::mark_after(self.hwnd(), || {
-            send(
-                self.hwnd(),
-                LVM_SETIMAGELIST,
-                LVSIL_SMALL as usize,
-                images.0,
-            )
-        });
+        self.cells.set_icons();
     }
 
-    /// Changes the list to `rows`. It sets only what differs, so a row that
-    /// stays keeps its place, its selection and its picture.
+    /// Changes the list to `rows`, as [`CellList::update`] does.
     pub(crate) fn update(&self, rows: Vec<Row>) {
-        let shown = self.shown.take();
-        for index in (rows.len()..shown.len()).rev() {
-            send(self.hwnd(), LVM_DELETEITEM, index, 0);
+        let checks: Vec<_> = rows.iter().map(|row| row.checked).collect();
+        self.cells
+            .update(rows.into_iter().map(|row| row.cells).collect());
+        for (index, checked) in checks.into_iter().enumerate() {
+            self.set_check(index, checked);
         }
-        for (index, row) in rows.iter().enumerate() {
-            let old = shown.get(index);
-            for (column, cell) in row.cells.iter().enumerate() {
-                if old.is_none_or(|old| old.cells[column] != *cell) {
-                    let message = if old.is_none() && column == 0 {
-                        LVM_INSERTITEMW
-                    } else {
-                        LVM_SETITEMW
-                    };
-                    self.put(message, (index, column), cell);
-                }
-            }
-            self.set_check(index, row.checked);
-        }
-        self.shown.replace(rows);
-    }
-
-    /// Sends `message`, which inserts an item or sets a cell, for the cell
-    /// at the row and column `place`.
-    fn put(&self, message: u32, place: (usize, usize), (icon, text): &(Option<Icon>, String)) {
-        let mut text = wide(text);
-        let image = icon.and_then(|icon| ICONS.iter().position(|each| *each == icon));
-        let item = LVITEMW {
-            mask: LVIF_TEXT | LVIF_IMAGE,
-            iItem: place.0 as i32,
-            iSubItem: place.1 as i32,
-            pszText: PWSTR(text.as_mut_ptr()),
-            iImage: image.map_or(I_IMAGENONE, |image| image as i32),
-            ..Default::default()
-        };
-        // SAFETY: `item` and its text outlive the call, which copies them.
-        unsafe { send_pointer(self.hwnd(), message, 0, &raw const item) };
     }
 
     /// Ticks or unticks the row `index`, or takes its check box away. It asks
@@ -141,7 +80,7 @@ impl CheckList {
     }
 
     pub(crate) fn selected(&self) -> Option<usize> {
-        self.list.selected()
+        self.cells.selected()
     }
 
     pub(crate) fn select(&self, index: usize) {

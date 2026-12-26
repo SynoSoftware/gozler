@@ -28,11 +28,11 @@ use windows::Win32::UI::Controls::{
     LVM_GETSUBITEMRECT, LVM_GETTEXTBKCOLOR, LVM_GETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINRDRAG,
     LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_GETINFOTIPW, LVN_ITEMACTIVATE,
     LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_ODCACHEHINT, LVN_ODFINDITEMW, LVN_ODSTATECHANGED,
-    NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RCLICK, NM_SETFOCUS, NMHDR, NMHEADERW,
-    NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVGETINFOTIPW, NMLVODSTATECHANGE,
-    NMMOUSE,
+    LVS_OWNERDATA, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RCLICK, NM_SETFOCUS, NMHDR,
+    NMHEADERW, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVGETINFOTIPW,
+    NMLVODSTATECHANGE, NMMOUSE,
 };
-use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, SendMessageW};
 
 /// A `WM_COMMAND`.
 #[derive(Clone, Copy, Debug)]
@@ -444,6 +444,20 @@ impl DispInfo<'_> {
     pub(crate) fn set_indent(&mut self, level: usize) {
         if self.0.item.mask.contains(LVIF_INDENT) {
             self.0.item.iIndent = i32::try_from(level).unwrap_or(0);
+        }
+    }
+
+    /// Starts the text of a [`CellList`]'s row at the column's edge: an
+    /// indent of minus one icon takes back the space that the list keeps for
+    /// the row's icon. Besides such a row, only a virtual list's asks here.
+    ///
+    /// [`CellList`]: super::controls::CellList
+    pub(super) fn close_icon_space(&mut self) {
+        let list = self.0.hdr.hwndFrom;
+        // SAFETY: plain values.
+        let style = unsafe { GetWindowLongPtrW(list, GWL_STYLE) } as u32;
+        if self.0.item.mask.contains(LVIF_INDENT) && style & LVS_OWNERDATA == 0 {
+            self.0.item.iIndent = -1;
         }
     }
 

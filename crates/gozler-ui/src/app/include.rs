@@ -1,7 +1,7 @@
-//! Saving the service's settings, the Include settings (DESIGN.md: The
-//! Include page) and the users and groups who see every file (DESIGN.md: The
+//! Saving the service's settings, the Include settings (DESIGN.md: The Index
+//! page) and the users and groups who see every file (DESIGN.md: The
 //! Visibility page), and asking for a rebuild of the index (DESIGN.md: The
-//! Drives and service page). Only an administrator can write them, so OK or
+//! Index page). Only an administrator can write them, so OK or
 //! Apply starts a copy of the window as administrator with
 //! `--save-include <file>`, which writes each changed setting, and Rebuild
 //! with `--rebuild-index`, after Windows asks the person for permission.

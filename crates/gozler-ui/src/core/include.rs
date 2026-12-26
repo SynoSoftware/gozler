@@ -1,10 +1,12 @@
-//! The drives and rows of Settings > Include and its Indexed folders dialog,
-//! from the service's status and the Include settings (DESIGN.md: The
-//! Include page). `gozler_core::include` owns the rules; this module only
-//! names the drives and folders as the person sees them.
+//! The drives of Settings > Index and the rows of its Indexed folders dialog,
+//! from the service's status and the Include settings (DESIGN.md: The Index
+//! page). `gozler_core::include` owns the rules; this module only names the
+//! drives and folders as the person sees them.
 
+use super::captions::with_mounts;
+use super::fetch::DaemonFailure;
 use super::text::{Numbers, Strings};
-use gozler_core::include::IndexSettings;
+use gozler_core::include::{DriveChoice, IndexSettings};
 use gozler_core::proto::DaemonStatus;
 
 /// A drive that the Include settings can name: one the service indexes or
@@ -13,13 +15,59 @@ use gozler_core::proto::DaemonStatus;
 pub(crate) struct IncludeDrive {
     /// Its GUID path, which the settings key it by.
     pub(crate) volume: String,
-    /// As the tree shows it, such as `C:\ Windows`.
-    pub(crate) name: String,
     /// What the paths of its folders start with, such as `C:\`.
     pub(crate) prefix: String,
-    /// The folder to list its folders from; `None` when it is not
-    /// connected.
-    pub(crate) root: Option<String>,
+    /// The label that Windows gives its volume, such as `Windows`; empty when
+    /// it has none.
+    label: String,
+    /// Whether it is connected, so that its folders can be listed.
+    pub(crate) connected: bool,
+}
+
+impl IncludeDrive {
+    /// The drive of a saved choice, which is not connected. Its prefix and
+    /// its label come from the name that [`IncludeDrive::name`] wrote.
+    fn saved(choice: &DriveChoice) -> IncludeDrive {
+        let name = choice.name.as_str();
+        let (prefix, label) = if name.ends_with('\\') {
+            (name, "")
+        } else if let Some(end) = name.rfind("\\ ") {
+            // A label holds no `\`, so the last `\ ` ends the prefix, also in
+            // `C:\Mount\Data\ Data`.
+            (&name[..=end], &name[end + 2..])
+        } else {
+            (choice.volume.as_str(), name)
+        };
+        IncludeDrive {
+            volume: choice.volume.clone(),
+            prefix: prefix.to_owned(),
+            label: label.to_owned(),
+            connected: false,
+        }
+    }
+
+    /// Its name as the tree shows it and the settings save it: the prefix,
+    /// then the label after a space, such as `C:\ Windows`.
+    pub(crate) fn name(&self) -> String {
+        if self.label.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{} {}", self.prefix, self.label)
+        }
+    }
+
+    /// Its name as File Explorer shows it, such as `Windows (C:)`; its prefix
+    /// when it has no label.
+    pub(crate) fn label(&self, strings: &Strings) -> String {
+        match self.label.trim() {
+            "" => self.prefix.clone(),
+            label => with_mounts(
+                strings,
+                label.to_owned(),
+                std::slice::from_ref(&self.prefix),
+            ),
+        }
+    }
 }
 
 /// The connected drives of `status` in its order, then the drives that
@@ -32,17 +80,11 @@ pub(crate) fn include_drives(
     label: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<IncludeDrive> {
     let mut drives: Vec<IncludeDrive> = mounted_drives(status)
-        .map(|(guid, prefix)| {
-            let name = match label(prefix).filter(|label| !label.is_empty()) {
-                Some(label) => format!("{prefix} {label}"),
-                None => prefix.to_owned(),
-            };
-            IncludeDrive {
-                volume: guid.to_owned(),
-                name,
-                prefix: prefix.to_owned(),
-                root: Some(prefix.to_owned()),
-            }
+        .map(|(guid, prefix)| IncludeDrive {
+            volume: guid.to_owned(),
+            prefix: prefix.to_owned(),
+            label: label(prefix).unwrap_or_default(),
+            connected: true,
         })
         .collect();
     for saved in &settings.drives {
@@ -50,23 +92,7 @@ pub(crate) fn include_drives(
             .iter()
             .any(|d| d.volume.eq_ignore_ascii_case(&saved.volume))
         {
-            // The name is the drive's prefix, which ends in `\`, and then
-            // its label after a space, as above, such as `C:\Mount\Data\ Data`.
-            // A label holds no `\`, so the last `\ ` ends the prefix.
-            let prefix = if saved.name.ends_with('\\') {
-                saved.name.as_str()
-            } else {
-                saved
-                    .name
-                    .rfind("\\ ")
-                    .map_or(saved.volume.as_str(), |end| &saved.name[..=end])
-            };
-            drives.push(IncludeDrive {
-                volume: saved.volume.clone(),
-                name: saved.name.clone(),
-                prefix: prefix.to_owned(),
-                root: None,
-            });
+            drives.push(IncludeDrive::saved(saved));
         }
     }
     drives
@@ -85,8 +111,13 @@ fn mounted_drives(status: &DaemonStatus) -> impl Iterator<Item = (&str, &str)> {
         )
 }
 
-pub(crate) fn summary_drives_changed(before: Option<&DaemonStatus>, after: &DaemonStatus) -> bool {
-    before.is_none_or(|before| !mounted_drives(before).eq(mounted_drives(after)))
+/// The entries that the service's index holds.
+pub(crate) fn indexed_entries(status: &DaemonStatus) -> u64 {
+    status
+        .volumes
+        .iter()
+        .map(|volume| volume.entries)
+        .fold(0, u64::saturating_add)
 }
 
 /// The GUID paths of the drives that `status` lists, indexed or left out:
@@ -132,9 +163,9 @@ pub(crate) fn summary_rows(
         let full = |path: &str| format!("{}{path}", drive.prefix);
         for folder in settings.summary(&drive.volume) {
             let count = match folder.left_out.len() {
-                0 => strings.text("settings_include.left_out_none").to_owned(),
+                0 => strings.text("settings_index.none").to_owned(),
                 count => strings.count(
-                    "settings_include.left_out_folders",
+                    "indexed_folders.left_out_folders",
                     count as u64,
                     numbers,
                     &[],
@@ -156,111 +187,51 @@ pub(crate) fn summary_rows(
 pub(crate) fn connected_drives(drives: &[IncludeDrive]) -> Vec<(String, String)> {
     drives
         .iter()
-        .filter(|d| d.root.is_some())
-        .map(|d| (d.volume.clone(), d.name.clone()))
+        .filter(|d| d.connected)
+        .map(|d| (d.volume.clone(), d.name()))
         .collect()
 }
 
-/// What Settings > Include's preview says of the entries kept after OK.
+/// What Settings > Index's answer says of the entries kept after OK.
 pub(crate) enum AfterOk {
+    /// OK changes nothing.
+    Unchanged,
     /// The service is counting them.
     Counting,
-    Counted(u64),
+    /// About how many the service counted. `adds` is whether the edited
+    /// settings index again what the index does not hold, which the count
+    /// cannot include.
+    Counted {
+        entries: u64,
+        adds: bool,
+    },
     /// The service counts them only for a user who sees every file,
-    /// because the Include rules could spell the names hidden from others.
+    /// because the Include settings could spell the names hidden from others.
     NotCounted,
-}
-
-/// The preview line: the entries the index holds now, and about how many
-/// it holds `after` OK. `adds` is whether the edited settings check again
-/// what the index does not hold, which the count cannot include.
-pub(crate) fn preview(
-    strings: &Strings,
-    numbers: &dyn Numbers,
-    now: u64,
-    after: AfterOk,
-    adds: bool,
-) -> String {
-    let after = match after {
-        AfterOk::Counting => "…".to_owned(),
-        AfterOk::Counted(count) => numbers.integer(count),
-        AfterOk::NotCounted => {
-            return strings.format(
-                "settings_include.preview_not_counted",
-                &[&numbers.integer(now)],
-            );
-        }
-    };
-    let added = if adds {
-        strings.text("settings_include.preview_added")
-    } else {
-        ""
-    };
-    strings.format(
-        "settings_include.preview",
-        &[&numbers.integer(now), &after, added],
-    )
+    Failed(DaemonFailure),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gozler_core::proto::{CallerSees, LeftOutVolume, VolumeStatus};
-    use gozler_core::types::VolumePhase;
 
+    /// A saved name cut at the wrong place shows a drive that is not
+    /// connected under another name, and its folders below a wrong path.
     #[test]
-    fn summary_refresh_follows_drive_locations_not_index_progress() {
-        let before = DaemonStatus {
-            volumes: vec![VolumeStatus {
-                guid: r"\\?\Volume{c}\".into(),
-                mounts: vec![r"C:\".into()],
-                phase: VolumePhase::Live,
-                progress: None,
-                entries: 10,
-                generation: 1,
-                metadata_pending: false,
-                journal_max_bytes: None,
-                placeholders_created: 0,
-                orphans: None,
-                delete_of_unknown: 0,
-                stale_slots: 0,
-                link_reconciles_dropped: 0,
-                unread_links: None,
-                unread_folders: 0,
-                memory: None,
-                writes: None,
-            }],
-            volumes_incomplete: false,
-            process_working_set: 0,
-            process_private_bytes: 0,
-            allocator_committed: 0,
-            result_snapshots_bytes: 0,
-            index_pages: None,
-            include: None,
-            left_out: Vec::new(),
-            caller_sees: CallerSees::EveryFile,
-            links: None,
-            ntfs_memory: None,
-        };
-        assert!(summary_drives_changed(None, &before));
-
-        let mut after = before.clone();
-        after.volumes[0].entries = 20;
-        after.volumes[0].generation = 2;
-        after.volumes[0].mounts.push(r"C:\Mounted\".into());
-        after.process_private_bytes = 1_000;
-        assert!(!summary_drives_changed(Some(&before), &after));
-
-        let drive = after.volumes.remove(0);
-        after.left_out.push(LeftOutVolume {
-            guid: drive.guid,
-            mounts: drive.mounts,
-        });
-        assert!(!summary_drives_changed(Some(&before), &after));
-
-        after.left_out[0].mounts[0] = r"D:\".into();
-        assert!(summary_drives_changed(Some(&before), &after));
-        after.left_out.clear();
-        assert!(summary_drives_changed(Some(&before), &after));
+    fn a_saved_drive_keeps_its_name_and_its_prefix() {
+        for (name, prefix) in [
+            // The prefix holds `\ ` too, so only the last one ends it.
+            (r"C:\ Mount\Data\ My Data", r"C:\ Mount\Data\"),
+            (r"D:\", r"D:\"),
+        ] {
+            let drive = IncludeDrive::saved(&DriveChoice {
+                volume: r"\\?\Volume{d}\".into(),
+                name: name.into(),
+                indexed: true,
+                folders: Vec::new(),
+            });
+            assert_eq!(drive.name(), name);
+            assert_eq!(drive.prefix, prefix);
+        }
     }
 }

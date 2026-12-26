@@ -41,7 +41,7 @@ pub const REBUILD_VALUE: &str = "Rebuild";
 /// groups who see every file, one SID string per line.
 pub const SEE_EVERY_FILE_VALUE: &str = "SeeEveryFile";
 
-/// What gozlerd indexes, as the Include page edits it. A field that is
+/// What gozlerd indexes, as Settings > Index edits it. A field that is
 /// missing takes its default, so the defaults index everything.
 ///
 /// Two settings are equal when they index the same entries, so an edit that
@@ -63,7 +63,7 @@ pub struct IndexSettings {
     pub exclude_hidden: bool,
     #[serde(default)]
     pub exclude_system: bool,
-    /// Dates created, on the Drives and service page: the index holds each
+    /// Dates created, in Settings > Index: the index holds each
     /// entry's date created, for `dc:` and the Date created column.
     #[serde(default)]
     pub dates_created: bool,
@@ -364,10 +364,7 @@ impl IndexSettings {
 
 /// A search for the date created while the index holds none.
 #[derive(Debug, thiserror::Error)]
-#[error(
-    "dc: needs Dates created, which is off; an administrator turns it on in Settings > Drives \
-     and service"
-)]
+#[error("dc: needs Dates created, which is off; an administrator turns it on in Settings > Index")]
 pub struct DatesCreatedOff;
 
 /// How a folder's check box shows in Indexed folders.

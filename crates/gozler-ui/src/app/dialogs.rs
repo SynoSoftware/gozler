@@ -174,7 +174,7 @@ impl DialogProc for SearchSyntax {
     }
 }
 
-/// The service's report (DESIGN.md: The Drives and service page): the text
+/// The service's report (DESIGN.md: The Service page): the text
 /// that `gozler --status` prints, in English, as `gozler` prints it, with
 /// Copy and Close.
 pub(super) struct ServiceReport<'a> {

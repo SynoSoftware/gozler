@@ -50,8 +50,7 @@ use crate::core::fixer::SetupFix;
 use crate::core::glyph::Glyph;
 use crate::core::ids::{ControlId, DialogId};
 use crate::core::include::{
-    AfterOk, IncludeDrive, SummaryRow, connected_drives, connected_volumes, include_drives,
-    preview, summary_rows,
+    IncludeDrive, SummaryRow, connected_drives, connected_volumes, include_drives, summary_rows,
 };
 use crate::core::layout::column_sizing::{ColumnFit, ColumnSizing, FILL_DELAY_MS, Fill};
 use crate::core::layout::{
@@ -1360,7 +1359,7 @@ impl MainWindow {
     }
 
     /// Runs a failure's fix (DESIGN.md: Service fixes). The list's button
-    /// and the Index page's call it, with the main window as `hwnd`, which
+    /// and Settings > Service's call it, with the main window as `hwnd`, which
     /// owns Windows' permission prompt and outlives the fix's thread.
     pub(super) fn run_fix(&self, hwnd: Hwnd, fix: Fix) {
         self.created().work.borrow_mut().settings.cancel_pairing();
@@ -1422,8 +1421,8 @@ impl MainWindow {
         self.apply(hwnd, accepted);
     }
 
-    /// Runs the fix that `shown` gives, the one a button of the Index
-    /// page's Service group shows, such as [`Model::service_fix`].
+    /// Runs the fix that `shown` gives, the one a button of Settings >
+    /// Service shows, such as [`Model::service_fix`].
     pub(super) fn run_shown_fix(&self, hwnd: Hwnd, shown: fn(&Model) -> Option<Fix>) {
         let fix = shown(&self.model.borrow());
         if let Some(fix) = fix {
@@ -1500,7 +1499,7 @@ impl MainWindow {
         }
     }
 
-    /// The service's report, which the Index page's Show report shows.
+    /// The service's report, which Settings > Service's Report shows.
     pub(super) fn service_report(&self) -> Option<String> {
         captions::service_report(&self.model.borrow(), &gozler_winfs::local_time_zone())
     }
@@ -2540,7 +2539,7 @@ impl MainWindow {
 
     /// The list of users and groups who see every file changed: the lists
     /// read again, as F5 reads them, so that they hold what the person may
-    /// see now, and the status tells the Visibility page. The Search list
+    /// see now, and the status tells Settings > Visibility. The Search list
     /// searches again also while Commander mode shows, because it keeps its
     /// results until it shows; the panels read their folders when they show.
     fn show_again(&self, hwnd: Hwnd) {
@@ -4053,7 +4052,7 @@ impl MainWindow {
             .show_in_commander(list, entry, command);
     }
 
-    /// The open commands of Settings > Context menu that `list` runs.
+    /// The open commands of Settings > Search that `list` runs.
     fn open_commands(&self, list: List) -> Commands {
         let model = self.model.borrow();
         let choices = model.choices();
@@ -4256,9 +4255,9 @@ impl MainWindow {
         }
     }
 
-    /// File > Compare by content: the comparison tool of Settings > Context
-    /// menu runs on the two files, or the compare window opens with `Shift`
-    /// or without a tool (DESIGN.md: Compare by content).
+    /// File > Compare by content: the comparison tool of Settings > Files
+    /// runs on the two files, or the compare window opens with `Shift` or
+    /// without a tool (DESIGN.md: Compare by content).
     fn compare(&self, hwnd: Hwnd, list: List) {
         let (source, strings, tool) = {
             let model = self.model.borrow();
@@ -4307,16 +4306,16 @@ impl MainWindow {
         }
     }
 
-    /// `Alt+F3`: the External viewer of Settings > Context menu opens the
-    /// file that `Shift+F3` views, or Windows' default program when none
-    /// is set (DESIGN.md: The Viewer).
+    /// `Alt+F3`: the External viewer of Settings > Files opens the file that
+    /// `Shift+F3` views, or Windows' default program when none is set
+    /// (DESIGN.md: The Viewer).
     fn view_externally(&self, list: List) {
         let viewer = self.model.borrow().choices().external_viewer.clone();
         self.open_file_with(list, viewer);
     }
 
-    /// `F4`: the Editor of Settings > Context menu opens the panel's focused
-    /// file, or Notepad when none is set.
+    /// `F4`: the Editor of Settings > Files opens the panel's focused file, or
+    /// Notepad when none is set.
     fn edit(&self, list: List) {
         let editor = self.model.borrow().choices().editor.clone();
         self.open_file_with(

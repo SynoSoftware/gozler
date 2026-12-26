@@ -4,7 +4,7 @@
 //! kind has its own steps, events and results, so a step of one never pairs
 //! with the other. `app::work::fixes` runs the fix through the work owner and
 //! reports each [`FixEvent`]; the model holds the one [`Fixer`], so the
-//! list's fix button, the Index page's and the status bar that owns its
+//! list's fix button, Settings > Service's and the status bar that owns its
 //! feedback follow that fix.
 
 use super::results::Fix;

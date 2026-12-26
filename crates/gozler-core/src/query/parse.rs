@@ -847,7 +847,7 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         function: Function::Date(DateField::Created),
         example: "today",
         help: "Date created, with the values of `dm:`; needs Dates created, on the window's \
-               Settings > Drives and service page",
+               Settings > Index page",
     },
     SearchFunction {
         names: &["rc", "recentchange", "date-recently-changed"],

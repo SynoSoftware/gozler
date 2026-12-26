@@ -1283,7 +1283,7 @@ function Dialog-Control($dialog, $id, [string] $cls = 'Button') {
 }
 
 # The pages in the page list's order.
-$SettingsPages = @{ general = 0; search = 1; context_menu = 2; keyboard = 3; file_operations = 4; index = 5; include = 6 }
+$SettingsPages = @{ general = 0; search = 1; files = 2; context_menu = 3; keyboard = 4; ssd_wear = 5; index = 6; service = 7; visibility = 8 }
 
 # Shows the Settings page `page` as a click in the page list does.
 function Show-SettingsPage($dialog, [string] $page) {
@@ -3179,7 +3179,7 @@ try {
             $copyRow[0] -eq 'Edit > Copy' -and $refusal -eq $takenText -and $refusedOpen -and $applied -and $findMenu -like '* | Ctrl+F | *' -and
             $ctrlKResult -ne $false -and ($restoredFind -join ', ') -eq 'Ctrl+F, Ctrl+E') $keyboard
 
-        # Use Total Commander fills Open folders and Open files with the newer
+        # Use Total Commander fills Folders and Files with the newer
         # of the fixture's two (C6).
         Write-Settings $null
         $window = Start-Window
@@ -3189,13 +3189,13 @@ try {
         }
         else {
             $dialog = Open-Settings $window
-            Show-SettingsPage $dialog 'context_menu'
-            $openFolders = Dialog-Control $dialog 'IDC_CONTEXT_MENU_OPEN_FOLDERS' 'Edit'
-            $openFiles = Dialog-Control $dialog 'IDC_CONTEXT_MENU_OPEN_FILES' 'Edit'
-            $openLocation = Dialog-Control $dialog 'IDC_CONTEXT_MENU_OPEN_LOCATION' 'Edit'
+            Show-SettingsPage $dialog 'search'
+            $openFolders = Dialog-Control $dialog 'IDC_SEARCH_OPEN_FOLDERS' 'Edit'
+            $openFiles = Dialog-Control $dialog 'IDC_SEARCH_OPEN_FILES' 'Edit'
+            $openLocation = Dialog-Control $dialog 'IDC_SEARCH_OPEN_LOCATION' 'Edit'
             $newer = Join-Path $files 'tools\totalcmd\TOTALCMD64.EXE'
             $tcExpected = "`"$newer`" /O /A /P=L /L=`"%1`""
-            Click-Link $dialog 'IDC_CONTEXT_MENU_TOTAL_COMMANDER'
+            Click-Link $dialog 'IDC_SEARCH_TOTAL_COMMANDER'
             $filled = Wait-Until { [GozlerProbe.Win]::ControlText($openFolders) -eq $tcExpected } 15
             $boxes = [ordered]@{
                 open_folders = [GozlerProbe.Win]::ControlText($openFolders)
@@ -3216,8 +3216,8 @@ try {
             else {
                 Remove-Item -LiteralPath (Join-Path $files 'tools') -Recurse -Force
                 $gone = Wait-Until { -not @(& $gozler -n 5 'file:' 'totalcmd*.exe' 2>$null) } 60
-                Click-Link $dialog 'IDC_CONTEXT_MENU_TOTAL_COMMANDER'
-                $noneText = Caption 'settings_context_menu.no_total_commander'
+                Click-Link $dialog 'IDC_SEARCH_TOTAL_COMMANDER'
+                $noneText = Caption 'settings_search.no_total_commander'
                 $balloon, $tip = Wait-Balloon $window $noneText
                 if ($tip) { Save-Balloon $dialog $tip 'settings-no-total-commander-en' }
                 $kept = [GozlerProbe.Win]::ControlText($openFolders) -eq $tcExpected
@@ -3237,13 +3237,18 @@ try {
         $volumes = @((& $gozler --status --json | ConvertFrom-Json).volumes)
         $expectedDrives = @($volumes | ForEach-Object {
                 $prefix = $_.mounts.Count -gt 0 ? $_.mounts[0] : $_.guid
-                "$prefix | $(Caption "settings_index.$($phaseKeys[$_.phase.phase])")"
+                $key = $_.phase.phase -eq 'Live' -and $_.metadata_pending ? 'incomplete' : $phaseKeys[$_.phase.phase]
+                "$($prefix.TrimEnd('\')) | $(Caption "settings_index.$key")"
             })
         $drives = @()
         [void](Wait-Until {
-                # A drive's name is its mount prefix, which holds no space,
-                # then its label, which only Windows knows.
-                $script:drives = @((Report-Rows $dialog 'IDC_INDEX_DRIVES') | ForEach-Object { "$(($_[0] -split ' ', 2)[0]) | $($_[1])" })
+                # A drive with a label shows as `Label (C:)`, and only Windows
+                # knows the label. Only an indexed drive has a count of
+                # entries; a folder's row has none.
+                $script:drives = @((Report-Rows $dialog 'IDC_INDEX_FOLDERS') | Where-Object { $_[2] } | ForEach-Object {
+                        $name = $_[0] -match ' \(([^()]+)\)$' ? $Matches[1] : $_[0].TrimEnd('\')
+                        "$name | $($_[1])"
+                    })
                 $script:drives.Count -eq $expectedDrives.Count
             })
         $drives = $script:drives

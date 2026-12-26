@@ -5,8 +5,9 @@
 
 use super::Hwnd;
 use crate::core::drives::State;
-use crate::core::glyph::Glyph;
+use crate::core::glyph::{Glyph, Tone};
 use crate::core::layout::{Dpi, Px};
+use crate::core::text::align_values;
 use gozler_core::alarm::Severity;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -15,13 +16,14 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::{COLORREF, LRESULT, MAX_PATH, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLOR_3DLIGHT,
-    COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateBitmap,
+    COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, CreateBitmap,
     CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DEFAULT_CHARSET, DIB_RGB_COLORS,
-    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_BOLD, FW_SEMIBOLD, GGI_MARK_NONEXISTING_GLYPHS,
-    GdiFlush, GetDC, GetGlyphIndicesW, GetObjectW, GetSysColor, GetSysColorBrush, GetTextFaceW,
-    GetTextMetricsW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGFONTW, PAINTSTRUCT, ReleaseDC,
-    SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode, SetTextColor, TEXTMETRICW, TRANSPARENT,
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_EXPANDTABS, DT_NOPREFIX, DT_SINGLELINE,
+    DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, EndPaint, FW_BOLD, FW_SEMIBOLD,
+    GGI_MARK_NONEXISTING_GLYPHS, GdiFlush, GetDC, GetGlyphIndicesW, GetObjectW, GetSysColor,
+    GetSysColorBrush, GetTextFaceW, GetTextMetricsW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
+    LOGFONTW, PAINTSTRUCT, ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode,
+    SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -190,10 +192,10 @@ pub(super) struct IconFont {
     /// button holds its image list without owning it, so each list lives as
     /// long as the thread.
     images: HashMap<(Glyph, i32, u32, u32), HIMAGELIST>,
-    /// By glyphs with their colours, and side: the image lists of toolbars
-    /// and lists, one image for each glyph. A control holds them without
-    /// owning them, so each lives as long as the thread.
-    lists: HashMap<(Vec<(Glyph, u32)>, i32), HIMAGELIST>,
+    /// The image lists of toolbars and lists, one image for each glyph. A
+    /// control holds them without owning them, so each lives as long as the
+    /// thread.
+    lists: HashMap<ListKey, HIMAGELIST>,
     /// By glyph, side and colour: the icons of status bar parts and static
     /// controls, which hold an icon without owning it, so each lives as
     /// long as the thread.
@@ -202,6 +204,15 @@ pub(super) struct IconFont {
     /// items' bitmaps. A menu holds an item's bitmap without owning it, so
     /// each bitmap lives as long as the thread.
     bitmaps: HashMap<(Glyph, i32, u32), Bitmap>,
+}
+
+/// What [`colored_glyph_list`] draws an image list from.
+#[derive(PartialEq, Eq, Hash)]
+struct ListKey {
+    /// Each glyph with its colour.
+    glyphs: Vec<(Glyph, u32)>,
+    side: i32,
+    lead: i32,
 }
 
 const FLUENT_ICONS: &str = "Segoe Fluent Icons";
@@ -337,21 +348,30 @@ pub(super) fn system_color(index: SYS_COLOR_INDEX) -> COLORREF {
     })
 }
 
-/// The colour of an icon that shows `severity` beside text, in the system
-/// colours of now; the text keeps its own colour. Elevated is WinUI's
-/// caution yellow and critical its red, the lighter ones on a dark ground,
-/// as the comparison's red is (`compare::palette`). High contrast has no
-/// colour that stands out, so every state keeps the text's colour there.
-pub(crate) fn severity_color(severity: Severity) -> COLORREF {
+/// The colour of an icon that shows `tone` beside text, in the system
+/// colours of now; the text keeps its own colour. They are WinUI's success
+/// green, caution yellow and critical red, the lighter ones on a dark
+/// ground, as the comparison's red is (`compare::palette`). High contrast
+/// has no colour that stands out, so every tone keeps the text's colour
+/// there.
+pub(crate) fn tone_color(tone: Tone) -> COLORREF {
     let dark = super::dark::is_dark();
-    match severity {
+    match tone {
         _ if high_contrast() => system_color(COLOR_BTNTEXT),
-        Severity::Normal => system_color(COLOR_BTNTEXT),
-        Severity::Elevated if dark => rgb(0xFC, 0xE1, 0x00),
-        Severity::Elevated => rgb(0x9D, 0x5D, 0x00),
-        Severity::Critical if dark => rgb(0xFF, 0x99, 0xA4),
-        Severity::Critical => rgb(0xC4, 0x2B, 0x1C),
+        Tone::Plain => system_color(COLOR_BTNTEXT),
+        Tone::Muted => system_color(muted_text()),
+        Tone::Good if dark => rgb(0x6C, 0xCB, 0x5F),
+        Tone::Good => rgb(0x0F, 0x7B, 0x0F),
+        Tone::Caution if dark => rgb(0xFC, 0xE1, 0x00),
+        Tone::Caution => rgb(0x9D, 0x5D, 0x00),
+        Tone::Critical if dark => rgb(0xFF, 0x99, 0xA4),
+        Tone::Critical => rgb(0xC4, 0x2B, 0x1C),
     }
+}
+
+/// The [`tone_color`] of `severity`.
+pub(crate) fn severity_color(severity: Severity) -> COLORREF {
+    tone_color(severity.into())
 }
 
 fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
@@ -359,16 +379,15 @@ fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
 }
 
 /// The colour of a drive card's arrow, and of the percentage that limits the
-/// drive. Green is WinUI's success colour. In high contrast every state has
-/// the text's colour, and the bold percentage and the word tell them apart.
+/// drive. In high contrast every state has the text's colour, and the bold
+/// percentage and the word tell them apart.
 pub(crate) fn drive_color(state: State) -> COLORREF {
     match state {
         State::Idle | State::Room => system_color(muted_text()),
         _ if high_contrast() => system_color(COLOR_WINDOWTEXT),
-        State::Full if super::dark::is_dark() => rgb(0x6C, 0xCB, 0x5F),
-        State::Full => rgb(0x0F, 0x7B, 0x0F),
-        State::Overloaded => severity_color(Severity::Critical),
-        State::Silent => severity_color(Severity::Elevated),
+        State::Full => tone_color(Tone::Good),
+        State::Overloaded => tone_color(Tone::Critical),
+        State::Silent => tone_color(Tone::Caution),
     }
 }
 
@@ -427,30 +446,38 @@ pub(super) fn lone_button_images(glyph: Glyph, side: Px) -> Option<HIMAGELIST> {
 /// `None` when GDI fails.
 pub(super) fn glyph_list(glyphs: &[Glyph], side: Px, color: COLORREF) -> Option<HIMAGELIST> {
     let glyphs: Vec<_> = glyphs.iter().map(|&glyph| (glyph, color)).collect();
-    colored_glyph_list(&glyphs, side)
+    colored_glyph_list(&glyphs, side, Px(0))
 }
 
-/// [`glyph_list`] of glyphs that each have their own colour.
-pub(super) fn colored_glyph_list(glyphs: &[(Glyph, COLORREF)], side: Px) -> Option<HIMAGELIST> {
+/// [`glyph_list`] of glyphs that each have their own colour, with `lead`
+/// empty pixels before each glyph.
+pub(super) fn colored_glyph_list(
+    glyphs: &[(Glyph, COLORREF)],
+    side: Px,
+    lead: Px,
+) -> Option<HIMAGELIST> {
     IconFont::with(|icons| {
-        let key = (
-            (glyphs.iter())
+        let key = ListKey {
+            glyphs: (glyphs.iter())
                 .map(|&(glyph, color)| (glyph, color.0))
                 .collect(),
-            side.0,
-        );
+            side: side.0,
+            lead: lead.0,
+        };
         if let Some(images) = icons.lists.get(&key) {
             return Some(*images);
         }
         let count = glyphs.len() as i32;
+        let whole = side + lead;
         // SAFETY: plain values; the list copies each icon.
-        let images = unsafe { ImageList_Create(side.0, side.0, ILC_COLOR32, count, 0) };
+        let images = unsafe { ImageList_Create(whole.0, whole.0, ILC_COLOR32, count, 0) };
         if images.is_invalid() {
             return None;
         }
         for &(glyph, color) in glyphs {
             let icon = glyph_coverage(icons, glyph, side)
-                .and_then(|coverage| Icon::colored(&coverage, side, color));
+                .map(|coverage| after_lead(&coverage, side, lead))
+                .and_then(|coverage| Icon::colored(&coverage, whole, color));
             let handle = icon.as_ref().map(|icon| icon.0).unwrap_or_default();
             // SAFETY: as above.
             unsafe { ImageList_ReplaceIcon(images, -1, handle) };
@@ -458,6 +485,19 @@ pub(super) fn colored_glyph_list(glyphs: &[(Glyph, COLORREF)], side: Px) -> Opti
         icons.lists.insert(key, images);
         Some(images)
     })
+}
+
+/// `coverage`, a square of `side` pixels, at the right edge and halfway down
+/// of an empty square that is `lead` pixels larger.
+fn after_lead(coverage: &[u8], side: Px, lead: Px) -> Vec<u8> {
+    let (side, lead) = (side.0 as usize, lead.0 as usize);
+    let whole = side + lead;
+    let mut square = vec![0; whole * whole];
+    for (y, row) in coverage.chunks_exact(side).enumerate() {
+        let start = (y + lead / 2) * whole + lead;
+        square[start..start + side].copy_from_slice(row);
+    }
+    square
 }
 
 /// The icon of `glyph`, `side` pixels square, in `color`, which lives as
@@ -870,7 +910,7 @@ impl TextMeter {
             self.dc,
             text,
             &mut rect,
-            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX,
+            DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_EXPANDTABS,
         );
         Px(rect.bottom - rect.top)
     }
@@ -882,7 +922,7 @@ impl TextMeter {
             self.dc,
             text,
             &mut rect,
-            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX,
+            DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX | DT_EXPANDTABS,
         );
         Px(rect.right - rect.left)
     }
@@ -925,10 +965,22 @@ impl TextMeter {
 
     /// The font's line height, `tmHeight`.
     pub(crate) fn height(&self) -> Px {
+        Px(self.metrics().tmHeight)
+    }
+
+    /// `text` with the values of its "label\tvalue" lines in one column, for a
+    /// tooltip or a static control in this font.
+    pub(crate) fn align_values(&self, text: &str) -> String {
+        // DrawTextW puts a tab stop every eight average characters.
+        let tab = Px(8 * self.metrics().tmAveCharWidth.max(1));
+        align_values(text, tab, &|label| self.plain_width(label))
+    }
+
+    fn metrics(&self) -> TEXTMETRICW {
         let mut metrics = TEXTMETRICW::default();
         // SAFETY: `metrics` is a local the call fills in.
         let _ = unsafe { GetTextMetricsW(self.dc, &mut metrics) };
-        Px(metrics.tmHeight)
+        metrics
     }
 }
 
@@ -1013,6 +1065,16 @@ impl StaticColors {
     /// [`drive_color`]'s colour of `state`.
     pub(crate) fn drive(self, state: State) -> LRESULT {
         self.colored(drive_color(state))
+    }
+
+    /// The muted text colour on a dialog's own ground, for a note.
+    pub(crate) fn note(self) -> LRESULT {
+        // SAFETY: a stale DC makes the calls fail.
+        unsafe {
+            SetTextColor(self.0, system_color(muted_text()));
+            SetBkColor(self.0, system_color(COLOR_BTNFACE));
+        }
+        LRESULT(system_brush(COLOR_BTNFACE).0 as isize)
     }
 
     /// The brush of a divider between the main window's panes or a

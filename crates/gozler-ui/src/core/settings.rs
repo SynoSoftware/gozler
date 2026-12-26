@@ -16,18 +16,18 @@ use super::open::total_commander_command;
 use super::panel::SavedPanels;
 use super::query::{Filters, Matching};
 use super::shortcuts::{CommandShortcuts, ShowShortcut};
-use super::speed::{OutOfRange, Speed, SpeedNumber};
 use super::text::{LanguageChoice, SizeFormat};
 use super::theme::Theme;
 use gozler_core::include::IndexSettings;
 use gozler_core::proto::WearLimits;
 use gozler_core::types::SortSpec;
-use gozler_fileops::{DeleteWorkers, Policy, TransferLimit};
+use gozler_fileops::{KnownDrives, Policy};
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Settings {
@@ -39,10 +39,9 @@ pub(crate) struct Settings {
     pub(crate) window: WindowState,
 }
 
-/// The person's settings of Settings > General, Search, Context menu,
-/// Keyboard and File operations (DESIGN.md: Settings dialog). Start at sign-in is not here: the
-/// registry holds it, because Task Manager and the uninstaller change it
-/// there.
+/// The person's own settings (DESIGN.md: Settings dialog). Start at sign-in
+/// is not here: the registry holds it, because Task Manager and the
+/// uninstaller change it there.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Choices {
     /// A language tag, such as `de`; absent for Windows default.
@@ -90,7 +89,7 @@ pub(crate) struct Choices {
     pub(crate) size_format: SizeFormat,
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) date_format: DateFormat,
-    /// The open commands (DESIGN.md: The Context menu page).
+    /// The open commands (DESIGN.md: The Search page).
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) open_folders: String,
     #[serde(default, deserialize_with = "or_default")]
@@ -136,12 +135,6 @@ pub(crate) struct Choices {
     pub(crate) commander_shortcut: Option<ShowShortcut>,
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) shortcuts: CommandShortcuts,
-    /// The speed settings that copies, moves and deletes start with
-    /// (DESIGN.md: The File operations page).
-    #[serde(default, deserialize_with = "or_default")]
-    pub(crate) speed: Speed,
-    #[serde(default, deserialize_with = "or_default")]
-    pub(crate) transfers_per_device: TransferLimit,
     #[serde(default, deserialize_with = "copy_policy")]
     pub(crate) copy_policy: Policy,
 }
@@ -236,7 +229,7 @@ impl WearLine {
 
     /// The numbers its box takes: writes an hour, GB of 2^30 bytes an
     /// hour, or times the disk's usual day or a typical user's week.
-    pub(crate) fn range(self) -> OutOfRange {
+    pub(crate) fn range(self) -> RangeInclusive<u32> {
         let max = match self {
             WearLine::FileWrites => WearLimits::MOST_WRITES,
             WearLine::FileWritten | WearLine::FolderWritten | WearLine::ProgramWritten => {
@@ -244,7 +237,7 @@ impl WearLine {
             }
             WearLine::DiskDay | WearLine::DiskWeek => WearLimits::MOST_FACTOR,
         };
-        OutOfRange { min: 1, max }
+        1..=max
     }
 }
 
@@ -327,7 +320,7 @@ impl WearAlarm {
     pub(crate) fn line(&self, line: WearLine) -> WearLimit {
         let mut limit = self.lines[line as usize];
         let range = line.range();
-        limit.value = limit.value.clamp(range.min, range.max);
+        limit.value = limit.value.clamp(*range.start(), *range.end());
         limit
     }
 
@@ -383,8 +376,6 @@ impl Default for Choices {
             show_shortcut: None,
             commander_shortcut: None,
             shortcuts: CommandShortcuts::default(),
-            speed: Speed::default(),
-            transfers_per_device: TransferLimit::default(),
             copy_policy: Policy::default(),
         }
     }
@@ -398,7 +389,7 @@ pub(crate) struct SettingsValues {
     pub(crate) choices: Choices,
     pub(crate) start_at_sign_in: bool,
     /// The settings the service applies, with an entry for each connected
-    /// drive; `None` while the service gives no status, and the Include page
+    /// drive; `None` while the service gives no status, and the Index page
     /// then changes nothing.
     pub(crate) include: Option<IndexSettings>,
     /// The users and groups who see every file; Windows' words for why the
@@ -409,6 +400,9 @@ pub(crate) struct SettingsValues {
 
 /// The SID string of Everyone.
 const EVERYONE: &str = "S-1-1-0";
+
+/// The SID string of the Administrators group.
+pub(crate) const ADMINISTRATORS: &str = "S-1-5-32-544";
 
 /// The users and groups who see every file (DESIGN.md: The Visibility page):
 /// the lines of the stored list, SID strings, in its order. A line that is
@@ -440,7 +434,7 @@ impl SeeEveryFile {
     }
 
     /// Whether the list holds Everyone, which turns the filter off; the
-    /// "Every user sees every file" check box shows it.
+    /// "Every user" check box shows it.
     pub(crate) fn everyone(&self) -> bool {
         self.0.iter().any(|sid| sid.eq_ignore_ascii_case(EVERYONE))
     }
@@ -492,34 +486,33 @@ impl ServiceChanges {
 pub(crate) enum SettingsPage {
     General,
     Search,
+    /// Copying and moving, the programs that open a file and the panels'
+    /// selection keys (DESIGN.md: The Files page).
+    Files,
     ContextMenu,
     Keyboard,
-    FileOperations,
-    Performance,
-    /// The service's index, which the page shows and does not change yet
-    /// (DESIGN.md: Settings dialog).
-    Index,
     /// The wear alarm's limits, the warning about a folder copied into
     /// itself again and again, and each disk's health (DESIGN.md: The SSD
     /// wear page).
     SsdWear,
-    /// What the service indexes (DESIGN.md: The Include page).
-    Include,
+    /// What the service indexes (DESIGN.md: The Index page).
+    Index,
+    /// The service's state and its programs (DESIGN.md: The Service page).
+    Service,
     /// Who sees every file (DESIGN.md: The Visibility page).
     Visibility,
 }
 
 impl SettingsPage {
-    pub(crate) const ALL: [SettingsPage; 10] = [
+    pub(crate) const ALL: [SettingsPage; 9] = [
         SettingsPage::General,
         SettingsPage::Search,
+        SettingsPage::Files,
         SettingsPage::ContextMenu,
         SettingsPage::Keyboard,
-        SettingsPage::FileOperations,
-        SettingsPage::Performance,
-        SettingsPage::Index,
         SettingsPage::SsdWear,
-        SettingsPage::Include,
+        SettingsPage::Index,
+        SettingsPage::Service,
         SettingsPage::Visibility,
     ];
 
@@ -528,13 +521,12 @@ impl SettingsPage {
         match self {
             SettingsPage::General => DialogId::SettingsGeneral,
             SettingsPage::Search => DialogId::SettingsSearch,
+            SettingsPage::Files => DialogId::SettingsFiles,
             SettingsPage::ContextMenu => DialogId::SettingsContextMenu,
             SettingsPage::Keyboard => DialogId::SettingsKeyboard,
-            SettingsPage::FileOperations => DialogId::SettingsFileOperations,
-            SettingsPage::Performance => DialogId::SettingsPerformance,
-            SettingsPage::Index => DialogId::SettingsIndex,
             SettingsPage::SsdWear => DialogId::SettingsSsdWear,
-            SettingsPage::Include => DialogId::SettingsInclude,
+            SettingsPage::Index => DialogId::SettingsIndex,
+            SettingsPage::Service => DialogId::SettingsService,
             SettingsPage::Visibility => DialogId::SettingsVisibility,
         }
     }
@@ -544,13 +536,12 @@ impl SettingsPage {
         match self {
             SettingsPage::General => "settings.general",
             SettingsPage::Search => "settings.search",
+            SettingsPage::Files => "settings.files",
             SettingsPage::ContextMenu => "settings.context_menu",
             SettingsPage::Keyboard => "settings.keyboard",
-            SettingsPage::FileOperations => "settings.file_operations",
-            SettingsPage::Performance => "settings.performance",
-            SettingsPage::Index => "settings.index",
             SettingsPage::SsdWear => "settings.ssd_wear",
-            SettingsPage::Include => "settings.include",
+            SettingsPage::Index => "settings.index",
+            SettingsPage::Service => "settings.service",
             SettingsPage::Visibility => "settings.visibility",
         }
     }
@@ -560,15 +551,23 @@ impl SettingsPage {
         match self {
             SettingsPage::General => Glyph::Settings,
             SettingsPage::Search => Glyph::Search,
+            SettingsPage::Files => Glyph::Copy,
             SettingsPage::ContextMenu => Glyph::BulletedList,
             SettingsPage::Keyboard => Glyph::KeyboardClassic,
-            SettingsPage::FileOperations => Glyph::Copy,
-            SettingsPage::Performance => Glyph::SpeedHigh,
-            SettingsPage::Index => Glyph::HardDrive,
             SettingsPage::SsdWear => Glyph::Sync,
-            SettingsPage::Include => Glyph::CheckList,
+            SettingsPage::Index => Glyph::HardDrive,
+            SettingsPage::Service => Glyph::Processing,
             SettingsPage::Visibility => Glyph::People,
         }
+    }
+
+    /// Whether what it shows changes with the service's state, so it asks
+    /// for that state while it shows.
+    pub(crate) fn shows_service(self) -> bool {
+        matches!(
+            self,
+            SettingsPage::Index | SettingsPage::Service | SettingsPage::Visibility
+        )
     }
 }
 
@@ -604,7 +603,6 @@ impl SettingsValues {
                 choices.theme = defaults.theme;
                 choices.show_memory = defaults.show_memory;
                 choices.show_key_bar = defaults.show_key_bar;
-                choices.select_folders = defaults.select_folders;
                 choices.size_format = defaults.size_format;
                 choices.date_format = defaults.date_format;
                 self.start_at_sign_in = false;
@@ -614,31 +612,25 @@ impl SettingsValues {
                 choices.show_all_when_empty = defaults.show_all_when_empty;
                 choices.select_on_click = defaults.select_on_click;
                 choices.select_on_activate = defaults.select_on_activate;
-            }
-            SettingsPage::ContextMenu => {
                 choices.open_folders = defaults.open_folders;
                 choices.open_files = defaults.open_files;
                 choices.open_file_location = defaults.open_file_location;
+            }
+            SettingsPage::Files => {
+                choices.copy_policy = defaults.copy_policy;
+                choices.select_folders = defaults.select_folders;
                 choices.external_viewer = defaults.external_viewer;
                 choices.editor = defaults.editor;
                 choices.compare_tool = defaults.compare_tool;
-                choices.context_menu = defaults.context_menu;
             }
+            SettingsPage::ContextMenu => choices.context_menu = defaults.context_menu,
             SettingsPage::Keyboard => {
                 choices.show_shortcut = defaults.show_shortcut;
                 choices.commander_shortcut = defaults.commander_shortcut;
                 choices.shortcuts = defaults.shortcuts;
             }
-            SettingsPage::FileOperations => {
-                choices.copy_policy = defaults.copy_policy;
-                choices.transfers_per_device = defaults.transfers_per_device;
-            }
-            SettingsPage::Performance => {
-                choices.speed = defaults.speed;
-            }
             SettingsPage::SsdWear => choices.reset_wear(),
-            SettingsPage::Index | SettingsPage::Visibility => {}
-            SettingsPage::Include => {
+            SettingsPage::Index => {
                 if let Some(include) = &mut self.include {
                     // Every drive the page knows, checked, as the defaults
                     // index every drive.
@@ -647,13 +639,10 @@ impl SettingsValues {
                         .iter()
                         .map(|d| (d.volume.clone(), d.name.clone()))
                         .collect();
-                    // Dates created is the Drives and service page's.
-                    *include = IndexSettings {
-                        dates_created: include.dates_created,
-                        ..IndexSettings::default().with_drives(&drives)
-                    };
+                    *include = IndexSettings::default().with_drives(&drives);
                 }
             }
+            SettingsPage::Service | SettingsPage::Visibility => {}
         }
     }
 }
@@ -812,23 +801,14 @@ impl ContextMenu {
     }
 }
 
-/// A number box of the Settings dialog whose text its range can refuse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NumberBox {
-    /// On the Performance page.
-    Speed(SpeedNumber),
-    /// On the SSD wear page.
-    Wear(WearLine),
-}
-
 /// The values the dialog shows and the values Apply last applied, so Apply
 /// is enabled exactly while they differ (DESIGN.md: Dialogs).
 pub(crate) struct SettingsDraft {
     applied: SettingsValues,
     pub(crate) edited: SettingsValues,
-    /// The number boxes whose text their range refuses, with that text,
+    /// The wear lines whose number box holds text that its range refuses,
     /// which the edited values cannot hold.
-    refused: Vec<(NumberBox, String)>,
+    refused: Vec<WearLine>,
 }
 
 impl SettingsDraft {
@@ -874,6 +854,13 @@ impl SettingsDraft {
         &self.applied
     }
 
+    /// The service gave its Include settings, `applied`, after the dialog
+    /// opened without them.
+    pub(crate) fn include_arrived(&mut self, applied: IndexSettings) {
+        self.edited.include = Some(applied.clone());
+        self.applied.include = Some(applied);
+    }
+
     /// Records each service setting of `saved` as applied.
     pub(crate) fn service_saved(&mut self, saved: ServiceChanges) {
         if let Some(include) = saved.include {
@@ -884,83 +871,37 @@ impl SettingsDraft {
         }
     }
 
-    /// Records the text typed in `number`'s box, which makes the speed
-    /// Custom: a number in its range becomes the value, and any other text
-    /// is kept for Apply to refuse.
-    pub(crate) fn type_number(&mut self, number: SpeedNumber, text: &str) {
-        let mut taken = false;
-        self.edited.choices.speed.change(|settings| {
-            taken = number.set_text(settings, text).is_ok();
-        });
-        self.typed(NumberBox::Speed(number), text, taken);
-    }
-
     /// Records the text typed in the number box of `line`: a number in its
     /// range becomes the line's limit, and any other text is kept for Apply
     /// to refuse.
     pub(crate) fn type_limit(&mut self, line: WearLine, text: &str) {
         let range = line.range();
-        let number = text
-            .trim()
-            .parse()
-            .ok()
-            .filter(|n| (range.min..=range.max).contains(n));
-        if let Some(number) = number {
-            self.edited.choices.wear_alarm.line_mut(line).value = number;
-        }
-        self.typed(NumberBox::Wear(line), text, number.is_some());
-    }
-
-    fn typed(&mut self, number: NumberBox, text: &str, taken: bool) {
-        self.refused.retain(|(refused, _)| *refused != number);
-        if !taken {
-            self.refused.push((number, text.to_owned()));
+        let number = text.trim().parse().ok().filter(|n| range.contains(n));
+        self.refused.retain(|refused| *refused != line);
+        match number {
+            Some(number) => self.edited.choices.wear_alarm.line_mut(line).value = number,
+            None => self.refused.push(line),
         }
     }
 
-    /// The first number box, in the pages' order, whose text its range
-    /// refuses, with that range. A box that is off is not checked: the
-    /// delete workers' box while one per logical processor is on, and a
-    /// wear line's while its check box is off.
-    pub(crate) fn refused(&self) -> Option<(NumberBox, OutOfRange)> {
-        let settings = self.edited.choices.speed.settings();
-        let per_processor = settings.delete_workers == DeleteWorkers::PerProcessor;
-        let text = |number: NumberBox| {
-            let (_, text) = self.refused.iter().find(|(r, _)| *r == number)?;
-            Some(text)
-        };
-        let speed = (SpeedNumber::ALL.into_iter())
-            .filter(|number| !(per_processor && *number == SpeedNumber::DeleteWorkers))
-            .find_map(|number| {
-                let text = text(NumberBox::Speed(number))?;
-                let range = number.set_text(&mut settings.clone(), text).err()?;
-                Some((NumberBox::Speed(number), range))
-            });
+    /// The first wear line whose number box holds text that its range
+    /// refuses. The box of a line that is off is not checked.
+    pub(crate) fn refused(&self) -> Option<WearLine> {
         let alarm = &self.edited.choices.wear_alarm;
-        speed.or_else(|| {
-            (WearLine::ALL.into_iter())
-                .filter(|&line| alarm.line(line).on)
-                .find(|&line| text(NumberBox::Wear(line)).is_some())
-                .map(|line| (NumberBox::Wear(line), line.range()))
-        })
-    }
-
-    /// The File operations page shows the edited values again, so none of
-    /// its boxes holds refused text.
-    pub(crate) fn speed_shown(&mut self) {
-        (self.refused).retain(|(number, _)| !matches!(number, NumberBox::Speed(_)));
+        (WearLine::ALL.into_iter())
+            .find(|&line| alarm.line(line).on && self.refused.contains(&line))
     }
 
     /// The SSD wear page shows the edited values again, so none of its
     /// boxes holds refused text.
     pub(crate) fn wear_shown(&mut self) {
-        (self.refused).retain(|(number, _)| !matches!(number, NumberBox::Wear(_)));
+        self.refused.clear();
     }
 
     /// The Use Total Commander link: both open commands open Total Commander
     /// at `path`. Answers whether they changed; when they already did, the
     /// dialog says so, because the link changed nothing (DESIGN.md: The
-    /// Context menu page).
+    /// Search page).
     pub(crate) fn use_total_commander(&mut self, path: &str) -> bool {
         let command = total_commander_command(path);
         let choices = &mut self.edited.choices;
@@ -1092,6 +1033,14 @@ pub(crate) struct WindowState {
         skip_serializing_if = "Peaks::is_empty"
     )]
     pub(crate) drive_peaks: Peaks,
+    /// How many files each disk and server copies at once, where the person
+    /// chose the number or Gozler detected it.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "KnownDrives::is_empty"
+    )]
+    pub(crate) known_drives: KnownDrives,
 }
 
 impl Default for WindowState {
@@ -1118,6 +1067,7 @@ impl Default for WindowState {
             compare: CompareState::default(),
             multi_rename: MultiRenameState::default(),
             drive_peaks: Peaks::default(),
+            known_drives: KnownDrives::default(),
         }
     }
 }
@@ -1468,8 +1418,6 @@ mod tests {
     use crate::core::commands::{CommandId, Key, Keystroke};
     use crate::core::panel::{PanelColumn, SavedPanel, SavedTab, Side};
     use crate::core::query::{DateModified, DateRange, Day, Kind, SizeFilter, SizeWord};
-    use crate::core::speed;
-    use gozler_fileops::Count;
 
     #[test]
     fn resetting_ssd_wear_restores_the_defaults_for_a_new_install() {
@@ -1564,52 +1512,28 @@ mod tests {
         draft.choices_applied(draft.edited.choices.clone());
         draft.edited.start_at_sign_in = false;
         draft.edited.choices.show_memory = true;
-        draft.edited.choices.speed.change(|settings| {
-            settings.delete_workers = DeleteWorkers::Fixed(Count::new(4).expect("in range"));
-        });
-        draft.type_number(SpeedNumber::DeleteWorkers, "0");
+        draft.type_limit(WearLine::FileWrites, "0");
         assert!(!draft.sign_in_saved(true, true));
         assert!(draft.last_applied().start_at_sign_in);
         assert!(!draft.edited.start_at_sign_in);
         assert!(draft.edited.choices.show_memory);
         assert!(!draft.last_applied().choices.show_memory);
-        assert_eq!(
-            draft.refused().map(|(number, _)| number),
-            Some(NumberBox::Speed(SpeedNumber::DeleteWorkers))
-        );
+        assert_eq!(draft.refused(), Some(WearLine::FileWrites));
         assert!(draft.can_apply());
     }
 
-    /// A number box's text out of its range enables Apply, which refuses
-    /// it, until the box is turned off: delete workers' while one per
-    /// logical processor is on, and a wear line's while its check box is
-    /// off, as the written-file line is by default.
+    /// A number box's text out of its range enables Apply, which refuses it,
+    /// but not while the line's check box is off, as the written-file line's
+    /// is by default.
     #[test]
     fn a_turned_off_box_is_not_checked() {
         let mut draft = SettingsDraft::new(values());
-        draft.edited.choices.speed.change(|settings| {
-            settings.delete_workers = DeleteWorkers::Fixed(Count::new(4).expect("in range"));
-        });
-        draft.choices_applied(draft.edited.choices.clone());
-        draft.type_number(SpeedNumber::DeleteWorkers, "0");
-        assert_eq!(
-            draft.refused().map(|(number, _)| number),
-            Some(NumberBox::Speed(SpeedNumber::DeleteWorkers))
-        );
-        assert!(draft.can_apply());
-        draft.edited.choices.speed.change(|settings| {
-            speed::set_per_processor(settings, true);
-        });
-        assert_eq!(draft.refused(), None);
-
-        draft.type_limit(WearLine::FileWritten, "0");
-        assert_eq!(draft.refused(), None);
         let written = WearLine::FileWritten;
+        draft.type_limit(written, "0");
+        assert_eq!(draft.refused(), None);
         draft.edited.choices.wear_alarm.line_mut(written).on = true;
-        assert_eq!(
-            draft.refused().map(|(number, _)| number),
-            Some(NumberBox::Wear(written))
-        );
+        assert_eq!(draft.refused(), Some(written));
+        assert!(draft.can_apply());
     }
 
     /// The Use Total Commander link sets both open commands, and says when
@@ -1680,7 +1604,7 @@ mod tests {
         let values = SettingsValues {
             choices: Choices {
                 search_as_you_type: false,
-                open_files: "notepad %1".into(),
+                editor: "notepad %1".into(),
                 ..Choices::default()
             },
             start_at_sign_in: true,
@@ -1692,8 +1616,8 @@ mod tests {
         draft.edited.restore_defaults(SettingsPage::Search);
         assert!(draft.edited.choices.search_as_you_type);
         assert_eq!(
-            draft.edited.choices.open_files, "notepad %1",
-            "File Explorer keeps"
+            draft.edited.choices.editor, "notepad %1",
+            "Files keeps its own"
         );
         assert!(draft.edited.start_at_sign_in);
         assert!(draft.can_apply());
@@ -1704,9 +1628,9 @@ mod tests {
         assert!(!draft.can_apply(), "a value changed back is no change");
         draft.edited.restore_defaults(SettingsPage::General);
         assert!(!draft.edited.start_at_sign_in);
-        assert_eq!(draft.edited.choices.open_files, "notepad %1");
-        draft.edited.restore_defaults(SettingsPage::ContextMenu);
-        assert_eq!(draft.edited.choices.open_files, "");
+        assert_eq!(draft.edited.choices.editor, "notepad %1");
+        draft.edited.restore_defaults(SettingsPage::Files);
+        assert_eq!(draft.edited.choices.editor, "");
     }
 
     /// Saving the list asks for administrator permission and replaces the
@@ -1715,7 +1639,6 @@ mod tests {
     /// list never read.
     #[test]
     fn only_a_changed_list_is_saved() {
-        const ADMINISTRATORS: &str = "S-1-5-32-544";
         fn list(draft: &mut SettingsDraft) -> &mut SeeEveryFile {
             draft
                 .edited
@@ -1988,6 +1911,10 @@ mod tests {
                     "0123456789abcdef": { "bytes": 943_718_400, "operations": 52_000 },
                 }))
                 .expect("peaks as they are saved"),
+                known_drives: serde_json::from_value(serde_json::json!({
+                    r"\\nas": { "files": 8, "large_files": 1, "detected": true },
+                }))
+                .expect("drives as they are saved"),
             },
         };
         let text = settings.changes(&Settings::default()).apply(Some("{}"));

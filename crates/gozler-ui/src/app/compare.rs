@@ -2766,7 +2766,7 @@ impl CompareWindow {
                                 strings.format("compare.save_elsewhere", &[&choice])
                             }
                         };
-                        format!("{text} {next}")
+                        format!("{text}\n\n{next}")
                     }
                 }
             };
