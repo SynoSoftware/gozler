@@ -2,8 +2,8 @@
 //! completion so a full progress slot cannot lose an export's final result.
 
 use crate::core::fetch::{
-    Ask, Chunk, ChunkAsk, DaemonFailure, ExportAsk, Fetch, Fetched, Generation, Outcome, Programs,
-    Purpose, SelectionAsk, SelectionRows, ValuesAsk, WriteFailure,
+    Ask, Chunk, ChunkAsk, DaemonFailure, ExportAsk, Fetch, Fetched, Generation, Outcome, Purpose,
+    SelectionAsk, SelectionRows, ValuesAsk, WriteFailure,
 };
 use crate::core::work::{INLINE_ITEMS, Interest, Replacement, Retirement, Waiting};
 use crate::win::wake::OpenWaker;
@@ -26,7 +26,6 @@ struct Request {
     sender: SyncSender<Fetched>,
     waker: OpenWaker,
     error_log: Arc<Path>,
-    programs: Programs,
 }
 
 struct Group {
@@ -41,7 +40,6 @@ pub(in crate::app) struct Requests {
     waker: OpenWaker,
     error_log: Arc<Path>,
     retired: Retirement,
-    programs: Programs,
 }
 
 impl Requests {
@@ -71,7 +69,6 @@ impl Requests {
             waker,
             error_log: error_log.into(),
             retired: Retirement::default(),
-            programs: Programs::UNKNOWN,
         }
     }
 
@@ -86,13 +83,8 @@ impl Requests {
             sender: group.sender.clone(),
             waker: self.waker.clone(),
             error_log: Arc::clone(&self.error_log),
-            programs: self.programs.clone(),
         });
         self.retired.append(group.task.take_retired());
-    }
-
-    pub(in crate::app) fn set_programs(&mut self, programs: Programs) {
-        self.programs = programs;
     }
 
     pub(in crate::app) fn current(&self, purpose: Purpose) -> Option<Generation> {
@@ -200,14 +192,7 @@ fn execute(input: Request, _worker: &OffThread, cancel: &CancelToken) -> Option<
             .waker
             .deliver(|| input.sender.try_send(fetched(outcome)).is_ok());
     };
-    run(
-        input.fetch.ask,
-        cancel,
-        &reply,
-        &input.error_log,
-        &input.programs,
-    )
-    .map(fetched)
+    run(input.fetch.ask, cancel, &reply, &input.error_log).map(fetched)
 }
 
 /// Connects, asks and gathers the reply, which `reply` takes before the end
@@ -218,7 +203,6 @@ fn run(
     cancel: &CancelToken,
     reply: &dyn Fn(Outcome),
     error_log: &Path,
-    programs: &Programs,
 ) -> Option<Outcome> {
     let result =
         Client::connect(PIPE_NAME, true, cancel.clone()).and_then(|mut client| match ask {
@@ -226,7 +210,7 @@ fn run(
                 // The hello names the service as `gozlerd <version>`.
                 let server = client.server();
                 let version = server.strip_prefix("gozlerd ").unwrap_or(server);
-                Outcome::Status(status, version.to_owned(), Box::new(programs.clone()))
+                Outcome::Status(status, version.to_owned())
             }),
             Ask::Rows(_, ask) => rows(&mut client, &ask, Some(reply)).map(Outcome::Rows),
             Ask::Program(ask) | Ask::FolderSizes(_, ask) | Ask::Refresh(ask) => {
@@ -238,14 +222,7 @@ fn run(
                 .totals(search.request(Returns::Totals))
                 // A folder's size has no query term to skip.
                 .map(|(totals, _)| Outcome::Totals(totals)),
-            Ask::Export(ask) => Ok(export(
-                &mut client,
-                &ask,
-                cancel,
-                reply,
-                error_log,
-                programs,
-            )),
+            Ask::Export(ask) => Ok(export(&mut client, &ask, cancel, reply, error_log)),
             Ask::CountIncluded(settings) => {
                 client.count_included(settings).map(Outcome::IncludedCount)
             }
@@ -258,7 +235,7 @@ fn run(
             code: ProtoError::ResultSnapshotGone,
             ..
         }) => Some(Outcome::ResultSnapshotGone),
-        Err(error) => Some(Outcome::Failed(failure(error, programs))),
+        Err(error) => Some(Outcome::Failed(failure(error))),
     }
     .filter(|_| !cancel.is_cancelled())
 }
@@ -396,7 +373,6 @@ fn export(
     cancel: &CancelToken,
     reply: &dyn Fn(Outcome),
     error_log: &Path,
-    programs: &Programs,
 ) -> Outcome {
     let stopped = match File::create(&ask.path) {
         Err(error) => return Outcome::ExportFailed(WriteFailure::from(&error)),
@@ -441,20 +417,18 @@ fn export(
     }
     match stopped {
         ExportStop::Write(error) => Outcome::ExportFailed(WriteFailure::from(&error)),
-        ExportStop::Client(error) => Outcome::Failed(failure(error, programs)),
+        ExportStop::Client(error) => Outcome::Failed(failure(error)),
     }
 }
 
 /// The failure the window shows for the client's error (DESIGN.md: Shared
 /// code); a pipe that cannot be opened or read shows as a lost connection.
-pub(super) fn failure(error: ClientError, programs: &Programs) -> DaemonFailure {
+pub(super) fn failure(error: ClientError) -> DaemonFailure {
     match error {
         ClientError::NotRunning(why) => DaemonFailure::NotRunning(why),
         ClientError::NotReady => DaemonFailure::NotReady,
         ClientError::Untrusted => DaemonFailure::NotGozler,
-        ClientError::TooOld => DaemonFailure::TooOld {
-            programs: programs.clone(),
-        },
+        ClientError::TooOld => DaemonFailure::TooOld,
         ClientError::Refused {
             code: ProtoError::UnknownRequest,
             message,

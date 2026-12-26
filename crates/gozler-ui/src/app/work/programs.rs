@@ -1,5 +1,5 @@
 //! Metadata refresh stays independent of program execution, so a new build can
-//! supersede a slow check while status replies keep using ready facts.
+//! supersede a slow check while the window keeps using ready facts.
 
 use super::local_service;
 use crate::core::fetch::Programs;
@@ -14,7 +14,6 @@ pub(in crate::app) struct Checks {
     inspect: Task<(), Files>,
     checking: Task<Files, (Files, Checked)>,
     files: Option<Files>,
-    programs: Programs,
 }
 
 impl Checks {
@@ -31,7 +30,6 @@ impl Checks {
             })
             .background(),
             files: None,
-            programs: Programs::UNKNOWN,
         }
     }
 
@@ -39,10 +37,13 @@ impl Checks {
         self.inspect.replace(());
     }
 
-    pub(in crate::app) fn drain(&mut self) -> Programs {
+    /// The facts that finished work found since the last call, for the model,
+    /// which keeps them; `None` when it found none for the latest files.
+    pub(in crate::app) fn drain(&mut self) -> Option<Programs> {
+        let mut programs = None;
         if let Some((_, files)) = self.inspect.take() {
             let asked = self.cache.ask(&files);
-            self.programs = asked.programs;
+            programs = Some(asked.programs);
             self.files = Some(files.clone());
             if asked.start {
                 self.checking.replace(files);
@@ -50,13 +51,13 @@ impl Checks {
         }
         if let Some((_, (files, checked))) = self.checking.take() {
             if self.files.as_ref() == Some(&files) {
-                self.programs = checked.programs.clone();
+                programs = Some(checked.programs.clone());
             }
             // An unavailable file can reappear unchanged. Finish its cache
             // entry even while the latest inspection correctly shows UNKNOWN.
             self.cache.finish(&files, checked);
         }
-        self.programs.clone()
+        programs
     }
 
     pub(in crate::app) fn take_retired(&mut self) -> Retirement {

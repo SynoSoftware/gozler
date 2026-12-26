@@ -12,7 +12,7 @@
 use super::favorites::Favorites;
 use super::fetch::{
     Ask, CachedRows, ChunkAsk, DaemonFailure, ExportAsk, Fetch, Fetched, FromSnapshot, Generation,
-    List, Local, Needs, Outcome, Programs, Purpose, WriteFailure,
+    List, Needs, Outcome, Programs, Purpose, WriteFailure,
 };
 use super::file_operations::{self, StatusOperation};
 use super::fixer::{FixEvent, FixWork, Fixer, SetupEvent, SetupFix, SetupResult};
@@ -52,7 +52,7 @@ use gozler_core::scope::{Coverage, leaves_matches_out};
 use gozler_core::search::Search;
 use gozler_core::types::{EsColumn, SortDir, SortKey, SortSpec, VolumePhase};
 use gozler_core::winpath::parent_of;
-use gozler_fileops::{Operation, OperationId, Taken};
+use gozler_fileops::{KnownDrives, Operation, OperationId, Taken};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -104,7 +104,7 @@ pub(crate) struct Model {
     /// The service's version, from the connection of the latest status
     /// reply.
     service_version: Option<String>,
-    /// The gozlerd.exe files, as the latest status reply found them.
+    /// The gozlerd.exe files, as they were last inspected.
     programs: Programs,
     /// The app's own working set, read when it last asked for status;
     /// `None` when Windows could not say.
@@ -131,9 +131,9 @@ pub(crate) struct Model {
     status_asked: Option<Generation>,
     /// The Use Total Commander link's search in flight.
     program_asked: Option<Generation>,
-    /// Settings > Include's count in flight.
+    /// Settings > Index's count in flight.
     include_count_asked: Option<Generation>,
-    /// Settings > Include's count for the current edit, once it arrived:
+    /// Settings > Index's count for the current edit, once it arrived:
     /// the entries the index would keep, or why the service could not
     /// count them.
     included_count: Option<Result<u64, DaemonFailure>>,
@@ -706,15 +706,15 @@ impl Model {
     }
 
     /// The latest status reply, and how the latest status or results
-    /// request failed, which Settings > Index shows.
+    /// request failed, which Settings > Service shows.
     pub(crate) fn service(&self) -> (Option<&DaemonStatus>, Option<&DaemonFailure>) {
         (self.status.as_ref(), self.failure.as_ref())
     }
 
-    /// The service's working set, which the status bar and the Drives and
-    /// service page show; `None` while it does not answer, because the
-    /// latest status can be from before it stopped, and when its status
-    /// says 0, because it could not read its own.
+    /// The service's working set, which the status bar and Settings > Service
+    /// show; `None` while it does not answer, because the latest status can
+    /// be from before it stopped, and when its status says 0, because it
+    /// could not read its own.
     pub(crate) fn service_working_set(&self) -> Option<u64> {
         match (&self.status, &self.failure) {
             (Some(status), None) => Some(status.process_working_set).filter(|&bytes| bytes != 0),
@@ -925,7 +925,7 @@ impl Model {
     /// off, Gozler asks GitHub only after a click, so the button reads
     /// Update and the question after the click says which it is.
     fn ask_latest_release(&mut self, failure: &DaemonFailure) -> Option<Effect> {
-        let ask = matches!(failure, DaemonFailure::TooOld { .. })
+        let ask = matches!(failure, DaemonFailure::TooOld)
             && self.settings.choices.check_for_updates
             && self.latest_release == LatestRelease::Unknown;
         ask.then(|| {
@@ -948,8 +948,8 @@ impl Model {
     }
 
     /// The Use Total Commander link's search, which cancels an earlier
-    /// one: every `totalcmd*.exe`, newest first (DESIGN.md: The Context
-    /// menu page).
+    /// one: every `totalcmd*.exe`, newest first (DESIGN.md: The Search
+    /// page).
     pub(crate) fn find_total_commander(&mut self) -> Fetch {
         let search = query::search(
             TOTAL_COMMANDER_SEARCH,
@@ -994,9 +994,8 @@ impl Model {
         }
     }
 
-    /// Settings > Include's preview, which cancels an earlier one: how
-    /// many entries the index keeps under `settings` (DESIGN.md: The
-    /// Include page).
+    /// Settings > Index's count, which cancels an earlier one: how many
+    /// entries the index keeps under `settings` (DESIGN.md: The Index page).
     pub(crate) fn count_included(&mut self, settings: IndexSettings) -> Fetch {
         let generation = self.generation();
         self.include_count_asked = Some(generation);
@@ -1007,10 +1006,9 @@ impl Model {
         }
     }
 
-    /// The Include settings changed, or Settings closed: the count in
-    /// flight and the one that arrived are of other settings, so the
-    /// preview shows no count until the next one arrives (DESIGN.md: The
-    /// Include page).
+    /// The Include settings changed, or Settings closed: the count in flight
+    /// and the one that arrived are of other settings, so the page shows no
+    /// count until the next one arrives (DESIGN.md: The Index page).
     pub(crate) fn forget_included_count(&mut self) -> Accepted {
         self.included_count = None;
         {
@@ -1024,8 +1022,7 @@ impl Model {
         }
     }
 
-    /// Settings > Include's count of the settings it shows, once it
-    /// arrived.
+    /// Settings > Index's count of the settings it shows, once it arrived.
     pub(crate) fn included_count(&self) -> Option<&Result<u64, DaemonFailure>> {
         self.included_count.as_ref()
     }
@@ -1105,7 +1102,9 @@ impl Model {
             Shown::Message(ListMessage::MissingFolder(_)) => {
                 vec![ListButton::ChooseFolder, ListButton::SearchEverywhere]
             }
-            Shown::Message(message) => message.fixes().into_iter().map(ListButton::Fix).collect(),
+            Shown::Message(message) => (message.fixes(&self.programs).into_iter())
+                .map(ListButton::Fix)
+                .collect(),
             Shown::Nothing | Shown::Rows(_) => Vec::new(),
         }
     }
@@ -1317,6 +1316,14 @@ impl Model {
 
     pub(crate) fn set_viewer(&mut self, state: ViewerState) {
         self.settings.window.viewer = state;
+    }
+
+    pub(crate) fn known_drives(&self) -> &KnownDrives {
+        &self.settings.window.known_drives
+    }
+
+    pub(crate) fn set_known_drives(&mut self, drives: KnownDrives) {
+        self.settings.window.known_drives = drives;
     }
 
     /// The window's placement changed after it showed.
@@ -2834,11 +2841,11 @@ impl Model {
 
     /// Whether the window must ask for status every 2 seconds: the service
     /// is not running, not ready or lost, a volume in scope is indexing,
-    /// Settings shows its Index page, or the window shows indexing or memory while
-    /// the window is `on_screen`, not minimized or hidden. A refused
-    /// request, a failed owner check, an older service and an offline or
-    /// failed volume end only by the person's action, so they start no
-    /// poll.
+    /// Settings shows a page about the service, or the window shows indexing
+    /// or memory while the window is `on_screen`, not minimized or hidden. A
+    /// refused request, a failed owner check, an older service and an
+    /// offline or failed volume end only by the person's action, so they
+    /// start no poll.
     pub(crate) fn polls_status(&self, on_screen: bool) -> bool {
         self.failure.as_ref().is_some_and(DaemonFailure::recovers)
             || (on_screen
@@ -2852,7 +2859,7 @@ impl Model {
             || List::ALL
                 .into_iter()
                 .any(|list| self.indexing_in_scope(list))
-            || self.settings_page == Some(SettingsPage::Index)
+            || self.settings_page.is_some_and(SettingsPage::shows_service)
             || self.fix.waits_for_service()
             || (self.settings.choices.show_memory && on_screen)
     }
@@ -2999,30 +3006,35 @@ impl Model {
     }
 
     /// The fix the service's failure offers, which the list's message and
-    /// the Index page's Service group show (DESIGN.md: Daemon failures).
+    /// Settings > Service show (DESIGN.md: Daemon failures).
     pub(crate) fn service_fix(&self) -> Option<Fix> {
         self.failure.as_ref().and_then(Fix::of)
     }
 
-    /// The Use local fix, which the Service group shows before the
+    /// The Use local fix, which Settings > Service shows beside the
     /// failure's other fix, and alone while a service of a different build
     /// answers. The list's message shows it only for a failure.
     pub(crate) fn use_local_fix(&self) -> Option<Fix> {
-        match (&self.failure, &self.programs.local) {
-            (Some(failure), _) => Fix::use_local(failure),
-            (None, Local::Offered(local)) => Some(Fix::UseLocal(local.clone())),
-            (None, Local::NotOffered | Local::Mismatched) => None,
-        }
+        Fix::use_local(self.failure.as_ref(), &self.programs)
     }
 
-    /// The gozlerd.exe files that the latest status reply, or the failure
-    /// of a service older than the window, found; `None` after any other
-    /// failure, which reads no files.
-    pub(crate) fn programs(&self) -> Option<&Programs> {
-        match &self.failure {
-            Some(DaemonFailure::TooOld { programs }) => Some(programs),
-            Some(_) => None,
-            None => Some(&self.programs),
+    /// The gozlerd.exe files as they were last inspected, which each status
+    /// request does whether or not the service answers.
+    pub(crate) fn programs(&self) -> &Programs {
+        &self.programs
+    }
+
+    /// Keeps the files that an inspection found. The list's message shows its
+    /// buttons again with them, because a click finds its button by its place
+    /// in [`Self::list_buttons`].
+    pub(crate) fn set_programs(&mut self, programs: Programs) -> Accepted {
+        if self.programs == programs {
+            return Accepted::default();
+        }
+        self.programs = programs;
+        Accepted {
+            touched: Areas::SEARCH,
+            effects: vec![Effect::PostSettings],
         }
     }
 
@@ -3096,7 +3108,7 @@ impl Model {
                         fix: SetupFix::Update,
                         ..
                     }
-                ) && !matches!(self.failure, Some(DaemonFailure::TooOld { .. }))
+                ) && !matches!(self.failure, Some(DaemonFailure::TooOld))
                     && !update::is_newer(&setup.version, gozler_core::escompat::version()) =>
             {
                 FixEvent::Setup(SetupEvent::End(SetupResult::UpToDate))
@@ -3557,7 +3569,7 @@ impl Model {
     fn accept_status(&mut self, outcome: Outcome) -> Accepted {
         self.status_asked = None;
         match outcome {
-            Outcome::Status(mut status, version, programs) => {
+            Outcome::Status(mut status, version) => {
                 let redraw = status.links.take().map(|links| {
                     let previous = std::mem::replace(&mut self.links, Arc::new(links));
                     let items = previous.as_slice().len();
@@ -3579,7 +3591,6 @@ impl Model {
                 self.failure = None;
                 self.status = Some(status);
                 self.service_version = Some(version);
-                self.programs = *programs;
                 for list in List::ALL {
                     self.explain_incomplete(list, true);
                 }
@@ -4533,7 +4544,7 @@ pub(crate) mod tests {
         let mut model = model();
         let ask = model.status_needed().unwrap();
         let mut reply = status(&ask, VolumePhase::Live);
-        if let Outcome::Status(status, _, _) = &mut reply.outcome {
+        if let Outcome::Status(status, _) = &mut reply.outcome {
             let mut target = status.volumes[0].clone();
             target.mounts = vec![r"D:\".into()];
             target.phase = VolumePhase::Offline;
@@ -4574,7 +4585,7 @@ pub(crate) mod tests {
         let mut model = model();
         let ask = model.status_needed().unwrap();
         let mut first = status(&ask, VolumePhase::Live);
-        if let Outcome::Status(status, _, _) = &mut first.outcome {
+        if let Outcome::Status(status, _) = &mut first.outcome {
             let mut target = status.volumes[0].clone();
             target.mounts = vec![r"D:\".into()];
             target.phase = VolumePhase::Bootstrapping;
@@ -4593,7 +4604,7 @@ pub(crate) mod tests {
         assert_eq!(model.coverage(list).incomplete().unwrap().mounts, [r"D:\"]);
         let ask = model.status_needed().unwrap();
         let mut ready = status(&ask, VolumePhase::Live);
-        if let Outcome::Status(status, _, _) = &mut ready.outcome {
+        if let Outcome::Status(status, _) = &mut ready.outcome {
             let mut target = status.volumes[0].clone();
             target.mounts = vec![r"D:\".into()];
             status.volumes.push(target);
@@ -4963,7 +4974,6 @@ pub(crate) mod tests {
                     ntfs_memory: None,
                 },
                 "0.4.0".to_owned(),
-                Box::new(Programs::UNKNOWN),
             ),
         }
     }
@@ -5291,7 +5301,7 @@ pub(crate) mod tests {
 
         let ask = model.status_needed().expect("no status request runs");
         let mut answered = status(&ask, VolumePhase::Live);
-        if let Outcome::Status(status, _, _) = &mut answered.outcome {
+        if let Outcome::Status(status, _) = &mut answered.outcome {
             status.process_working_set = 400_000_000;
         }
         model.accept(answered);
@@ -5501,6 +5511,38 @@ pub(crate) mod tests {
                 vec![strings.text("fix.turn_on_service").to_owned()]
             ))
         );
+    }
+
+    /// A click takes the fix at its button's place in `list_buttons`, so with
+    /// the old buttons still on screen, Update would run Use local.
+    #[test]
+    fn changed_programs_show_the_buttons_of_an_older_service_again() {
+        use crate::core::fetch::{Local, LocalService};
+
+        let mut model = model();
+        let fetch = search(&mut model, "report");
+        model.accept(failed(&fetch, DaemonFailure::TooOld));
+        let update = english().text("fix.update").to_owned();
+        let buttons = |model: &Model| message(model).map(|(_, buttons)| buttons);
+        assert_eq!(buttons(&model), Some(vec![update.clone()]));
+
+        let programs = Programs {
+            local: Local::Offered(LocalService {
+                program: r"C:\goz\gozlerd.exe".into(),
+                version: "0.5.0".into(),
+                installed: None,
+            }),
+            ..Programs::UNKNOWN
+        };
+        assert_eq!(
+            model.set_programs(programs),
+            Accepted {
+                touched: Areas::SEARCH,
+                effects: vec![Effect::PostSettings],
+            }
+        );
+        let use_local = english().text("fix.use_local").to_owned();
+        assert_eq!(buttons(&model), Some(vec![use_local, update]));
     }
 
     /// S7: the parser's message, and no request, so no poll either.
@@ -6367,15 +6409,15 @@ pub(crate) mod tests {
         assert!(model.can_export());
     }
 
-    /// T10: the Index page must show that the service stopped while it is
+    /// T10: the Service page must show that the service stopped while it is
     /// open, so the poll it starts goes on through the failure; the list
     /// keeps its rows, as a failed status request always does (DESIGN.md:
     /// Requests).
     #[test]
-    fn t10_a_failure_while_settings_shows_the_index_page_keeps_the_poll() {
+    fn t10_a_failure_while_settings_shows_the_service_page_keeps_the_poll() {
         let mut model = showing(10);
         assert!(!model.polls_status(false));
-        model.show_settings_page(Some(SettingsPage::Index));
+        model.show_settings_page(Some(SettingsPage::Service));
         assert!(model.polls_status(false), "the page follows the service");
         let ask = model.status_needed().expect("no status request runs");
         let stopped = DaemonFailure::NotRunning(NotRunning::Stopped);
@@ -6399,10 +6441,15 @@ pub(crate) mod tests {
                 ]
             }
         );
-        assert_eq!(
-            captions::IndexCaptions::new(&model, &English, &|_| None).service,
-            english().text("failure.stopped")
-        );
+        let answer = |model: &Model| {
+            let pages = captions::ServicePages {
+                model,
+                strings: &english(),
+                numbers: &English,
+            };
+            pages.service().answer.title
+        };
+        assert_eq!(answer(&model), "Stopped");
         assert_eq!(
             captions::index_status(&model),
             english().text("failure.stopped"),
@@ -6414,6 +6461,7 @@ pub(crate) mod tests {
         // poll ends with the page.
         let ask = model.status_needed().expect("no status request runs");
         model.accept(status(&ask, VolumePhase::Live));
+        assert_eq!(answer(&model), "Running");
         model.show_settings_page(None);
         assert!(!model.polls_status(false));
     }
@@ -6478,9 +6526,7 @@ pub(crate) mod tests {
                 state: FixState::Ended(SetupResult::UpToDate),
             }
         );
-        model.failure = Some(DaemonFailure::TooOld {
-            programs: Programs::UNKNOWN,
-        });
+        model.failure = Some(DaemonFailure::TooOld);
         check(&mut model);
         assert!(model.fix().confirming().is_some());
     }
@@ -6689,7 +6735,7 @@ pub(crate) mod tests {
     }
 
     /// A count that arrives after the Include settings changed again, or
-    /// after Settings closed, never shows as the preview's "After OK".
+    /// after Settings closed, never shows as the page's "After OK".
     #[test]
     fn a_stale_include_count_is_never_shown() {
         let mut model = showing(10);

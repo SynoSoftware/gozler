@@ -18,7 +18,7 @@ use super::controls::{Button, ListView, TreeItem, has_image, send};
 use super::gdi::{Font, StaticColors, TextMeter, icons_shown};
 use super::notify::DispInfo;
 use super::{Hwnd, wide};
-use crate::core::captions::{ButtonIcon, DialogCaptions, DialogItem};
+use crate::core::captions::{ButtonIcon, DialogCaptions, DialogItem, SETTINGS_NOTES};
 use crate::core::commands::Keystroke;
 use crate::core::glyph::Glyph;
 use crate::core::ids::{ControlId, DialogId};
@@ -40,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, EN_UPDATE, EndDialog, EnumChildWindows, GWL_STYLE,
     GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, IDOK, MINMAXINFO, MapDialogRect,
     SendMessageW, SetWindowLongPtrW, WINDOW_LONG_PTR_INDEX, WM_COMMAND, WM_CONTEXTMENU,
-    WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETMINMAXINFO, WM_INITDIALOG,
-    WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_SYSCOLORCHANGE, WM_TIMER,
+    WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO,
+    WM_INITDIALOG, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_SYSCOLORCHANGE, WM_TIMER,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -237,10 +237,11 @@ pub(crate) trait DialogProc {
     fn keeps_width(&self, _id: u16) -> bool {
         false
     }
-    /// Draws again the icons that the dialog set itself, in the new text
-    /// colour, after the system colours or light and dark changed. The
-    /// captions' button icons and the Clear icons are drawn again already.
-    fn colors_changed(&self, _dialog: Hwnd) {}
+    /// Draws again the icons that the dialog set itself, in the text colour
+    /// and at the DPI of now, after the system colours, light and dark or the
+    /// dialog's DPI changed. The captions' button icons and the Clear icons
+    /// are drawn again already.
+    fn icons_outdated(&self, _dialog: Hwnd) {}
 }
 
 /// How a dialog ended.
@@ -429,13 +430,21 @@ unsafe extern "system" fn procedure<D: DialogProc>(
             // A dialog procedure answers these with the brush itself.
             return control_colors(msg, wparam, lparam);
         }
-        WM_SYSCOLORCHANGE => {
-            // The button icons are in the text colour of when they were set.
+        WM_DPICHANGED => {
+            // The answer 0 leaves the message to the dialog manager, which
+            // then scales the dialog, its controls and their fonts. The icons
+            // are drawn again after that.
+            dialog.post_deferred();
+            return 0;
+        }
+        WM_SYSCOLORCHANGE | super::window::DEFERRED => {
+            // The button icons are in the text colour and at the DPI of when
+            // they were set.
             show_glyphs(dialog, running.captions);
             for control in descendants(dialog) {
                 show_clear_glyph(control, running.state);
             }
-            running.state.colors_changed(dialog);
+            running.state.icons_outdated(dialog);
             return 0;
         }
         WM_COMMAND => {
@@ -482,9 +491,12 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                         cell.set_text(&text);
                     }
                     let row = usize::try_from(cell.row()).unwrap_or(usize::MAX);
-                    if cell.wants_image() {
+                    // Only for the row: with an answer for another cell,
+                    // even none, the list keeps an icon's space there.
+                    if cell.wants_image() && cell.column() == 0 {
                         cell.set_image(running.state.row_icon(id, row));
                     }
+                    cell.close_icon_space();
                     if cell.wants_box() {
                         cell.set_box(running.state.row_box(id, row));
                     }
@@ -1099,10 +1111,15 @@ impl Children {
 }
 
 /// A dialog's or a page's answer to a `WM_CTLCOLOR*` message: a divider's
-/// brush, which fills it, and otherwise dark mode's colours.
+/// brush, which fills it, a note's muted text, and otherwise dark mode's
+/// colours.
 fn control_colors(message: u32, wparam: WPARAM, lparam: LPARAM) -> isize {
-    if control_id(Hwnd(HWND(lparam.0 as *mut _))) == ControlId::Divider.id() {
+    let id = control_id(Hwnd(HWND(lparam.0 as *mut _)));
+    if id == ControlId::Divider.id() {
         return StaticColors::from_wparam(wparam).divider().0;
+    }
+    if SETTINGS_NOTES.iter().any(|note| note.id() == id) {
+        return StaticColors::from_wparam(wparam).note().0;
     }
     super::dark::answer(message, wparam, lparam, super::dark::Ground::Window)
         .map_or(0, |answer| answer.0)
@@ -1148,24 +1165,6 @@ fn is_push_button(control: Hwnd) -> bool {
 fn button_type(button: Hwnd) -> i32 {
     // SAFETY: plain values.
     unsafe { GetWindowLongPtrW(button.0, GWL_STYLE) as i32 & BS_TYPEMASK }
-}
-
-/// Narrows the link control `link` to its text, keeping its right edge,
-/// and gives the control `text` on the same line the width up to the link,
-/// less the 4 DLU between related controls.
-pub(crate) fn fit_link(link: Hwnd, text: Hwnd) {
-    let parent = link.parent();
-    let Ok(font) = Font::of(parent) else {
-        return;
-    };
-    let caption = link.text().replace("<a>", "").replace("</a>", "");
-    let (link_rect, text_rect) = layout::link_beside(
-        link.rect_in(parent),
-        TextMeter::new(&font).width(&caption),
-        text.rect_in(parent),
-        horizontal_units(parent, 4),
-    );
-    super::move_children(&[(link, link_rect), (text, text_rect)]);
 }
 
 /// `units` horizontal dialog units of `dialog`, in pixels.

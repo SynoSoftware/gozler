@@ -25,9 +25,10 @@ pub(crate) use panels::{
 };
 pub(crate) use search::{ListCaption, header, list_message};
 pub(crate) use settings::{
-    IndexCaptions, SETTINGS_GROUPS, disk_rows, disks_empty_text, service_report, settings_job,
-    settings_page_hits, settings_pages_matching, settings_status_view, settings_status_widest,
-    with_mounts,
+    Answer, CONDITION_ICONS, SETTINGS_GROUPS, SETTINGS_NOTES, STATE_ICONS, ServiceCaptions,
+    ServicePages, TableRow, VISIBILITY_ICONS, account_row, disk_rows, disks_empty_text,
+    service_report, settings_job, settings_page_hits, settings_pages_matching,
+    settings_status_view, settings_status_widest, visibility_cell, with_mounts,
 };
 pub(crate) use status::{
     IndexingCaption, JobCaption, JobProgress, MEMORY_FIGURES, MemoryCaptions, MemoryWidest,
@@ -195,9 +196,9 @@ const BUTTON_GLYPHS: &[(&str, Glyph)] = &[
     ("settings.apply", Glyph::Save),
     ("settings.reset", Glyph::Undo),
     ("settings.reset_all", Glyph::Undo),
-    ("settings_context_menu.browse", Glyph::FolderOpen),
-    ("settings_include.modify", Glyph::Edit),
-    ("settings_index.report", Glyph::Document),
+    ("button.browse", Glyph::FolderOpen),
+    ("settings_index.modify", Glyph::Edit),
+    ("settings_service.report", Glyph::Document),
     ("settings_keyboard.add", Glyph::Add),
     ("settings_keyboard.edit", Glyph::Edit),
     ("settings_keyboard.remove", Glyph::Remove),
@@ -336,7 +337,7 @@ impl CaptionTable {
                     (Control(C::TransferStaysLabel), "transfer.stays"),
                     (Control(C::TransferUsesLabel), "transfer.uses"),
                     (Control(C::TransferWaitsLabel), "transfer.waits"),
-                    (Control(C::TransferBrowse), "settings_context_menu.browse"),
+                    (Control(C::TransferBrowse), "button.browse"),
                     (Control(C::TransferMirror), "transfer.mirror"),
                     (Control(C::TransferSync), "transfer.sync"),
                     (Ok, "file_operations.copy"),
@@ -499,11 +500,8 @@ impl CaptionTable {
                     (Control(C::SyncCompare), "sync.compare"),
                 ],
                 plain: &[
-                    (Control(C::SyncSourceBrowse), "settings_context_menu.browse"),
-                    (
-                        Control(C::SyncDestinationBrowse),
-                        "settings_context_menu.browse",
-                    ),
+                    (Control(C::SyncSourceBrowse), "button.browse"),
+                    (Control(C::SyncDestinationBrowse), "button.browse"),
                     (Control(C::SyncDirection), "sync.direction"),
                     (Control(C::SyncHint), "sync.initial"),
                     (Ok, "sync.synchronize"),
@@ -531,15 +529,6 @@ impl CaptionTable {
                         "settings_general.language",
                     ),
                     (Control(C::GeneralThemeLabel), "settings_general.theme"),
-                    (Control(C::GeneralSizesLabel), "settings_general.sizes"),
-                    (Control(C::GeneralDatesLabel), "settings_general.dates"),
-                    (Control(C::GeneralSignIn), "settings_general.sign_in"),
-                    (Control(C::GeneralUpdates), "settings_general.updates"),
-                    (
-                        Control(C::GeneralKeepRunning),
-                        "settings_general.keep_running",
-                    ),
-                    (Control(C::GeneralOneWindow), "settings_general.one_window"),
                     (Control(C::GeneralShowIcons), "settings_general.show_icons"),
                     (
                         Control(C::GeneralShowMemory),
@@ -549,105 +538,24 @@ impl CaptionTable {
                         Control(C::GeneralShowKeyBar),
                         "settings_general.show_key_bar",
                     ),
+                    (Control(C::GeneralSizesLabel), "settings_general.sizes"),
+                    (Control(C::GeneralDatesLabel), "settings_general.dates"),
+                    (Control(C::GeneralSignIn), "settings_general.sign_in"),
+                    (Control(C::GeneralUpdates), "settings_general.updates"),
+                    (Control(C::GeneralOneWindow), "settings_general.one_window"),
+                    (
+                        Control(C::GeneralKeepRunning),
+                        "settings_general.keep_running",
+                    ),
                     (Control(C::GeneralRestore), "settings.reset"),
-                    (
-                        Control(C::GeneralSelectFiles),
-                        "settings_general.select_files",
-                    ),
-                    (
-                        Control(C::GeneralSelectFolders),
-                        "settings_general.select_folders",
-                    ),
                 ],
                 plain: &[
                     (Control(C::GeneralHeading), "settings.general"),
                     (Control(C::GeneralDisplay), "settings_general.display"),
+                    (Control(C::GeneralShow), "settings_general.show"),
                     (Control(C::GeneralFormats), "settings_general.formats"),
                     (Control(C::GeneralStarting), "settings_general.starting"),
-                    (Control(C::GeneralSelection), "settings_general.selection"),
-                ],
-            },
-            // The item group's caption names the selected item, which the
-            // page sets.
-            DialogId::SettingsContextMenu => CaptionTable {
-                title: "settings.context_menu",
-                keyed: &[
-                    (
-                        Control(C::ContextMenuItemsLabel),
-                        "settings_context_menu.items_label",
-                    ),
-                    (Control(C::ContextMenuShow), "settings_context_menu.show"),
-                    (
-                        Control(C::ContextMenuShowWithShift),
-                        "settings_context_menu.show_with_shift",
-                    ),
-                    (Control(C::ContextMenuHide), "settings_context_menu.hide"),
-                    (
-                        Control(C::ContextMenuOpenFoldersLabel),
-                        "settings_context_menu.open_folders",
-                    ),
-                    (
-                        Control(C::ContextMenuOpenFilesLabel),
-                        "settings_context_menu.open_files",
-                    ),
-                    (
-                        Control(C::ContextMenuOpenLocationLabel),
-                        "settings_context_menu.open_file_location",
-                    ),
-                    (
-                        Control(C::ContextMenuExternalViewerLabel),
-                        "settings_context_menu.external_viewer",
-                    ),
-                    (
-                        Control(C::ContextMenuEditorLabel),
-                        "settings_context_menu.editor",
-                    ),
-                    (
-                        Control(C::ContextMenuCompareToolLabel),
-                        "settings_context_menu.compare_tool",
-                    ),
-                    (Control(C::ContextMenuRestore), "settings.reset"),
-                ],
-                plain: &[
-                    (Control(C::ContextMenuHeading), "settings.context_menu"),
-                    (
-                        Control(C::ContextMenuOpenGroup),
-                        "settings_context_menu.open_with",
-                    ),
-                    // One letter cannot name six buttons (DESIGN.md: The
-                    // Context menu page).
-                    (
-                        Control(C::ContextMenuOpenFoldersBrowse),
-                        "settings_context_menu.browse",
-                    ),
-                    (
-                        Control(C::ContextMenuOpenFilesBrowse),
-                        "settings_context_menu.browse",
-                    ),
-                    (
-                        Control(C::ContextMenuOpenLocationBrowse),
-                        "settings_context_menu.browse",
-                    ),
-                    (
-                        Control(C::ContextMenuExternalViewerBrowse),
-                        "settings_context_menu.browse",
-                    ),
-                    (
-                        Control(C::ContextMenuEditorBrowse),
-                        "settings_context_menu.browse",
-                    ),
-                    (
-                        Control(C::ContextMenuCompareToolBrowse),
-                        "settings_context_menu.browse",
-                    ),
-                    (
-                        Control(C::ContextMenuCommandHint),
-                        "settings_context_menu.command_hint",
-                    ),
-                    (
-                        Control(C::ContextMenuTotalCommander),
-                        "settings_context_menu.total_commander",
-                    ),
+                    (Control(C::GeneralClosing), "settings_general.closing"),
                 ],
             },
             DialogId::SettingsSearch => CaptionTable {
@@ -663,14 +571,78 @@ impl CaptionTable {
                         Control(C::SearchSelectOnActivate),
                         "settings_search.select_on_activate",
                     ),
+                    (
+                        Control(C::SearchOpenFoldersLabel),
+                        "settings_search.open_folders",
+                    ),
+                    (
+                        Control(C::SearchOpenFilesLabel),
+                        "settings_search.open_files",
+                    ),
+                    (
+                        Control(C::SearchOpenLocationLabel),
+                        "settings_search.open_file_location",
+                    ),
                     (Control(C::SearchRestore), "settings.reset"),
                 ],
                 plain: &[
                     (Control(C::SearchHeading), "settings.search"),
                     (Control(C::SearchBoxGroup), "settings_search.search_box"),
-                    (Control(C::SearchResultsGroup), "settings_search.results"),
-                    (Control(C::SearchOpenNote), "settings_search.open_note"),
+                    (Control(C::SearchSelectGroup), "settings_search.select_text"),
+                    (Control(C::SearchOpenGroup), "settings_search.open_with"),
+                    // One letter cannot name three buttons (DESIGN.md: The Search
+                    // page).
+                    (Control(C::SearchOpenFoldersBrowse), "button.browse"),
+                    (Control(C::SearchOpenFilesBrowse), "button.browse"),
+                    (Control(C::SearchOpenLocationBrowse), "button.browse"),
+                    (
+                        Control(C::SearchTotalCommander),
+                        "settings_search.total_commander",
+                    ),
                 ],
+            },
+            // The page sets the note beside the drop-down list, which shows for one
+            // of its choices.
+            DialogId::SettingsFiles => CaptionTable {
+                title: "settings.files",
+                keyed: &[
+                    (Control(C::FilesPolicyLabel), "transfer.existing"),
+                    (Control(C::FilesViewerLabel), "settings_files.viewer"),
+                    (Control(C::FilesEditorLabel), "settings_files.editor"),
+                    (Control(C::FilesCompareLabel), "settings_files.compare_tool"),
+                    (Control(C::FilesSelectFiles), "settings_files.select_files"),
+                    (
+                        Control(C::FilesSelectFolders),
+                        "settings_files.select_folders",
+                    ),
+                    (Control(C::FilesRestore), "settings.reset"),
+                ],
+                plain: &[
+                    (Control(C::FilesHeading), "settings.files"),
+                    (Control(C::FilesCopyGroup), "settings_files.copy_and_move"),
+                    (
+                        Control(C::FilesProgramsGroup),
+                        "settings_files.other_programs",
+                    ),
+                    (Control(C::FilesViewerBrowse), "button.browse"),
+                    (Control(C::FilesEditorBrowse), "button.browse"),
+                    (Control(C::FilesCompareBrowse), "button.browse"),
+                    (Control(C::FilesSelectGroup), "settings_files.num_keys"),
+                ],
+            },
+            // The item group's title names the selected item, which the page sets.
+            DialogId::SettingsContextMenu => CaptionTable {
+                title: "settings.context_menu",
+                keyed: &[
+                    (Control(C::ContextMenuShow), "settings_context_menu.shown"),
+                    (
+                        Control(C::ContextMenuShowWithShift),
+                        "settings_context_menu.with_shift",
+                    ),
+                    (Control(C::ContextMenuHide), "settings_context_menu.hidden"),
+                    (Control(C::ContextMenuRestore), "settings.reset"),
+                ],
+                plain: &[(Control(C::ContextMenuHeading), "settings.context_menu")],
             },
             DialogId::SettingsKeyboard => CaptionTable {
                 title: "settings.keyboard",
@@ -684,7 +656,6 @@ impl CaptionTable {
                         "settings_keyboard.commander_shortcut",
                     ),
                     (Control(C::KeyboardFilterLabel), "settings_keyboard.filter"),
-                    (Control(C::KeyboardKeysLabel), "settings_keyboard.keys"),
                     (Control(C::KeyboardAdd), "settings_keyboard.add"),
                     (Control(C::KeyboardEdit), "settings_keyboard.edit"),
                     (Control(C::KeyboardRemove), "settings_keyboard.remove"),
@@ -702,58 +673,11 @@ impl CaptionTable {
                         Control(C::KeyboardCommandsGroup),
                         "settings_keyboard.commands",
                     ),
-                ],
-            },
-            DialogId::SettingsIndex => CaptionTable {
-                title: "settings.index",
-                keyed: &[
-                    (Control(C::IndexRebuild), "settings_index.rebuild"),
-                    (Control(C::IndexReport), "settings_index.report"),
+                    // It names the selected command once there is one.
                     (
-                        Control(C::IndexDatesCreated),
-                        "settings_index.dates_created",
+                        Control(C::KeyboardKeysLabel),
+                        "settings_keyboard.keys_column",
                     ),
-                ],
-                plain: &[
-                    (Control(C::IndexHeading), "settings.index"),
-                    (Control(C::IndexDrivesGroup), "settings_index.drives"),
-                    (Control(C::IndexHoldsGroup), "settings_index.holds"),
-                    (Control(C::IndexHolds), "settings_index.holds_text"),
-                    (
-                        Control(C::IndexDatesCreatedNote),
-                        "settings_index.dates_created_note",
-                    ),
-                    (Control(C::IndexServiceGroup), "settings_index.service"),
-                    (
-                        Control(C::IndexServiceProgramLabel),
-                        "settings_index.service_program",
-                    ),
-                    (Control(C::IndexBesideLabel), "settings_index.beside"),
-                ],
-            },
-            DialogId::SettingsInclude => CaptionTable {
-                title: "settings.include",
-                keyed: &[
-                    (
-                        Control(C::IncludeFoldersLabel),
-                        "settings_include.folders_label",
-                    ),
-                    (Control(C::IncludeModify), "settings_include.modify"),
-                    (Control(C::IncludeNewDrives), "settings_include.new_drives"),
-                    (
-                        Control(C::IncludeNamesLabel),
-                        "settings_include.names_label",
-                    ),
-                    (Control(C::IncludeHidden), "settings_include.hidden"),
-                    (Control(C::IncludeSystem), "settings_include.system"),
-                    (Control(C::IncludeRestore), "settings.reset"),
-                ],
-                plain: &[
-                    (Control(C::IncludeHeading), "settings.include"),
-                    (Control(C::IncludeAdminNote), "settings.admin_note"),
-                    (Control(C::IncludeFoldersGroup), "settings_include.folders"),
-                    (Control(C::IncludeNamesGroup), "settings_include.names"),
-                    (Control(C::IncludeNamesHint), "settings_include.names_hint"),
                 ],
             },
             DialogId::SettingsSsdWear => CaptionTable {
@@ -783,6 +707,7 @@ impl CaptionTable {
                 ],
                 plain: &[
                     (Control(C::SsdWearHeading), "settings.ssd_wear"),
+                    (Control(C::SsdWearWarnGroup), "settings_ssd_wear.warn_me"),
                     (
                         Control(C::SsdWearFileWritesUnit),
                         "settings_ssd_wear.per_hour",
@@ -810,6 +735,44 @@ impl CaptionTable {
                     (Control(C::SsdWearDisksGroup), "settings_ssd_wear.disks"),
                 ],
             },
+            DialogId::SettingsIndex => CaptionTable {
+                title: "settings.index",
+                keyed: &[
+                    (Control(C::IndexRebuild), "settings_index.rebuild"),
+                    (Control(C::IndexModify), "settings_index.modify"),
+                    (Control(C::IndexNewDrives), "settings_index.new_drives"),
+                    (Control(C::IndexHidden), "settings_index.hidden"),
+                    (Control(C::IndexSystem), "settings_index.system"),
+                    (Control(C::IndexNamesLabel), "settings_index.names"),
+                    (
+                        Control(C::IndexDatesCreated),
+                        "settings_index.dates_created",
+                    ),
+                    (Control(C::IndexRestore), "settings.reset"),
+                ],
+                plain: &[
+                    (Control(C::IndexHeading), "settings.index"),
+                    (Control(C::IndexAdminNote), "settings.admin_note"),
+                    (Control(C::IndexDrivesGroup), "settings_index.drives"),
+                    (Control(C::IndexLeaveOutGroup), "settings_index.leave_out"),
+                    (Control(C::IndexAlsoGroup), "settings_index.also"),
+                    (
+                        Control(C::IndexDatesCreatedNote),
+                        "settings_index.dates_created_note",
+                    ),
+                ],
+            },
+            DialogId::SettingsService => CaptionTable {
+                title: "settings.service",
+                keyed: &[(Control(C::ServiceReport), "settings_service.report")],
+                plain: &[
+                    (Control(C::ServiceHeading), "settings.service"),
+                    (
+                        Control(C::ServiceProgramsGroup),
+                        "settings_service.programs",
+                    ),
+                ],
+            },
             DialogId::SettingsVisibility => CaptionTable {
                 title: "settings.visibility",
                 keyed: &[
@@ -823,112 +786,7 @@ impl CaptionTable {
                 plain: &[
                     (Control(C::VisibilityHeading), "settings.visibility"),
                     (Control(C::VisibilityAdminNote), "settings.admin_note"),
-                    (Control(C::VisibilityGroup), "settings_visibility.list"),
-                    (Control(C::VisibilityNote), "settings_visibility.note"),
-                ],
-            },
-            DialogId::SettingsFileOperations => CaptionTable {
-                title: "settings.file_operations",
-                keyed: &[
-                    (Control(C::FileOperationsPolicyLabel), "copy_policy.label"),
-                    (
-                        Control(C::SpeedTransfersLabel),
-                        "settings_file_operations.transfers_per_device",
-                    ),
-                    (Control(C::FileOperationsRestore), "settings.reset"),
-                ],
-                plain: &[
-                    (
-                        Control(C::FileOperationsSettingsHeading),
-                        "settings.file_operations",
-                    ),
-                    (Control(C::FileOperationsPolicyHint), "copy_policy.hint"),
-                ],
-            },
-            DialogId::SettingsPerformance => CaptionTable {
-                title: "settings.performance",
-                keyed: &[
-                    (
-                        Control(C::SpeedPresetLabel),
-                        "settings_file_operations.speed",
-                    ),
-                    (
-                        Control(C::SpeedLargeFileLimitLabel),
-                        "settings_file_operations.large_file_limit",
-                    ),
-                    (
-                        Control(C::SpeedLargeBetweenSsdsLabel),
-                        "settings_file_operations.large_between_ssds",
-                    ),
-                    (
-                        Control(C::SpeedHardDiskLabel),
-                        "settings_file_operations.hard_disk",
-                    ),
-                    (
-                        Control(C::SpeedWorkersSsdLabel),
-                        "settings_file_operations.workers_ssd",
-                    ),
-                    (
-                        Control(C::SpeedWorkersUsbLabel),
-                        "settings_file_operations.workers_usb",
-                    ),
-                    (
-                        Control(C::SpeedWorkersHardDiskLabel),
-                        "settings_file_operations.workers_hard_disk",
-                    ),
-                    (
-                        Control(C::SpeedWorkersShareLabel),
-                        "settings_file_operations.workers_share",
-                    ),
-                    (
-                        Control(C::SpeedRingSsdLabel),
-                        "settings_file_operations.ring_ssd",
-                    ),
-                    (
-                        Control(C::SpeedRingHardDiskLabel),
-                        "settings_file_operations.ring_hard_disk",
-                    ),
-                    (
-                        Control(C::SpeedDeleteWorkersLabel),
-                        "settings_file_operations.delete_workers",
-                    ),
-                    (
-                        Control(C::SpeedPerProcessor),
-                        "settings_file_operations.per_processor",
-                    ),
-                    (Control(C::SpeedRestore), "settings.reset"),
-                ],
-                plain: &[
-                    (Control(C::SpeedHeading), "settings.performance"),
-                    (
-                        Control(C::SpeedCopyingGroup),
-                        "settings_file_operations.copying",
-                    ),
-                    (
-                        Control(C::SpeedLargeFileLimitUnit),
-                        "settings_file_operations.mib",
-                    ),
-                    (
-                        Control(C::SpeedWorkersLabel),
-                        "settings_file_operations.workers",
-                    ),
-                    (Control(C::SpeedRingGroup), "settings_file_operations.ring"),
-                    (
-                        Control(C::SpeedDeleteGroup),
-                        "settings_file_operations.deleting",
-                    ),
-                    (
-                        Control(C::SpeedBlockSizeLabel),
-                        "settings_file_operations.block_size",
-                    ),
-                    (
-                        Control(C::SpeedInFlightLabel),
-                        "settings_file_operations.in_flight",
-                    ),
-                    (
-                        Control(C::SpeedBufferLabel),
-                        "settings_file_operations.buffer",
-                    ),
+                    (Control(C::VisibilityGroup), "settings_visibility.who"),
                 ],
             },
             DialogId::IndexedFolders => CaptionTable {
@@ -1004,14 +862,13 @@ impl CaptionTable {
         match dialog {
             DialogId::SettingsGeneral
             | DialogId::SettingsSearch
+            | DialogId::SettingsFiles
             | DialogId::SettingsContextMenu
             | DialogId::SettingsKeyboard
-            | DialogId::SettingsIndex
             | DialogId::SettingsSsdWear
-            | DialogId::SettingsInclude
-            | DialogId::SettingsVisibility
-            | DialogId::SettingsFileOperations
-            | DialogId::SettingsPerformance => Some(DialogId::Settings),
+            | DialogId::SettingsIndex
+            | DialogId::SettingsService
+            | DialogId::SettingsVisibility => Some(DialogId::Settings),
             DialogId::About
             | DialogId::SearchSyntax
             | DialogId::CustomDate
@@ -1042,7 +899,7 @@ impl CaptionTable {
     }
 }
 
-/// A button of the list's message or of the Service group.
+/// A button of the list's message or of Settings > Service.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MessageButton {
     pub(crate) label: String,
@@ -1052,8 +909,9 @@ pub(crate) struct MessageButton {
 }
 
 impl MessageButton {
-    fn new(model: &Model, button: &ListButton) -> MessageButton {
-        let strings = model.strings();
+    /// `strings` is the language of the window that shows the button: Settings
+    /// keeps its own until it closes.
+    fn new(model: &Model, strings: &Strings, button: &ListButton) -> MessageButton {
         let key = model.button_label(button);
         MessageButton {
             label: strings.text(key).to_owned(),
@@ -1540,7 +1398,7 @@ pub(crate) fn failure_text(strings: &Strings, failure: &DaemonFailure) -> String
         },
         DaemonFailure::NotReady => strings.text("failure.not_ready").to_owned(),
         DaemonFailure::NotGozler => strings.text("failure.not_gozler").to_owned(),
-        DaemonFailure::TooOld { .. } => strings.text("failure.too_old").to_owned(),
+        DaemonFailure::TooOld => strings.text("failure.too_old").to_owned(),
         DaemonFailure::Refused { detail } => strings.format("failure.refused", &[detail]),
         DaemonFailure::Unreadable { part } => strings.format("failure.unreadable", &[part]),
         DaemonFailure::Lost => strings.text("failure.lost").to_owned(),
@@ -1577,16 +1435,15 @@ mod tests {
                         language.tag
                     );
                 }
-                // The Service group shows the fix buttons that show
-                // together.
-                if dialog == DialogId::SettingsIndex {
+                // The Service page shows the fix buttons that show together.
+                if dialog == DialogId::SettingsService {
                     for shown in Fix::label_groups() {
                         let mut keys = keys.clone();
                         for (key, _) in shown {
                             let caption = strings.text(key);
                             assert!(
                                 access_key(caption).is_some_and(|k| keys.insert(k)),
-                                "{}: {caption} on the Index page has no access key, or one \
+                                "{}: {caption} on the Service page has no access key, or one \
                                  the dialog already uses",
                                 language.tag
                             );

@@ -2,7 +2,7 @@
 //! while this group retains only their submitted prefixes and execution state.
 
 use super::{Surface, local_service};
-use crate::core::fetch::{DaemonFailure, LocalService, Programs};
+use crate::core::fetch::{DaemonFailure, LocalService};
 use crate::core::settings::{Changes, SeeEveryFile, Settings};
 use crate::core::work::{Id, Replacement, Retirement, Waiting};
 use crate::win::wake::OpenWaker;
@@ -440,7 +440,7 @@ fn read_disks(
 ) -> Result<Vec<Disk>, Box<DaemonFailure>> {
     Client::connect(PIPE_NAME, true, cancel.clone())
         .and_then(|mut client| client.disk_health())
-        .map_err(|error| Box::new(super::requests::failure(error, &Programs::UNKNOWN)))
+        .map_err(|error| Box::new(super::requests::failure(error)))
 }
 
 fn read_labels(

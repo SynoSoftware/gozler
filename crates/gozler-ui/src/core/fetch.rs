@@ -55,7 +55,7 @@ pub(crate) enum Purpose {
     /// Settings' search for a program, which the Use Total Commander link
     /// sends.
     Program,
-    /// Settings > Include's preview count.
+    /// Settings > Index's count of the entries kept after OK.
     IncludeCount,
     /// Telling the service that the Include settings are saved; apart from
     /// the count, so a new count never cancels it.
@@ -433,9 +433,8 @@ pub(crate) enum Outcome {
     IncludedCount(u64),
     /// The reply to [`Ask::SettingsSaved`].
     SettingsApplied,
-    /// The service's status, its version, and the gozlerd.exe files around
-    /// it.
-    Status(DaemonStatus, String, Box<Programs>),
+    /// The service's status and its version.
+    Status(DaemonStatus, String),
     /// The rows an export has written so far.
     ExportProgress {
         rows: u64,
@@ -581,9 +580,7 @@ pub(crate) enum DaemonFailure {
     /// The pipe's server is not the elevated gozler service.
     NotGozler,
     /// The service is older than the window.
-    TooOld {
-        programs: Programs,
-    },
+    TooOld,
     /// The service refused the request; `detail` is its English text.
     Refused {
         detail: String,
@@ -598,8 +595,8 @@ pub(crate) enum DaemonFailure {
 }
 
 /// The program the service's configuration names and the gozlerd.exe
-/// beside the window, which Settings > Index shows, and what Use local makes
-/// of them (DESIGN.md: The Drives and service page).
+/// beside the window, which Settings > Service shows, and what Use local
+/// makes of them (DESIGN.md: The Service page).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Programs {
     pub(crate) local: Local,
@@ -702,7 +699,7 @@ impl DaemonFailure {
         match self {
             DaemonFailure::NotRunning(_)
             | DaemonFailure::NotReady
-            | DaemonFailure::TooOld { .. }
+            | DaemonFailure::TooOld
             | DaemonFailure::Lost => true,
             DaemonFailure::NotGozler
             | DaemonFailure::Refused { .. }
