@@ -2403,8 +2403,8 @@ failed at every run (`Review::unplaced`), so the person can rename it. Mirror
 then deletes nothing. The other one gets no number in its name, as a copy
 would give it: each run would add one more file, and an edited file could not
 be told from the person's own `Readme (2).txt`. The comparison
-ends only when a root went away. An extra that changes while the comparison
-runs stays.
+ends only when a root went away. An extra that changes after its folder was
+listed stays, and the result lists it.
 
 Mirror and Sync of the Copy to folder dialog start without a look at the
 comparison. When the source is empty, Mirror would delete everything there, and
@@ -2412,21 +2412,43 @@ the folder where a drive was mounted is empty while the drive is away. The
 operation then waits at its comparison. Continue on the File operations page
 opens that comparison in the Synchronize dialog, where the person starts it.
 
+The copy reads only the folders in which the comparison found something to
+copy (`idle` in `sync/windows.rs`): an entry to add or replace, or one that
+cannot be read. It lists those folders again, as any copy does, so it also
+copies a file that changed in them after the comparison. A copy of the other
+folders would read both trees a second time only to pass every entry, so the
+copy leaves each of them out, and each entry directly in the source folder that
+holds nothing to copy. When nothing is left, it does not run. A file that
+changes in such a folder after the comparison is copied by the next
+synchronization.
+
 Synchronization keeps destination-only entries by default. Mirror permanently
 deletes only approved extras, and only when every entry of the source stands
-at the destination (`Review::verify_output`, from a new listing of each folder,
-and through relative no-follow opens for what the listing does not show as
-expected). A file that is missing there can be an extra's data under a new name,
-and the extra is then its only copy there; so when a file is missing, every
-extra stays and the result lists that (`Reason::ExtrasKept`). A file that
+at the destination. The comparison itself saw the unchanged ones there, so
+`Review::verify_output` looks only for those that the copy had to write: from a
+new listing of their folders, and through relative no-follow opens for what the
+listing does not show as expected. So when the copy had nothing to write,
+Mirror reads the destination once, as Robocopy does. A file that is missing
+there can be an extra's data under a new name, and the extra is then its only
+copy there; so when a file is missing, every extra stays and the result lists that (`Reason::ExtrasKept`). A file that
 changed after the comparison, such as a log, or that is locked, stands there as
 an older version and stops no deletion. An entry of another kind in the place
 of a required one stops them all. Each candidate is then
-checked again for source absence and unchanged destination identity, kind,
-size and last-write time on the handle being deleted. Extra folders go only
+checked again for source absence and unchanged kind, size and last-write time
+on the handle being deleted. One request answers for the kind, the size and the
+time (`Entry::stat_attributes`). Its identity is not checked: size and
+last-write time are what the comparison itself calls an unchanged file by, the
+identity costs several requests for each extra, and rsync and Robocopy delete
+an extra by its name alone. The change time is no substitute, because deleting
+one hard link of a file moves it for the others. Extra folders go only
 when their approved descendants are gone and they are empty, so newly arrived
 children survive. Both chosen root bindings are checked before verification
-and every deletion retry. These checks are point-in-time observations, not a
+and once before the extras of each depth are deleted, which is enough because
+each delete goes through the handle of the destination root. A thread opens a folder
+once, at the source and at the destination, and opens each extra in it, as a
+delete opens the entries of a folder (D1). So an extra costs no round trip for
+the folders on the way to it, and a folder with many extras is divided among
+the threads (`pieces`). These checks are point-in-time observations, not a
 filesystem snapshot. Copy output uses the existing path-based executors and
 does not lock intermediate names against replacement.
 
@@ -3589,10 +3611,11 @@ checks source absence and unchanged identity/metadata on the same handle it
 deletes; extra folders are removed only if empty. It never recursively deletes
 new children. Failed required copies or cancellation prevent starting the
 deletion phase. On a share each open is a round trip, so the comparison lists
-the folders of a root, and opens its extras, on several threads, and Mirror
+the folders of a root on several threads, and Mirror
 removes the extras of one depth on several threads: as many as a delete uses,
-and one on a drive that seeks (`Root::threads`). Each extra still gets every
-check. These are
+and one when the destination is a drive that seeks (`Root::threads`). The
+source answers one lookup for each extra, in a folder that is open, so its
+drive does not limit them. Each extra still gets every check. These are
 point-in-time checks; ordinary copy remains path-based and does not lock
 intermediate names. Overall synchronization progress uses processed entries,
 including approved deletions; current-copy progress still uses bytes.

@@ -17,7 +17,8 @@ use core::ptr;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile,
+    FILE_NETWORK_OPEN_INFORMATION, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileNetworkOpenInformation, NtOpenFile, NtQueryInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_NO_MORE_FILES,
@@ -196,7 +197,8 @@ fn open(path: &[u16], access: Access, reparse: Reparse, share: u32) -> Result<En
 }
 
 impl Entry {
-    /// Opens `name`, one component without a separator, in this folder.
+    /// Opens `name` in this folder. A name of several components follows the
+    /// links on the way to the last one, whatever `reparse` says.
     pub fn open_child(
         &self,
         name: &[u16],
@@ -371,8 +373,45 @@ impl Entry {
         self.0.as_handle() as isize
     }
 
-    /// The entry's size and last write time, as a listing gives them.
+    /// The entry's size and last write time, as a listing gives them. Windows
+    /// answers its two questions without a request to the drive when the
+    /// entry was opened for synchronous use, as a copy opens its files.
     pub fn stat(&self) -> Result<EntryStat, WinError> {
+        self.basic_standard().map(|(stat, _)| stat)
+    }
+
+    /// [`Entry::stat`] and the entry's attributes, in one request to the
+    /// drive, which on a share is one round trip. For an entry that was not
+    /// opened for synchronous use, where each question of [`Entry::stat`] is
+    /// a request.
+    pub fn stat_attributes(&self) -> Result<(EntryStat, u32), WinError> {
+        // SAFETY: `info` is a plain struct that the call fills, its size is
+        // passed, and `io` is a live stack slot.
+        let (status, info) = unsafe {
+            let mut info: FILE_NETWORK_OPEN_INFORMATION = zeroed();
+            let mut io: IO_STATUS_BLOCK = zeroed();
+            let status = NtQueryInformationFile(
+                self.0.as_handle(),
+                &mut io,
+                ptr::from_mut(&mut info).cast(),
+                size_of::<FILE_NETWORK_OPEN_INFORMATION>() as u32,
+                FileNetworkOpenInformation,
+            );
+            (status, info)
+        };
+        if status >= 0 {
+            let stat = EntryStat {
+                size: info.EndOfFile.max(0).unsigned_abs(),
+                created: info.CreationTime,
+                last_write: info.LastWriteTime,
+            };
+            return Ok((stat, info.FileAttributes));
+        }
+        // The drive of a program can lack that class.
+        self.basic_standard()
+    }
+
+    fn basic_standard(&self) -> Result<(EntryStat, u32), WinError> {
         // SAFETY: as in `attribute_tag`, for each class's struct.
         unsafe {
             let mut basic: FILE_BASIC_INFO = zeroed();
@@ -385,11 +424,12 @@ impl Entry {
             {
                 return Err(last_error("GetFileInformationByHandleEx (FileBasicInfo)"));
             }
-            Ok(EntryStat {
+            let stat = EntryStat {
                 size: self.standard_info()?.EndOfFile.max(0).unsigned_abs(),
                 created: basic.CreationTime,
                 last_write: basic.LastWriteTime,
-            })
+            };
+            Ok((stat, basic.FileAttributes))
         }
     }
 

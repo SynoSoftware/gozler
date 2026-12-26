@@ -2,7 +2,6 @@
 //! Ordinary copy keeps its existing executor; Mirror separately verifies its
 //! required output before it removes any preview-approved entry.
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -10,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gozler_core::layout::FolderEntry;
-use gozler_winfs::{Access, Entry, FileIdentity, Reparse, WinError, open_entry};
+use gozler_winfs::{Access, AttributeTag, Entry, FileIdentity, Reparse, WinError, open_entry};
 
 use super::{Comparison, ComparisonEntry, SyncAction};
 use crate::conflicts::time_there;
@@ -18,7 +17,7 @@ use crate::delete::{Disposition, remove};
 use crate::fit::{Claim, signed};
 use crate::identity::{Identity, PathTrie};
 use crate::io_threads::IoThreads;
-use crate::listing::{self, BACKSLASH, LISTING_WORDS, join, name_of};
+use crate::listing::{self, BACKSLASH, LISTING_WORDS, folder_of, join, name_of};
 use crate::location::Location;
 use crate::names::fold;
 use crate::operation::{self, Destination, End, Listed, Pause, Reason, Refusal, Request, Total};
@@ -34,7 +33,7 @@ use crate::waits::{Paths, Plan};
 use crate::win32::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_OPERATION_ABORTED,
     ERROR_REPARSE_POINT_ENCOUNTERED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_SYSTEM, is_gone, is_name_surrogate,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, is_gone, is_name_surrogate,
 };
 
 const ERROR_DIRECTORY: u32 = 267;
@@ -101,9 +100,16 @@ pub(crate) struct Review {
     pub(crate) comparison: Arc<Comparison>,
     roots: Roots,
     source: Vec<Node>,
+    /// Whether the copy writes or lists each entry of `source`.
+    works: Vec<bool>,
     /// [`Listing::unplaced`] of the source, by full path.
     unplaced: BTreeSet<Vec<u16>>,
-    extras: Vec<Candidate>,
+    /// [`Review::omitted`].
+    omitted: BTreeSet<Vec<u16>>,
+    /// [`Review::passed`].
+    passed: Total,
+    /// In the order of [`deepest_first`], in which they are deleted.
+    extras: Vec<Node>,
     total: Total,
     totals: HashMap<Identity, Total>,
     /// What the destination's drive loses: the bytes copied less those of the
@@ -117,6 +123,7 @@ struct Node {
     folder: bool,
     /// It is compared, copied and deleted as a link, and never entered.
     link: bool,
+    attributes: u32,
     contents: Contents,
     /// Zero for a folder and for a link to one.
     size: u64,
@@ -153,14 +160,12 @@ struct Listing {
 struct Differences {
     entries: Vec<ComparisonEntry>,
     source: Vec<Node>,
-    extras: Vec<Candidate>,
+    works: Vec<bool>,
+    extras: Vec<Node>,
     net: i64,
-}
-
-struct Candidate {
-    node: Node,
-    identity: FileIdentity,
-    attributes: u32,
+    /// [`idle`] of the source, by relative path.
+    omitted: Vec<Vec<u16>>,
+    passed: Total,
 }
 
 impl Review {
@@ -184,19 +189,28 @@ impl Review {
         self.total
     }
 
+    /// The entries of the source that the copy never meets, because nothing
+    /// in their folder is to copy ([`idle`]), and their bytes. A run passes
+    /// them.
+    pub(crate) fn passed(&self) -> Total {
+        self.passed
+    }
+
     pub(crate) fn paths(&self) -> Paths {
         self.roots.paths()
     }
 
-    /// The source entries that the copy leaves out. A number in their name
-    /// would make another file of them at each synchronization, and two folders
-    /// that merge would write over each other's files.
-    pub(crate) fn unplaced(&self) -> &BTreeSet<Vec<u16>> {
-        &self.unplaced
+    /// The source entries that the copy leaves out, by full path. Some have
+    /// no place of their own: a number in their name would make another file
+    /// of them at each synchronization, and two folders that merge would write
+    /// over each other's files. The others hold nothing to copy ([`idle`]).
+    pub(crate) fn omitted(&self) -> &BTreeSet<Vec<u16>> {
+        &self.omitted
     }
 
-    /// [`Review::unplaced`] for the result. Without a place, because a retry
-    /// would write over the entry that has the name.
+    /// The entries that have no place of their own, for the result. It gives
+    /// them no place, because a retry would write over the entry that has the
+    /// name.
     pub(crate) fn unplaced_listed(&self) -> Vec<Listed> {
         (self.unplaced.iter())
             .map(|path| Listed::new(plain(path), Reason::Failed(ERROR_ALREADY_EXISTS)))
@@ -223,20 +237,30 @@ impl Review {
         })
     }
 
-    pub(crate) fn copy_request(&self, cancel: &AtomicBool, pause: &Pause) -> Result<Request, End> {
+    /// The copy of the entries directly in the source folder that hold
+    /// something to copy; `None` when none does.
+    pub(crate) fn copy_request(
+        &self,
+        cancel: &AtomicBool,
+        pause: &Pause,
+    ) -> Result<Option<Request>, End> {
         let mut sources = Vec::new();
         for node in &self.source {
             stopped(cancel, pause).map_err(|_| End::Cancelled)?;
-            if !node.path.contains(&BACKSLASH) {
-                sources.push(plain(&join(&self.roots.source.path, &node.path)));
+            if node.path.contains(&BACKSLASH) {
+                continue;
+            }
+            let path = join(&self.roots.source.path, &node.path);
+            if !self.omitted.contains(&path) {
+                sources.push(plain(&path));
             }
         }
-        Ok(Request::Copy {
+        Ok((!sources.is_empty()).then(|| Request::Copy {
             policy: crate::Policy::UpdateChanged,
             sources,
             destination: Destination::Folder(plain(&self.roots.destination.path)),
             left_out: Vec::new(),
-        })
+        }))
     }
 
     pub(crate) fn index<'a>(&'a self, pause: &'a Pause) -> impl Index + 'a {
@@ -250,7 +274,9 @@ impl Review {
     /// destination. A file that is missing there can be an extra's data under
     /// a new name, and the extra is then its only copy there. One that
     /// changed since the comparison, or that could not be read, stands there
-    /// as an older version, so it keeps no extra.
+    /// as an older version, so it keeps no extra. The comparison itself saw
+    /// the unchanged entries there, so only those that the copy had to write
+    /// are looked for.
     pub(crate) fn verify_output(
         &self,
         cancel: &AtomicBool,
@@ -263,24 +289,37 @@ impl Review {
             ..
         } = &self.roots;
         let is_there = |node: &Node| match destination.lookup(&node.path, Access::Inspect)? {
-            Some(entry) => node.check_kind(&entry).map(|()| true),
+            Some(entry) => node.check_kind(&entry).map(|_| true),
             // A temporary file that is gone at the source too is not missed.
             None => Ok(source.lookup(&node.path, Access::Inspect)?.is_none()),
         };
+        // The copy lists a folder that was not compared as failed, and no extra
+        // below it goes.
+        let written: Vec<&Node> = (self.source.iter().zip(&self.works))
+            .filter(|(node, works)| **works && node.is_compared())
+            .map(|(node, _)| node)
+            .collect();
+        if written.is_empty() {
+            return Ok(true);
+        }
         let verify = || {
             self.roots.current()?;
+            let mut folders = HashSet::new();
+            for node in &written {
+                let mut folder = fold(folder_of(&node.path));
+                while !folder.is_empty() && !folders.contains(&folder) {
+                    let above = folder_of(&folder).to_vec();
+                    folders.insert(std::mem::replace(&mut folder, above));
+                }
+            }
             // One listing for each folder and not an open for each file, which
             // on a share is a round trip. What it does not show exactly as
             // expected is looked up.
             let threads = Threads { cancel, pause, io };
-            let there = enumerate(destination, None, &|| stopped(cancel, pause), &threads)?.tree;
-            for node in &self.source {
+            let proceed = || stopped(cancel, pause);
+            let there = enumerate(destination, None, Some(&folders), &proceed, &threads)?.tree;
+            for node in written {
                 stopped(cancel, pause)?;
-                // The copy lists such a folder as failed, and no extra below
-                // it goes.
-                if !node.is_compared() {
-                    continue;
-                }
                 let is_listed = there.get(&fold(&node.path)).is_some_and(|found| {
                     (&found.path, found.folder, found.link) == (&node.path, node.folder, node.link)
                 });
@@ -314,98 +353,91 @@ impl Review {
     }
 
     pub(crate) fn remove_extras(
-        &mut self,
+        &self,
         cancel: &AtomicBool,
         pause: &Pause,
         io: &IoThreads,
         progress: &crate::operation::Progress,
     ) -> (Vec<Listed>, End) {
-        let depth = |candidate: &Candidate| {
-            (candidate.node.path.iter())
-                .filter(|&&c| c == BACKSLASH)
-                .count()
-        };
-        self.extras
-            .sort_unstable_by_key(|candidate| std::cmp::Reverse(depth(candidate)));
-        let review = &*self;
+        let Roots {
+            source,
+            destination,
+            ..
+        } = &self.roots;
         let threads = Threads { cancel, pause, io };
         let disposition = Disposition::default();
-        let root_changed = AtomicBool::new(false);
+        let ended = || stopped(cancel, pause).is_err();
         let mut listed = Vec::new();
         // A folder goes after what stands in it, so the extras of one depth
         // go at once. Each one costs several round trips on a share.
-        for level in (review.extras).chunk_by(|one, other| depth(one) == depth(other)) {
+        let same_depth = |one: &Node, other: &Node| depth(&one.path) == depth(&other.path);
+        for level in self.extras.chunk_by(same_depth) {
+            // Once for a depth is enough: each delete goes through the
+            // handle of the destination, wherever its path leads by then.
+            if !ended() && self.roots.current().is_err() {
+                // A cancel ends this open too.
+                let end = if cancel.load(Ordering::Relaxed) {
+                    End::Cancelled
+                } else {
+                    End::Refused(Refusal::SynchronizationChanged)
+                };
+                return (listed, end);
+            }
             let failed = Mutex::new(Vec::new());
             let next = AtomicUsize::new(0);
-            // Each extra is looked up at the source too.
-            let count = (review.roots.source.threads).min(review.roots.destination.threads);
-            threads.share(count.min(level.len()), || {
-                loop {
-                    let Some(candidate) = level.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        return;
-                    };
-                    if stopped(cancel, pause).is_err() || root_changed.load(Ordering::Relaxed) {
+            // The source answers one lookup for each extra, in a folder that
+            // is open, so the drive of the destination decides.
+            let count = destination.threads;
+            let pieces = pieces(level, count);
+            threads.share(count.min(pieces.len()), || {
+                while let Some(piece) = pieces.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if ended() {
                         return;
                     }
-                    let path = plain(&join(&review.roots.destination.path, &candidate.node.path));
-                    let shown: Vec<u16> = path.as_os_str().encode_wide().collect();
-                    progress.start_file(&shown, None, 0);
-                    let found_change = Cell::new(false);
-                    let result = remove(cancel, &disposition, || {
-                        let checked = || {
-                            stopped(cancel, pause)?;
-                            if review.roots.current().is_err() {
-                                // A cancel ends this open too.
-                                if !cancel.load(Ordering::Relaxed) {
-                                    found_change.set(true);
-                                    root_changed.store(true, Ordering::Relaxed);
-                                }
-                                return Err(ERROR_FILE_INVALID);
-                            }
-                            if review
-                                .roots
-                                .source
-                                .lookup(&candidate.node.path, Access::Inspect)?
-                                .is_some()
+                    let folder = folder_of(&piece[0].path);
+                    let folders = (source.find_folder(folder))
+                        .and_then(|from| Ok((from, destination.folder(folder)?)));
+                    for extra in *piece {
+                        if ended() {
+                            return;
+                        }
+                        let path = plain(&join(&destination.path, &extra.path));
+                        let shown: Vec<u16> = path.as_os_str().encode_wide().collect();
+                        progress.start_file(&shown, None, 0);
+                        let result = match &folders {
+                            Err(code) => Err(*code),
+                            // It went with its folder.
+                            Ok((_, None)) => Ok(()),
+                            Ok((from, Some(to))) => remove(cancel, &disposition, || {
+                                stopped(cancel, pause)
+                                    .and_then(|()| extra.open_extra(from.as_ref(), to))
+                                    .map_err(|code| WinError {
+                                        code,
+                                        context: "Mirror revalidation",
+                                    })
+                            }),
+                        };
+                        // An extra whose check a cancel ended stays, and did
+                        // not fail.
+                        if result.is_err() && cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        progress.add_items(1);
+                        if let Err(code) = result {
+                            let reason = if code == ERROR_FILE_INVALID
+                                || code == ERROR_REPARSE_POINT_ENCOUNTERED
                             {
-                                return Err(ERROR_FILE_INVALID);
-                            }
-                            let entry = review
-                                .roots
-                                .destination
-                                .lookup(&candidate.node.path, Access::delete(candidate.attributes))?
-                                .ok_or(ERROR_FILE_NOT_FOUND)?;
-                            if entry.current_identity().map_err(|e| e.code)? != candidate.identity {
-                                return Err(ERROR_FILE_INVALID);
-                            }
-                            candidate.node.check(&entry)?;
-                            Ok(entry)
-                        };
-                        checked().map_err(|code| WinError {
-                            code,
-                            context: "Mirror revalidation",
-                        })
-                    });
-                    // The extra that found the change stays, and so does one
-                    // whose check a cancel ended. Neither failed.
-                    if found_change.get() || (result.is_err() && cancel.load(Ordering::Relaxed)) {
-                        return;
-                    }
-                    progress.add_items(1);
-                    if let Err(code) = result {
-                        let reason = if code == ERROR_FILE_INVALID
-                            || code == ERROR_REPARSE_POINT_ENCOUNTERED
-                        {
-                            Reason::SynchronizationChanged
-                        } else {
-                            Reason::Failed(code)
-                        };
-                        let size = (!candidate.node.folder).then_some(candidate.node.size);
-                        let entry = Listed {
-                            size,
-                            ..Listed::new(path, reason)
-                        };
-                        progress.list(&mut failed.lock().expect("no helper panics"), entry);
+                                Reason::SynchronizationChanged
+                            } else {
+                                Reason::Failed(code)
+                            };
+                            let size = (!extra.folder).then_some(extra.size);
+                            let entry = Listed {
+                                size,
+                                ..Listed::new(path, reason)
+                            };
+                            progress.list(&mut failed.lock().expect("no helper panics"), entry);
+                        }
                     }
                 }
             });
@@ -415,9 +447,6 @@ impl Review {
             listed.append(&mut failed);
             if cancel.load(Ordering::Relaxed) {
                 return (listed, End::Cancelled);
-            }
-            if root_changed.load(Ordering::Relaxed) {
-                return (listed, End::Refused(Refusal::SynchronizationChanged));
             }
         }
         (listed, End::Complete)
@@ -450,16 +479,47 @@ impl Root {
 
     /// `None` when `path`, or a folder on the way to it, is not there.
     fn lookup(&self, path: &[u16], access: Access) -> Result<Option<Entry>, u32> {
-        let mut folders = path.split(|&c| c == BACKSLASH);
-        let name = folders.next_back().expect("a split has at least one part");
-        let mut parent = None;
-        for folder in folders {
-            let Some(entry) = open_folder(parent.as_ref().unwrap_or(&self.entry), folder)? else {
+        let folder = folder_of(path);
+        if folder.is_empty() {
+            return find_child(&self.entry, path, access);
+        }
+        match self.folder(folder)? {
+            Some(folder) => find_child(&folder, name_of(path), access),
+            None => Ok(None),
+        }
+    }
+
+    /// Opens the folder at `path` below the root, which is the root's own
+    /// folder when `path` is empty. `None` when it, or a folder on the way to
+    /// it, is not there.
+    fn folder(&self, path: &[u16]) -> Result<Option<Entry>, u32> {
+        if path.is_empty() {
+            let root = self.entry.reopen(Access::List).map_err(|e| e.code)?;
+            return Ok(Some(root));
+        }
+        let mut names = path.split(|&c| c == BACKSLASH);
+        let first = names.next().expect("a split has at least one part");
+        let Some(mut reached) = open_folder(&self.entry, first)? else {
+            return Ok(None);
+        };
+        for name in names {
+            let Some(entry) = open_folder(&reached, name)? else {
                 return Ok(None);
             };
-            parent = Some(entry);
+            reached = entry;
         }
-        find_child(parent.as_ref().unwrap_or(&self.entry), name, access)
+        Ok(Some(reached))
+    }
+
+    /// Opens the folder at `path` below the root to look for names in it, with
+    /// one request however deep it stands. It follows a link on the way, so
+    /// nothing may be deleted in it. `None` when it is not there.
+    fn find_folder(&self, path: &[u16]) -> Result<Option<Entry>, u32> {
+        match (self.entry).open_child(path, Access::Inspect, Reparse::Follow) {
+            Ok(entry) => Ok(Some(entry)),
+            Err(error) if is_gone(error.code) => Ok(None),
+            Err(error) => Err(error.code),
+        }
     }
 
     /// Whether an entry stands at `path` whose name has the same case.
@@ -568,7 +628,7 @@ impl Roots {
         };
         let threads = Threads { cancel, pause, io };
         let read = |root: &Root, destination| {
-            enumerate(root, destination, &proceed, &threads).inspect_err(|&code| {
+            enumerate(root, destination, None, &proceed, &threads).inspect_err(|&code| {
                 // The first error is the cause of the other's.
                 let _ = failure.set(code);
             })
@@ -593,18 +653,6 @@ impl Roots {
         })
     }
 
-    /// The identity and the attributes of the extra `node`, which must still
-    /// be as it was listed.
-    fn checked(&self, node: &Node) -> Result<(FileIdentity, u32), u32> {
-        let entry =
-            (self.destination.lookup(&node.path, Access::Inspect)?).ok_or(ERROR_FILE_NOT_FOUND)?;
-        node.check(&entry)?;
-        Ok((
-            entry.current_identity().map_err(|e| e.code)?,
-            entry.attribute_tag().map_err(|e| e.code)?.attributes,
-        ))
-    }
-
     /// The calling thread has entered `pause` and `io`.
     pub(crate) fn compare(
         self,
@@ -619,9 +667,7 @@ impl Roots {
             let unplaced: BTreeSet<_> = (source.unplaced.iter())
                 .map(|path| join(&self.source.path, path))
                 .collect();
-            let threads = Threads { cancel, pause, io };
-            let differences =
-                self.differences([source.tree, destination.tree], &proceed, &threads)?;
+            let differences = self.differences([source.tree, destination.tree], &proceed)?;
             self.current()?;
             let totals = self.totals(&differences.source, &proceed)?;
             Ok::<_, u32>((unplaced, differences, totals))
@@ -636,16 +682,25 @@ impl Roots {
         let Differences {
             entries,
             source,
+            works,
             extras,
             net,
+            omitted,
+            passed,
         } = differences;
         let mut total: Total = totals.values().copied().sum();
         total.items += (unplaced.len() + extras.len()) as u64;
+        let omitted = (omitted.iter().map(|path| join(&self.source.path, path)))
+            .chain(unplaced.iter().cloned())
+            .collect();
         Ok(Review {
             comparison: Arc::new(Comparison::new(entries)),
             roots: self,
             source,
+            works,
             unplaced,
+            omitted,
+            passed,
             extras,
             total,
             totals,
@@ -656,16 +711,16 @@ impl Roots {
     fn differences(
         &self,
         [source, destination]: [Tree; 2],
-        proceed: &(impl Fn() -> Result<(), u32> + Sync),
-        threads: &Threads<'_>,
+        proceed: &impl Fn() -> Result<(), u32>,
     ) -> Result<Differences, u32> {
         // An extra can be what such an entry now holds, under its old name,
         // and is then the only copy that can be read.
         let keeps_extras = (source.values()).any(|node| node.contents == Contents::HidesFiles);
         let mut entries = Vec::with_capacity(source.len() + destination.len());
         let mut required = Vec::with_capacity(source.len());
-        // The extras that Mirror deletes, each with the place of its entry.
-        let mut unchecked = Vec::new();
+        // Whether the copy writes or lists each entry of `required`.
+        let mut works = Vec::with_capacity(source.len());
+        let mut extras = Vec::new();
         let mut net = 0i64;
         // By folded path.
         let mut unreadable = HashSet::new();
@@ -694,6 +749,7 @@ impl Roots {
                 let path = String::from_utf16_lossy(&node.path);
                 entries.push(ComparisonEntry { path, action });
                 required.push(node);
+                works.push(!matches!(action, SyncAction::Unchanged));
                 continue;
             }
             let (key, node) = (destination.next())
@@ -705,63 +761,24 @@ impl Roots {
                     .any(|(at, &unit)| unit == BACKSLASH && unreadable.contains(&key[..at]));
             let deletes = self.mirror && !keeps_extras && node.is_compared() && !is_hidden;
             let path = String::from_utf16_lossy(&node.path);
-            if deletes {
-                unchecked.push((entries.len(), node));
-            }
-            let action = SyncAction::Keep;
+            let action = if deletes {
+                extras.push(node);
+                SyncAction::Delete
+            } else {
+                SyncAction::Keep
+            };
             entries.push(ComparisonEntry { path, action });
         }
-        // Each extra is opened, which on a share is a round trip, so several
-        // are opened at once.
-        let checks: Vec<_> = unchecked.iter().map(|_| OnceLock::new()).collect();
-        let next = AtomicUsize::new(0);
-        let failure = OnceLock::<u32>::new();
-        threads.share(self.destination.threads.min(unchecked.len()), || {
-            loop {
-                let at = next.fetch_add(1, Ordering::Relaxed);
-                let (Some((_, node)), Some(check)) = (unchecked.get(at), checks.get(at)) else {
-                    return;
-                };
-                if failure.get().is_some() || proceed().is_err() {
-                    return;
-                }
-                let checked = self.checked(node);
-                // It changed since its folder was listed, unless the
-                // destination is what went away.
-                if checked.is_err()
-                    && let Err(code) = self.current()
-                {
-                    let _ = failure.set(code);
-                    return;
-                }
-                let _ = check.set(checked);
-            }
-        });
-        if let Some(&code) = failure.get() {
-            return Err(code);
-        }
-        let mut extras = Vec::with_capacity(unchecked.len());
-        for ((at, node), check) in unchecked.into_iter().zip(checks) {
-            match check.into_inner() {
-                Some(Ok((identity, attributes))) => {
-                    entries[at].action = SyncAction::Delete;
-                    let candidate = Candidate {
-                        node,
-                        identity,
-                        attributes,
-                    };
-                    extras.push(candidate);
-                }
-                Some(Err(_)) => {}
-                // The comparison stopped before its turn.
-                None => return Err(ERROR_OPERATION_ABORTED),
-            }
-        }
+        extras.sort_unstable_by(|one, other| deepest_first(&one.path, &other.path));
+        let (omitted, passed) = idle(&required, &works);
         Ok(Differences {
             entries,
             source: required,
+            works,
             extras,
             net,
+            omitted,
+            passed,
         })
     }
 
@@ -852,8 +869,8 @@ impl Node {
             || (self.link == there.link && self.size == there.size && self.last_write == last_write)
     }
 
-    fn check_kind(&self, entry: &Entry) -> Result<(), u32> {
-        let tag = entry.attribute_tag().map_err(|e| e.code)?;
+    /// Whether an entry with this `tag` is of this node's kind.
+    fn check_tag(&self, tag: AttributeTag) -> Result<(), u32> {
         if self.link != is_name_surrogate(tag.reparse_tag)
             || self.folder != (tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0)
         {
@@ -862,16 +879,108 @@ impl Node {
         Ok(())
     }
 
+    /// `entry` must be of this node's kind.
+    fn check_kind(&self, entry: &Entry) -> Result<(), u32> {
+        self.check_tag(entry.attribute_tag().map_err(|e| e.code)?)
+    }
+
+    /// `entry` must be of this node's kind, and have its size and last write
+    /// time. One request answers for all of them, and only a reparse point
+    /// costs a second one, for its tag.
     fn check(&self, entry: &Entry) -> Result<(), u32> {
-        self.check_kind(entry)?;
-        if !self.is_tree() {
-            let stat = entry.stat().map_err(|e| e.code)?;
-            if stat.size != self.size || stat.last_write != self.last_write {
-                return Err(ERROR_FILE_INVALID);
-            }
+        let (stat, attributes) = entry.stat_attributes().map_err(|e| e.code)?;
+        let reparse_tag = if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+            0
+        } else {
+            entry.attribute_tag().map_err(|e| e.code)?.reparse_tag
+        };
+        self.check_tag(AttributeTag {
+            attributes,
+            reparse_tag,
+        })?;
+        if !self.is_tree() && (stat.size != self.size || stat.last_write != self.last_write) {
+            return Err(ERROR_FILE_INVALID);
         }
         Ok(())
     }
+
+    /// Opens this extra to delete it. Its folder is `destination`, and
+    /// `source` is the folder of that path at the source, when it is there.
+    /// The source must still have no entry of the extra's name, and the extra
+    /// must still be as it was listed.
+    fn open_extra(&self, source: Option<&Entry>, destination: &Entry) -> Result<Entry, u32> {
+        let name = name_of(&self.path);
+        if let Some(source) = source
+            && find_child(source, name, Access::Inspect)?.is_some()
+        {
+            return Err(ERROR_FILE_INVALID);
+        }
+        let access = Access::delete(self.attributes);
+        let entry = find_child(destination, name, access)?.ok_or(ERROR_FILE_NOT_FOUND)?;
+        self.check(&entry)?;
+        Ok(entry)
+    }
+}
+
+/// What the copy need not read of `source`, where `works` says of each entry
+/// whether the copy writes or lists it. The paths are those of each folder,
+/// and of each entry directly in the source folder, that holds no such entry.
+/// The total is that of the entries that the copy so never meets. A file that
+/// changes there after the comparison is copied by the next synchronization.
+fn idle(source: &[Node], works: &[bool]) -> (Vec<Vec<u16>>, Total) {
+    // The entries with work, and every folder on the way to one.
+    let mut busy = HashSet::<&[u16]>::new();
+    for (node, _) in source.iter().zip(works).filter(|(_, works)| **works) {
+        let mut path = node.path.as_slice();
+        while !path.is_empty() && busy.insert(path) {
+            path = folder_of(path);
+        }
+    }
+    let mut omitted = Vec::new();
+    let mut passed = Total::default();
+    for node in source {
+        if busy.contains(node.path.as_slice()) {
+            continue;
+        }
+        let folder = folder_of(&node.path);
+        let is_read = !folder.is_empty() && busy.contains(folder);
+        // The copy lists a file of a folder that it reads, and passes it.
+        if is_read && !node.is_tree() {
+            continue;
+        }
+        passed.items += 1;
+        passed.bytes += node.size;
+        // The copy meets no entry below an omitted folder.
+        if folder.is_empty() || is_read {
+            omitted.push(node.path.clone());
+        }
+    }
+    (omitted, passed)
+}
+
+/// How many folders stand between a root and the entry at `path`.
+fn depth(path: &[u16]) -> usize {
+    path.iter().filter(|&&unit| unit == BACKSLASH).count()
+}
+
+/// The order in which Mirror deletes: a folder after all that stands in it,
+/// and the entries of one folder one after another.
+fn deepest_first(one: &[u16], other: &[u16]) -> std::cmp::Ordering {
+    (depth(other).cmp(&depth(one))).then_with(|| one.cmp(other))
+}
+
+/// Cuts `extras`, in which the entries of one folder follow each other, into
+/// the pieces that one thread each takes. The entries of one folder stay
+/// together, so a thread opens their folder once for all of them, which on a
+/// share saves each entry the round trips to every folder on the way. When one
+/// folder has more entries than the share of one of `threads` threads, they
+/// are divided, so a single large folder still uses every thread.
+fn pieces(extras: &[Node], threads: usize) -> Vec<&[Node]> {
+    let share = extras.len().div_ceil(threads).max(1);
+    extras
+        .chunk_by(|one, other| folder_of(&one.path) == folder_of(&other.path))
+        .flat_map(|folder| folder.chunks(share))
+        .collect()
 }
 
 /// The entries of the folder `entry`. `proceed` waits while the operation is
@@ -935,7 +1044,6 @@ struct Unlisted {
     /// Its folded path.
     key: Vec<u16>,
     node: Node,
-    attributes: u32,
 }
 
 /// One reading of what stands below a root, which several threads share.
@@ -943,6 +1051,8 @@ struct Reading<'a> {
     root: &'a Root,
     /// [`enumerate`].
     destination: Option<&'a Root>,
+    /// [`enumerate`].
+    folders: Option<&'a HashSet<Vec<u16>>>,
     proceed: &'a (dyn Fn() -> Result<(), u32> + Sync),
     unlisted: Pool<'a, Unlisted>,
 }
@@ -1004,16 +1114,17 @@ impl Reading<'_> {
                 path,
                 folder: is_folder,
                 link,
+                attributes: child.attributes,
                 contents,
                 size: child.size,
                 last_write: child.last_write,
             };
-            if is_folder && !link {
+            let is_wanted = (self.folders).is_none_or(|folders| folders.contains(&key));
+            if node.is_tree() && is_wanted {
                 folders.push(Unlisted {
                     parent: Arc::clone(folder),
                     key,
                     node,
-                    attributes: child.attributes,
                 });
             } else {
                 found.tree.insert(key, node);
@@ -1035,7 +1146,6 @@ impl Reading<'_> {
             parent,
             key,
             mut node,
-            attributes,
         } = unlisted;
         let listed = open_folder(&parent, name_of(&node.path))
             .and_then(|entry| entry.ok_or(ERROR_FILE_NOT_FOUND))
@@ -1049,7 +1159,7 @@ impl Reading<'_> {
                 self.root.current()?;
                 const OF_WINDOWS: u32 = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
                 if node.contents == Contents::Compared {
-                    node.contents = if attributes & OF_WINDOWS == OF_WINDOWS {
+                    node.contents = if node.attributes & OF_WINDOWS == OF_WINDOWS {
                         Contents::OfWindows
                     } else {
                         Contents::HidesFiles
@@ -1066,11 +1176,13 @@ impl Reading<'_> {
 /// root takes. Of names that differ only in case, as a folder that Linux
 /// programs made can hold them, one gets the place in the tree: the one that
 /// `destination` already has, whose file there another one must not write
-/// over, and otherwise the first. `proceed` waits while the operation is
-/// paused, and its error ends the reading.
+/// over, and otherwise the first. It enters only the folders whose folded path
+/// is in `folders`, and without `folders` all of them. `proceed` waits while
+/// the operation is paused, and its error ends the reading.
 fn enumerate(
     root: &Root,
     destination: Option<&Root>,
+    folders: Option<&HashSet<Vec<u16>>>,
     proceed: &(impl Fn() -> Result<(), u32> + Sync),
     threads: &Threads<'_>,
 ) -> Result<Listing, u32> {
@@ -1079,6 +1191,7 @@ fn enumerate(
     let reading = Reading {
         root,
         destination,
+        folders,
         proceed,
         unlisted: Pool::new(Vec::new(), root.threads, &ended),
     };
@@ -1129,6 +1242,7 @@ mod tests {
     #[test]
     fn synchronization_rejects_redirected_output_even_when_both_roots_are_unchanged() {
         let scratch = Scratch::new("sync-redirected-output");
+        // The destination lacks the file, so the run has to write it.
         let source = scratch.write(r"source\a\file.txt", b"source");
         std::fs::create_dir_all(scratch.path(r"destination\a")).expect("destination tree");
         std::fs::create_dir(scratch.path("outside")).expect("outside folder");

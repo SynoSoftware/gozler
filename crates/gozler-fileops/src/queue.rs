@@ -3982,7 +3982,7 @@ fn delete_emptied(retry: &Rerun, reached: &[PathBuf], execution: &Execution<'_>)
 }
 
 fn run_synchronization(
-    mut review: crate::sync::windows::Review,
+    review: crate::sync::windows::Review,
     rule: Rule,
     execution: &Execution<'_>,
 ) -> Outcome {
@@ -4004,7 +4004,15 @@ fn run_synchronization(
             return Err(End::Cancelled);
         }
         review.current()?;
-        let request = review.copy_request(cancel, pause)?;
+        // The copy reads only the folders in which the comparison found
+        // something to copy. A copy of the others would read both trees
+        // again only to pass every entry.
+        let Total { items, bytes } = review.passed();
+        progress.add_items(items);
+        progress.leave(bytes);
+        let Some(request) = review.copy_request(cancel, pause)? else {
+            return Ok(None);
+        };
         let index = review.index(pause);
         prepare(
             &request,
@@ -4017,6 +4025,7 @@ fn run_synchronization(
                 retry: None,
             },
         )
+        .map(Some)
         .map_err(|refusal| {
             if cancel.load(Ordering::Relaxed) {
                 End::Cancelled
@@ -4031,9 +4040,12 @@ fn run_synchronization(
             return Outcome::new(end, progress.items(), progress.bytes(), listed, shortfalls);
         }
     };
-    listed.extend(not_in_work(ready.failures, progress));
+    let (failures, work) = ready
+        .map(|ready| (ready.failures, ready.work))
+        .unwrap_or_default();
+    listed.extend(not_in_work(failures, progress));
     listed.extend(not_in_work(review.unplaced_listed(), progress));
-    for (_, work) in ready.work {
+    for (_, work) in work {
         if cancel.load(Ordering::Relaxed) || reach.is_lost() {
             break;
         }
@@ -4041,7 +4053,7 @@ fn run_synchronization(
             unreachable!("a copy prepares only transfer work");
         };
         kept.meet(&transfer.drives);
-        let copied = run_transfer(*transfer, rule, execution, review.unplaced());
+        let copied = run_transfer(*transfer, rule, execution, review.omitted());
         listed.extend(
             (copied.listed.into_iter()).filter(|entry| !matches!(entry.reason, Reason::Skipped(_))),
         );
@@ -4121,13 +4133,13 @@ fn has_arrived(
         || (keeps_both && (numbered(false) || numbered(true)))
 }
 
-/// Runs a copy or a move, without the entries `unplaced`
-/// ([`Copying::unplaced`]).
+/// Runs a copy or a move, without the entries `omitted`
+/// ([`Copying::omitted`]).
 fn run_transfer(
     transfer: Transfer,
     rule: Rule,
     execution: &Execution<'_>,
-    unplaced: &BTreeSet<Vec<u16>>,
+    omitted: &BTreeSet<Vec<u16>>,
 ) -> Copied {
     let Execution {
         cancel,
@@ -4316,7 +4328,7 @@ fn run_transfer(
             kept,
             drives: &drives,
             roomy: fits.roomy,
-            unplaced,
+            omitted,
             local,
         };
         let copied = copy(copied, target, &copying);

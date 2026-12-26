@@ -100,6 +100,13 @@ pub(crate) fn name_of(path: &[u16]) -> &[u16] {
         .unwrap_or(path)
 }
 
+/// The path of the folder that holds `path`, which is empty for a single
+/// name.
+pub(crate) fn folder_of(path: &[u16]) -> &[u16] {
+    let name = name_of(path).len();
+    &path[..path.len().saturating_sub(name + 1)]
+}
+
 pub(crate) fn join(folder: &[u16], name: &[u16]) -> Vec<u16> {
     let mut path = folder.to_vec();
     if path.last() != Some(&BACKSLASH) {

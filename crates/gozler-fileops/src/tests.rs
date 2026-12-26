@@ -834,7 +834,7 @@ struct Fixture {
     io: IoThreads,
     kept: Kept,
     drives: Drives,
-    unplaced: BTreeSet<Vec<u16>>,
+    omitted: BTreeSet<Vec<u16>>,
 }
 
 impl Fixture {
@@ -856,7 +856,7 @@ impl Fixture {
             kept: &self.kept,
             drives: &self.drives,
             roomy: true,
-            unplaced: &self.unplaced,
+            omitted: &self.omitted,
             local: LOCAL,
         }
     }

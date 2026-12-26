@@ -97,9 +97,10 @@ pub(crate) struct Copying<'a> {
     /// until the new one is whole.
     pub(crate) roomy: bool,
     /// The source entries, by the path that the walk reads them with, that a
-    /// synchronization leaves out and lists itself, because the destination
-    /// has no name for them.
-    pub(crate) unplaced: &'a BTreeSet<Vec<u16>>,
+    /// synchronization leaves out: those that it lists itself, because the
+    /// destination has no name for them, and the folders in which its
+    /// comparison found nothing to copy.
+    pub(crate) omitted: &'a BTreeSet<Vec<u16>>,
     pub(crate) local: Local,
 }
 
@@ -1015,7 +1016,7 @@ impl Walk<'_> {
                     return;
                 }
                 match entry {
-                    Ok(entry) if self.is_unplaced(&folder, &entry.name) => {}
+                    Ok(entry) if self.is_omitted(&folder, &entry.name) => {}
                     Ok(entry) if is_folder(entry.attributes, entry.reparse_tag.unwrap_or(0)) => {
                         subfolders.push(entry);
                     }
@@ -1043,10 +1044,10 @@ impl Walk<'_> {
         self.release(folder);
     }
 
-    /// Whether the entry `name` of `folder` is one of [`Copying::unplaced`].
-    fn is_unplaced(&self, folder: &Folder, name: &[u16]) -> bool {
-        let unplaced = self.copying.unplaced;
-        !unplaced.is_empty() && unplaced.contains(&join(&folder.walk.verbatim, name))
+    /// Whether the entry `name` of `folder` is one of [`Copying::omitted`].
+    fn is_omitted(&self, folder: &Folder, name: &[u16]) -> bool {
+        let omitted = self.copying.omitted;
+        !omitted.is_empty() && omitted.contains(&join(&folder.walk.verbatim, name))
     }
 
     /// Decides a listed file and hands it to the ring, to the large lane, or

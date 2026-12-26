@@ -28,6 +28,7 @@ const COPY_AGAIN: &str = "The same copy again, with nothing changed";
 const REPLACE: &str = "Copy that replaces changed files";
 const SYNCHRONIZE: &str = "Synchronize with nothing changed";
 const SYNCHRONIZE_NEW: &str = "Synchronize with new files";
+const MIRROR: &str = "Mirror that deletes extra files";
 const MOVE_FOLDER: &str = "Move of a folder on the same drive";
 const MOVE_FILES: &str = "Move of selected files on the same drive";
 const MOVE_AWAY: &str = "Move to another drive";
@@ -46,12 +47,13 @@ enum Limit {
     Beside(&'static str, u64),
 }
 
-const LIMITS: [(&str, Limit); 9] = [
+const LIMITS: [(&str, Limit); 10] = [
     (COPY, Limit::Beside(WINDOWS_COPY, 0)),
     (COPY_AGAIN, Limit::Calls(0)),
     (REPLACE, Limit::Beside(WINDOWS_COPY, 9)),
     (SYNCHRONIZE, Limit::Calls(0)),
     (SYNCHRONIZE_NEW, Limit::Beside(WINDOWS_COPY, 0)),
+    (MIRROR, Limit::Calls(5)),
     (MOVE_FOLDER, Limit::Calls(0)),
     (MOVE_FILES, Limit::Beside(WINDOWS_RENAME, 3)),
     (MOVE_AWAY, Limit::Beside(WINDOWS_COPY, 3)),
@@ -110,11 +112,11 @@ fn over_the_network(path: &Path) -> Option<PathBuf> {
     shared.is_dir().then_some(shared)
 }
 
-fn synchronize(source: &Path, destination: &Path) -> Request {
+fn synchronize(source: &Path, destination: &Path, mirror: bool) -> Request {
     Request::Synchronize {
         source: source.to_owned(),
         destination: destination.to_owned(),
-        mirror: false,
+        mirror,
     }
 }
 
@@ -176,10 +178,19 @@ fn costs(scratch: &Path, files: u64) -> Vec<(&'static str, u64)> {
     );
     count(
         SYNCHRONIZE,
-        synchronize(&source, &copied),
+        synchronize(&source, &copied, false),
         &copied.join("set"),
     );
-    let request = synchronize(&source, &synchronized);
+    for file in 0..files {
+        let extra = copied.join(format!(r"set\extra {file}.txt"));
+        fs::write(extra, b"extra").expect("write a file");
+    }
+    count(
+        MIRROR,
+        synchronize(&source, &copied, true),
+        &copied.join("set"),
+    );
+    let request = synchronize(&source, &synchronized, false);
     count(SYNCHRONIZE_NEW, request, &synchronized.join("set"));
 
     write(&[b'b'; 400], hour);
