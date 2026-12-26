@@ -78,6 +78,7 @@ impl Request {
             Reason::CleanupFailed(_)
             | Reason::RecoveryFailed(_)
             | Reason::SynchronizationChanged
+            | Reason::ExtrasKept
             | Reason::LeftOut(NoFit::FileTooLarge)
             | Reason::Failed(ERROR_FILE_TOO_LARGE) => false,
             Reason::Skipped(_) | Reason::SourceKept => how != Retry::Again,
@@ -300,6 +301,17 @@ impl Rerun {
             rows.insert(path);
         }
         let reached = Paths::of(ran.reached.iter().map(PathBuf::as_path));
+        // The rows whose names differ only in capitals from another row's.
+        // They are two files on a volume that tells capitals apart.
+        let mut spelled: HashMap<Vec<u16>, &Path> = HashMap::new();
+        let mut twins = HashSet::new();
+        for entry in &ended.listed {
+            let path = key(&entry.path);
+            let other = spelled.insert(path.clone(), &entry.path);
+            if other.is_some_and(|other| other != entry.path) {
+                twins.insert(path);
+            }
+        }
         let stays = |entry: &&Listed| match entry.reason {
             // The list is saved again now.
             Reason::RecoveryFailed(_) => false,
@@ -307,14 +319,25 @@ impl Rerun {
             Reason::CleanupFailed(_) => !rows.contains(&key(&entry.path)),
             _ => {
                 let path = key(&entry.path);
-                !rows.contains(&path) && !reached.covers(&path)
+                if twins.contains(&path) {
+                    // Only its own path, or a folder above it, takes it along.
+                    let is_own = |other: &Path| other == entry.path;
+                    !ran.outcome.listed.iter().any(|row| is_own(&row.path))
+                        && !ran.reached.iter().any(|reached| is_own(reached))
+                        && !above(&path)
+                            .skip(1)
+                            .any(|folder| reached.0.contains(folder))
+                } else {
+                    !rows.contains(&path) && !reached.covers(&path)
+                }
             }
         };
         let mut listed: Vec<Listed> = (ended.listed.iter())
             .filter(stays)
             .map(|entry| {
                 let mut entry = entry.clone();
-                if let Some((file, before)) = handed.get(&key(&entry.path)) {
+                let own = handed.get(&key(&entry.path));
+                if let Some((file, before)) = own.filter(|(file, _)| file.path == entry.path) {
                     entry.to = file.to.clone();
                     if let Some(to) = entry.to.as_mut().filter(|_| ran.cut.is_some()) {
                         to.before = *before;
@@ -528,6 +551,16 @@ impl Paths {
         !self.0.is_empty() && self.covers(&key(path))
     }
 
+    /// The folder that holds the outermost of them which `path` is or lies
+    /// below; the folder that holds `path` when it is below none.
+    pub(crate) fn holder<'a>(&self, path: &'a Path) -> Option<&'a Path> {
+        let top = (path.ancestors())
+            .filter(|above| self.0.contains(&key(above)))
+            .last()
+            .unwrap_or(path);
+        top.parent()
+    }
+
     /// [`Paths::holds`] for the [`key`] of a path.
     fn covers(&self, path: &[u16]) -> bool {
         above(path).any(|path| self.0.contains(path))
@@ -731,5 +764,28 @@ mod tests {
             untried: 1,
         };
         assert_eq!(retried, partly);
+    }
+
+    /// `README.txt` and `Readme.txt` of one folder are two files on a volume
+    /// that tells capitals apart. A retry that copies one must keep the row of
+    /// the other, which it never tried.
+    #[test]
+    fn a_retry_keeps_the_row_of_a_name_that_differs_only_in_capitals() {
+        let held = Reason::Failed(32);
+        let before = [
+            row(r"C:\in\README.txt", held),
+            row(r"C:\in\Readme.txt", held),
+        ];
+        let request = copy(&[r"C:\in\README.txt"]);
+        let files = vec![before[0].clone()];
+        let retry = Rerun::new(OperationId(0), (files, Retry::Again), &request, &before);
+        let ended = outcome(End::Complete, before.to_vec());
+        let mut ran = Ran {
+            outcome: outcome(End::Complete, Vec::new()),
+            reached: vec![PathBuf::from(r"C:\in\README.txt")],
+            cut: None,
+        };
+        let (kept, _) = retry.merge(&ended, &mut ran);
+        assert_eq!(kept.listed, [before[1].clone()]);
     }
 }

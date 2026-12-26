@@ -251,7 +251,12 @@ pub(super) struct Tried {
     pub(super) failed: u64,
     /// What a Cancel left as it was.
     untried: u64,
+    /// The bytes that they copied.
+    pub(super) bytes: u64,
     pub(super) cancelled: bool,
+    /// Something ended them before their work was done: a Cancel, a full
+    /// disk or a refusal.
+    pub(super) stopped: bool,
 }
 
 impl Tried {
@@ -269,7 +274,9 @@ impl Tried {
             done,
             failed,
             untried,
+            bytes: outcome.bytes,
             cancelled: outcome.end == End::Cancelled,
+            stopped: outcome.end != End::Complete,
         })
     }
 
@@ -277,6 +284,7 @@ impl Tried {
     pub(super) fn then(self, later: Tried) -> Tried {
         Tried {
             cancelled: later.cancelled,
+            stopped: later.stopped,
             ..self.plus(later)
         }
     }
@@ -286,7 +294,9 @@ impl Tried {
             done: self.done + other.done,
             failed: self.failed + other.failed,
             untried: self.untried + other.untried,
+            bytes: self.bytes + other.bytes,
             cancelled: self.cancelled || other.cancelled,
+            stopped: self.stopped || other.stopped,
         }
     }
 
@@ -711,7 +721,7 @@ pub(crate) mod tests {
         operation.retries = vec![
             retry(2, State::Interrupted),
             retry(3, State::Preparing),
-            retry(4, State::Cancelling),
+            retry(4, State::Preparing),
         ];
         assert_eq!(id(&operation), OperationId::for_tests(3));
         assert!(matches!(work(&operation).state, State::Preparing));

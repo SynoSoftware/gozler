@@ -80,8 +80,8 @@ pub(crate) struct Now<'a> {
     pub(crate) batch: &'a Batch,
 }
 
-/// How far the work stood when it last ran, which a Cancel leaves in the
-/// bars.
+/// How far the work stood when it last ran, which stays in the bars when it
+/// stopped short.
 #[derive(Debug)]
 struct Stood {
     id: OperationId,
@@ -98,6 +98,8 @@ struct Tally {
     outcome: Arc<Outcome>,
     causes: Vec<(Cause, u64)>,
     failed: u64,
+    /// The items that the dialog showed as not fitting on the drive.
+    left_out: u64,
     tries: Tries,
     busy: Arc<Busy>,
 }
@@ -113,11 +115,12 @@ impl Tally {
     ) -> Tally {
         let busy = Busy::of(retries, &outcome.listed);
         let mut causes: Vec<(Cause, u64)> = Vec::new();
-        let mut failed = 0;
+        let (mut failed, mut left_out) = (0, 0);
         let mut tries = Tries::default();
         for (index, entry) in outcome.listed.iter().enumerate() {
             tries.add(request, entry, busy.says(index).is_some(), local);
             failed += u64::from(entry.reason.is_failure());
+            left_out += u64::from(matches!(entry.reason, Reason::LeftOut(_)));
             let cause = Cause::of(request, entry.reason);
             match causes.iter_mut().find(|(counted, _)| *counted == cause) {
                 Some((_, count)) => *count += 1,
@@ -129,6 +132,7 @@ impl Tally {
             outcome: Arc::clone(outcome),
             causes,
             failed,
+            left_out,
             tries,
             busy: Arc::new(busy),
         }
@@ -212,10 +216,7 @@ pub(super) fn is_live(operation: &Operation) -> bool {
 }
 
 fn has_started(operation: &Operation) -> bool {
-    matches!(
-        retries::state(operation),
-        State::Running(_) | State::Cancelling
-    )
+    matches!(retries::state(operation), State::Running(_))
 }
 
 /// The word for what `operation` does while it runs.
@@ -358,14 +359,52 @@ fn bytes_left(operation: &Operation) -> Option<u64> {
     (total.bytes > 0).then(|| total.bytes - done.bytes)
 }
 
+/// Whether `operation` still has data to move and nobody knows how much.
+fn has_unknown_size(operation: &Operation) -> bool {
+    let total = match retries::state(operation) {
+        State::Ended(_) => return false,
+        State::Running(running) if running.renames => return false,
+        State::Running(running) => running.total,
+        State::Waiting { total, .. } => *total,
+        State::Prepared(prepared) => prepared.total,
+        State::Preparing | State::Compared(_) | State::Interrupted => None,
+    };
+    let renames = matches!(*operation.request, Request::Rename { .. });
+    total.is_none() && is_transfer(&operation.request) && !renames
+}
+
+/// The known bytes that `these` still have to move, worded by `write`, with
+/// how many sizes are missing in them: "10.0 GB, 1 size unknown". `None`
+/// when no size is known.
+fn left_text(
+    words: &Words,
+    these: &[&Operation],
+    write: impl FnOnce(String) -> String,
+) -> Option<String> {
+    let left: u64 = these.iter().filter_map(|one| bytes_left(one)).sum();
+    let known = (left > 0).then(|| write(bytes(words.strings, words.numbers, left)))?;
+    Some(match sizes_unknown(words, these) {
+        Some(unknown) => (words.strings).format("operations_page.comma", &[&known, &unknown]),
+        None => known,
+    })
+}
+
+/// "2 sizes unknown"; `None` when every size in `these` is known.
+fn sizes_unknown(words: &Words, these: &[&Operation]) -> Option<String> {
+    let unknown = these.iter().filter(|one| has_unknown_size(one)).count() as u64;
+    (unknown > 0).then(|| words.count("operations_page.sizes_unknown", unknown, &[]))
+}
+
 /// The operations that hold what `operation` waits for. One with the same
 /// subject is named with what it does too.
 fn holders(words: &Words, operation: &Operation, now: &Now) -> Vec<String> {
-    let State::Waiting { on, .. } = retries::state(operation) else {
+    let State::Waiting { on, silent, .. } = retries::state(operation) else {
         return Vec::new();
     };
     let own = subject(words, &operation.request);
-    let mut names = Vec::new();
+    let mut names: Vec<String> = (silent.iter())
+        .map(|location| drive(&text_of(location)).to_string())
+        .collect();
     // A retry can wait for an earlier one, which the same row shows.
     for other in on
         .iter()
@@ -424,7 +463,7 @@ fn percent(words: &Words, measure: Measure) -> String {
 pub(crate) struct Silent {
     /// "\\nas isn't answering".
     pub(crate) warning: String,
-    /// The link, "32.9 GB blocked".
+    /// The link, "32.9 GB blocked, 1 size unknown".
     pub(crate) amount: String,
     /// What a click on the link selects in the queue.
     pub(crate) operations: Vec<OperationId>,
@@ -503,6 +542,9 @@ pub(crate) enum Step {
     Move(OperationId, OperationId),
     Edit(OperationId),
     Cancel(OperationId),
+    /// Cancels it unless it has started by the time the queue is asked,
+    /// which this page can't know yet.
+    Withdraw(OperationId),
     Dismiss(OperationId),
     /// Takes everything off the operation's list.
     Clear(OperationId),
@@ -733,6 +775,7 @@ impl Page {
                 &[&words.numbers.integer(failed)],
             ),
         };
+        let in_turn = in_turn(&now.listed).len();
         let mut sheet = Sheet {
             counts: self.counts(words, &now),
             uses: devices::uses(words, &now.listed, now.meters),
@@ -743,8 +786,8 @@ impl Page {
                 by_reason,
                 words.text("operations_page.by_folder"),
             ],
-            rows: (now.listed.iter())
-                .map(|operation| self.row(words, operation, &now))
+            rows: (now.listed.iter().enumerate())
+                .map(|(at, operation)| self.row(words, operation, &now, at < in_turn))
                 .collect::<Vec<_>>()
                 .into(),
             facts: self.facts(words, &now),
@@ -1011,16 +1054,10 @@ impl Page {
         let interrupted = |one: &Operation| matches!(retries::state(one), State::Interrupted);
         let mut parts = Vec::new();
         if now.listed.iter().any(is_live) {
-            parts.extend(count("operations_page.running", &|one| {
-                runs(one) || matches!(retries::state(one), State::Cancelling)
-            }));
+            parts.extend(count("operations_page.running", &runs));
             parts.extend(count("operations_page.blocked", &is_blocked));
             parts.extend(count("operations_page.waiting", &|one| {
-                is_live(one)
-                    && !runs(one)
-                    && !is_blocked(one)
-                    && !on_hold(one)
-                    && !matches!(retries::state(one), State::Cancelling)
+                is_live(one) && !runs(one) && !is_blocked(one) && !on_hold(one)
             }));
             parts.extend(count("operations_page.paused", &on_hold));
             parts.extend(count("operations_page.interrupted", &interrupted));
@@ -1052,6 +1089,20 @@ impl Page {
         }
     }
 
+    /// Whether the last operation ended before its work was done: after a
+    /// Cancel, on a full disk or by a refusal.
+    fn stopped_short(&self) -> bool {
+        let Some(latest) = self.latest.as_ref().filter(|_| self.finished) else {
+            return false;
+        };
+        match self.tried.get(&latest.id) {
+            Some(tried) => tried.stopped,
+            None => {
+                matches!(&latest.state, State::Ended(outcome) if outcome.end != End::Complete)
+            }
+        }
+    }
+
     /// The files that `operation` could not do so far.
     fn failed(&self, operation: &Operation) -> u64 {
         match (retries::state(operation), &operation.state) {
@@ -1070,21 +1121,27 @@ impl Page {
         let shown = self.latest.as_ref()?;
         let operation = &*retries::work(shown);
         let (strings, numbers) = (words.strings, words.numbers);
-        // From a Cancel on the bars stay where they were.
-        let stops = self.was_cancelled() || matches!(operation.state, State::Cancelling);
-        let stood = (self.stood.as_ref()).filter(|stood| stops && stood.id == operation.id);
+        // The bars of one that stopped short stay where they were.
+        let short = self.stopped_short();
+        let stood = (self.stood.as_ref()).filter(|stood| short && stood.id == operation.id);
+        let tried = self.tried.get(&operation.id);
         let card = match stood.and_then(|stood| stood.running.as_ref()) {
             Some(running) => card(strings, numbers, operation, running),
-            // It never ran, and an operation that ended has a full bar.
-            None if self.was_cancelled() => Card {
-                total_bar: Bar::Measured(Measure { done: 0, total: 1 }),
-                ..card_for(strings, numbers, operation)
-            },
-            None => card_for(strings, numbers, operation),
+            None => {
+                let mut card = card_for(strings, numbers, operation);
+                if short {
+                    // It never ran, and an operation that ended has a full bar.
+                    card.total_bar = Bar::Measured(Measure { done: 0, total: 1 });
+                }
+                if let (State::Ended(_), Some(tried)) = (&operation.state, tried) {
+                    // The outcome also has the bytes of the runs before.
+                    card.bytes = bytes(strings, numbers, tried.bytes);
+                }
+                card
+            }
         };
         let items = match &operation.state {
             State::Ended(outcome) if !self.was_cancelled() => {
-                let tried = self.tried.get(&operation.id);
                 let done = tried.map_or(outcome.completed, |tried| tried.done);
                 words.count("file_operations.size_items", done, &[])
             }
@@ -1174,7 +1231,6 @@ impl Page {
                 }
                 completion_line(strings, numbers, &completion)
             }
-            State::Cancelling => state("file_operations.cancelling"),
             _ => state(retries::preparing(operation)),
         };
         let failed = self.failed(operation);
@@ -1182,7 +1238,8 @@ impl Page {
         joined_parts(strings, [says].into_iter().chain(failed))
     }
 
-    fn row(&self, words: &Words, operation: &Operation, now: &Now) -> Row {
+    /// The row of `operation`, which is one of [`in_turn`] or not.
+    fn row(&self, words: &Words, operation: &Operation, now: &Now, in_turn: bool) -> Row {
         let (strings, numbers) = (words.strings, words.numbers);
         let [speed, left] = pace(words, operation, now);
         Row {
@@ -1190,7 +1247,11 @@ impl Page {
             glyph: glyph_of(&operation.request),
             // Its own state: a retry goes first by itself.
             movable: is_transfer(&operation.request)
-                && matches!(operation.state, State::Waiting { .. } | State::Running(_)),
+                && match operation.state {
+                    State::Waiting { .. } => true,
+                    State::Running(_) => in_turn,
+                    _ => false,
+                },
             stuck: match retries::state(operation) {
                 State::Running(running) => stuck(strings, &operation.request, running),
                 _ => None,
@@ -1262,7 +1323,6 @@ impl Page {
             },
             State::Preparing | State::Prepared(_) => words.text(retries::preparing(operation)),
             State::Compared(_) => words.text("sync.review"),
-            State::Cancelling => words.text("file_operations.cancelling"),
             State::Interrupted => words.text("file_operations.interrupted"),
             State::Ended(_) if self.tried.contains_key(&operation.id) => {
                 let tried = self.tried[&operation.id];
@@ -1371,7 +1431,6 @@ impl Page {
 
     /// Of several operations, what they have in common to decide on.
     fn together(&self, words: &Words, these: &[&Operation]) -> Facts {
-        let size = |n| bytes(words.strings, words.numbers, n);
         let jobs = words.count("file_operations.jobs", these.len() as u64, &[]);
         let listed: u64 = (these.iter())
             .filter_map(|one| self.tallies.get(&one.id))
@@ -1384,7 +1443,7 @@ impl Page {
             0 | 1 => rules.pop(),
             _ => Some(words.text("operations_page.different")),
         };
-        let left: u64 = these.iter().filter_map(|one| bytes_left(one)).sum();
+        let left = left_text(words, these, |known| known).or_else(|| sizes_unknown(words, these));
         let files = (listed > 0).then(|| words.count("operations_page.files", listed, &[]));
         [
             [
@@ -1397,11 +1456,7 @@ impl Page {
                 fact(words, "operations_page.existing", rule),
                 None,
                 None,
-                fact(
-                    words,
-                    "operations_page.left",
-                    (left > 0).then(|| size(left)),
-                ),
+                fact(words, "operations_page.left", left),
             ],
         ]
     }
@@ -1451,8 +1506,9 @@ fn rule(words: &Words, operation: &Operation) -> Option<String> {
     Some(without_access_key(policy_name(words.strings, policy)))
 }
 
-/// "34 failed · 156 kept · 12 not moved": files that failed, that a rule
-/// left alone, and that a move left at their source.
+/// "34 failed · 156 kept · 1 not copied · 12 not moved": files that failed,
+/// that a rule left alone, that the dialog left out of a copy, and that a
+/// move left at their source.
 fn tally<'a>(
     words: &Words,
     these: impl IntoIterator<Item = (&'a Operation, &'a Tally)>,
@@ -1463,21 +1519,25 @@ fn tally<'a>(
     failed.into_iter().chain(left_alone(words, these)).collect()
 }
 
-/// The counts of the files that did not fail.
+/// The counts of the files that did not fail. "Kept" says that the
+/// destination has the file, which is not so for an item that the dialog
+/// left out.
 fn left_alone<'a>(
     words: &Words,
     these: impl IntoIterator<Item = (&'a Operation, &'a Tally)>,
 ) -> Vec<String> {
-    let (mut kept, mut unmoved) = (0, 0);
+    let (mut kept, mut uncopied, mut unmoved) = (0, 0, 0);
     for (operation, tally) in these {
         if matches!(*operation.request, Request::Move { .. }) {
             unmoved += tally.left_alone();
         } else {
-            kept += tally.left_alone();
+            kept += tally.left_alone() - tally.left_out;
+            uncopied += tally.left_out;
         }
     }
     [
         ("operations_page.kept", kept),
+        ("operations_page.uncopied", uncopied),
         ("operations_page.unmoved", unmoved),
     ]
     .into_iter()
@@ -1511,20 +1571,17 @@ fn silent(words: &Words, blocked: &[&Operation]) -> Option<Silent> {
     if drives.is_empty() {
         return None;
     }
-    let left: u64 = blocked.iter().filter_map(|one| bytes_left(one)).sum();
+    let left = left_text(words, blocked, |known| {
+        (words.strings).format("operations_page.blocked_amount", &[&known])
+    });
     Some(Silent {
         warning: words.count(
             "operations_page.silent",
             drives.len() as u64,
             &[&list(words, &drives)],
         ),
-        amount: match left {
-            0 => words.count("operations_page.blocked", blocked.len() as u64, &[]),
-            _ => (words.strings).format(
-                "operations_page.blocked_amount",
-                &[&bytes(words.strings, words.numbers, left)],
-            ),
-        },
+        amount: left
+            .unwrap_or_else(|| words.count("operations_page.blocked", blocked.len() as u64, &[])),
         operations: blocked.iter().map(|one| one.id).collect(),
     })
 }
@@ -1562,8 +1619,8 @@ impl Sheet {
         let state = retries::state(operation);
         let is_transfer = operation.request.is_transfer();
         match command {
-            Command::CancelAll => is_live(operation) && !matches!(state, State::Cancelling),
-            Command::End => !matches!(state, State::Ended(_) | State::Cancelling),
+            Command::CancelAll => is_live(operation),
+            Command::End => !matches!(state, State::Ended(_)),
             Command::Hold => {
                 // Pause does not stop one that waits, but Resume goes on
                 // with one that was paused before it started.
@@ -1583,6 +1640,13 @@ impl Sheet {
                 (self.left.get(&operation.id)).is_some_and(|(tries, _)| tries.can(Retry::Again) > 0)
             }
             Command::Clear => match &operation.state {
+                // A cancelled operation gets its list when its threads have
+                // ended, and has nothing to clear until then.
+                State::Ended(outcome)
+                    if outcome.end == End::Cancelled && outcome.listed.is_empty() =>
+                {
+                    false
+                }
                 // An unfinished retry keeps its files on the list.
                 State::Ended(outcome) => {
                     let busy = self.busy(operation);
@@ -1679,9 +1743,12 @@ impl Sheet {
                 let resumes = these.iter().all(|one| is_on_hold(one));
                 (these.iter())
                     .filter(|one| is_on_hold(one) == resumes)
-                    .map(|one| match retries::state(one) {
-                        State::Interrupted => Step::Continue(one.id),
-                        _ => Step::Pause(one.id, !resumes),
+                    .map(|one| {
+                        if is_continued(one) {
+                            Step::Continue(one.id)
+                        } else {
+                            Step::Pause(one.id, !resumes)
+                        }
                     })
                     .collect()
             }
@@ -1701,6 +1768,7 @@ impl Sheet {
                     .map(|one| match retries::state(one) {
                         _ if Self::clears(command, one) => Step::Clear(one.id),
                         State::Interrupted => Step::Dismiss(one.id),
+                        _ if command == Command::Delete => Step::Withdraw(one.id),
                         _ => Step::Cancel(one.id),
                     })
                     .collect()
@@ -1760,7 +1828,7 @@ impl Sheet {
     /// The buttons while `selected` are selected.
     pub(crate) fn buttons(&self, words: &Words, selected: &HashSet<OperationId>) -> Vec<Button> {
         let held = self.still(Command::Hold, &self.targets(Command::Hold, selected));
-        let (hold, play) = if self.dismisses(&held) {
+        let (hold, play) = if !held.is_empty() && held.iter().all(|one| is_continued(one)) {
             ("file_operations.continue", Glyph::Play)
         } else if !held.is_empty() && held.iter().all(|one| is_on_hold(one)) {
             ("file_operations.resume", Glyph::Play)
@@ -1827,10 +1895,19 @@ impl Sheet {
     }
 }
 
+/// Those of `operations` that stand before all that wait. A waiting transfer
+/// can go before one that runs among them. One that runs after them lost its
+/// drive, and the queue lets nothing go before it.
+fn in_turn(operations: &[Operation]) -> &[Operation] {
+    let waits = |one: &Operation| matches!(one.state, State::Waiting { .. });
+    let end = operations.iter().position(waits);
+    &operations[..end.unwrap_or(operations.len())]
+}
+
 /// The running transfer that Run first goes before. A retry goes on first all
 /// the same, and the chosen operation comes right after it.
 pub(crate) fn front(operations: &[Operation]) -> Option<OperationId> {
-    (operations.iter())
+    (in_turn(operations).iter())
         .find(|one| {
             one.request.is_transfer()
                 && matches!(retries::state(one), State::Running(running) if !running.yielded)
@@ -1838,14 +1915,24 @@ pub(crate) fn front(operations: &[Operation]) -> Option<OperationId> {
         .map(retries::id)
 }
 
-/// Whether the person holds it: a pause, or work that a crash cut.
+/// Whether only the person can let it go on: a pause, or what Continue is
+/// for.
 fn is_on_hold(operation: &Operation) -> bool {
     match retries::state(operation) {
         State::Running(running) => running.paused,
         State::Waiting { reason, .. } => *reason == Wait::Paused,
-        State::Interrupted => true,
-        _ => false,
+        _ => is_continued(operation),
     }
+}
+
+/// Whether Continue lets it go on: work that a crash cut, or a
+/// synchronization whose comparison waits for the person, which the
+/// Synchronize dialog then shows.
+fn is_continued(operation: &Operation) -> bool {
+    matches!(
+        retries::state(operation),
+        State::Interrupted | State::Compared(_)
+    )
 }
 
 /// The question before `files` leave the list, and before `stops` operations

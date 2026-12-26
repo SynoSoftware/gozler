@@ -2,6 +2,7 @@
 //! `core::drives` says of each drive, updated in place.
 
 use super::page::Fonts;
+use crate::app::work::QueueEngine;
 use crate::core::drives::{self, Card, State};
 use crate::core::file_operations::{DriveRow, Metrics};
 use crate::core::glyph::Glyph;
@@ -11,6 +12,7 @@ use crate::win::controls::{Divider, GlyphLabel, Label, Tooltip};
 use crate::win::drive_arrow::Arrows;
 use crate::win::gdi::{StaticColors, TextMeter, drive_color, icons_shown};
 use crate::win::{self, Hwnd};
+use gozler_fileops::Disk;
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::LRESULT;
 
@@ -176,6 +178,8 @@ impl Slot {
 
 pub(super) struct DriveCards {
     page: Hwnd,
+    /// Says how many files a drive copies at once.
+    queue: QueueEngine,
     cards: RefCell<Vec<Card>>,
     /// Made when a card first needs them, and kept for the next.
     slots: RefCell<Vec<Slot>>,
@@ -189,9 +193,10 @@ pub(super) struct DriveCards {
 }
 
 impl DriveCards {
-    pub(super) fn create(page: Hwnd) -> windows::core::Result<DriveCards> {
+    pub(super) fn create(page: Hwnd, queue: QueueEngine) -> windows::core::Result<DriveCards> {
         Ok(DriveCards {
             page,
+            queue,
             cards: RefCell::default(),
             slots: RefCell::default(),
             more: Label::create_centred(page, 0)?,
@@ -208,6 +213,11 @@ impl DriveCards {
     /// Takes the cards that [`DriveCards::show`] shows.
     pub(super) fn set(&self, cards: Vec<Card>) {
         self.cards.replace(cards);
+    }
+
+    /// The drive of the card at the place `at`.
+    pub(super) fn drive(&self, at: usize) -> Option<Disk> {
+        (self.cards.borrow().get(at)).map(|card| card.in_queue.clone())
     }
 
     /// Shows the cards in `row`, and the rest in its last place.
@@ -254,7 +264,8 @@ impl DriveCards {
                 }
             }
             self.tips.place_area(area, row.place(at));
-            self.show_tip(area, &card.tip(words.strings, words.numbers));
+            let at_once = self.queue.at_once(&card.in_queue);
+            self.show_tip(area, &card.tip(words.strings, words.numbers, at_once));
         }
 
         let last = row.place(shown.len());

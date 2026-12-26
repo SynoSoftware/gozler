@@ -320,7 +320,11 @@ mod tests {
             },
             Listed::new(
                 PathBuf::from("d.txt"),
-                Reason::Refused(Refusal::TooLittleSpace { needed: 2, free: 1 }),
+                Reason::Refused(Refusal::TooLittleSpace {
+                    needed: 2,
+                    free: 1,
+                    at_least: true,
+                }),
             ),
         ];
         let request = copy(vec![PathBuf::from("a.txt"), PathBuf::from("b.txt")]);

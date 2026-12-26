@@ -26,7 +26,7 @@ use crate::win::drop_target::DropSource;
 use crate::win::file_operations::{QUEUE_CHANGED, TaskbarProgress};
 use crate::win::gdi::{Font, TextMeter};
 use crate::win::locale::WindowsNumbers;
-use gozler_fileops::{Operation, OperationId, Request, SpeedSettings, State, Taken, Wait};
+use gozler_fileops::{Operation, OperationId, Request, State, Taken, Wait};
 use page::Page;
 pub(super) use page::PageAction;
 use std::cell::{Cell, OnceCell, RefCell};
@@ -200,21 +200,12 @@ impl FileOperations {
         self.queue.release_comparison(comparison);
     }
 
-    pub(super) fn set_transfer_limit(&self, limit: gozler_fileops::TransferLimit) {
-        self.queue.set_transfer_limit(limit);
-    }
-
     /// Prepares `request` with its accepted policy; the main window submits
     /// it when ready. `source` is where the files
     /// that the request copies or moves came from, which hears what became
     /// of them.
-    pub(super) fn start(
-        &self,
-        request: Request,
-        settings: SpeedSettings,
-        source: Option<FilesSource>,
-    ) -> OperationId {
-        let id = self.queue.prepare(request, settings);
+    pub(super) fn start(&self, request: Request, source: Option<FilesSource>) -> OperationId {
+        let id = self.queue.prepare(request);
         if let Some(source) = source {
             self.sources.borrow_mut().insert(id, source);
         }
@@ -226,14 +217,12 @@ impl FileOperations {
         source: std::path::PathBuf,
         destination: gozler_fileops::Destination,
         mirror: bool,
-        settings: SpeedSettings,
     ) -> OperationId {
-        self.queue
-            .synchronize_to(source, destination, mirror, settings)
+        self.queue.synchronize_to(source, destination, mirror)
     }
 
-    pub(super) fn accept(&self, request: Request, settings: SpeedSettings) -> OperationId {
-        self.queue.accept(request, settings)
+    pub(super) fn accept(&self, request: Request) -> OperationId {
+        self.queue.accept(request)
     }
 
     pub(super) fn resolve(&self, id: OperationId, request: Request, source: Option<FilesSource>) {
@@ -318,6 +307,7 @@ impl FileOperations {
                 }
             }
             Step::Cancel(id) => self.queue.cancel(id),
+            Step::Withdraw(id) => self.queue.withdraw(id),
             Step::Dismiss(id) => self.queue.dismiss(id),
             // Everything that it still lists.
             Step::Clear(id) => self.queue.remove(id),

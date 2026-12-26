@@ -234,6 +234,9 @@ pub enum Access {
 pub enum Hold {
     /// It works there.
     Held,
+    /// It works there without a turn of its own, so it holds up nobody and
+    /// waits for nobody.
+    Beside,
     /// The volume does not answer or went away, and the operation waits for
     /// it.
     Silent,
@@ -368,16 +371,16 @@ fn same_name(a: &str, b: &str) -> bool {
 #[derive(Debug, Clone)]
 pub enum State {
     Preparing,
-    Cancelling,
     /// Prepared for submission with its accepted policy.
     Prepared(Prepared),
     /// Observes the preview without keeping its potentially large tree alive.
     Compared(Weak<crate::Comparison>),
     /// Submitted and not started.
     Waiting {
-        /// Every operation that holds a disk it waits for: those that run, or
-        /// ones before it in the run order. Empty only when `reason` is not
-        /// [`Wait::Disk`].
+        /// Every operation that it waits for: those that hold a disk it needs,
+        /// use the same files, or were put first. Empty when `reason` is not
+        /// [`Wait::Disk`], and when it waits only for cancelled operations,
+        /// which the window shows as ended.
         on: Vec<OperationId>,
         reason: Wait,
         /// Prepare's total.
@@ -386,6 +389,9 @@ pub enum State {
         /// that the queue reads again every few seconds. When its turn
         /// comes, the entries that fit still go.
         short: Option<PathBuf>,
+        /// The volume or share that does not answer, such as `\\nas\media`,
+        /// while a cancelled operation still ends there.
+        silent: Option<PathBuf>,
     },
     /// Running, or paused.
     Running(Running),
@@ -504,7 +510,8 @@ impl std::iter::Sum for Total {
 /// Why a submitted transfer waits for admission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Wait {
-    /// A required physical device has reached its transfer limit.
+    /// Another operation goes before it, because it has a disk that this one
+    /// needs, uses the same files or was put first.
     Disk,
     /// The person paused it before it started.
     Paused,
@@ -603,7 +610,13 @@ pub enum Refusal {
     #[error("the destination cannot be read: Windows error {0}")]
     DestinationUnreadable(u32),
     #[error("the copy needs {needed} bytes and the destination has {free} free")]
-    TooLittleSpace { needed: u64, free: u64 },
+    TooLittleSpace {
+        needed: u64,
+        free: u64,
+        /// `needed` is only the part that is known.
+        #[serde(default)]
+        at_least: bool,
+    },
 }
 
 /// An entry the result lists.
@@ -703,6 +716,9 @@ impl Left {
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     SynchronizationChanged,
+    /// A Mirror deleted no extra below this destination, because it lacks an
+    /// entry of the source.
+    ExtrasKept,
     /// With Windows' error code.
     Failed(u32),
     RecoveryFailed(u32),
@@ -717,8 +733,8 @@ pub enum Reason {
     /// The choice left the entry alone because of what the destination
     /// holds.
     Skipped(Skipped),
-    /// A continued move found the file already at the destination and kept
-    /// its source, because equal size and time are a guess.
+    /// A move found the file already at the destination and kept its source,
+    /// because equal size and time are a guess that the bytes did not confirm.
     SourceKept,
     /// A move kept a source that another program changed or replaced while
     /// it was copied, so its copy may not hold what it holds now. The retry
@@ -743,6 +759,7 @@ impl Reason {
         match self {
             Reason::RecoveryFailed(_)
             | Reason::CleanupFailed(_)
+            | Reason::ExtrasKept
             | Reason::NoSpace
             | Reason::LeftOut(_)
             | Reason::Refused(_) => false,
@@ -881,6 +898,8 @@ pub(crate) struct Progress {
     /// them already.
     known: AtomicU64,
     failed: AtomicU64,
+    /// Every entry that a run listed, failed or not.
+    listed: AtomicU64,
     /// The sizes of the files started, which the drive's free space lacks
     /// already.
     started: AtomicU64,
@@ -937,12 +956,18 @@ struct PauseState {
     manual: bool,
     yielded: bool,
     active: HashMap<std::thread::ThreadId, bool>,
+    /// How many [`Unfinished`] there are.
+    unfinished: usize,
     quiet: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl PauseState {
+    fn is_quiet(&self) -> bool {
+        self.yielded && self.unfinished == 0 && !self.active.values().any(|&active| active)
+    }
+
     fn take_quiet(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
-        if self.yielded && !self.active.values().any(|&active| active) {
+        if self.is_quiet() {
             self.quiet.take()
         } else {
             None
@@ -965,7 +990,31 @@ impl Drop for Activity<'_> {
     }
 }
 
+/// Work that goes on during a pause until it is done, and that the priority
+/// gate waits for.
+pub(crate) struct Unfinished<'a>(&'a Pause);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        self.0.beat();
+        let mut state = self.0.state.lock().expect("no engine thread panics");
+        state.unfinished -= 1;
+        let quiet = state.take_quiet();
+        drop(state);
+        if let Some(quiet) = quiet {
+            quiet();
+        }
+    }
+}
+
 impl Pause {
+    /// Called by an active thread, so the gate cannot be quiet before.
+    pub(crate) fn unfinished(&self) -> Unfinished<'_> {
+        let mut state = self.state.lock().expect("no engine thread panics");
+        state.unfinished += 1;
+        Unfinished(self)
+    }
+
     /// An engine thread finished a block, a chunk or an entry.
     pub(crate) fn beat(&self) {
         self.beats.fetch_add(1, Ordering::Relaxed);
@@ -1062,7 +1111,7 @@ impl Pause {
 
     pub(crate) fn is_quiet(&self) -> bool {
         let state = self.state.lock().expect("no engine thread panics");
-        state.yielded && !state.active.values().any(|&active| active)
+        state.is_quiet()
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -1082,8 +1131,8 @@ impl Pause {
         self.resumed.notify_all();
     }
 
-    /// Cancellation bypasses manual Pause. A priority yield holds cleanup
-    /// too, until the queue readmits the operation's disk plan.
+    /// Cancellation bypasses manual Pause. The gate of a yield opens only for
+    /// the one who closed it, who opens it at once after a cancel.
     pub(crate) fn wait(&self, cancel: &AtomicBool) {
         self.beat();
         if !self.is_paused() {
@@ -1197,7 +1246,12 @@ impl Progress {
         if entry.reason.is_failure() {
             self.failed.fetch_add(1, Ordering::Relaxed);
         }
+        self.listed.fetch_add(1, Ordering::Relaxed);
         entries.push(entry);
+    }
+
+    pub(crate) fn listed(&self) -> u64 {
+        self.listed.load(Ordering::Relaxed)
     }
 
     pub(crate) fn add_bytes(&self, count: u64) {
@@ -1241,6 +1295,12 @@ impl Progress {
         // the lock.
         drop(earlier);
         file
+    }
+
+    /// A started file of `size` bytes ended without its copy, so nothing of
+    /// it is on the drive. Whoever lists it then passes its bytes.
+    pub(crate) fn unstart(&self, size: u64) {
+        self.started.fetch_sub(size, Ordering::Relaxed);
     }
 
     pub(crate) fn current(&self) -> Option<Arc<CurrentFile>> {

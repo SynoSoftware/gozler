@@ -10,13 +10,14 @@ use core::mem::{ManuallyDrop, size_of, zeroed};
 use core::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_REQUEST_PAUSED,
-    GetLastError, NO_ERROR,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
+    ERROR_PATH_NOT_FOUND, ERROR_REQUEST_PAUSED, GetLastError, HANDLE, NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     COPY_FILE_COPY_SYMLINK, COPY_FILE_DIRECTORY, COPY_FILE_ENABLE_SPARSE_COPY,
     COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPY_FILE_OPEN_AND_COPY_REPARSE_POINT,
-    COPY_FILE_RESUME_FROM_PAUSE, COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_EXTENDED_PARAMETERS,
+    COPY_FILE_RESUME_FROM_PAUSE, COPYFILE2_CALLBACK_CHUNK_FINISHED,
+    COPYFILE2_CALLBACK_STREAM_STARTED, COPYFILE2_EXTENDED_PARAMETERS,
     COPYFILE2_EXTENDED_PARAMETERS_V2, COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION,
     COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, COPYFILE2_PROGRESS_PAUSE, CopyFile2,
     CreateDirectoryExW, CreateDirectoryW, CreateSymbolicLinkW, GetCompressedFileSizeW,
@@ -24,6 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MoveFileExW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
     SYMBOLIC_LINK_FLAG_DIRECTORY, SetFileAttributesW, WIN32_FILE_ATTRIBUTE_DATA,
 };
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::entry::{Access, Entry};
 use crate::error::{WinError, last_error};
@@ -64,25 +66,44 @@ pub struct CopyOptions {
     pub io_desired_size: Option<u32>,
     /// Resumes only the restart header left by an earlier paused call.
     pub resume: bool,
+    /// The last write time that [`CopyAction::Mark`] and
+    /// [`CopyAction::Pause`] give the destination until the copy ends.
+    pub mark: i64,
+    /// Gives a whole copy back open ([`CopyState::Complete`]), so that waiting
+    /// for the disk ([`Entry::flush`]) needs no open of its own.
+    pub keep: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyAction {
     Continue,
+    /// Goes on, and gives the destination [`CopyOptions::mark`]. A refusal is
+    /// not reported.
+    Mark,
     Cancel,
     Pause,
 }
 
 pub enum CopyState {
-    Complete,
+    /// With [`CopyOptions::keep`], the copy's own handle, which can write and
+    /// lets nobody else open the copy. `None` when Windows did not give it.
+    Complete(Option<Entry>),
     /// Owns the actual destination even if its name changes while paused.
     Paused(Entry),
 }
 
 struct Progress<'a> {
     callback: &'a mut dyn FnMut(u64) -> CopyAction,
+    /// Paused.
     destination: Option<Entry>,
+    keep: bool,
+    kept: Option<Entry>,
     capture_error: Option<WinError>,
+    mark: i64,
+    /// The destination has the mark, which each further stream and a resumed
+    /// call sets again: Windows keeps a time only from the writes of the
+    /// handle that set it.
+    marked: bool,
 }
 
 /// Copies `from` to `to`, which must not exist unless `options.resume`
@@ -125,7 +146,11 @@ pub fn copy_file(
     let mut progress = Progress {
         callback: progress,
         destination: None,
+        keep: options.keep,
+        kept: None,
         capture_error: None,
+        mark: options.mark,
+        marked: options.resume,
     };
     // The version-2 parameters begin with the version-1 fields, and
     // `CopyFile2` reads the version from `dwSize`.
@@ -175,7 +200,7 @@ pub fn copy_file(
             context: "CopyFile2",
         });
     }
-    Ok(CopyState::Complete)
+    Ok(CopyState::Complete(progress.kept))
 }
 
 unsafe extern "system" fn on_progress(
@@ -187,21 +212,38 @@ unsafe extern "system" fn on_progress(
     // still borrowed by that call.
     unsafe {
         let message = &*message;
+        let progress = &mut *context.cast::<Progress<'_>>().cast_mut();
+        // Windows owns the handles through the callback; ManuallyDrop leaves
+        // them for Windows to close.
+        let borrowed = |handle| ManuallyDrop::new(Entry(FileHandle(handle)));
+        if message.Type == COPYFILE2_CALLBACK_STREAM_STARTED {
+            let started = message.Info.StreamStarted;
+            if progress.marked {
+                mark(&borrowed(started.hDestinationFile), progress.mark);
+            }
+            // The first stream is the file's own data; each other one has a
+            // handle of its own.
+            if progress.keep && started.dwStreamNumber == 1 {
+                progress.kept = duplicate(started.hDestinationFile);
+            }
+        }
         if message.Type != COPYFILE2_CALLBACK_CHUNK_FINISHED {
             return COPYFILE2_PROGRESS_CONTINUE;
         }
-        let progress = &mut *context.cast::<Progress<'_>>().cast_mut();
+        let destination = borrowed(message.Info.ChunkFinished.hDestinationFile);
         match (progress.callback)(message.Info.ChunkFinished.uliTotalBytesTransferred) {
             CopyAction::Continue => COPYFILE2_PROGRESS_CONTINUE,
+            CopyAction::Mark => {
+                mark(&destination, progress.mark);
+                progress.marked = true;
+                COPYFILE2_PROGRESS_CONTINUE
+            }
             CopyAction::Cancel => COPYFILE2_PROGRESS_CANCEL,
             CopyAction::Pause => {
-                // Windows owns this handle through the callback. Reopening
-                // by identity shares delete, unlike duplicating its file object;
-                // ManuallyDrop leaves the borrowed handle for Windows to close.
-                let borrowed = ManuallyDrop::new(Entry(FileHandle(
-                    message.Info.ChunkFinished.hDestinationFile,
-                )));
-                match borrowed.reopen(Access::Inspect) {
+                mark(&destination, progress.mark);
+                // Reopening by identity shares delete, unlike duplicating its
+                // file object.
+                match destination.reopen(Access::Inspect) {
                     Ok(destination) => {
                         progress.destination = Some(destination);
                         COPYFILE2_PROGRESS_PAUSE
@@ -214,6 +256,33 @@ unsafe extern "system" fn on_progress(
             }
         }
     }
+}
+
+/// # Safety
+///
+/// `handle` is live.
+unsafe fn duplicate(handle: HANDLE) -> Option<Entry> {
+    let mut kept = ptr::null_mut();
+    // SAFETY: the pseudo-handle of this process is always valid, `handle` is
+    // live, and `kept` receives a handle that `Entry` then owns.
+    let ok = unsafe {
+        let process = GetCurrentProcess();
+        DuplicateHandle(
+            process,
+            handle,
+            process,
+            &mut kept,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    };
+    (ok != 0).then(|| Entry(FileHandle(kept)))
+}
+
+fn mark(destination: &Entry, last_write: i64) {
+    // Without the mark a file that a crash cuts is only harder to recognize.
+    let _ = destination.set_last_write(last_write);
 }
 
 /// What a rename does when its new name exists.

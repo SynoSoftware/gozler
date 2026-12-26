@@ -43,6 +43,8 @@ pub(crate) struct Found {
     /// As `FILETIME`s, in 100 ns units.
     pub(crate) created: i64,
     pub(crate) last_write: i64,
+    /// [`FolderEntry::changed`](gozler_core::layout::FolderEntry::changed).
+    pub(crate) changed: i64,
     /// It has a reparse tag, such as a file symbolic link's, which a copy
     /// would write through to wherever it points.
     pub(crate) reparse_point: bool,

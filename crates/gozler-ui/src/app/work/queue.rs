@@ -12,7 +12,7 @@ use crate::win::work::{OffThread, Task};
 use gozler_client::CancelToken;
 use gozler_fileops::{
     Comparison, Operation, OperationId, OrderRefused, Outcome, Queue, Request, ReservedId, Retry,
-    SpeedSettings, State, Taken, TransferLimit,
+    SpeedSettings, State, Taken,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -147,15 +147,9 @@ struct Check {
 }
 
 enum Command {
-    Prepare(ReservedId, Request, SpeedSettings),
-    SynchronizeTo(
-        ReservedId,
-        PathBuf,
-        gozler_fileops::Destination,
-        bool,
-        SpeedSettings,
-    ),
-    Accept(ReservedId, Request, SpeedSettings),
+    Prepare(ReservedId, Request),
+    SynchronizeTo(ReservedId, PathBuf, gozler_fileops::Destination, bool),
+    Accept(ReservedId, Request),
     Resolve(OperationId, Request),
     Edit(OperationId),
     EndEdit(OperationId),
@@ -164,6 +158,7 @@ enum Command {
     Submit(OperationId),
     Synchronize(OperationId),
     Cancel(OperationId),
+    Withdraw(OperationId),
     Release(OperationId),
     Remove(OperationId),
     Clear(Chosen),
@@ -173,7 +168,6 @@ enum Command {
     Continue(OperationId),
     Dismiss(OperationId),
     Move(OperationId, Option<OperationId>),
-    Limit(TransferLimit),
     ReleaseComparison(Arc<Comparison>),
     Check(CheckPurpose),
     Refresh,
@@ -363,20 +357,27 @@ impl Session {
                         let _ = saved.send(result);
                         return;
                     }
-                    Command::Prepare(id, request, settings) => {
-                        let created = id.id();
-                        self.queue.prepare_reserved(id, request, settings);
-                        replies.push(Reply::Created(created));
-                    }
-                    Command::Accept(id, request, settings) => {
-                        let created = id.id();
-                        self.queue.accept_reserved(id, request, settings);
-                        replies.push(Reply::Created(created));
-                    }
-                    Command::SynchronizeTo(id, source, destination, mirror, settings) => {
+                    Command::Prepare(id, request) => {
                         let created = id.id();
                         self.queue
-                            .synchronize_reserved(id, source, destination, mirror, settings);
+                            .prepare_reserved(id, request, SpeedSettings::automatic());
+                        replies.push(Reply::Created(created));
+                    }
+                    Command::Accept(id, request) => {
+                        let created = id.id();
+                        self.queue
+                            .accept_reserved(id, request, SpeedSettings::automatic());
+                        replies.push(Reply::Created(created));
+                    }
+                    Command::SynchronizeTo(id, source, destination, mirror) => {
+                        let created = id.id();
+                        self.queue.synchronize_reserved(
+                            id,
+                            source,
+                            destination,
+                            mirror,
+                            SpeedSettings::automatic(),
+                        );
                         replies.push(Reply::Created(created));
                     }
                     Command::Resolve(id, request) => {
@@ -405,6 +406,7 @@ impl Session {
                         replies.push(Reply::Synchronized(id, accepted));
                     }
                     Command::Cancel(id) => self.queue.cancel(id),
+                    Command::Withdraw(id) => self.queue.withdraw(id),
                     Command::Release(id) => self.queue.release(id),
                     Command::Remove(id) => self.queue.remove(id),
                     Command::Clear(files) => {
@@ -434,7 +436,6 @@ impl Session {
                         let accepted = self.queue.move_waiting(id, before).is_ok();
                         replies.push(Reply::Accepted(Accepted::Moved(id, accepted)));
                     }
-                    Command::Limit(limit) => self.queue.set_transfer_limit(limit),
                     Command::ReleaseComparison(comparison) => {
                         drop(comparison);
                     }
@@ -616,11 +617,11 @@ impl Client {
         }
     }
 
-    pub(in crate::app) fn prepare(&self, request: Request, settings: SpeedSettings) -> OperationId {
+    pub(in crate::app) fn prepare(&self, request: Request) -> OperationId {
         let reserved = self.queue.reserve_id();
         let id = reserved.id();
         self.cache.borrow_mut().pending.insert(id);
-        self.send(Command::Prepare(reserved, request, settings));
+        self.send(Command::Prepare(reserved, request));
         id
     }
     pub(in crate::app) fn synchronize_to(
@@ -628,7 +629,6 @@ impl Client {
         source: PathBuf,
         destination: gozler_fileops::Destination,
         mirror: bool,
-        settings: SpeedSettings,
     ) -> OperationId {
         let reserved = self.queue.reserve_id();
         let id = reserved.id();
@@ -638,16 +638,15 @@ impl Client {
             source,
             destination,
             mirror,
-            settings,
         ));
         id
     }
 
-    pub(in crate::app) fn accept(&self, request: Request, settings: SpeedSettings) -> OperationId {
+    pub(in crate::app) fn accept(&self, request: Request) -> OperationId {
         let reserved = self.queue.reserve_id();
         let id = reserved.id();
         self.cache.borrow_mut().pending.insert(id);
-        self.send(Command::Accept(reserved, request, settings));
+        self.send(Command::Accept(reserved, request));
         id
     }
     pub(in crate::app) fn resolve(&self, id: OperationId, request: Request) {
@@ -684,6 +683,10 @@ impl Client {
         self.cache.borrow_mut().synchronized.remove(&id);
         self.send(Command::Cancel(id));
     }
+    /// Cancels `id` only while it has not started.
+    pub(in crate::app) fn withdraw(&self, id: OperationId) {
+        self.send(Command::Withdraw(id));
+    }
     pub(in crate::app) fn release(&self, id: OperationId) {
         self.cache.borrow_mut().synchronized.remove(&id);
         self.send(Command::Release(id));
@@ -711,13 +714,14 @@ impl Client {
     pub(in crate::app) fn move_waiting(&self, id: OperationId, before: Option<OperationId>) {
         self.send(Command::Move(id, before));
     }
-    pub(in crate::app) fn set_transfer_limit(&self, limit: TransferLimit) {
-        self.send(Command::Limit(limit));
-    }
     pub(in crate::app) fn release_comparison(&self, comparison: Arc<Comparison>) {
         self.send(Command::ReleaseComparison(comparison));
     }
 
+    /// Whether the queue would move `id` before `before`; `None` until it
+    /// answered. Each snapshot asks again, because an operation can have
+    /// started since. The last answer stands meanwhile, so what shows it
+    /// does not change for a moment, and the queue refuses a late move.
     pub(in crate::app) fn check_move(
         &self,
         purpose: CheckPurpose,
@@ -726,12 +730,15 @@ impl Client {
     ) -> Option<Result<(), OrderRefused>> {
         let mut cache = self.cache.borrow_mut();
         let index = purpose.index();
+        let mut last = None;
         if let Some(known) = &cache.checks[index]
-            && known.check.revision == cache.revision
             && known.check.id == id
             && known.check.before == before
         {
-            return known.result;
+            if known.check.revision == cache.revision {
+                return known.result;
+            }
+            last = known.result;
         }
         cache.serial += 1;
         let check = Check {
@@ -744,7 +751,7 @@ impl Client {
             Ok(()) => {
                 cache.checks[index] = Some(CheckAnswer {
                     check,
-                    result: None,
+                    result: last,
                 });
                 self.send(Command::Check(purpose));
             }
@@ -753,7 +760,7 @@ impl Client {
                 return None;
             }
         }
-        None
+        last
     }
 
     pub(in crate::app) fn close(&self) -> Receiver<io::Result<()>> {
@@ -808,12 +815,9 @@ mod tests {
             .ok()
             .unwrap();
         let engine = Arc::clone(&client.queue);
-        let id = client.accept(
-            Request::Delete {
-                sources: vec![PathBuf::from(r"C:\selected")],
-            },
-            SpeedSettings::automatic(),
-        );
+        let id = client.accept(Request::Delete {
+            sources: vec![PathBuf::from(r"C:\selected")],
+        });
         for _ in 0..BATCH {
             client.set_paused(id, false);
         }

@@ -10,22 +10,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gozler_winfs::{
-    Access, Existing, HeldFolder, Reparse, create_folder, open_entry, path_attributes,
-    set_path_attributes,
+    Access, EntryStat, Existing, HeldFolder, Reparse, create_folder, open_entry, path_attributes,
+    rename, set_path_attributes,
 };
 
-use crate::conflicts::Policy;
+use crate::conflicts::{Policy, time_there};
 use crate::copy::is_folder_path;
 use crate::delete::{Disposition, remove};
 use crate::listing::{is_folder, join, read_names};
 use crate::names::{Found, Holder, Kind, Names, fold};
 use crate::operation::{Initialization, Left, Pause, Skipped};
 use crate::receive::{left, plain};
-use crate::retry::retry_also;
+use crate::retry::{retry, retry_also};
 use crate::win32::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_PATH_NOT_FOUND,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_OPERATION_ABORTED,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, is_name_surrogate,
 };
 
 /// The folder of the destination tree that an entry goes into, shared by the
@@ -166,6 +166,7 @@ impl Target {
                         size: 0,
                         created: 0,
                         last_write: 0,
+                        changed: 0,
                         reparse_point: false,
                     });
                     let mut names = folder.names.lock().expect("no worker panics");
@@ -212,9 +213,14 @@ impl Target {
 /// How an entry ended up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Placed<T> {
-    /// It has its name, possibly numbered after the listing, with what the
-    /// write returned.
-    Named(T),
+    /// It has its name, possibly numbered after the listing.
+    Named {
+        /// What the write returned.
+        written: T,
+        /// The attributes of the replaced file, when [`clear_protection`]
+        /// cleared some of them.
+        cleared: Option<u32>,
+    },
     /// The accepted policy keeps the destination. Nothing was written.
     Skipped(Skipped),
     /// With Windows' error.
@@ -231,6 +237,9 @@ pub(crate) struct Placing<'a> {
     /// Write over the file found at `name`.
     pub(crate) replace: bool,
     pub(crate) is_folder: bool,
+    /// A link, which replaces only another link: the file at the name can be
+    /// the one it points to, and a link holds none of a file's data.
+    pub(crate) is_link: bool,
     pub(crate) size: u64,
     pub(crate) last_write: i64,
     /// Recovery may finish its own partial file regardless of the policy.
@@ -240,6 +249,8 @@ pub(crate) struct Placing<'a> {
     /// Replace gives this entry a number instead, as two selected entries
     /// with one name get.
     pub(crate) shared: bool,
+    /// [`TargetVolume::hour_apart`](crate::copy::TargetVolume::hour_apart).
+    pub(crate) hour_apart: bool,
 }
 
 /// Writes an entry at its name in `target` with `write`, which receives the
@@ -260,43 +271,67 @@ pub(crate) fn place<T>(
         mut name,
         mut replace,
         is_folder,
+        is_link,
         size,
         last_write,
         recovering,
         shared,
+        hour_apart,
     } = placing;
     let policy = choice.unwrap_or_default();
     loop {
         let to = join(&target.verbatim, &name);
-        if replace && !recovering && matches!(policy, Policy::UpdateChanged | Policy::UpdateNewer) {
+        let updates = !recovering && matches!(policy, Policy::UpdateChanged | Policy::UpdateNewer);
+        let mut known = None;
+        if replace && (updates || is_link) {
             let inspected = open_entry(&to, Access::Inspect, Reparse::Open)
-                .and_then(|entry| Ok((entry.attribute_tag()?, entry.stat()?)));
+                .and_then(|entry| Ok((entry.attribute_tag()?, entry.stat()?)))
+                .map(|(tag, found)| {
+                    let there = (found.size, found.last_write);
+                    let last_write = time_there((size, last_write), there, hour_apart);
+                    (
+                        tag,
+                        EntryStat {
+                            last_write,
+                            ..found
+                        },
+                    )
+                });
             match inspected {
-                Ok((tag, _)) if (tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != is_folder => {
+                Ok((tag, _))
+                    if (tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != is_folder
+                        || (is_link && !is_name_surrogate(tag.reparse_tag)) =>
+                {
                     return Placed::Failed(ERROR_ALREADY_EXISTS);
                 }
                 Ok((_, found))
-                    if !policy.replaces(size, last_write, found.size, found.last_write) =>
+                    if updates
+                        && !policy.replaces(size, last_write, found.size, found.last_write) =>
                 {
                     return Placed::Skipped(policy.leaves(last_write, found.last_write));
                 }
-                Ok(_) => {}
+                Ok((tag, _)) => known = Some(tag.attributes),
                 Err(error) if crate::win32::is_gone(error.code) => {}
                 Err(error) => return Placed::Failed(error.code),
             }
         }
-        if replace && let Err(error) = clear_protection(&to) {
-            return Placed::Failed(error);
-        }
+        let cleared = match replace.then(|| clear_protection(&to, known)).transpose() {
+            Ok(cleared) => cleared.flatten(),
+            Err(error) => return Placed::Failed(error),
+        };
         let existing = if replace {
             Existing::Replace
         } else {
             Existing::Refuse
         };
         let error = match write(&to, existing) {
-            Ok(written) => return Placed::Named(written),
+            Ok(written) => return Placed::Named { written, cleared },
             Err(error) => error,
         };
+        if let Some(attributes) = cleared {
+            // The old file may still be there, and is then as it was.
+            let _ = set_path_attributes(&to, attributes);
+        }
         // Access denied comes both for a hidden or read-only file at the
         // name and for a folder whose permissions refuse the write, so only
         // the name's existence tells them apart.
@@ -349,19 +384,68 @@ pub(crate) fn remove_replaced(
     })
 }
 
+/// Why [`replace_with`] did not give the new file its name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Unplaced {
+    pub(crate) error: u32,
+    /// The old file is gone, so the new one is the only one left.
+    pub(crate) is_alone: bool,
+}
+
+/// Gives the file at `new` the name `old`, in place of the file there. Windows
+/// does not rename over a file that a program has open, but deletes it. The old
+/// file stays when a program has the new one open, as a virus scanner does,
+/// because the new one could then not take its name.
+pub(crate) fn replace_with(
+    cancel: &AtomicBool,
+    disposition: &Disposition,
+    new: &[u16],
+    old: &[u16],
+) -> Result<(), Unplaced> {
+    let rename = |existing| rename(new, old, existing).map_err(|error| error.code);
+    let kept = |error| Unplaced {
+        error,
+        is_alone: false,
+    };
+    match retry(cancel, || rename(Existing::Replace)) {
+        Err(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION) => {}
+        renamed => return renamed.map_err(kept),
+    }
+    let is_free = open_entry(new, Access::Delete, Reparse::Open);
+    drop(is_free.map_err(|error| kept(error.code))?);
+    remove_replaced(cancel, disposition, old).map_err(kept)?;
+    // A deleted name can stay until the last program closes the file, and a
+    // cancel must not end the rename now.
+    let passes = |error| {
+        matches!(
+            error,
+            ERROR_ACCESS_DENIED | ERROR_ALREADY_EXISTS | ERROR_OPERATION_ABORTED
+        )
+    };
+    retry_also(&AtomicBool::new(false), passes, || rename(Existing::Refuse)).map_err(|error| {
+        Unplaced {
+            error,
+            is_alone: true,
+        }
+    })
+}
+
 /// Replace clears the read-only, hidden and system attributes of the file
-/// it writes over: the rename refuses a read-only file.
-pub(crate) fn clear_protection(path: &[u16]) -> Result<(), u32> {
+/// it writes over: the rename refuses a read-only file. Returns the file's
+/// attributes when it cleared some. `known` are those that the caller has just
+/// read, so that they are not read twice.
+pub(crate) fn clear_protection(path: &[u16], known: Option<u32>) -> Result<Option<u32>, u32> {
     const PROTECTION: u32 = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
-    match path_attributes(path) {
+    match known.map_or_else(|| path_attributes(path), |known| Ok(Some(known))) {
         Ok(Some(attributes)) if attributes & PROTECTION != 0 => {
             let cleared = match attributes & !PROTECTION {
                 0 => FILE_ATTRIBUTE_NORMAL,
                 other => other,
             };
-            set_path_attributes(path, cleared).map_err(|error| error.code)
+            set_path_attributes(path, cleared).map_err(|error| error.code)?;
+            Ok(Some(attributes))
         }
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(None),
         Err(error) => Err(error.code),
     }
 }

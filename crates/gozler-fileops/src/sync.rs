@@ -12,16 +12,21 @@ pub enum SyncAction {
     Unchanged,
     Keep,
     Delete,
+    /// A folder that Windows does not let the person list on one side, or a
+    /// name that differs only in capitals from another one in its folder. What
+    /// is in it is not compared, and Mirror deletes nothing in it.
+    Unreadable,
 }
 
 impl SyncAction {
-    pub const ALL: [SyncAction; 6] = [
+    pub const ALL: [SyncAction; 7] = [
         SyncAction::Add,
         SyncAction::Replace,
         SyncAction::Conflict,
         SyncAction::Unchanged,
         SyncAction::Keep,
         SyncAction::Delete,
+        SyncAction::Unreadable,
     ];
 }
 
@@ -31,16 +36,6 @@ pub struct ComparisonEntry {
     pub action: SyncAction,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ComparisonSummary {
-    pub additions: u64,
-    pub replacements: u64,
-    pub conflicts: u64,
-    pub unchanged: u64,
-    pub extras: u64,
-    pub deletions: u64,
-}
-
 #[derive(Debug)]
 pub struct Comparison {
     /// By path, without regard to case.
@@ -48,28 +43,28 @@ pub struct Comparison {
     /// The indexes in `entries` of each action's entries, at the action's
     /// discriminant.
     by_action: [Vec<usize>; SyncAction::ALL.len()],
-    summary: ComparisonSummary,
 }
 
 impl Comparison {
     /// `entries` in the order of their paths as [`crate::names::fold`] gives
     /// them. Run it on a worker: it groups every entry by action, so that
     /// the window only reads rows when the person sorts the list.
-    pub fn new(entries: Vec<ComparisonEntry>, summary: ComparisonSummary) -> Comparison {
+    pub fn new(entries: Vec<ComparisonEntry>) -> Comparison {
         let mut by_action = SyncAction::ALL.map(|_| Vec::new());
         for (index, entry) in entries.iter().enumerate() {
             by_action[entry.action as usize].push(index);
         }
-        Comparison {
-            entries,
-            by_action,
-            summary,
-        }
+        Comparison { entries, by_action }
     }
 
     /// The indexes of the entries with `action`, ascending.
     pub fn with_action(&self, action: SyncAction) -> &[usize] {
         &self.by_action[action as usize]
+    }
+
+    /// A comparison with conflicts cannot be synchronized.
+    pub fn has_conflicts(&self) -> bool {
+        !self.with_action(SyncAction::Conflict).is_empty()
     }
 
     pub fn len(&self) -> usize {
@@ -82,9 +77,5 @@ impl Comparison {
 
     pub fn entry(&self, index: usize) -> Option<&ComparisonEntry> {
         self.entries.get(index)
-    }
-
-    pub fn summary(&self) -> ComparisonSummary {
-        self.summary
     }
 }

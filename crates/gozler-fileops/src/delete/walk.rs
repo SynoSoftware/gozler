@@ -107,6 +107,7 @@ fn walk(
     deleting: &Deleting<'_>,
 ) -> (Vec<Listed>, Vec<PathBuf>) {
     let cancel = deleting.cancel;
+    let workers = deleting.workers.max(1);
     let stopped = || cancel.load(Ordering::Relaxed);
     let walk = Walk {
         cancel,
@@ -117,10 +118,10 @@ fn walk(
         failures: Mutex::default(),
         done: Mutex::default(),
         walked: Mutex::default(),
-        pool: Pool::new(items, &stopped),
+        pool: Pool::new(items, workers, &stopped),
     };
     std::thread::scope(|scope| {
-        for _ in 0..deleting.workers.max(1) {
+        for _ in 0..workers {
             scope.spawn(|| {
                 let _entered = deleting.io.enter();
                 walk.work();
@@ -175,7 +176,7 @@ impl Walk<'_> {
                 Work::Root(path, branch) => self.again(&path, branch, None),
                 Work::Again(folder, entries) => self.entries_again(folder, entries),
             }
-            self.pool.finish();
+            self.pool.finish(Lane::Workers);
         }
     }
 
@@ -295,7 +296,10 @@ impl Walk<'_> {
         let listed = list(
             folder.children(),
             page,
-            || self.cancelled(),
+            || {
+                self.pause.wait(self.cancel);
+                self.cancelled()
+            },
             |listed| {
                 let listed = match listed {
                     Ok(listed) => listed,
@@ -326,9 +330,14 @@ impl Walk<'_> {
         self.release(folder);
     }
 
+    /// Queues files of `folder`, or deletes them now when enough wait
+    /// ([`Pool::push_files`]).
     fn queue_files(&self, folder: &Arc<Folder>, names: Vec<FolderEntry>) {
         folder.hold();
-        self.push(Work::Files(Arc::clone(folder), names));
+        let work = Work::Files(Arc::clone(folder), names);
+        if let Some(Work::Files(folder, names)) = self.pool.push_files(work) {
+            self.files(folder, names);
+        }
     }
 
     /// Opens a listed folder relative to its parent and reads what it is now,

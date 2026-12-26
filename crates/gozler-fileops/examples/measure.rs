@@ -42,8 +42,8 @@ mod measure {
     use std::time::{Duration, Instant, SystemTime};
 
     use gozler_fileops::{
-        Count, DeleteWorkers, Destination, End, LargeFileLimit, Outcome, Preset, Queue, Request,
-        RingBlock, SpeedSettings, State,
+        Count, DeleteWorkers, Destination, End, LargeFileLimit, Outcome, Queue, Request, RingBlock,
+        SpeedSettings, State,
     };
     use gozler_winfs::{
         CopyAction, CopyOptions, CopySource, Existing, copy_file, empty_standby_list, free_space,
@@ -507,7 +507,7 @@ mod measure {
                     fs::create_dir_all(&self.out).expect("create the destination");
                     let source = std::slice::from_ref(&self.fixtures.small);
                     self.engine
-                        .copy(source, &self.out, Preset::ParallelCopy.settings());
+                        .copy(source, &self.out, SpeedSettings::automatic());
                     let tree = self.out.join("small");
                     flush_files(&tree);
                     let measured = timed(|| run(&tree));
@@ -520,9 +520,17 @@ mod measure {
     }
 
     fn settings_with(change: impl FnOnce(&mut SpeedSettings)) -> SpeedSettings {
-        let mut settings = Preset::ParallelCopy.settings();
+        let mut settings = SpeedSettings::automatic();
         change(&mut settings);
         settings
+    }
+
+    /// The ring takes the files that both engines can copy.
+    fn ring_settings() -> SpeedSettings {
+        settings_with(|settings| {
+            settings.large_between_ssds = gozler_fileops::Engine::Ring;
+            settings.hard_disk = gozler_fileops::Engine::Ring;
+        })
     }
 
     fn windows_copy(from: &Path, to: &Path, unbuffered: bool, io_desired_size: Option<u32>) {
@@ -532,6 +540,8 @@ mod measure {
             sparse: false,
             io_desired_size,
             resume: false,
+            mark: 0,
+            keep: false,
         };
         copy_file(&long(from), &long(to), options, &mut |_| {
             CopyAction::Continue
@@ -667,7 +677,7 @@ mod measure {
                     "Gozler copy, Windows engine, 16 workers",
                     small.clone(),
                     false,
-                    move |sources, out| engine.copy(sources, out, Preset::ParallelCopy.settings()),
+                    move |sources, out| engine.copy(sources, out, SpeedSettings::automatic()),
                 ),
                 context.copy_case(
                     "CopyFile2 on 16 threads, to the final name",
@@ -739,7 +749,7 @@ mod measure {
             ("Gozler ring, 8 MiB × 8", 8 * MIB),
             ("Gozler ring, 2 MiB × 8", 2 * MIB),
         ] {
-            let mut settings = Preset::RingCopy.settings();
+            let mut settings = ring_settings();
             settings.ring_ssd.block = RingBlock::from_bytes(block as u32).expect("in range");
             settings.ring_ssd.in_flight = count(8);
             copy_big.cases.push(context.copy_case(
@@ -806,13 +816,13 @@ mod measure {
                     "Gozler ring's clone (D20)",
                     dev.clone(),
                     true,
-                    move |sources, out| engine.copy(sources, out, Preset::RingCopy.settings()),
+                    move |sources, out| engine.copy(sources, out, ring_settings()),
                 ),
                 context.copy_case(
                     "Gozler copy, Windows engine (CopyFile2, unbuffered)",
                     dev.clone(),
                     true,
-                    move |sources, out| engine.copy(sources, out, Preset::ParallelCopy.settings()),
+                    move |sources, out| engine.copy(sources, out, SpeedSettings::automatic()),
                 ),
             ],
         });
@@ -860,7 +870,7 @@ mod measure {
                     "Gozler ring, 8 MiB × 8",
                     big,
                     false,
-                    move |sources, out| engine.copy(sources, out, Preset::RingCopy.settings()),
+                    move |sources, out| engine.copy(sources, out, ring_settings()),
                 ),
             ],
         };

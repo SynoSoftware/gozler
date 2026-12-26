@@ -14,7 +14,7 @@ pub(crate) struct Listing {
     pub(crate) sort: HeaderSort,
     /// By their names in the window's language, as a sort by Action lists
     /// them.
-    actions: [SyncAction; 6],
+    actions: [SyncAction; SyncAction::ALL.len()],
 }
 
 impl Listing {
@@ -119,7 +119,7 @@ impl Preview {
     }
 
     pub(crate) fn can_commit(&self) -> bool {
-        matches!(self, Self::Ready { comparison, .. } if comparison.summary().conflicts == 0)
+        matches!(self, Self::Ready { comparison, .. } if !comparison.has_conflicts())
     }
 }
 
@@ -132,18 +132,20 @@ pub(crate) fn action(strings: &Strings, action: SyncAction) -> String {
             SyncAction::Unchanged => "sync.unchanged",
             SyncAction::Keep => "sync.keep",
             SyncAction::Delete => "file_operations.delete",
+            SyncAction::Unreadable => "sync.unreadable",
         })
         .to_owned()
 }
 
 pub(crate) fn summary(strings: &Strings, numbers: &dyn Numbers, comparison: &Comparison) -> String {
-    let summary = comparison.summary();
+    let count = |action| comparison.with_action(action).len() as u64;
     let counts = [
-        summary.additions,
-        summary.replacements,
-        summary.unchanged,
-        summary.extras,
-        summary.conflicts,
+        count(SyncAction::Add),
+        count(SyncAction::Replace),
+        count(SyncAction::Unchanged),
+        // Extra covers every entry that only the destination has.
+        count(SyncAction::Keep) + count(SyncAction::Delete),
+        count(SyncAction::Conflict),
     ]
     .map(|count| numbers.integer(count));
     strings.format(
@@ -155,28 +157,43 @@ pub(crate) fn summary(strings: &Strings, numbers: &dyn Numbers, comparison: &Com
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::text::tests::english;
-    use gozler_fileops::{ComparisonEntry, ComparisonSummary};
+    use crate::core::text::tests::{English, english};
+    use gozler_fileops::ComparisonEntry;
+
+    fn entry(path: &str, action: SyncAction) -> ComparisonEntry {
+        ComparisonEntry {
+            path: path.to_owned(),
+            action,
+        }
+    }
+
+    /// A count of the kept extras alone would say 0 to the person whose Mirror
+    /// deletes them all.
+    #[test]
+    fn the_summary_counts_the_extras_that_mirror_deletes() {
+        let comparison = Comparison::new(vec![
+            entry("a", SyncAction::Delete),
+            entry("b", SyncAction::Keep),
+            entry("c", SyncAction::Delete),
+        ]);
+        assert_eq!(
+            summary(&english(), &English, &comparison),
+            "Add 0 · Replace 0 · Unchanged 0 · Extra 3 · Conflicts 0"
+        );
+    }
 
     /// A row that shows another entry's action, or a Delete that no row
     /// shows, would hide a permanent deletion from the person who reviews
     /// the list before Synchronize.
     #[test]
     fn a_sort_by_action_shows_every_entry_once_by_action_then_path() {
-        let entry = |path: &str, action| ComparisonEntry {
-            path: path.to_owned(),
-            action,
-        };
-        let comparison = Comparison::new(
-            vec![
-                entry("a", SyncAction::Delete),
-                entry("b", SyncAction::Unchanged),
-                entry("C", SyncAction::Add),
-                entry("D", SyncAction::Delete),
-                entry("e", SyncAction::Unchanged),
-            ],
-            ComparisonSummary::default(),
-        );
+        let comparison = Comparison::new(vec![
+            entry("a", SyncAction::Delete),
+            entry("b", SyncAction::Unchanged),
+            entry("C", SyncAction::Add),
+            entry("D", SyncAction::Delete),
+            entry("e", SyncAction::Unchanged),
+        ]);
         let paths = |listing: Listing| -> Vec<&str> {
             (0..comparison.len())
                 .map(|row| {

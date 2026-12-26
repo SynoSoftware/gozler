@@ -47,10 +47,13 @@ impl Identity {
             .expect("split gives at least one part")
     }
 
-    /// The volume part: `\\?\Volume{...}` or `\\?\UNC\server\share`.
+    /// The volume part: `\\?\Volume{...}`, `\\?\UNC\server\share` or
+    /// `\\?\GLOBALROOT\Device\name`.
     pub(crate) fn volume(&self) -> &[u16] {
-        let unc = (self.0.iter().copied().take(8)).eq(r"\\?\UNC\".encode_utf16());
-        let separators = if unc { 6 } else { 4 };
+        let starts =
+            |prefix: &str| (self.0.iter().copied().take(prefix.len())).eq(prefix.encode_utf16());
+        let longer = starts(r"\\?\UNC\") || starts(r"\\?\GLOBALROOT\");
+        let separators = if longer { 6 } else { 4 };
         let end = (self.0.iter().enumerate())
             .filter(|&(_, &unit)| unit == BACKSLASH)
             .nth(separators - 1)
@@ -111,6 +114,20 @@ impl PathTrie {
         }
         node.end
     }
+
+    /// Whether a path of one set equals or is below a path of the other.
+    pub(crate) fn meets(&self, other: &PathTrie) -> bool {
+        if self.end || other.end {
+            return true;
+        }
+        let (few, many) = if self.children.len() <= other.children.len() {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        (few.children.iter())
+            .any(|(part, child)| (many.children.get(part)).is_some_and(|other| child.meets(other)))
+    }
 }
 
 /// The selected entries to act on, as indices in selection order. An entry
@@ -158,5 +175,14 @@ mod tests {
         assert!(trie.covers(&id(r"\\?\Volume{1}\proj")));
         assert!(!trie.covers(&id(r"\\?\Volume{1}")));
         assert!(!trie.covers(&id(r"\\?\Volume{1}\pro")));
+    }
+
+    /// Two drives without a volume GUID are two volumes. Taken as one, a move
+    /// between them would be a rename, which fails, and not a copy.
+    #[test]
+    fn a_drive_without_a_guid_is_a_volume_of_its_own() {
+        let file = id(r"\\?\GLOBALROOT\Device\Volume{1}\proj\main.rs");
+        let volume: Vec<u16> = r"\\?\GLOBALROOT\Device\Volume{1}".encode_utf16().collect();
+        assert_eq!(file.volume(), volume);
     }
 }

@@ -124,7 +124,7 @@ impl<T> Folder<T> {
 /// unique only on its own volume. They differ only when the folder was
 /// swapped for another entry between the two opens.
 pub(crate) fn same_entry(entry: &Entry, view: &Entry) -> Result<(), u32> {
-    match (entry.identity(), view.identity()) {
+    match (entry.current_identity(), view.current_identity()) {
         (Ok(entry), Ok(view)) if entry == view => Ok(()),
         (Ok(_), Ok(_)) => Err(ERROR_REPARSE_POINT_ENCOUNTERED),
         (Err(error), _) | (_, Err(error)) => Err(error.code),

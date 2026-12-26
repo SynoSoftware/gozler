@@ -344,6 +344,18 @@ impl Entry {
         self.set_info(FileBasicInfo, &info, "FileBasicInfo")
     }
 
+    /// Sets only the last write time, which then stays as
+    /// [`Entry::set_basic_info`] says.
+    pub fn set_last_write(&self, last_write: i64) -> Result<(), WinError> {
+        // Windows leaves alone what is zero.
+        self.set_basic_info(BasicInfo {
+            creation: 0,
+            last_access: 0,
+            last_write,
+            attributes: 0,
+        })
+    }
+
     /// Reads up to `buf.len()` bytes at `offset` and waits for them, whether
     /// the handle is overlapped or not; returns the bytes read, fewer at the
     /// end of the file. On an unbuffered handle the offset, the buffer and

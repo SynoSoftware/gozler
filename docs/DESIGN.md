@@ -1361,34 +1361,6 @@ The page has two parts: the separate shortcuts that show Search and Commander fr
 - **Commander mode keeps some keys** (see "Keys"): `F3` to `F9`, `Alt+F1`, `Alt+F2`, `Alt+Left`, `Alt+Right`, `Alt+Down`, `Ctrl+D`, `Ctrl+F`, `Ctrl+L`, `Ctrl+R`, `Ctrl+S`, `Ctrl+T` and `Ctrl+W`, and `Alt` with a letter, a digit, a comma or a period. Its accelerator table leaves out a person's shortcut on one of these keys, so such a shortcut works in Search only. The shortcut dialog says so in a balloon when the person picks one of these keys, and OK still accepts it; the page shows no standing note, because the limit matters only to a person who picks such a key.
 - **The menus show the person's shortcuts,** so what a menu says is always what the key does. Reset gives every command its default keys again.
 
-### The File operations page
-
-This page sets the saved copy policy and the 1–3 transfers-per-device limit.
-The Copy/Move dialogs share that policy. Committing remembers it; Cancel
-leaves it unchanged. Paste and Drop capture it on acceptance and display it
-with their progress. Later Settings changes affect future requests.
-
-### The Performance page
-
-The page sets the speed settings that every copy, move and delete starts with. "Speed settings", under "The copy, move and delete engine", says what each value does to the engine.
-
-- **Speed settings** is a drop-down list of presets, in this order: Automatic, the default; Parallel copy; Ring copy; Ring for large files, many small files at once; Windows copy function, unbuffered from 256 MiB; and Custom. One sentence under the list says what the chosen preset does, such as "Copies many files at once with Windows' copy function, unbuffered for large files." for Parallel copy. No preset is File Explorer's copy, which copies one file at a time.
-- **The chosen preset's values** are below the list, in three sections. Copying has the size where large files start, the copy method for large files between SSDs and when a hard disk is at either end, and how many files are copied at once from an SSD, a USB drive, a hard disk and a share. Ring copy has the block size, the blocks at once and the buffer, between SSDs and with a hard disk. Deleting has how many files are deleted at once, or one per logical processor. A choice between methods is a drop-down list, and a number is a number box with its unit.
-- **Changing a value selects Custom, and choosing a preset sets every value.** Custom keeps the person's values while another preset is chosen, so choosing Custom again brings them back. A number outside its range is refused with a message that gives the range, as the other pages refuse a bad value; the delete count is not checked while one per logical processor is on, because its box is off. Turning one per logical processor off keeps the count the box showed, at most the top of its range (`Count::MAX`) on a computer with more logical processors. The engine's setting types own every range, so a damaged value in `ui.json` falls back to the default and never reaches an operation (`core::speed`).
-
-### The Drives and service page
-
-- The drive list shows each fixed NTFS or ReFS drive by its mount prefix and label, such as "C:\ Windows", with its state and its entry count. A live drive whose size and date pass failed or stopped reads "Live, some sizes and dates unknown". Removable drives, network drives and other filesystems are not in the list, because the daemon does not index them (see "Index coherence").
-- The page refreshes its states and counts every 2 seconds while it is shown. A refresh sets only the texts, cells and buttons that changed, because setting a control redraws it, and the memory and the entry counts change at nearly every refresh, so a page that set everything would flash. The drive list keeps its selection while its rows stay the same.
-- **Report** opens the service's report, the text that `gozler --status` prints, in English as `gozler` prints it, in a read-only box in a monospaced font, because the report aligns its values in a column. Copy selects the whole report and copies it, so a person can paste it into a bug report, and the selection stays visible while Copy has the focus. The button is enabled while the service answers, because only then is there a report. The report shows the service's state at the moment it opened, from the latest status, which the page refreshes every 2 seconds; it does not change while it is open, so the copied text is the text the person read. Its place is the bottom right of the Service group, with the fix's button to its left and Use local to the left of that. Both always show, so nothing moves in the row: a button with nothing to offer is disabled, as Windows' Services dialog disables Start while a service runs. Without a fix, the fix's button reads Start, with no shield and no tooltip, and Use local keeps its caption without a tooltip.
-- **Rebuild** has the service read every indexed drive again and build a new index, for an index the person no longer trusts; the service keeps itself current without it. It acts at once, so it shows the administrator shield, and Windows asks for permission as the Include page's save does: the window starts `gozler-ui.exe --rebuild-index` with the `runas` verb, which writes the rebuild token (see "Include settings") and exits with 0 or the Windows error code, and the window then sends `SettingsSaved`. The dialog waits for the answer, with OK, Cancel, Apply, Reset all and Rebuild disabled, and a failure says "Couldn't rebuild the index." with Windows' words. While a drive rebuilds it reads "Indexing", and searches give incomplete results. The button is enabled while the service answers, at the bottom left of the Service group, apart from the fixes and Report, and its tooltip says what it does, because its caption cannot.
-- While the service does not answer, the drive list's empty area says "Gozler cannot read the drives while the service does not answer.", as File Explorer says that a folder is empty (`LVN_GETEMPTYMARKUP`), and the Service group's buttons offer the failure's fixes, the same as the list's.
-- **The Service group says which programs run.** Under the service's state, two label and value lines show "Program:", the gozlerd.exe that the service's configuration names, and "Beside this app:", the gozlerd.exe beside the window. Each has its path on one line and its build on the next, such as "Version 0.3.0, modified 20/10/2026 09:14:05". The build gives the date modified with seconds, because `--version` prints the Cargo version alone, so two builds print the same version. A gozlerd.exe beside the window that holds the service program's bytes reads "Same build as the service's program", and one that is not this window's pair shows only its date modified, because it is never run. A path ends in a path ellipsis, with the whole path in its tooltip, so a long path never widens the page or wraps. The lines are empty while the window has not read the files yet, and after a failure other than a service older than the window, because then the window reads no files. A developer who runs a new window against an older debug service sees the two builds differ and switches with Use local, one click and Windows' permission prompt.
-- When a paired window finds a gozlerd.exe that is not its pair (see "Daemon failures"), a line under the programs says "Use local isn't available because the gozlerd.exe beside this app comes from a different build."
-- **Dates created**, under What the index holds, has the service keep each entry's date created, for the Date created column and `dc:` (see "Include settings"). It is off by default, because it adds 8 bytes an entry to the service's memory (`gozler_core::index::CREATED_ENTRY_BYTES`), which the Service group shows. Its note says how much that is for the entries the service holds, "Uses about 20 MB more service memory", summed from the last status reply, and says only "Uses more service memory" while the status has no entries. It is a field of the Include settings, so OK and Apply save it with the administrator shield, as they save the Include page, and that page's Reset keeps it. It is disabled while the service gives no settings. It takes over Everything's Index date created, as Rebuild takes over Force Rebuild.
-- Folder sizes cost about 8 bytes a folder, 2.2 MB for the 270,137 folders on the owner's machine against 196 MB for the whole index, so they are always held and need no setting.
-- A drive that the Include settings leave out reads "Left out", with no entry count. It is not "Not indexed", because that names a drive the service failed to index.
-
 ### The SSD wear page
 
 The page holds the wear alarm's six lines, "Runaway folder copies", "Too much memory held by ntfs.sys" (`WearAlarm::ntfs_memory`, a check box with no number box, because the service owns the levels; its tooltip builds the first level from `alarm::NTFS_MEMORY_LEVELS`) and its Reset. Reset and a Standard install both use `Choices::reset_wear` to restore the default warnings and thresholds. In Advanced Setup, checking alerts enables the default warnings with the saved thresholds; clearing it turns off every warning on the page (`Choices::set_alerts`). A `ui.json` from before the memory check box or the disk's day line has them follow its saved weekly disk line, because earlier installers used that line for the alerts choice. A `ui.json` without the copy warning keeps it off, because the warning was off by default when that file was written. `Choices::wear_warnings` lists the page's eight warnings once for `watches_wear` and `turns_on_wear`. The warnings come only while Gozler runs, so turning one on with Apply asks to turn on Start when I sign in and Keep running too, naming the ones that are off. The check box's tooltip explains the copy warning and says after how many repeats of a folder's path it comes (`gozler_core::index::repeats::EVENT_COPIES`, put into the text, never typed). While the service refuses the watch, which stops every warning on the page, the warnings' title says "These warnings need a newer service." The page's icon is Sync.
@@ -1929,7 +1901,7 @@ for the page, and the engine's `Queue::facts` gives the numbers.
 - **Uses** is what the drive loses, not what is copied, with its share of the whole drive: "88.3 GB, 4% of D:". When it does not fit, it says how much is too much, after what the queue already takes. A move on one drive uses nothing.
 - **A number says how exact it is:** "Over 12,000 older files" is a lower bound, "Up to 1.8 GB" an upper one, and "Older files, number not known" shows when the index holds one of the drives not or not yet.
 - **An item that can't go is left out in the dialog's own list,** so no second question comes. The list shows for several items, with the size of each and what is at the destination. An item that is too large for the drive, or for which no room is left, has no check box; a warning icon and the reason stand in its row, so there is nothing to press that would do nothing. It goes again once another rule, folder or tick makes room, unless the person unticked it (`Ticks`). The operation lists it on its Failed tab with that reason; what the person unticked is not sent.
-- **Waits for** shows only while another transfer runs or waits. It names the drives it waits for and the operations that hold them, also when they are on another partition of the same disk (`Facts::sharing`), and promises no time. Run first does what Run first does on the page (`page::front`), once the operation joins the queue. Mirror and Sync follow it too, and keep that place from the comparison to the synchronization.
+- **Waits for** shows only while another transfer runs or waits. It names the drives it waits for and the operations that hold them, also when they are on another partition of the same disk (`Facts::sharing`), and promises no time. An SSD beside a slower drive is no reason to wait, so the line then says that the copy runs beside the other. Run first does what Run first does on the page (`page::front`), once the operation joins the queue. Mirror and Sync follow it too, and keep that place from the comparison to the synchronization.
 - **It keeps its size while it is open.** The lines that this transfer never needs are gone from the start.
 
 ### Names the person types
@@ -2276,7 +2248,7 @@ its own scheduler and process-exit lifetime.
 - **The operation then runs in the background.** The person goes on browsing, searching and starting other operations.
 - **File operations is a page over the whole window,** in Search and in Commander mode, from the menu bar down, so it covers the status bar too. View > File operations and `Ctrl+J` open and close it, and a click on the status bar's summary opens it. `Esc` and the back arrow go back to the list that the person came from, with its focus; while Find holds a text, `Esc` empties it first. The page is a child window that shows only after it has its texts, and what it covers keeps its place, so nothing flashes (`app::file_operations::page`). **No command reaches a list behind the page,** by key or by menu: only the commands that need no list work (`MenuItem::is_covered`), and Copy, Select all and Find work in the page's Find. Search, Commander and Show in Commander close the page, because it would hide what they show. `core::file_operations::page` decides everything it says and does, off the window's thread, and `core::file_operations::layout` places its controls.
 - **The page's order never changes with the selection:** the back arrow, the title and the counts; the drive cards (see "The drive cards"); the progress of what works now; the tabs Queue, Failed by reason and Failed by folder, which `Ctrl+Tab` goes through, with Find beside the Failed tabs; the list; the facts; the buttons, all as wide as the widest, with less padding where long captions need the room. Below 600 px of height the facts take two lines, without From and To, which the list shows. Below 900 px of width the Operation column of the failed files goes and names are cut, with the whole name in the tooltip. `Shift` and `Ctrl` select several rows.
-- **The queue's order changes by dragging,** with a line where the row would go, by the row's menu and by `Alt+Up` and `Alt+Down`. Windows draws a list view's own insertion mark only in its icon and tile views, so the line is a static control. `Ctrl+Enter` is Run first: the engine first quiesces the displaced transfer, preserves its progress and later readmits it. A manual pause survives that return. `Delete` cancels only what has not started, and clears what ended. Once a transfer has started, also while it is paused, makes room for another or waits for its drive, only Cancel stops it (**Owner decision**, 2026-12-22: "fix the delete key so it never cancels a running copy").
+- **The queue's order changes by dragging,** with a line where the row would go, by the row's menu and by `Alt+Up` and `Alt+Down`. Windows draws a list view's own insertion mark only in its icon and tile views, so the line is a static control. `Ctrl+Enter` is Run first: the engine first quiesces the displaced transfer, preserves its progress and later readmits it. A manual pause survives that return. `Delete` cancels only what has not started, and clears what ended. The engine decides whether it has started (`Queue::withdraw`), because the page can still show a copy as waiting for a moment after it started. Once a transfer has started, also while it is paused, makes room for another or waits for its drive, only Cancel stops it (**Owner decision**, 2026-12-22: "fix the delete key so it never cancels a running copy").
 - **Edit changes a copy or a move that has not started,** also one that is paused or still prepares. The button, `Enter`, a double-click and the row's menu open the dialog of "Copy and Move", titled "Edit copy" or "Edit move", with Save in place of Copy or Move and without Mirror and Sync, which a waiting copy can't become. It acts on one row, so it is off with several selected.
   - The dialog opens once the queue holds the operation, so the copy never starts under it. One that started at the moment of the press opens no dialog.
   - It lists what the operation takes and what did not fit in it. An entry that the person unticked before is no longer in the operation, so it does not come back. A relative path in To is in the folder of the first entry.
@@ -2300,7 +2272,8 @@ its own scheduler and process-exit lifetime.
 
 `core::file_operations::page`, `failed` and `retries` decide this.
 
-- **The progress is of what works now,** never of what is selected, so it does not change its meaning with a click. With several at work it is the selected one, otherwise the first. The whole queue stands beside it only when more than one operation counts or a drive does not answer. When the last operation ends, both stay as finished; after a Cancel the bars stay where they were.
+- **The progress is of what works now,** never of what is selected, so it does not change its meaning with a click. With several at work it is the selected one, otherwise the first. The whole queue stands beside it only when more than one operation counts or a drive does not answer. When the last operation ends, both stay as finished; after a Cancel, a full disk or a refusal the bars stay where they were.
+- **A sum of sizes says what is missing in it.** Left of several selected operations and the link beside a drive that does not answer add the known sizes and count the others: "10.0 GB, 1 size unknown".
 - **A waiting row names the operations that hold its drives,** not the drives, because the person can act on an operation. One with the same name as the row's own is named with its kind, "Copy Music".
 - **A waiting row says why it does not start** when no operation holds it: "Paused", "Being edited", or "Doesn't fit on F:" once the operations before it left too little room.
 - **Replaces and Uses say what the dialog said** (see "What a copy costs"). The page takes them from the dialog, and asks the engine for a waiting operation that has none, such as one from an earlier start. They stay as they were when the operation starts.
@@ -2309,7 +2282,7 @@ its own scheduler and process-exit lifetime.
 - **The selection never moves to another operation by itself,** because Cancel would then stop one that the person did not pick. When the selected operation ends while another works, nothing is selected. Then only Pause acts, on the operation that is shown. An ended operation whose files are tried again stays selected.
 - **Delete cancels what has not started and clears what ended.** It leaves alone what has started, also when that is selected with the others.
 - **Clear always asks,** because nothing brings the list back. Cancel asks from two operations on, and Cancel all always.
-- **A cause is one group.** `Cause::of` groups Windows' error codes. A code that it does not name is a group of its own with Windows' text, so no failure is hidden or called something it is not. Files that a rule left alone count as kept and those that a move left at their source as not moved, not as failed.
+- **A cause is one group.** `Cause::of` groups Windows' error codes. A code that it does not name is a group of its own with Windows' text, so no failure is hidden or called something it is not. Files that a rule left alone count as kept, those that the dialog left out of a copy because they do not fit as not copied, and those that a move left at their source as not moved, not as failed.
 - **A group is a range of the files.** The files stand in the order of the groups, so 100,000 files are held once. Groups and orders are built with the presentation, off the window's thread, and kept while the listed files stay the same. A folder that holds only another folder is joined with it.
 - **When the files of the selected groups are done, nothing is selected,** so a second press does not act on all the others.
 - **A press right after another group, tab or text to find waits for its files,** because the list still shows the ones before when it is long. A newer choice drops the press.
@@ -2329,6 +2302,7 @@ One card for each physical drive and server that the queue has work for says how
 - **A card says** the kind of drive with its number and its letters, "SSD 1 C: G:", then the MB/s and the IOPS, each with its share of the most that this drive ever did. The number counts the drives of one kind. Numbers, units and shares stand in columns of a fixed width. The badge shows the kind of drive, and goes when a card has no room for it or while icons are hidden. The tooltip adds the model, the state in words, the peaks and the operations that use the drive.
 - **Drives in use come first,** then those that something waits for, each group by letter. A drive that became idle keeps its card and its place until the page opens again, so nothing jumps. Without an operation there are no cards.
 - **The cards have one width,** at most 212 px, from the left, because a wide card pulls a name and its numbers apart. They get narrower down to 138 px. When they do not all fit, the last place says how many more there are, and its tooltip which. Below 600 px of height a card shows only the number with the higher share.
+- **A click or a right-click on a card opens its menu,** Files at once: the numbers 1 to 32 with a dot on the one in use, and Detect, which is off while the number is being detected. The menu opens below the card, so its speed stays in sight, and it opens for no drive that only a delete uses. The default of a drive that says what it is is marked "(default)", as Windows marks a recommended display scale, so the person finds the way back; a share and an unknown disk have none. The tooltip says the number, and whether it was detected or is being detected. "The Windows engine" says what the number does.
 - **The arrow says what the queue does there:** up is read, down is written, both is a copy within the drive. A delete has no arrow, because it moves no data.
 - **The arrow and the higher share have one colour** (**Owner decision**, 2026-12-22, the exception to "only the icon has a status colour"): green for a drive that is full at a good speed, red for one that is full with operations below half of its best MB/s, as with small files, and gray for one with room left. Yellow, a warning icon and "No answer" are only for a drive that does not answer. The higher share is bold too, so colour is never the only sign. The colours are in `win::gdi::drive_color`, for light and dark; in high contrast all are the text's colour.
 - **Full** means that a drive with a seek penalty was idle for less than 10% of the second. Small files keep a hard disk busy far below its best second, and a share alone would call that room left. Any other drive must also reach 90% of its peak, because one stream can keep an SSD busy without filling it. It stays full until it is idle for 20% or falls below 80%, so its colour does not flicker.
@@ -2349,8 +2323,18 @@ Recovery checks completed and unfinished files before new conflicts.
 Continue retains an explicit saved policy. Legacy Replace stays
 unconditional, Skip and Keep both retain their meaning, and a missing
 legacy choice uses Update changed files afterward. Recovery retains its
-existing timestamp tolerances; first-run selection compares the reported
-last-write timestamps directly.
+existing timestamp tolerances. First-run selection compares the last-write
+timestamps after `conflicts::time_there`: a destination file of the same size
+whose time is the source's as a coarser file system rounds it counts as
+having the source's time. So does a time exactly one hour before or after it,
+when only one end is a FAT or FAT32 drive (`TargetVolume::hour_apart`): such a
+drive keeps local time, so Windows reads each of its times an hour off after a
+daylight saving change, and each run would copy every file again. A file of
+the same size that was changed exactly one hour apart then counts as
+unchanged. exFAT keeps the offset beside each time and does not get this.
+Prepare reads the file system once for each volume (`Volume::local_time`)
+and asks no share, so a FAT drive that a server shares does not get it
+either.
 
 ### Synchronize folders
 
@@ -2371,9 +2355,12 @@ folder panels, from active to other; Search selections never stand in for a
 folder tree. Changes go one way, from Source to Destination. Delete extra
 files (Mirror) starts unchecked. Browse uses the standard Windows folder picker.
 
-Compare reads both complete trees on the engine's workers under device
-admission. Its virtual Action/Path list shows additions, replacements,
-unchanged entries, conflicts, and destination-only entries to keep or delete.
+Compare reads both complete trees under device admission. It reads them at the
+same time, each on a thread of its own, and one after the other only when both
+are on one hard disk, which would seek between them. An error of one also ends
+the reading of the other. Its virtual Action/Path list shows additions,
+replacements, unchanged entries, conflicts, and destination-only entries to
+keep or delete.
 It starts sorted by path. A click on Action groups the rows by action, each
 group by path, so every Delete stands together, and a second click on a header
 reverses the order. The engine works both orders out with the comparison, so a
@@ -2396,12 +2383,45 @@ plain check box that changes only when the window accepts the click. They
 are disabled only once the commit has run 3 seconds (`core::work::SLOW`), so
 a quick one never dims them.
 
-Synchronization uses Update changed files and includes empty folders. It
-keeps destination-only entries by default. Mirror permanently deletes only
-approved extras, after all required additions and updates succeed. Before
-deleting anything it verifies every preview source fingerprint and its output
-through relative no-follow opens; a missing, changed, unreadable or redirected
-required path prevents the entire deletion phase. Each candidate is then
+Synchronization uses Update changed files and includes empty folders. A link
+is compared, copied and deleted as a link and never entered. On a FAT or exFAT
+destination a file of the same size is unchanged when its time is the source's
+as the drive rounds it (`conflicts::time_there`, which every copy and move uses
+too), and with a FAT or FAT32 drive at one end also when it is exactly one
+hour apart; the comparison and the run use the same rule. A folder that Windows cannot list is shown as "No access" and listed as
+failed, and all others are synchronized. When it is at the source, Mirror
+deletes nothing at all: any extra can be what the folder holds now, under its
+old name. Folders that are hidden and system folders at once, such as
+`System Volume Information`, are Windows' own and do not stop Mirror.
+
+A source folder that tells capitals apart, as Linux programs make it, can hold
+`README.txt` and `Readme.txt`, and the destination has one place for both. The
+name that the destination already has gets it, and otherwise the first one
+listed. The comparison shows that name as "No access", the copy leaves the
+other one out, a folder with all that is in it, and the result lists it as
+failed at every run (`Review::unplaced`), so the person can rename it. Mirror
+then deletes nothing. The other one gets no number in its name, as a copy
+would give it: each run would add one more file, and an edited file could not
+be told from the person's own `Readme (2).txt`. The comparison
+ends only when a root went away. An extra that changes while the comparison
+runs stays.
+
+Mirror and Sync of the Copy to folder dialog start without a look at the
+comparison. When the source is empty, Mirror would delete everything there, and
+the folder where a drive was mounted is empty while the drive is away. The
+operation then waits at its comparison. Continue on the File operations page
+opens that comparison in the Synchronize dialog, where the person starts it.
+
+Synchronization keeps destination-only entries by default. Mirror permanently
+deletes only approved extras, and only when every entry of the source stands
+at the destination (`Review::verify_output`, from a new listing of each folder,
+and through relative no-follow opens for what the listing does not show as
+expected). A file that is missing there can be an extra's data under a new name,
+and the extra is then its only copy there; so when a file is missing, every
+extra stays and the result lists that (`Reason::ExtrasKept`). A file that
+changed after the comparison, such as a log, or that is locked, stands there as
+an older version and stops no deletion. An entry of another kind in the place
+of a required one stops them all. Each candidate is then
 checked again for source absence and unchanged destination identity, kind,
 size and last-write time on the handle being deleted. Extra folders go only
 when their approved descendants are gone and they are empty, so newly arrived
@@ -2433,36 +2453,68 @@ These rules come from TinyTorrent2's removal redesign (SynoSoftware/TinyTorrent2
 ### Device admission
 
 The engine's Queue admits each copy, move or synchronization transfer between one source
-volume and one destination volume. It grants all of that transfer's distinct
-physical devices together or none. Partitions on one disk share a device;
-spanned volumes may need several. Network shares use their server identity,
-and unreadable device information falls back to a separate volume identity.
+volume and one destination volume. It grants all of the devices that the
+transfer holds together or none. A transfer holds the physical devices of both
+volumes, except an SSD that copies with a slower drive (`waits::Plan::copy`):
+the slower drive sets the speed, and the SSD has room for other work. So a copy
+from an SSD to a USB stick runs beside a copy between two SSDs, and one SSD
+fills two USB sticks at once. A hard disk is always held, because a second
+stream makes it seek. An external SSD that takes several commands at a time
+counts as an SSD. Partitions on one disk share a device;
+spanned volumes may need several. A virtual disk that is a file, such as a Dev
+Drive in a VHDX, counts as the disks that hold the file, and their class
+decides its copy plan. It counts as a disk of its own when the file is on a
+share or Windows does not name the volume that holds it. Network shares use
+their server identity, and unreadable device information falls back to a
+separate volume identity.
 The copy plan and workers are chosen for each volume pair. All pairs in one
 operation share destination name ownership, including nested merged folders.
 
-Settings > File operations > Copying sets Transfers per device to 1, 2 or 3;
-the default is 1, independently of the speed preset. Increasing the limit
-admits fitting work immediately. Lowering it lets existing transfers drain.
+One transfer at a time holds a device, and no setting changes that. Two at
+once make a hard disk seek between their files. On one SSD they
+[ended 15 % sooner](BENCHMARKS.md#ssd-overlap-small-files-beside-one-large-file)
+in one mixture, but the small files were ready later.
 Ready work is scanned in queue order, and blocked work reserves no device,
-so a later independent transfer can start. A retry makes the only exception,
-as said below. The Queue reserves no paths and
-infers no copy/delete dependencies. Ordinary Delete and New folder start
-independently of transfer slots. A same-volume move or rename uses admission.
+so a later independent transfer can start. A retry and Run now make the only
+exceptions, as said below. Ordinary Delete, New folder, a rename and a move within one
+volume start independently of transfer slots, because a rename moves no data.
+When a move also takes entries from another volume, its renames go with the
+part that copies: the first part to start decides which entries have room, and
+must not do so while the copy still waits.
+
+**Operations that use the same files do not overlap** (`waits::Paths`). A copy,
+a move or a synchronization that has not started waits for an earlier one when
+one of the two changes files that the other uses. Without this rule, a copy
+from an SSD to a USB stick starts while an earlier copy still fills its source
+folder, copies what is there, and ends complete with files missing. Two that
+only read the same files run at the same time. An earlier operation that is
+paused, or whose drive does not answer, holds up nobody, and what the person
+puts first with Run first waits for none. Nor does a retry, which goes first
+on its drives for the few files the person pressed it for. An entry that gets a number, such as
+a duplicate in its own folder, has no name before the run, so all of its
+folder counts. The Copy dialog names the operation that it would wait for. The Queue infers nothing for a
+delete or a rename: the person who starts one during a copy means it now.
 
 Pause stops dispatch and releases each transfer's grants only after its
 backend is quiet. Resume requests fresh admission. Run now yields only
 conflicting transfers and returns them automatically after the priority work
 ends; a manual Pause remains paused. Nested priority changes retain their
-return order. Cancelled waiting workers reacquire their devices before
-unfinished-output cleanup, while never-started work is discarded without a
-worker. Cancellation and completion remain scoped to the whole operation.
+return order. The last press wins: an operation that Run now puts first makes
+room for none that was first before it, so no two wait for each other. While
+the transfers that have its disks make room, the one that is first keeps all
+its disks from the work after it (`Grants::yields`): a later copy that fits
+beside one of them would otherwise start in its place. One
+that is first but paused, or that needs a disk that does not answer, holds up
+nobody until it can go on. Cancelled workers clean up at once, without waiting
+for their devices, because the cleanup only deletes. Never-started work is
+discarded without a worker. Cancellation and completion remain scoped to the
+whole operation.
 
 **A retry goes first on its drives** (`waits::Grants`), because the person
 pressed it for a few files and a copy of hours would make them wait for it.
 
 - Every copy or move that shares a disk with the retry stops at the gate that
-  Run first uses, also when Transfers per device leaves room for both. The
-  retry starts once enough of them are quiet for the limit.
+  Run first uses. The retry starts once they are quiet.
 - A stopped transfer keeps all its disks from the copies after it, so a retry
   of one file costs no copy its turn. When the retry ends, it goes on before
   all other waiting work. One that the person pauses or cancels meanwhile
@@ -2477,8 +2529,9 @@ pressed it for a few files and a copy of hours would make them wait for it.
   Resume stops the copies that started meanwhile.
 - Each scheduling works out anew who makes room for a retry. The one mark that
   stays is `Part::displaced`, by which a stopped transfer goes on first.
-- The room of a retry is the free space without what running operations and
-  earlier retries will still write. What waits behind it takes none of it.
+- The room of a retry is the free space without what earlier retries and the
+  operations that started before it will still write. What waits behind it
+  takes none of it.
 
 **A location that does not answer holds up only what needs it.** Total
 Commander hangs when a network drive goes offline during a copy; the owner
@@ -2490,18 +2543,25 @@ requires that Gozler never does.
   of the transfer, on a thread for each, because that open can hang too. The
   transfer keeps the devices of the volumes that do not open, so the next copy
   from that share waits instead of hanging as well, and gives back the others.
-  While every root opens it keeps its turn, because a USB stick that writes its
-  cache stalls for seconds; after 15 seconds (`waits::STUCK`) it gives back
-  every device that answers, because a bad sector or a cached root can hide
-  what hangs. When its call returns, the transfer stops at the gate that Run
-  now uses, and asks for its devices again.
+  An SSD that the transfer did not hold, and that does not open, is held from
+  then on. While every root opens it keeps its turn, because a USB stick that
+  writes its cache stalls for seconds; after 15 seconds (`waits::STUCK`) it
+  gives back every device that answers, because a bad sector or a cached root
+  can hide what hangs. When its call returns, the transfer stops at the gate
+  that Run now uses, and asks for its devices again.
 - **A transfer whose location went away waits for it.** An error that can mean
-  this, "not found" included, makes the engine open the roots
-  (`location::Reach`). When one does not open, no file is listed as failed or
-  counted as gone, and the operation ends its run and waits
-  (`queue::Phase::Away`) without a device. Every 30 seconds the queue opens the
-  roots, and when they open the operation runs again as Continue does. When
-  every root opens, the file itself failed and is listed. A synchronization
+  this, "not found" included, makes the engine open the roots of every volume
+  that it uses, held or not (`location::Reach`). When one does not open, no
+  file is listed as failed or counted as gone, and the operation ends its run
+  and waits (`queue::Phase::Away`) without a device. The queue opens the roots
+  again at once, after 0.25 and 0.75 seconds, and then after an eighth of the
+  time away each try, at least every second and at most every 30 seconds, so
+  the wait after the location is back is short against the break. The window
+  names the location, in the row and on the drive's card, only when these
+  first tries found it closed, or when a try has not returned for 3 seconds,
+  because a text that shows for a moment is a flash. It goes on naming a
+  location that it named while the run stood still. When they open, the operation runs again as Continue does. When every root opens, the file itself failed and is listed. A
+  synchronization
   compares again and waits for approval, because the approval to delete was for
   the folders as they were.
 - **At Exit** such an operation stays saved and is Interrupted at the next start.
@@ -2570,8 +2630,10 @@ each decision names the record's section that holds its evidence.
 | 2026-10-19 | Copy, move and delete as fast as the disks allow. |
 | 2026-10-19 | A Norton Commander style mode with two panels; operations run in the background, with a queue. |
 | 2026-10-19 | The UI never waits for disk work: a command replies when the person's choice is recorded, and the progress shows on the operation. |
-| 2026-10-19 | Where the research does not show which method is faster, Gozler implements both and the person chooses. |
-| 2026-10-19 | The person chooses the speed settings: Automatic, which stage D's measurements fill, or a preset taken from the copiers that were read, shown without the copier's name, and can change each value. |
+| 2026-10-19 | Where the research does not show which method is faster, Gozler implements both, and measurements choose. |
+| 2026-12-24 | **Owner ruling: few file system operations per file.** A copy is as fast as it can be, so no safety measure adds an operation to each small file. The mark of an unfinished file comes only after a copy has run for 1 second, and the second name of a Replace only from 32 MiB (Copy, "Few operations per file"). A test counts the operations, and only the owner raises its limits. |
+| 2026-12-24 | One transfer at a time uses a device, and no page offers another number. Until then the person could choose 1 to 3 for all devices together, which is wrong for a hard disk as soon as it is right for an SSD. |
+| 2026-12-24 | Gozler chooses the speed settings: every operation starts with Automatic, which the measurements fill, and no page offers them. People cannot know a better value, and nobody can use a page with that many settings. Until then the person chose a preset or their own values. |
 | 2026-10-19 | **Owner ruling: resume inside a file.** A copy writes straight to the final name, with no temporary name and no rename. A file in progress when the operation is interrupted stays, and Continue resumes it at its last confirmed byte, never discarding bytes it can confirm. No file-size limit decides this. Recovery adds no work to a copy that is not interrupted, because maximum copy speed comes first. A reliable resume comes before a fast one: where a case is in doubt, the file is copied from the start or goes to the conflict choice. Which unfinished file is the operation's own is decided by the date, as FastCopy and AngelCOPY decide by dates, not by a record that would slow the copy. A move deletes a source only after its copy is complete. |
 | 2026-10-19 | **Owner ruling: no Recycle Bin.** Every delete is permanent, with the fast method of D1. Gozler is the tool a person picks for speed; a person who wants the Recycle Bin uses File Explorer. |
 
@@ -2583,22 +2645,22 @@ the research record that holds the evidence.
 | # | Question | Chosen | Not chosen | Why | Research |
 | --- | --- | --- | --- | --- | --- |
 | D1 | How to delete a file | Open the entry relative to its parent folder's handle, with `DELETE` and the open-reparse-point flag, and also `FILE_WRITE_ATTRIBUTES` only when the entry is read-only, because an open fails when it asks a right the file's permissions deny, while `DELETE` alone can come from the parent folder's `FILE_DELETE_CHILD`; set `FileDispositionInfoEx` with POSIX semantics and "ignore read-only". Where the file system refuses the flags (`ERROR_INVALID_PARAMETER`, `ERROR_NOT_SUPPORTED`, `ERROR_INVALID_FUNCTION`), clear the read-only attribute through `FileBasicInfo` on the same handle and set classic `FileDispositionInfo`. The first refusal on a volume is remembered for the rest of the operation, so every later entry on that volume goes straight to the classic delete | `DeleteFileW`; detecting support from the file system's name; `DeleteFileW` after `SetFileAttributesW`; `FILE_FLAG_DELETE_ON_CLOSE`; opening each entry by its full path, as rmbrr does | One call per file, the name leaves at once so the folder can go at once, and a read-only file needs no second call on NTFS, which made FastDelete 2× slower on read-only files. The open relative to the parent and the reparse-point flag are Rust's fix for CVE-2022-21658: a folder swapped for a link during the walk cannot redirect the delete, and a file symbolic link is deleted, not its target. The classic delete refuses a read-only file, which TinyTorrent2's `Payload.cpp` learned on FAT. Support depends on the Windows version and the driver, not only on the file system's name (ReFS refused it in 2020), so the refusal itself is the test; remembering it saves a failed call per file, 10,000 calls for a FAT drive with 10,000 files | Deleters (rmbrr, Rust's standard library, fs_at); Delete APIs |
-| D2 | How many delete workers | A speed setting: one per logical processor in most presets; a work item is one folder, at most 256 files of it. Stage D confirmed it: on 30,000 small files with 8 processors, one per processor and 4 workers cost the same CPU cycles within 3 %, one per processor ran 13 % faster, and 16 workers cost 15 % more cycles (`docs/BENCHMARKS.md`) | One thread (`rd /s`); a fixed 8 (AngelCOPY) | rmbrr and FastDelete use one per processor; AngelCOPY found 16 no better than 8 on 10,000 files, which leaves the count open. The 256-file split lets one large folder use several workers, which FastDelete cannot | Deleters |
+| D2 | How many delete workers | One per logical processor; a work item is one folder, at most 256 files of it. Stage D confirmed it: on 30,000 small files with 8 processors, one per processor and 4 workers cost the same CPU cycles within 3 %, one per processor ran 13 % faster, and 16 workers cost 15 % more cycles (`docs/BENCHMARKS.md`) | One thread (`rd /s`); a fixed 8 (AngelCOPY) | rmbrr and FastDelete use one per processor; AngelCOPY found 16 no better than 8 on 10,000 files, which leaves the count open. The 256-file split lets one large folder use several workers, which FastDelete cannot | Deleters |
 | D3 | When a folder is deleted | As soon as its last file and subfolder are gone, by the worker that removed the last one | One pass at the end, as AngelCOPY deletes folders deepest first after its files | A combination of two sources. The counter that deletes a folder when its last child goes is rmbrr's (`broker.rs`), but rmbrr first walks the whole tree on one thread and holds every path. The streaming walk in items of up to 256 files of one folder is AngelCOPY's (`Delete.cpp`). Together, folders go while the walk runs elsewhere, and no list of the whole tree is held; stage A's "partly deleted" test proves the combination | Deleters |
 | D4 | How to list a folder | `GetFileInformationByHandleEx` with `FileFullDirectoryInfo` on a folder handle, parsed in `gozler_core::layout` | `FileIdExtdDirectoryInfo`, which gozlerd's ReFS walk parses; `FindFirstFileExW` (rmbrr, FastCopy); `NtQueryDirectoryFile` | The engine needs the name, attributes, size, date and reparse tag, not file IDs. `FileFullDirectoryInfo` gives all of them, the tag in `EaSize` for a reparse point (MS-FSCC), and every Windows file system answers it, FAT included. `FileIdExtdDirectoryInfo` is not handled by the FAT driver sample, so it would need this class as a fallback anyway | Listing APIs |
-| D5 | Where an operation's totals come from | **Owner ruling: the person never waits for a count, and the work starts at once.** Prepare of a copy or a move takes its item and byte totals from gozlerd. A delete asks gozlerd for nothing at prepare: when it starts, a thread of its own asks gozlerd for its total, and the window shows it when it arrives. When gozlerd's index may hold less than the disk below a selected folder (its volume is not indexed or not live, a size is unknown, or the Include settings leave entries out on that volume), the operation has no total and shows the count of items done, and a copy has no free-space refusal at prepare. Prepare compares only the selected entries' own names with the destination folder: a selected folder that merges into a folder of its name counts as a merge, and the run applies the accepted policy to each file it meets inside, because gozlerd's results lack the creation time and reparse tag that the conflict rules read (Conflicts). The delete and the copy's run list each folder from disk as they reach it (D3, Copy step 1), so no pass counts before the work | Walking the disk to count, as File Explorer does before it starts; deleting from gozlerd's list of the entries below the selection | A count by walking makes the person wait before anything happens, and the index already holds the totals: a count of 2,156,101 entries took 0.1 s. A list from gozlerd makes the delete wait instead: gozlerd builds and sorts every result's full path before it sends the first row, which took 5.6 s for those entries, and in a deep tree each path grows with the depth, to gigabytes in gozlerd. The walk deletes from the first folder it lists, and it opens each folder relative to the one above it, so a deep folder costs the same as a shallow one. SynoSoftware/gozler#84 holds a gozlerd request that would make a list fit. The visibility plan's filter would hide only the entries of folders the person may not list, which a walk with the person's token could not list either | — |
+| D5 | Where an operation's totals come from | **Owner ruling: the person never waits for a count, and the work starts at once.** Prepare of a copy or a move takes its item and byte totals from gozlerd. A delete asks gozlerd for nothing at prepare: when it starts, a thread of its own asks gozlerd for its total, and the window shows it when it arrives. When gozlerd's index may hold less than the disk below a selected folder (its volume is not indexed or not live, a size is unknown, or the Include settings leave entries out on that volume), the operation has no total and shows the count of items done. Each folder has its own total, so the free-space check still counts the folders that have one. A folder's total is the size and the counts that the index keeps for the folder itself, which its row in the folder that holds it carries: they follow no link, as the copy follows none (`totals::Index::below`). Prepare compares only the selected entries' own names with the destination folder: a selected folder that merges into a folder of its name counts as a merge, and the run applies the accepted policy to each file it meets inside, because gozlerd's results lack the creation time and reparse tag that the conflict rules read (Conflicts). The delete and the copy's run list each folder from disk as they reach it (D3, Copy step 1), so no pass counts before the work | Walking the disk to count, as File Explorer does before it starts; deleting from gozlerd's list of the entries below the selection | A count by walking makes the person wait before anything happens, and the index already holds the totals: a count of 2,156,101 entries took 0.1 s. A list from gozlerd makes the delete wait instead: gozlerd builds and sorts every result's full path before it sends the first row, which took 5.6 s for those entries, and in a deep tree each path grows with the depth, to gigabytes in gozlerd. The walk deletes from the first folder it lists, and it opens each folder relative to the one above it, so a deep folder costs the same as a shallow one. SynoSoftware/gozler#84 holds a gozlerd request that would make a list fit. The visibility plan's filter would hide only the entries of folders the person may not list, which a walk with the person's token could not list either | — |
 | D6 | The Recycle Bin | Not used (owner ruling) | `IFileOperation` with `FOFX_RECYCLEONDELETE`, as TinyTorrent2's `RecycleBin.cs` does | Recycling runs at File Explorer's speed and only through File Explorer's engine, which would also need its own thread, its own wait rules and its own questions | Delete APIs |
-| D7 | Which copy engine | **Both, and the person chooses** (owner decisions 4 and 5): the Windows copy engine (`CopyFile2`) and Gozler's ring, combined for each case by the speed settings. The default preset, Automatic, holds Parallel copy's values, which stage D confirmed on an SSD: for one 8 GiB file the Windows engine with D9's `ioDesiredSize` cost 9 % fewer CPU cycles than the ring's SSD profile, and 8 MiB ring blocks 40 % fewer than 2 MiB blocks; stage E's 1,600 MiB file gave the Windows engine the shorter wall time in 3 of 4 runs (`docs/BENCHMARKS.md`). The After install checks replace the hard-disk, USB and share values they measure; the other presets are the configurations of the copiers that were read ("Speed settings") | One engine; a choice between whole engines only | The research does not settle it: no source compares a ring with `CopyFile2` and `COPY_FILE_NO_BUFFERING`, and no source measured a hard disk. The ring wins in theory on one hard disk with two partitions and measured +32 % on one large NVMe file; it also writes every byte itself, so a defect damages files with nothing to detect it | Copiers; What the research leaves open |
-| D8 | The Windows engine's rules | Rename on one volume; `CopyFile2` across volumes; `COPY_FILE_NO_BUFFERING` from 32 MiB between local volumes; files under 32 MiB on 16 workers between volumes without a seek penalty, 2 on a USB volume or a share; one file at a time otherwise | Explorer's defaults; robocopy `/MT` | Copied from AngelCOPY's `NativeCopy.cpp`, through TinyTorrent2's `Payload::Move`: the rename, the 16 workers with 256-file items, and `CopyFile2` for shares, each measured by AngelCOPY. Not copied: for files of 32 MiB and more AngelCOPY uses its ring, and TinyTorrent2 put unbuffered `CopyFile2` there instead, with AngelCOPY's size limit, when it decided not to build a ring. Stage D measured it: for files of 32, 64 and 128 MiB the unbuffered copy one at a time cost 32 % to 45 % fewer CPU cycles than the buffered copy on 16 workers, so the limit stays at AngelCOPY's 32 MiB rather than BetterCopy's 256 MiB (`docs/BENCHMARKS.md`). BetterCopy's 2 workers for a USB bulk-only device and for a share | Copiers |
-| D9 | `COPYFILE2_EXTENDED_PARAMETERS_V2::ioDesiredSize` | 32 MiB for an unbuffered copy, from Windows build 22621, where the sparse flag also starts; not set for a buffered copy | Leave it to `CopyFile2`; 8 MiB | Microsoft says it "may be reduced" and "may be ignored". Stage D measured one 8 GiB file: 32 MiB cost 25 % fewer CPU cycles than leaving it unset and ran 22 % faster; 8 MiB gave nothing. Unset, the engine's large-file copy cost more cycles than `robocopy /j` (`docs/BENCHMARKS.md`) | Copy APIs |
-| D10 | Where a copy is written, and where an interrupted file resumes | At its final name (owner ruling), created only when the name is free. An interrupted file stays (What a stopped operation leaves on disk), and Continue resumes it on the ring: it compares the file with the source block by block from the start, and writes from the first block that differs (Saved operations). Replace on the ring writes over the existing file the same way. A normal copy does no extra work for this: no checkpoint, no flush, no record | A temporary name renamed when complete (rsync's default, browsers); `COPY_FILE_RESTARTABLE`, as robocopy `/z`; a checkpoint flushed as the copy runs; a check of the last block only; rsync `--append-verify`, which resumes at the destination's size, useless for a file preallocated to its full size, and verifies the whole file afterwards | No copier that the research read gives both full speed and crash recovery, so this is Gozler's own design, proven by stage E's tests rather than by another tool's use; SynoSoftware/gozler#80 records what was weighed. FastCopy opens every file with `CREATE_ALWAYS` and AngelCOPY deletes a partial file; robocopy `/z` slows every copy, Microsoft says "significantly", and recovery must not (owner ruling); Ultracopier resumes only within one running process. The compare is correct whatever happened before it: a block is kept only when it equals the source, and the source stays open without write sharing from the compare to the end of the copy. So a gap from out-of-order writes, the zero tail of a preallocated file, a power loss, an interrupted Replace and a source changed since the crash all end at the first block that differs. A last block that matches would prove nothing about the blocks before it. The compare read 1.11 GB/s against 0.41 GB/s for a copy, so a 50 GB file stopped at 49 GB resumes in about 47 s instead of 120 s. Stage D measured the temporary name at 43 % more CPU cycles on 30,000 small files, which stage E removed (`docs/BENCHMARKS.md`) | Resuming inside a file |
+| D7 | Which copy engine | **Both, and Gozler chooses** (owner decisions 4 and 5): the Windows copy engine (`CopyFile2`) and Gozler's ring, combined for each case by the speed settings. A large file from an SSD to a share always goes to the ring, because `CopyFile2` leaves the small files beside it almost no turns ([measured](BENCHMARKS.md#a-large-file-beside-small-ones-to-a-nas)). For the two cases that the settings decide, Automatic chooses the Windows engine, which stage D confirmed on an SSD: for one 8 GiB file the Windows engine with D9's `ioDesiredSize` cost 9 % fewer CPU cycles than the ring's SSD profile, and 8 MiB ring blocks 40 % fewer than 2 MiB blocks; stage E's 1,600 MiB file gave the Windows engine the shorter wall time in 3 of 4 runs (`docs/BENCHMARKS.md`). The After install checks replace the hard-disk, USB and share values they measure ("Speed settings") | One engine; a choice between whole engines only | The research does not settle it: no source compares a ring with `CopyFile2` and `COPY_FILE_NO_BUFFERING`, and no source measured a hard disk. On simulated hard disks the ring won no kind of copy clearly in every run, and lost within one disk ([measured](BENCHMARKS.md#the-ring-against-windows-copy-on-a-hard-disk)). The ring wins in theory on one hard disk with two partitions and measured +32 % on one large NVMe file; it also writes every byte itself, so a defect damages files with nothing to detect it | Copiers; What the research leaves open |
+| D8 | The Windows engine's rules | Rename on one volume; `CopyFile2` across volumes; `COPY_FILE_NO_BUFFERING` from 32 MiB between local volumes; files under 32 MiB on one worker for each logical processor between volumes without a seek penalty (owner ruling: the number follows the processors), 2 on a USB volume, and files under 4 MiB on 4 workers on a hard disk; files of 32 MiB and more 2 at once between SSDs, and otherwise one at a time; on a share and on a volume that does not say what it is, 16 workers from which the copy searches for the fastest number | Explorer's defaults; robocopy `/MT` | Copied from AngelCOPY's `NativeCopy.cpp`, through TinyTorrent2's `Payload::Move`: the rename, the 16 workers with 256-file items, and `CopyFile2` for shares, each measured by AngelCOPY. Not copied: for files of 32 MiB and more AngelCOPY uses its ring, and TinyTorrent2 put unbuffered `CopyFile2` there instead, with AngelCOPY's size limit, when it decided not to build a ring. Stage D measured it: for files of 32, 64 and 128 MiB the unbuffered copy one at a time cost 32 % to 45 % fewer CPU cycles than the buffered copy on 16 workers, so the limit stays at AngelCOPY's 32 MiB rather than BetterCopy's 256 MiB (`docs/BENCHMARKS.md`). BetterCopy's 2 workers for a USB bulk-only device. Its 2 for a share were not kept: on a simulated share, 1,500 small files took 6.9 s with 2 at once and 1.5 s with 16 (`docs/BENCHMARKS.md`) | Copiers |
+| D9 | `COPYFILE2_EXTENDED_PARAMETERS_V2::ioDesiredSize` | At most 32 MiB for an unbuffered copy within one disk that seeks, or may (`CopyPlan::piece`), in equal pieces, because Windows writes the last one at its full size and then cuts the file (`volumes::even_piece`), from Windows build 22621, where the sparse flag also starts; otherwise left to `CopyFile2` | 32 MiB for every unbuffered copy, as until 2026-12-24; 8 MiB | Windows' own pieces of about 1 MiB let the read of one overlap the write of another: on simulated drives they were 5 % to 24 % faster than 32 MiB between two SSDs, two hard disks, to a USB drive and within one SSD. Within one hard disk the disk jumps twice for each piece, and 32 MiB was 2.4 times faster ([measured](BENCHMARKS.md#the-size-of-the-pieces)). Stage D had measured one 8 GiB file on an SSD 22 % faster with 32 MiB, in one run each, and there `robocopy /j`, which leaves the size to Windows, was faster than both | Copy APIs |
+| D10 | Where a copy is written, and where an interrupted file resumes | At its final name (owner ruling), created only when the name is free. An interrupted file stays (What a stopped operation leaves on disk), and Continue resumes it on the ring: it compares the file with the source block by block from the start, and writes from the first block that differs (Saved operations). Only a Replace of a large file goes to a second name first (Copy, step 6). A normal copy does no extra work for this: no checkpoint, no flush, no record | A temporary name renamed when complete (rsync's default, browsers); `COPY_FILE_RESTARTABLE`, as robocopy `/z`; a checkpoint flushed as the copy runs; a check of the last block only; rsync `--append-verify`, which resumes at the destination's size, useless for a file preallocated to its full size, and verifies the whole file afterwards | No copier that the research read gives both full speed and crash recovery, so this is Gozler's own design, proven by stage E's tests rather than by another tool's use; SynoSoftware/gozler#80 records what was weighed. FastCopy opens every file with `CREATE_ALWAYS` and AngelCOPY deletes a partial file; robocopy `/z` slows every copy, Microsoft says "significantly", and recovery must not (owner ruling); Ultracopier resumes only within one running process. The compare is correct whatever happened before it: a block is kept only when it equals the source, and the source stays open without write sharing from the compare to the end of the copy. So a gap from out-of-order writes, the zero tail of a preallocated file, a power loss, an interrupted Replace and a source changed since the crash all end at the first block that differs. A last block that matches would prove nothing about the blocks before it. The compare read 1.11 GB/s against 0.41 GB/s for a copy, so a 50 GB file stopped at 49 GB resumes in about 47 s instead of 120 s. Stage D measured the temporary name at 43 % more CPU cycles on 30,000 small files, which stage E removed (`docs/BENCHMARKS.md`) | Resuming inside a file |
 | D11 | When the file list is made | When the work starts, by walking the disk as the work goes (D5) | When the person asks | An operation can wait in the queue for minutes. TinyTorrent2 rejected a design that took the names at the request, because renames still running changed them | Lessons from TinyTorrent2 |
-| D12 | How paths are compared | By identity: the final path (`GetFinalPathNameByHandleW`), component by component, with `VOLUME_NAME_GUID` on a local volume and `VOLUME_NAME_DOS` on a share, which has no volume GUID path | The path text | Two strings name one folder through case, short names, mount points and junctions; a text compare would miss an overlap or move a folder into itself | Lessons from TinyTorrent2 |
-| D13 | What may be deleted | The entries of a delete; a moved source after its copy is complete; an emptied source folder; a file this operation was writing when the person cancelled it; the file that Replace replaces; a link at a name that Replace replaces, never its target; the operation's own unfinished file when its streams cannot be kept; unchanged destination-only entries approved by a complete Mirror comparison, after required output is revalidated | Anything else, such as a folder a copy merged into | A path that an operation protects is never also a path it deletes; Mirror separately revalidates its approved extras | Lessons from TinyTorrent2; Synchronize folders |
-| D14 | Device admission | Queue admits all distinct devices of each source/destination volume pair together or none, default 1 transfer per device and configurable from 1 to 3. Waiting work reserves nothing, except what a retry stopped or the person put first during it. Delete, New folder and a batch rename, which changes only names, bypass admission; no paths are reserved | Path dependencies; HDD-only serialization; a scheduler in the window | One scheduler limits contention independently of drive class. Pause releases grants after quiescence and Resume requests admission. Run now yields only conflicting transfers, and a retry goes first on its drives | Copy behaviour |
+| D12 | How paths are compared | By identity: the final path (`GetFinalPathNameByHandleW`), component by component, with `VOLUME_NAME_GUID` on a local volume and `VOLUME_NAME_DOS` on a share, which has no volume GUID path. A drive that a program makes, as rclone and SSHFS do with WinFsp, can have neither, and goes by its device, `\\?\GLOBALROOT\Device\…`, which `VOLUME_NAME_NT` gives | The path text | Two strings name one folder through case, short names, mount points and junctions; a text compare would miss an overlap or move a folder into itself | Lessons from TinyTorrent2 |
+| D13 | What may be deleted | The entries of a delete; a moved source after its copy is complete and flushed to the disk; an emptied source folder; a file this operation was writing when the person cancelled it; the file that Replace replaces; a link at a name that Replace replaces, never its target; the operation's own unfinished file when its streams cannot be kept; unchanged destination-only entries approved by a complete Mirror comparison, after every required entry is seen at the destination | Anything else, such as a folder a copy merged into | A path that an operation protects is never also a path it deletes; Mirror separately revalidates its approved extras | Lessons from TinyTorrent2; Synchronize folders |
+| D14 | Device admission | Queue admits all distinct devices of each source/destination volume pair together or none, 1 transfer per device. An SSD that copies with a slower drive is not held, so only the slower drive limits. Waiting work reserves nothing, except what a retry stopped or the person put first during it. Delete, New folder, a rename, a batch rename and a move within a volume, which change only names, bypass admission. A copy, a move or a synchronization also waits for an earlier one when one of them changes files that the other uses | HDD-only serialization; a scheduler in the window | One scheduler limits contention independently of drive class. Pause releases grants after quiescence and Resume requests admission. Run now yields only conflicting transfers, and a retry goes first on its drives | Copy behaviour |
 | D15 | Where the engine runs | In the window's process, with the person's token | In gozlerd | A pipe request to an elevated service would let any local user delete files as SYSTEM | — |
 | D16 | Rename on one volume | Yes, for a move | Copy and delete, as FastCopy does | A rename changes only the folder entry, so 100 GB moves in milliseconds; AngelCOPY, BetterCopy and Ultracopier rename too | Copiers |
-| D17 | Our own copy loop for the Windows engine | No: `CopyFile2` | A loop of `ReadFile`/`WriteFile` | BetterCopy deleted its own loop in favour of `CopyFileExW`; the ring (D7) is the one own loop, chosen by the person | Copiers |
+| D17 | Our own copy loop for the Windows engine | No: `CopyFile2` | A loop of `ReadFile`/`WriteFile`; a short one only for plain small files, which takes their size and dates from the folder listing | BetterCopy deleted its own loop in favour of `CopyFileExW`. The short one made 13 calls a file instead of 24 and was not faster, because Windows answers the calls that it saves from memory ([measured](BENCHMARKS.md#a-short-copy-of-small-files)). The ring (D7) is the one own loop, for the files that Continue resumes and for large files from an SSD to a share | Copiers |
 | D18 | Verify a copy by reading it back | Not now | FastCopy's and TeraCopy's Verify | It reads every byte twice. The ring's own tests compare hashes; a Verify setting returns when the ring shows a defect in use | Copiers |
 | D19 | How an operation survives a crash | The engine saves each operation before it changes a file, and offers it as Interrupted at the next start; the person chooses Continue or Dismiss | No record, as File Explorer; continue by itself, as TinyTorrent2 does once | Without the record, the person does not know which files moved. TinyTorrent2 continues a move once by itself because a torrent must be whole; a file manager that starts a large move at sign-in surprises the person. TinyTorrent2 never repeats an interrupted delete; Gozler offers it, because the person chooses Continue and the run walks the disk again, so it deletes only what is still there | Lessons from TinyTorrent2 |
 | D20 | A copy within one volume that can clone blocks | A volume can clone when its flags (`GetVolumeInformationByHandleW`) include `FILE_SUPPORTS_BLOCK_REFCOUNTING`; a volume whose flags cannot be read, such as a share, cannot. There the ring clones the blocks itself (`FSCTL_DUPLICATE_EXTENTS_TO_FILE`), on every Windows version, then copies the metadata as for any file. The Windows engine leaves the clone to `CopyFile2` | The ring's full copy; an own clone in the Windows engine too; detecting ReFS by the file system's name, which says nothing about the volume's version or about another file system that clones | A clone writes no data, so it takes milliseconds for any size, and the ring would otherwise write every byte. `CopyFile2` clones by itself from Windows 11 23H2 with the February 2024 update (KB5034848); an own clone in the Windows engine would help only Windows before that, which has no Dev Drive. The owner's Dev Drive is ReFS | Copy APIs |
@@ -2617,7 +2679,13 @@ the files of one moment (window rule 10).
   folder. Two entries with one identity, such as one folder reached through
   two junctions, are one entry.
 - For a copy or move, a destination inside a selected folder is refused, as
-  File Explorer refuses it.
+  File Explorer refuses it. A share gives a folder a second name, which the
+  paths do not show, and a copy into such a folder would copy what it wrote
+  without an end. So when a selected folder and the destination are on volumes
+  with different names and one of them is a share, prepare compares
+  identities: each folder above the destination, opened once, with each folder
+  that holds a selected folder (`prepare::is_inside`). Synchronize refuses its
+  two roots the same way when one is in the other.
 - **Each entry of a copy or a move carries its own place**: a folder in the
   tree of the one destination, and its name there. The entries of one source
   volume are one transfer, whatever their folders. Before the run writes an
@@ -2636,6 +2704,19 @@ the files of one moment (window rule 10).
   because they already moved, while on a first run the engine knows it
   moved nothing, so a source gone meanwhile is never reported as moved. A
   copy lists it as a failure.
+- **An entry is gone only when its drive is there.** Windows gives the same
+  error for a deleted file and for one on an unplugged drive, so receive also
+  opens the root of the volume, and lists the entry as a failure when that
+  does not open. At Continue a move also needs the folder that held the entry,
+  because another drive can have the same letter. For a retried move that is
+  the folder that holds the selected entry, because the retry deletes the
+  folders that it empties. When a drive went away since, the entry is not
+  listed: the move meets it again when the drive is back. A file at the
+  destination that has the mark of an unfinished copy counts as half-written,
+  not as moved. A retry looks there too when an earlier retry was cut and
+  not continued, and then takes only an entry that was created in that
+  retry's time for moved (`Found::is_from`): what stood there before is
+  another file of the name.
 - A selected entry whose identity cannot be read, for example a file whose
   permissions deny the person every right, is listed as a failure with
   Windows' error and left out; the operation does not touch it. An unreadable destination identity
@@ -2683,8 +2764,10 @@ failure, never a copy that nothing waited for or counted.
 
 ### Delete
 
-1. A work item is one folder. A worker lists it (D4), deletes up to 256 of
-   its files (D1), and queues its subfolders as new work items (D2). A work
+1. A work item is one folder, or a package of up to 256 of its files. A
+   worker lists the folder (D4), and while it lists, it queues the files and
+   the subfolders as new work items (D2). Each file is deleted as D1 says. The
+   packages that wait are limited as a copy's are (Copy, step 1). A work
    item carries its folder's open handle, not a path, so every open below
    it is relative to that handle (D1) and a swap of a parent for a link
    cannot redirect it.
@@ -2743,26 +2826,39 @@ failure, never a copy that nothing waited for or counted.
 1. **The walk streams,** as the delete does and as AngelCOPY's `WalkStream`
    does. It runs when the copy starts (D11), on the same workers as the
    files, so the worker count of the volume pair bounds both. A work item
-   is one source folder. The worker that lists it (D4) creates its
-   destination folder, reads that folder's existing names once (step 2),
-   queues its subfolders as new work items, and hands its files on: up to
-   256 files under the large-file limit as one item for the workers, and
-   each large file to the one-at-a-time lane. Between volumes without a
-   seek penalty the lane runs beside the workers. The
-   worker hands direct large files to that lane before it opens and creates
-   the subfolders, so folder setup does not leave the large lane idle
-   ([SSD measurements](BENCHMARKS.md#ssd-early-dispatch-before-and-after)). When
-   either volume has a seek penalty, large files join the workers' queue,
-   so one file moves at a time, because a second stream makes a hard disk seek.
-   Copying starts while the walk still runs, and memory holds only the
-   folders in flight. A name-surrogate entry is copied as a link and not
-   entered (D21).
+   is one source folder, or a package of its files. The worker that lists a
+   folder (D4) creates its destination folder, reads that folder's existing
+   names once (step 2), and hands the files on while it still lists: the files
+   under the large-file limit in packages for the workers, and each large
+   file to the large lane. After the listing it creates the subfolders
+   and queues them as new work items, so folder setup does not leave the large
+   lane idle
+   ([SSD measurements](BENCHMARKS.md#ssd-early-dispatch-before-and-after)).
+   The lane runs beside the workers. When either volume is a hard disk, or does
+   not say what it is, a large file runs alone (`CopyPlan::large_alone`), because
+   a second stream makes a hard disk seek: no worker takes an item while a large
+   file waits, and the file starts when the workers are done.
+   A name-surrogate entry is copied as a link and not entered (D21).
+
+   A package closes at 256 files or at 8 MiB, whichever comes first. So a
+   folder of photos goes to all workers, and tiny files of one folder stay with
+   one worker. The workers take packages before folders, and the newest first,
+   so few folders are open at once. At most four packages for each worker wait
+   (`Pool::push_files`). When that many wait, the thread that lists the folder
+   copies the next package itself and then reads on. So the copy starts with the
+   first files found, no thread waits, and a folder with 3 million files
+   needs memory for the names in its destination folder, not for every waiting
+   file. Folders that wait do not count: with many of them, one worker would
+   copy a whole folder of photos. The files of the large lane and of the ring
+   have no limit. Large files that the person selected directly are taken before
+   the other selected entries, by the sizes that prepare read.
 
    The large lane takes the biggest file that waits for it, not the latest
    (`Pool::push_large`). A walk that took folders latest first copied the
    small files above a folder before it listed the folder, so a large file
    below them was found when the lane had long been idle, and the biggest
-   copied alone at the end. So beside the copy, a plan with the lane asks
+   copied alone at the end. So beside the copy, a plan whose lane runs beside
+   the workers asks
    gozlerd for the 256 largest files of at least the large-file limit below
    each selected folder (`Index::largest`: one search for files by size,
    biggest first, which gozlerd answers from its index without a walk), and
@@ -2805,17 +2901,23 @@ failure, never a copy that nothing waited for or counted.
    Prepare does not decide, because a copy can wait in the queue until there
    is room. The entries that go are copied and the others are listed.
    The operation is refused only when no entry has room.
-   - The room is the free space less what the operations before this one will
-     still write to that volume (`Operations::ahead`). A file counts as
-     written from its start, because both engines give it its full size at
-     once.
-   - An entry needs the bytes it writes less those of the files it replaces.
-     For a folder that merges into an existing one, gozlerd's comparison
-     gives both. Prepare lets gozlerd count for half a second, and compares
-     no more than 256 such folders, because it opens each for its file ID.
-   - An entry whose need is not known always goes: gozlerd gave no total or
-     comparison for it, or Continue merges it. Within one volume that can
-     clone blocks no need is known, because both engines clone there (D20).
+   - The room is the free space less what the operations that started before
+     this one will still write to that volume (`Operations::ahead`), so two
+     copies that start together are not both refused for each other's room. For
+     a copy that waits, and in the dialog, it also lacks what goes before it in
+     the queue. A file counts as written from its start, because both engines
+     give it its full size at once.
+   - An entry needs the bytes it writes less those of the files it replaces
+     (`fit::Arrival::uses`, for the dialog and the run). For a folder that
+     merges into an existing one, gozlerd's comparison gives both. Prepare
+     lets gozlerd count for half a second, and compares no more than 256 such
+     folders, because it opens each for its file ID.
+   - Only the known part of a need counts. It is 0 when gozlerd gave no total
+     or comparison for the entry, or Continue merges it, and such an entry
+     always goes. It is also 0 within one volume that can clone blocks, because
+     both engines clone there (D20). When the known part alone does not fit,
+     the entry does not go, and a refusal says that it needs "at least" that
+     much.
    - An entry that the dialog left out is listed as left out, which is no
      failure. One that only the engine leaves out failed, because nobody was
      told.
@@ -2842,23 +2944,49 @@ failure, never a copy that nothing waited for or counted.
    (`GetFileAttributesExW`). A name that exists is a conflict with someone
    else's file, never deleted (D13): the operation's choice applies (Keep
    both takes the next free number, Replace writes over it), and with Skip
-   the file is listed as skipped. The accepted default updates changed files. Otherwise the error is a
-   failure. A file of one of two selected entries with one name never
+   the file is listed as skipped. The default replaces only an older file.
+   While a copy runs for more than a second, the file has the last write time
+   1980-03-24 (`conflicts::UNFINISHED`), as robocopy's has, until the source's
+   time replaces it at the end. So any later copy knows a file that was not
+   finished, also when Continue never runs. The mark is one more operation, so a
+   shorter copy gets none (see "Few operations per file").
+   Otherwise the error is a failure. A file of one of two selected entries with one name never
    replaces the other's copy (Conflicts).
 6. **Replace** clears the read-only, hidden and system attributes of the
-   file it replaces and copies with the engine the speed settings choose
-   for the file. The ring opens it in place without following a reparse
+   file it replaces, and gives them back when it fails or is cancelled before the old file is
+   gone. It copies with the engine the speed settings choose for the file. The ring opens it in place without following a reparse
    point and writes over it as Continue resumes a file (D10). The Windows
    engine deletes the entry at the name without following it (D13) and
    copies with `COPY_FILE_FAIL_IF_EXISTS`, which is always set; an entry
    that takes the name between the delete and the copy makes the copy fail
-   and be listed. At Continue the ring also takes a Replace whose file was
-   last written at or after the operation's start, which is the Replace
-   this operation was writing, so it resumes; the person chose Replace for
-   that file, so a wrong guess costs time, never a file. Giving every
-   Replace to the ring would copy many small files one at a time. The old
-   content is gone from the moment Replace starts, as with File Explorer,
-   robocopy and FastCopy.
+   and be listed. **From 32 MiB the old file stays until the new one is
+   whole:** the Windows engine writes `name.gozler-part` beside it and renames
+   it over the old file at the end. The copy then takes minutes, in which it can
+   fail, and the person can save the old file, so the choice applies to the old
+   file again just before the rename. For a small file the second name would
+   take a third of the copy's time on a share. It needs room for both files, so
+   it does not happen when the drive is known to lack room for all files of the
+   operation without what they replace. A disk that fills all the same makes the
+   copy start again in the old way, but only when the old file's room is enough.
+   A program that holds the old file open refuses the rename, and then the old
+   file is deleted; one that holds the new file, as a virus scanner does, leaves
+   the old file and deletes the new one. Once the old file is gone the new one
+   is never deleted: when it does not get the name, it stays at
+   `name.gozler-part` and is listed. Continue finishes a `.gozler-part` that a crash
+   left, a new copy deletes it and starts again, and after Dismiss it stays. A
+   cancel that comes when the old file is gone and the new one is not whole
+   lists the file. Before
+   either engine changes the old file, it opens the source for its data and
+   reads the first block, and it keeps the source open until the copy ends.
+   A source that is locked, denied or gone is listed, and the old file
+   stays. A link has no data, so it is not read. A source that fails after
+   that, in the middle of a small Replace, still loses the old file, as with
+   File Explorer, robocopy and FastCopy. The ring writes no file in place that has
+   another hard link, because the other name would get the new bytes: it
+   deletes the name and creates a new file, as the Windows engine does.
+   A link replaces only another link (`Placing::is_link`), on a copy and on a
+   move: the file at the name can be the very file that the link points to, and
+   the link holds none of its data. Over a file it is a listed failure.
 7. **A link at a destination name is never written through.** Every open
    of an existing destination file uses `FILE_FLAG_OPEN_REPARSE_POINT`. A
    reparse point found there is never the operation's unfinished file
@@ -2868,34 +2996,87 @@ failure, never a copy that nothing waited for or counted.
 8. **A file and a folder with one name** are a listed failure whatever the
    choice, never replaced, as File Explorer refuses them.
 9. **Failures.** A file that fails is recorded with Windows' error, and the
-   copy goes on. A full destination disk stops the copy, because every later
-   file would fail too.
+   copy goes on. A file in a folder counts as gone, which is no failure, only
+   when its source is gone: "not found" also comes when the destination's
+   folder is what is gone. A full destination disk stops the copy, because
+   every later file would fail too. A folder counts as an item when its
+   destination folder is there, so one that fails later, such as one that
+   cannot be listed, is listed and not counted again.
 10. **What the destination cannot hold is refused before it is written**
     (`TargetVolume::refuses`, read from the destination's file system at
     prepare, and applied once the walk has decided that the entry is
     written, so an entry that the choice skips is listed as skipped): a file
-    over 4 GiB less one byte on FAT or FAT32 (`ERROR_FILE_TOO_LARGE`), and a
-    link on a volume without reparse points (`ERROR_NOT_SUPPORTED`). Without
-    it, a 5 GB file writes 4 GB and then fails, and a folder link leaves an
-    empty folder. exFAT has no such limit. A volume whose flags cannot be read
-    refuses no link.
+    over 4 GiB less one byte on FAT or FAT32 (`ERROR_FILE_TOO_LARGE`), a
+    link on a volume without reparse points (`ERROR_NOT_SUPPORTED`), and an
+    encrypted file on a volume that cannot encrypt
+    (`ERROR_ENCRYPTION_FAILED`). Without it, a 5 GB file writes 4 GB and then
+    fails, a folder link leaves an empty folder, and `CopyFile2` refuses the
+    encrypted file only after Replace deleted the old one. exFAT has no such
+    limit on size. A volume whose flags cannot be read refuses no link and no
+    encrypted file.
 
 Hard links in a copied tree become separate files, as with File Explorer and
 robocopy.
+
+#### Few operations per file
+
+**Owner ruling: a copy is very fast, so it does as few file system operations
+per file as it can.** Each open, each change of a time and each flush is a
+request to the drive or the server, and a tree of 100,000 small files pays it
+100,000 times. A safety measure therefore costs a small file nothing: it applies
+from a duration (the mark, after 1 second) or a size (the second name of a
+Replace, from 32 MiB), or it runs only at Continue. A test counts the operations
+for each small file (`tests/calls_per_file.rs`), and only the owner raises its
+limits. A second one (`tests/fake_drives.rs`) copies and moves 10,000 files
+between drives that FakeDrive simulates, and compares the total and the time with
+the engine before and with robocopy.
 
 #### The Windows engine
 
 | Case | Method |
 | --- | --- |
-| Both volumes local, file of 32 MiB or more | `CopyFile2` with `COPY_FILE_NO_BUFFERING`, one file at a time |
-| Both volumes local without a seek penalty, file under 32 MiB | `CopyFile2` on 16 workers, 2 when either volume is on USB, each taking up to 256 files of one folder |
-| A network share at either end | `CopyFile2`, buffered, on the share's workers (2 in Parallel copy, as BetterCopy uses), so the round trips of one file overlap another's. Shares use their server identity for device admission, with the same transfer limit as local disks |
-| Every other case | `CopyFile2`, buffered, one file at a time. A volume whose seek penalty is unknown counts as a hard disk |
+| Both volumes local, file of 32 MiB or more | `CopyFile2` with `COPY_FILE_NO_BUFFERING`: 2 files at once between SSDs, because one copy reads and writes in turn and the second fills the pauses of the first; otherwise one |
+| Both volumes local without a seek penalty, file under 32 MiB | `CopyFile2` on one worker for each logical processor, 2 when either volume is on USB, each taking a package of up to 256 files or 8 MiB of one folder |
+| A network share at either end | `CopyFile2`, buffered, on 16 workers, so the round trips of one file overlap another's, and files of 4 MiB or more 2 at a time beside them; both numbers are searched (below). From an SSD to a share the ring copies the files of 4 MiB or more ("The ring engine"). Shares use their server identity for device admission, with one transfer at a time, as on local disks |
+| A volume that does not say whether it seeks, file under 4 MiB | `CopyFile2`, buffered, on 16 workers; the number is searched |
+| A hard disk at either end, file under 32 MiB | `CopyFile2`, buffered: files under 4 MiB on 4 workers, so the disk can sort several requests by their place on it, and larger ones one at a time |
 
 The 32 MiB limit and the worker counts are speed settings; the table shows
-the values of the Parallel copy preset. A selection from several volumes,
-such as a Search selection, copies with the method of the slowest volume
-class involved.
+the values of Automatic. A pair of volumes uses the method of its
+slower class, without what the faster one cannot take either
+(`CopyPlan::between`): a hard disk that copies to a share still copies a file
+of 4 MiB or more alone, and a USB drive keeps its 2 workers.
+
+**The number of files at once belongs to the drive** (`at_once`).
+
+- **A drive that does not say what it is is measured by the copy itself:** a
+  share, and a volume that does not tell whether it seeks. The first copy runs
+  16 files at once for at least a second. On a share it then tries 32, and 64
+  when 32 was 10 % faster, because a server that is far away needs more files at
+  once to fill the line. Unless more was faster, it tries 8, 4, 2 and 1. It stops early
+  when a number is 1.5 times slower than the best. All steps are tried, because
+  a hard disk copies large files as slowly 2 at a time as 16, and is fast only
+  with one ([simulated drives](BENCHMARKS.md#files-at-once-on-simulated-drives)).
+  Another number wins only when it is 10 % faster than 16 and beats it again
+  in a second measurement. Files of 4 MiB or more have a number of their own,
+  from 2 down on a share.
+- **The search starts again when a large file starts or ends beside the small
+  ones,** because they are slower beside it. Without this, a large file during
+  the first measurement could make a worse number win, and the drive kept it.
+- **The number is kept** in `ui.json` by the disk's serial number, the server's
+  name or the volume, so a drive is measured once. A copy whose two ends can
+  both be the slow one keeps none. For such a copy a number that a copy
+  detected is the most its drive takes, not the copy's number
+  (`Drives::holds`, `Drives::limited`): the 64 files that a share takes from
+  an SSD would all seek on a hard disk, and a share that is best with one
+  file stays at one. The person's own number holds for it too.
+- **The person sets the number, or asks to detect it,** in the menu of the drive
+  card, and the copy that runs follows at once. The person's number is for the
+  files that are not large. Choosing the default forgets the drive's number, so
+  it follows the speed settings again. Any drive can be detected, in a copy
+  whose other end is an SSD or the same disk.
+- **The slower drive of a pair decides.** A number kept for the faster one can
+  only lower the copy's.
 
 A link, an entry whose reparse tag is a name surrogate, is copied as a link
 (D21), with `COPY_FILE_DIRECTORY` added for a folder. A symbolic link is
@@ -2936,15 +3117,17 @@ mode does not. Between shares on one server AngelCOPY measured
 Rules that TinyTorrent2's `Payload.cpp` and the copiers learned:
 
 - **The 32 MiB limit is AngelCOPY's; BetterCopy uses 256 MiB** for
-  `COPY_FILE_NO_BUFFERING`. Stage D measured both, and 32 MiB stays (D8).
+  `COPY_FILE_NO_BUFFERING`. 32 MiB stays until #205
+  measures it: stage D's comparison ran its 16 workers as one.
 - **The seek penalty and the bus type** come from
   `IOCTL_STORAGE_QUERY_PROPERTY` on a volume handle opened with no access
   rights, as BetterCopy reads them, so no administrator right is needed.
-- **A volume's class** is one of four, and the worker counts, the ring's
-  profile read it: a share, by its path; a
-  hard disk, with a seek penalty or an unknown one; USB, without a seek
-  penalty and a USB bulk-only device by BetterCopy's test in
-  `profiler.rs`; otherwise an SSD.
+- **A volume's class** is one of five, and the worker counts and the ring's
+  profile read it: a share, by its path; unknown, when Windows does not tell
+  the seek penalty, as behind some USB adapters; a hard disk, with a seek
+  penalty; USB, without a seek penalty and a USB bulk-only device by
+  BetterCopy's test in `profiler.rs`; otherwise an SSD. An unknown volume gets
+  the ring's hard-disk profile.
 - **`COPY_FILE_REQUEST_COMPRESSED_TRAFFIC` is not set:** compression helps
   only on a slow link and costs CPU on a fast one. Robocopy leaves it to its
   `/compress` switch.
@@ -2980,9 +3163,38 @@ licence.
 | Files opened ahead | 16 threads, up to 256 open files | one file at a time |
 
 The 32 MiB limit, the blocks, the blocks in flight and the buffer are speed
-settings; the table shows the values of the Ring copy preset.
+settings; the table shows the values of Automatic.
 
-Both profiles:
+**The share profile** copies files of 4 MiB and more from an SSD to a share. The
+large file fills the line, and the small files beside it, which the Windows
+engine copies, use the requests that the server can answer. It never reads from
+a share.
+
+- **It sends one file at a time, in blocks of 64 KiB while small files are
+  copied,** so a request of a small file waits only a moment behind a block.
+  When no small file is copied, a block is 1 MiB, which costs the processor a
+  third as much. The size is chosen as each block is read, so it follows small
+  files that start or end during a large one. Up to 4 files are open, so the
+  next one starts as soon as the last block of the one before is sent.
+- **The amount in flight regulates itself** (`ring_plan::Flow`), by the rule of
+  TCP Vegas. The fastest block shows how long one takes that waits for no other.
+  What a block takes longer, it waited in line. The ring sends more while fewer
+  than 2 blocks wait and less when more than 4 do, up to 8 MiB. Each of the two
+  block sizes has its own number.
+- **A file that stalls does not hold the line.** When nothing ends for 100 ms,
+  what is in flight no longer counts, and the next open file fills the line
+  until the first one goes on.
+- **It copies only what comes out as from `CopyFile2`.** A file that another
+  program has open for writing, a sparse file, a file that Continue resumes and
+  every file in a process with administrator rights go to the Windows engine. A
+  Replace deletes the old file, or writes beside it from 32 MiB, and compares
+  nothing, because that would read the old file over the network.
+- **The end of file is the true size from the start.** Cutting the file at the
+  end made a NAS wait 60 to 160 ms for its disks. A Windows server refuses a
+  last block that is not whole sectors; that block is then written again as whole
+  sectors, and the file is cut.
+
+All profiles, where the share profile does not say otherwise:
 
 - **Unbuffered:** sources open with `FILE_FLAG_NO_BUFFERING`; destinations of
   64 KB and more too. Smaller destinations in the hard-disk profile go
@@ -3021,9 +3233,12 @@ Both profiles:
   read, is deleted and copied from the start, because writing over it in
   place would keep a stream the source may lack, such as an old
   `Zone.Identifier`. A compare that fails gives the file to the Windows
-  engine. Every unfinished file resumes on the ring, also one the Windows
-  engine wrote, except the files the ring hands to the Windows engine
-  (below), which `CopyFile2` copies again from the start, because it
+  engine. The compare is part of the copy: it shows the file and its
+  progress, counts a beat for each block, and stops for Pause and Cancel
+  after a block. A Replace that is cancelled in it leaves the old file, which
+  nothing changed yet. Every unfinished file resumes on the ring, also one
+  the Windows engine wrote, except the files the ring hands to the Windows
+  engine (below), which `CopyFile2` copies again from the start, because it
   cannot start inside a file; for a network end that costs no time, as the
   compare would read the written part across the network. A clone (D20)
   starts again, because it writes no data and takes milliseconds.
@@ -3037,11 +3252,15 @@ Both profiles:
   writes only those ranges; elsewhere the holes are written as zeros.
 - **Metadata:** every alternate data stream and the extended attributes go
   through `BackupRead`/`BackupWrite`, skipping the main stream; attributes and
-  the creation, access and write times through `FileBasicInfo`. Security
+  the last write time through `FileBasicInfo`. The copy keeps a creation time of
+  its own, as with `CopyFile2`. Security
   descriptors are not copied, as `CopyFile2` does not copy them by default.
   This is FastCopy's method. AngelCOPY's ring copies only times and
   attributes and so loses `Zone.Identifier`, the mark that makes Windows
-  warn before it runs a downloaded file.
+  warn before it runs a downloaded file. A file with a sparse alternate data
+  stream goes to the Windows engine: `BackupRead` gives that stream's data as
+  sparse blocks after it, which the ring does not copy, so the ring would
+  write an empty stream.
 - **The clone (D20):** within one volume that can clone blocks the ring marks
   the destination sparse, sets its end of file to the source's size, and
   clones the data in ranges under 4 GB, the largest range Windows accepts.
@@ -3053,56 +3272,43 @@ Both profiles:
   stream is then complete, and the metadata follows as for a copied file. A
   refused clone falls back to the ring's copy and is counted in the result,
   so a clone that never runs shows.
-- **Handed to the Windows engine:** a network end, an unbuffered open that a
-  file system filter refuses, any entry with a reparse tag, and an EFS file.
-  The walk opens entries without following reparse points, so a ring read
-  of a OneDrive placeholder or a compressed file would bypass its filter. AngelCOPY measured its
-  ring 30 times slower than `CopyFileExW` between two shares on one server,
-  and about 2 times slower from a share to a local disk, because buffered
-  reads from a share read ahead.
-- **Progress** counts each byte once, when it is written. On one hard disk
+- **Handed to the Windows engine:** a network end, except in the share profile,
+  an unbuffered open that a file system filter refuses, any entry with a reparse
+  tag, and an EFS file. The walk opens entries without following reparse points,
+  so a ring read of a OneDrive placeholder or a compressed file would bypass its
+  filter. AngelCOPY measured its ring 30 times slower than `CopyFileExW` between
+  two shares on one server, and about 2 times slower from a share to a local
+  disk, because buffered reads from a share read ahead.
+- **Progress** counts each byte once, when it is written, and the empty parts
+  of a sparse file when the file is done. On one hard disk
   the progress moves in steps of up to 256 MB.
 - The buffer exists only while a copy runs.
 
 #### Speed settings
 
-The two engines differ only for large files between SSDs and when a hard
-disk is at either end; everywhere else both do the same thing. The speed
+The settings choose between the two engines only for large files between SSDs and
+when a hard disk is at either end; everywhere else the choice is fixed. The speed
 settings decide those cases and the numbers both engines use. Every copy,
 move and delete receives them, and a saved operation keeps them, so
 Continue runs with the same ones. They are one typed value whose
-constructor refuses a value out of range, so a bad value from the Settings
-page or from `ui.json` never reaches a copy.
+constructor refuses a value out of range, so a bad value in a saved
+operation never reaches a copy.
 
-| Setting | Range | What it decides |
-| --- | --- | --- |
-| Large-file limit | 1 to 1,024 MiB | from this size, a file between two local volumes is large: the Windows copy function copies it unbuffered and one at a time, and between SSDs the next row may give it to the ring |
-| Large files between SSDs | Windows copy function, unbuffered; or the ring's SSD profile | the first case where the engines differ |
-| A hard disk at either end | Windows copy function; or the ring's hard-disk profile, for every file | the second case |
-| Workers for files that are not large | 1 to 64, set separately for SSD, USB, hard disk and share | how many files Windows' copy function copies at once |
-| Ring, SSD profile | blocks of 64 KiB to 64 MiB, a power of two; 1 to 64 in flight | a power of two keeps every block aligned to any sector size |
-| Ring, hard-disk profile | blocks as for the SSD profile; 1 to 64 reads in flight and as many writes; a buffer of 16 to 1,024 MiB | |
-| Delete workers | 1 to 64, or one per logical processor | D2 |
+Gozler starts every operation with the same values, called Automatic
+(`SpeedSettings::automatic`), and no setting changes them.
 
-**Presets.** The Settings page offers these. A preset sets every value;
-changing one value makes the choice Custom. A preset is shown by what it
-does, not by the copier it comes from, because Gozler uses none of their
-code and a copier's name would promise that copier's exact behavior.
+| Setting | Range | Automatic | What it decides |
+| --- | --- | --- | --- |
+| Large-file limit | 1 to 1,024 MiB | 32 MiB | from this size, a file between two local volumes is large: the Windows copy function copies it unbuffered, 2 at once between SSDs and otherwise one at a time, and between SSDs the next row may give it to the ring |
+| Large files between SSDs | Windows copy function, unbuffered; or the ring's SSD profile | Windows copy function (D7) | the first case where the engines differ |
+| A hard disk at either end | Windows copy function; or the ring's hard-disk profile, for every file | Windows copy function (D7) | the second case |
+| Workers for files that are not large | 1 to 64, set separately for SSD, USB, hard disk and share | one per logical processor / 2 / 4 / 16 (D8) | how many files Windows' copy function copies at once. A drive with a number of its own uses that one, and a share or an unknown volume without one starts its search at the share's number |
+| Ring, SSD profile | blocks of 64 KiB to 64 MiB, a power of two; 1 to 64 in flight | 8 MiB × 8 | a power of two keeps every block aligned to any sector size |
+| Ring, hard-disk profile | blocks as for the SSD profile; 1 to 64 reads in flight and as many writes; a buffer of 16 to 1,024 MiB | 2 MiB × 8, 256 MiB | |
+| Delete workers | 1 to 64, or one per logical processor | one per logical processor | D2 |
 
-| Preset, as shown | Large-file limit | Large files between SSDs | Hard disk | Workers SSD / USB / hard disk / share | Ring SSD | Ring hard disk | Delete workers | From |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Automatic (default) | 32 MiB | Windows | Windows | 16 / 2 / 1 / 2 | 8 MiB × 8 | 2 MB × 8, 256 MB | one per processor | Parallel copy's values, which stages D and E confirmed on an SSD (D2, D7, D8); the After install checks replace the hard-disk, USB and share values |
-| Parallel copy | 32 MiB | Windows | Windows | 16 / 2 / 1 / 2 | — | — | one per processor | TinyTorrent2's `Payload::Move`; share workers from BetterCopy; delete from rmbrr |
-| Ring copy | 32 MiB | ring | ring | 16 / 2 / 1 / 2 | 8 MiB × 8 | 2 MB × 8, 256 MB | one per processor | AngelCOPY's ring and FastCopy v5's hard-disk mode |
-| Ring for large files, many small files at once | 32 MiB | ring | Windows | 16 / 16 / 16 / 16 | 8 MiB × 8 | — | 8 | AngelCOPY 1.6.0 |
-| Windows copy function, unbuffered from 256 MiB | 256 MiB | Windows | Windows | 16 / 2 / 1 / 2 | — | — | one per processor | BetterCopy |
-
-A dash is a value the preset does not use; it keeps the Automatic value.
-Three copiers have no preset, because the engine cannot reproduce them:
-FastCopy, which on an SSD runs its reader and writer at once over its
-large buffer, a mode the ring has only for hard disks; Ultracopier's
-buffered ring; and TeraCopy, whose method is not published. FastCopy's
-hard-disk mode is in Ring copy.
+Other values serve the tests, the measurements, and Continue of an operation
+saved before 2026-12-24, when the person could still choose them.
 
 ### Move
 
@@ -3111,16 +3317,49 @@ hard-disk mode is in Ring copy.
   into folders that merge: a folder of that name at the destination makes
   the move enter both, rename each child into the existing folder, merge
   child folders the same way, and delete each emptied source folder.
-  Prepare counts each merge as it does for a copy (D5).
-- **Across volumes** it is a copy as the speed settings choose, and each source
-  file is deleted when its copy is complete, and only when it is
+  A folder that merges into the folder that holds it, as `C:\app\app` moved
+  to `C:\` does, has itself at the place of its child of the same name. That
+  child stays, listed, and the folder with it: merged into the folder, its
+  files would meet those that have not moved yet (`moves::Run::merge`).
+  Prepare counts each merge as it does for a copy (D5). A share can hold
+  folders of more than one drive, which its path does not show. Windows then
+  refuses the rename (`ERROR_NOT_SAME_DEVICE`), the entry is listed, and Retry
+  copies it and deletes the source.
+- **Across volumes** it is a copy as the speed settings choose, and works
+  through two lists: the files to copy, and the sources to delete. A source
+  joins the second list only when its copy is complete, and the copying goes on
+  without waiting for its delete. It is deleted only when it is
   still the file that was copied: the same file ID, size and last write
-  time as before the copy. Otherwise it stays and is listed, because the
+  time as before the copy. FAT, exFAT and the drives of some programs have no
+  128-bit ID, so the 64-bit file index stands for it there
+  (`Entry::current_identity`). Otherwise it stays and is listed, because the
   Windows engine copies a file another program has open for writing, and
   a program can replace a file by renaming a new one over it. A source folder is
   deleted when it is empty (D3). A cancel takes effect before a file's
   copy is complete or after its source's delete, never between them, so a
-  cancel or a failure leaves each file in one place. A file that Windows
+  cancel or a failure leaves each file in one place.
+  **The source goes only when the disk has the copy.** Windows keeps a written
+  file in memory for some seconds, so a power loss just after the delete would
+  lose both. So the engine flushes each copy (`FlushFileBuffers`) before it
+  deletes the source. The list of sources to delete holds at most 64
+  (`SETTLING`), and threads of their own flush and delete (`Walk::settle`): as
+  many as the copy has workers when either end is a share, because a flush and a
+  delete there are round trips that overlap, and otherwise at most 4
+  (`CopyPlan::settlers`). To a local disk at most 4 of them flush at once
+  (`CopyPlan::flushes`), also when the source is on a share, because more waits
+  at once make each wait longer
+  ([measured](BENCHMARKS.md#waiting-for-the-disk-in-a-move)). When a volume
+  seeks, or may, they flush large files one at a time, because the disk jumps
+  between the files that it writes at once. A full list holds the copy back, so a crash
+  finds few files at both places. A pause does not stop these threads: they
+  finish the list first. The deletes do not all wait for the end of the
+  move: the delete is fast and the flush is the slow part, which each file needs
+  now or later, and a crash would then find every moved file at both places.
+  Waiting at the end was measured and is not faster. The delete itself is F8's
+  (`Disposition::delete_entry`); a second queue for it would open each file again.
+  When the flush fails, the source stays and the file is listed. A copy that
+  the person may not open for writing, or a file system that knows no flush,
+  passes without it. A file that Windows
   does not let the move open for delete is not copied, so the destination
   stays as it was. For a running program Windows allows that open and
   refuses only the delete itself. The copy is then deleted again, once the
@@ -3130,6 +3369,20 @@ hard-disk mode is in Ring copy.
   a file, because nothing else is left at that name. So before a Replace the
   move also looks whether a program runs from the source, which Windows then
   does not open for writing, and leaves both files alone.
+- **A small file stays open until its source is deleted** (`Walk::is_brief`,
+  `Original::Held`), which costs 4 operations beside `CopyFile2` instead of 14:
+  open the source, flush the copy, delete the source, close it. The flush uses
+  `CopyFile2`'s own handle of the copy (`CopyOptions::keep`). The handle of the source lets others read and write it but not
+  rename, replace or delete it, so it stays the file that was copied, and only
+  its size and dates are compared. For that time, which is short for a file
+  below the large-file size, a program cannot open the copy, and one that
+  refuses to share the file with a delete cannot open the source. A larger file
+  is opened again instead, and so is a small one when it is paused halfway,
+  because a pause can last for hours.
+  Only a source on a disk of this PC is held (`Volume::is_local`). A server or a
+  program that makes a drive can let another file take the name in spite of the
+  handle, and the delete could then remove a file that nobody copied. Such a
+  source is found again by its name and compared by its file ID too.
 - **A retry deletes the source folders that it empties,** on one volume and
   across volumes, up to the selected entry and by the rules of a delete's
   retry (`delete_emptied`). It does so after a cancel too, because no list
@@ -3146,7 +3399,7 @@ hard-disk mode is in Ring copy.
 5. **No device admission** (D14). The progress counts entries.
 6. **Cancel** takes effect between two renames. A cycle that has started finishes, so no entry keeps a temporary name. An entry whose rename fails at its temporary name takes its old name back, numbered when the other entry of a swap took it.
 7. **The result** lists each renamed entry, as the index of its entry in the request, its old path and the path it got, both where the batch left them: below the new name of a folder that the batch renamed after the entry. Each failure is listed with Windows' error. The dialog finds its rows by the index, because the paths change when a folder of the batch is renamed later.
-8. **Saved before the first change,** with each rename and each temporary name. After a crash, Continue renames what is left: an entry at its new path is done, and an entry at a temporary name goes on to its new path; the engine finds each by its identity, and lists one that is at none of them. Dismiss gives each entry at a temporary name its old name back, numbered when another entry took it, without replacing anything, and leaves the rest.
+8. **Saved before the first change,** with each rename and each temporary name. After a crash, Continue renames what is left: an entry at its new path is done, and an entry at a temporary name goes on to its new path; the engine finds each by its identity, and lists one that is at none of them. An entry that the batch renamed before it renamed a folder above it is done below that folder's new name (`renames::windows::moved_along`). Continue plans the temporary names again, so its first rename saves the batch again with those. An entry at a temporary name that Continue cannot place, and each one of a batch that is cancelled after Continue before it ran, gets its old name back as Dismiss gives it. Dismiss gives each entry at a temporary name its old name back, numbered when another entry took it, without replacing anything, and leaves the rest. FAT and exFAT have no 128-bit ID, and the 64-bit index that stands for it there can change with a longer name. After a crash on such a drive, Continue can list a renamed entry as not found, and an entry can keep its temporary name.
 
 D13 needs no change, because a batch deletes nothing.
 
@@ -3180,23 +3433,32 @@ after recovery checks for completed and unfinished outputs.
   the operation can have written it long before.
 - A copy into the entry's own folder gets a number without a question, as
   in File Explorer, because Replace would replace the source with its own
-  copy.
+  copy. A share gives a folder a second name, as `\\PC\Data` for `D:\Data`,
+  which the paths do not show. So when the two volumes differ and one of them
+  is a share, prepare compares the identity of the destination folder with
+  that of each folder that holds a source, each opened once
+  (`prepare::OneFolder`). A transfer between local volumes asks nothing. Where
+  a server gives no identity, the paths alone decide, as before.
 
 ### What a stopped operation leaves on disk
 
 | Operation | Stopped by | Leaves |
 | --- | --- | --- |
-| Copy | Cancel or a failure | the files copied so far and the folders made; the files in progress are deleted |
-| Copy | Exit, power loss or a crash | the files copied so far and the folders made, and the files in progress, unfinished at their final names, until Continue resumes them; Dismiss leaves them, and the Interrupted row says so. At Exit the queue's `close()` cancels the run without stopping `CopyFile2`, which deletes its file when stopped, so a Windows-engine file keeps growing until the process ends |
+| Copy | Cancel or a failure | the files copied so far and the folders made; the files in progress are deleted. A Continue that is cancelled before it reaches an unfinished file leaves that file |
+| Copy | Exit, power loss or a crash | the files copied so far and the folders made, and the files in progress, unfinished at their final names or, for a large Replace, at `name.gozler-part` beside the old file, until Continue resumes them; Dismiss leaves them, and the Interrupted row says so. At Exit the queue's `close()` cancels the run without stopping `CopyFile2`, which deletes its file when stopped, so a Windows-engine file keeps growing until the process ends |
 | Move on one volume | anything | each entry in one place: a rename is complete or did not happen |
 | Move across volumes | Cancel or a failure | each file in one place: moved, or still at its source |
-| Move across volumes | Exit, power loss or a crash | each file in one place, except the file in progress, which is whole at its source and unfinished at the destination, and a file whose source delete had not run, which is at both |
+| Move across volumes | Exit, power loss or a crash | each file in one place, except the file in progress, which is whole at its source and unfinished at the destination, and the files whose source delete had not run, which are at both: at most the 64 that wait and one for each thread that deletes |
 | Delete | anything | the entries not yet deleted |
 
-An unfinished file has the time it was last written, not its source's,
-because both engines set the times last, so a copy that compares size and
-date, Gozler's or robocopy's, never takes it for complete. A Replace that
-stops has already overwritten the file it replaces (Copy, step 6).
+An unfinished file has the time 1980-03-24 when its copy ran for more than a
+second, and otherwise the time it was last written, because both engines set the
+source's time last. So a copy that compares size and date, Gozler's or
+robocopy's, never takes it for complete. The mark also counts when it is one
+hour off (`conflicts::is_mark`), as a FAT drive shows it after a daylight
+saving change. One without the mark that no Continue
+finishes can stay as a newer file under Update newer. A Replace of a file below
+32 MiB that stops has already deleted the file it replaces (Copy, step 6).
 
 ### The interface
 
@@ -3325,15 +3587,19 @@ unknown or redirected output from authorizing deletion. Candidate removal
 checks source absence and unchanged identity/metadata on the same handle it
 deletes; extra folders are removed only if empty. It never recursively deletes
 new children. Failed required copies or cancellation prevent starting the
-deletion phase. These are
+deletion phase. On a share each open is a round trip, so the comparison lists
+the folders of a root, and opens its extras, on several threads, and Mirror
+removes the extras of one depth on several threads: as many as a delete uses,
+and one on a drive that seeks (`Root::threads`). Each extra still gets every
+check. These are
 point-in-time checks; ordinary copy remains path-based and does not lock
 intermediate names. Overall synchronization progress uses processed entries,
 including approved deletions; current-copy progress still uses bytes.
 
 **Pause** closes an operation's transfer gates. Each transfer keeps its
 grants until its workers and native I/O are quiet, then releases them.
-Resume requests fresh admission. Cancelled previously admitted work must
-reacquire its devices before cleanup. Never-started work needs no worker.
+Resume requests fresh admission. Cancelled work cleans up at once, without
+fresh admission. Never-started work needs no worker.
 The ring pauses between blocks; CopyFile2 pauses through its native return;
 other workers pause between entries. Shared destination initialization
 publishes before releasing its initializer's grant; waiting consumers are
@@ -3376,17 +3642,35 @@ that snapshot which lists keep each operation that ended.
 
 **Identity comparisons** use a trie for selection deduplication,
 entries below another selected folder and destinations inside a source.
-Device admission creates no path dependency.
+The same trie tells the Queue whether two operations use the same files
+("Device admission").
 
 **Cancel** takes an id. **Cancel all** atomically cancels every accepted
 copy, move and synchronization, including pending source intake, before scheduling other
 work; ordinary Delete and dormant Interrupted work are independent.
-An operation shows Cancelling until its workers and required recovery
-removal finish. A running one stops within one `CopyFile2` chunk (its callback returns
+A cancelled operation ends for the person at the press (**Owner ruling**,
+2026-12-25: nothing blocks). The queue shows it as ended, with `End::Cancelled`
+and what it did until then, and the window shows nothing of what its threads
+still do: they end, and the unfinished file is removed, when the drive answers.
+Until then the operation keeps its files taken, so a new operation on them
+goes after it, and a wait for it names the drive that does not answer
+(`State::Waiting::silent`) instead of the cancelled operation. Its whole end
+then takes the place of the first one: it adds what failed, also from before
+the press, because the workers hold their lists until they end. Released
+meanwhile, it leaves the rows unless files had failed in it, and leaves the
+queue at its whole end unless that lists something; then its row comes back
+with the list, as an operation that ended before. A cancelled transfer that
+has not ended keeps its turn on no disk that answers (`Part::look`). If the
+person exits before the drive answers, the operation stays saved and is
+Interrupted at the next start, because its unfinished file is still there.
+A running one stops within one `CopyFile2` chunk (its callback returns
 `COPYFILE2_PROGRESS_CANCEL`), one ring block, or one delete and its 200 ms of
 retries. A `CreateFileW` blocked on a share that stopped answering is ended
 with `CancelSynchronousIo` on its thread, as `gozler_winfs`'s
-`cancel_synchronous_io` does for gozler's other blocked calls. A read in
+`cancel_synchronous_io` does for gozler's other blocked calls. Some drivers
+cannot cancel a call, WinFsp's for example, and `CancelSynchronousIo` itself
+then returns only when the drive answers. So the queue calls it on a thread of
+its own and not under its lock, and the other operations go on. A read in
 flight inside `CopyFile2` is overlapped (its page says only the low free
 space mode uses no overlapped I/O), so it waits for the share's timeout.
 
@@ -3412,10 +3696,11 @@ of the queue, writes the file, because the file lists every source of
 every saved operation and the window's calls wait for no disk write. A
 failed initial save refuses the operation before mutation; failed removal
 is reported without reducing the count of successful file operations.
-Explicit cancellation makes the id ineligible for a delayed first save.
-Exit keeps the process alive for the background persistence result, also
-when setup ended the message loop first. When the queue is created, each
-saved operation becomes an interrupted one.
+A cancelled operation stays saved until it has ended, because until then it
+can have an unfinished file. When Exit comes first, the next start shows it
+as Interrupted. Exit keeps the process alive for the background persistence
+result, also when setup ended the message loop first. When the queue is
+created, each saved operation becomes an interrupted one.
 
 **Reports.** An operation that ended and still lists entries stays in the saved
 file, under the key `ended`, with its kind, destination, policy, settings, end
@@ -3477,7 +3762,10 @@ every doubt a file stays on it.
   lock, and without that order one would undo the other.
 - **A retry never replaces the copy of another selected entry.** It compares
   the first name below the destination with those of every entry that the
-  person selected for the parent, also when only one of them runs again.
+  person selected for the parent, also when only one of them runs again. The
+  row of an entry that got a number, because another one had its name, holds
+  the numbered name, so its retry does not write over the other one
+  (`conflicts::listed_name`).
 - **What arrived before a full disk is found by size and time,** by the rule of
   Continue, but only inside a folder: a file that the full disk stopped was
   deleted. For every other file a close time proves nothing, because the rule
@@ -3497,9 +3785,11 @@ every doubt a file stays on it.
 - **After Dismiss, or a cancel while a drive is away,** an unfinished file can
   stay at the destination. The rows keep the time from the start of the retry
   to that moment (`Before::unfinished`), so the next retry finishes a file
-  created in it instead of keeping it as the person's newer one. Dismiss
-  doesn't delete the file, because the creation time is a guess, and the drive
-  can be gone.
+  written in it instead of keeping it as the person's newer one. A file that
+  Continue was to resume but could not, such as one whose source is locked,
+  is listed with the time from the first start to then, for the same reason.
+  Dismiss doesn't delete the file, because it can be the person's, and the
+  drive can be gone.
 
 **Retry as administrator.** `Queue::retry_as_administrator` runs the files that
 Windows denied (`Request::needs_administrator`) in a second process of this
@@ -3546,36 +3836,59 @@ commitment before further changes. Copy/Move retain the recovery rules below.
   for conflicts, so that a file found done counts no bytes and an unfinished
   file counts only what it lacks: otherwise a 100 GB copy that crashed at
   90 GB on a drive with 120 GB free could not continue.
-  - **Done:** a file at the destination's final name, or for Keep both at
-    one of its numbered names, with the source's size and last write time.
-    The times compare within 2 seconds, or within one hour and 2 seconds
-    after a daylight saving change, because FAT keeps them to 2 seconds in
-    local time, as TinyTorrent2's `Payload::IsCopy` does.
-  - **Unfinished:** a file there that this operation made and did not
-    finish: it is not done, it is not a reparse point (Copy, step 7), no
-    other selected entry has its name, and the listing's creation time is
-    at or after the time the operation first started, less FAT's 2
-    seconds. It is resumed on the ring (D10), never put to the conflict
-    choice. The creation time decides, not the last write time, because
-    the person's own file that the first run skipped and that they edited
-    during the interruption has a new last write time but its old creation
-    time. Where another selected entry has the name, either copy could be
-    the other's, so the file goes to the conflict choice, and Replace and
-    Keep both number the copy. Windows can give a new file the creation
-    time of a file of that name deleted a few seconds before (file name
-    tunnelling); such a file goes to the conflict choice too, which costs a
-    question, never a file, and an interrupted Replace still resumes
-    (Copy, step 6).
-  - A file that another program creates at the name after the operation
-    started is taken for the operation's own and resumed over; it ends
-    equal to the source. The date cannot tell them apart without a record
-    of each file, which would slow every copy (SynoSoftware/gozler#80).
+  - **Done:** a file at the destination's final name, or at one of its
+    numbered names where the run can have given it one (Keep both, a copy
+    into its own folder, or another selected entry of its name), with the
+    source's size and last write time. A time that the destination's file
+    system rounded, to 10 ms on exFAT and to 1 or 2 seconds on FAT, is the
+    source's (`conflicts::time_there`). The time itself shows that, so this also
+    holds for a USB stick behind a router, which calls it NTFS. Times one hour
+    apart are equal too, after a daylight saving change.
+  - **Unfinished:** a file there that a copy began and did not finish. It is
+    no reparse point (Copy, step 7), and no other selected entry has its name,
+    because it could then be the other's. It is resumed (D10), never put to the
+    conflict choice. A copy that ran for a second or more marked it (Copy, step
+    5). A shorter one left no mark, so Continue looks at each file that has the
+    source's size, or none, and that was last written since an hour before the
+    operation started, because the clock of a server can differ. It reads that
+    file: a copy that a crash cut holds in each page of 4 KB either the
+    source's bytes or zeros (`copy::cut::is_cut`). A file that holds anything
+    else is the person's, such as a finished copy that they edited, and goes to
+    the conflict choice.
+  - **A folder copied into its own folder** goes on in the numbered folder
+    that was created while the interrupted run ran (`made_folder`). When there
+    are several, any can be another operation's, so the copy starts again
+    under a new number.
   - An operation saved before the start time was recorded finds no file
     unfinished; every file that is not done goes to the conflict choice.
-- **A move that continues keeps the source of a file found done** and lists
-  it in the result. Equal size and time are a guess, and TinyTorrent2 trusts
-  that guess only because a hash check of the torrent follows; Gozler checks
-  no hash (D18), so it never deletes a source on it.
+- **A continued move never replaces a file that it may have moved there,**
+  because the source of that file is gone and the file is the last copy. The
+  next one that wants the name gets a number instead. An entry that is gone
+  still counts as one of its name, for two selected files or folders of one
+  name. For `README.txt` and `Readme.txt` of one folder, which Continue cannot
+  see were two, the file at the name decides: one that changed since an hour
+  before the operation started can be the operation's. FAT keeps no time of a
+  change, so there the creation time decides. A file of the person's that
+  changed in that time also stays, and nothing is lost.
+- **A move that runs again compares a file found done,** at Continue and in a
+  retry, because the earlier run can have ended between the copy and the delete
+  of its source. When the bytes, the other streams and the extended attributes
+  are equal, the source goes (`copy::cut::is_whole`). On a volume that keeps
+  no alternate data streams (`TargetVolume::streams`) only the bytes are
+  compared, because Windows copies a file there without them. The file at the
+  destination is only read, because it can be the person's own. The creation
+  time does not decide: a copy that replaced a file has that file's, and a
+  server's clock can be behind. Only a file that was created since an hour
+  before the operation started is Continue's own, and is resumed when it is
+  not whole but holds what a cut copy leaves (`Walk::finish_own`). Every
+  other source of a file found done stays and is listed, because equal size and
+  time are a guess. So does the source under Skip, unless the file was created
+  since an hour before the operation started, because the person chose to keep
+  the source of a file that was there before, and one whose name another
+  selected entry has. When both paths lead to one file, as through two shares,
+  it stays too. Windows can tell that only where it knows the disk, so between
+  two servers or drives of programs, which can show one folder twice, every
+  source of a file found done stays.
 - **Dismiss** removes it.
 - The file's keys are a saved format: an older entry that lacks a key keeps
   its old meaning, as `AGENTS.md` asks of the wire.
@@ -3653,7 +3966,13 @@ in the engine's checks of [After install](plans/ui-after-install.md).
   - A process that ends during the copy leaves the destination at its full
     size, because `CopyFile2` sets the size first, with a creation time
     when the copy started and a last write time when the process ended. So
-    the done rule never matches it, and Continue finds it unfinished.
+    the done rule never matches it. On 2026-12-24, in every killed copy each
+    4 KB page held the source's bytes or zeros, on NTFS, on a fake hard disk
+    and on a fake share.
+  - The mark: a last write time set through the destination's handle in the
+    progress callback stays until the copy ends, on NTFS and on a share, also
+    after a pause. Windows keeps it only from the writes of the handle that set
+    it, so each further stream and a resumed call set it again.
   - The progress callback's STOP and CANCEL both return
     `ERROR_REQUEST_ABORTED` and delete the file; PAUSE returns `S_OK` and
     copies the whole file. So Exit does not stop `CopyFile2` (What a
@@ -3688,7 +4007,8 @@ in the engine's checks of [After install](plans/ui-after-install.md).
   run once on 2026-10-19). The Windows engine does nothing about it, as
   File Explorer and robocopy do not: refusing such a file needs one more
   open of every file, without the write sharing, held through the copy.
-  The ring refuses it, as "The ring engine" says.
+  The ring refuses it, as "The ring engine" says, and to a share gives it to the
+  Windows engine.
 - How `CopyFile2` copies links, run once on 2026-10-19 without elevation,
   with Developer Mode on (the owner's machine has it; turning it off is not
   the engine's to do):
@@ -3716,6 +4036,12 @@ in the engine's checks of [After install](plans/ui-after-install.md).
   Not run: `create_symlink` on `C:`, the removal of that folder, and a copy
   of a link to a share that refuses it, which lists each link with Windows'
   reason. After install.
+- `GetStorageDependencyInformation` names the volume that holds a virtual
+  disk's file without administrator rights, on a volume opened with no access
+  rights (2026-12-23, the owner's Dev Drive, a VHDX on `C:`). It took under
+  1 ms. `FSCTL_QUERY_DEPENDENT_VOLUME` fails there with
+  `ERROR_INVALID_FUNCTION`. Not run: a file on a share, a differencing disk,
+  and a virtual disk inside another.
 - `GetDiskFreeSpaceExW` takes a folder path with the `\\?\` prefix and a
   trailing backslash, locally and as `\\?\UNC\localhost\C$\...` (stage B,
   run once on 2026-10-19), so the free-space check reads the destination

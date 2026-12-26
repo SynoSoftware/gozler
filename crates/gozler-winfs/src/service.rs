@@ -22,7 +22,7 @@ use windows_sys::Win32::System::Services::{
 };
 
 use crate::error::{WinError, last_error};
-use crate::util::to_wide_nul;
+use crate::util::{text_at, to_wide_nul};
 
 /// What the Service Control Manager reports about one service.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,19 +207,6 @@ fn program_of(command_line: &str) -> &str {
             .split_once(' ')
             .map_or(command_line, |(program, _)| program),
     }
-}
-
-/// The text at `text`.
-///
-/// # Safety
-///
-/// `text` points to UTF-16 units that end in NUL and stay live and unchanged
-/// during the call.
-unsafe fn text_at(text: *const u16) -> String {
-    // SAFETY: the caller promises a NUL, and no unit after it is read.
-    let length = (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count();
-    // SAFETY: the `length` units before that NUL are live.
-    String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(text, length) })
 }
 
 /// Opens the Service Control Manager of the local computer with `access`.

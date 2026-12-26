@@ -43,6 +43,7 @@ use crate::settings::{
     RingSsd, SettingError, SpeedSettings,
 };
 
+#[cfg(windows)]
 pub(crate) use report::name as report_name;
 
 /// One saved operation, as the file holds it.

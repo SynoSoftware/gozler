@@ -9,17 +9,23 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use gozler_core::proto::{CompareRequest, Compared, DaemonStatus, VolumeStatus};
+use gozler_core::proto::{
+    CompareRequest, Compared, DaemonStatus, QueryResults, Returns, Rows, SearchRequest,
+    VolumeStatus, Want,
+};
+use gozler_core::query::{Clause, Kind, ParsedQuery, Term, Test};
+use gozler_core::types::SortSpec;
 
 use crate::identity::Identity;
 use crate::operation::Total;
 
 /// Where prepare reads the totals of the selected folders.
 pub(crate) trait Index: Send + Sync {
-    /// The items and bytes below each of `folders`, in their order, or
-    /// `None` when gozlerd cannot answer exactly for one of them. Stops
-    /// waiting for gozlerd once `cancel` is set.
-    fn below(&self, folders: &[&Identity], cancel: &Arc<AtomicBool>) -> Option<Vec<Total>>;
+    /// The items and bytes below each of `folders`, in their order, without
+    /// what its links lead to. `None` for a folder for which gozlerd cannot
+    /// answer exactly, and for the root of a volume. Stops waiting for
+    /// gozlerd once `cancel` is set.
+    fn below(&self, folders: &[&Identity], cancel: &Arc<AtomicBool>) -> Vec<Option<Total>>;
 
     /// Where the largest files are: for each of `folders`, in their order,
     /// the paths of its files of at least `from` bytes, at most [`LARGEST`],
@@ -87,11 +93,77 @@ fn scope(status: &DaemonStatus, folder: &Identity) -> Option<String> {
     Some(format!("{}{below}", volume.mounted().display_prefix()))
 }
 
+/// The most folders that [`subfolders`] names. gozlerd tests every folder in
+/// the parent against each name, and refuses a query with too many terms.
+const NAMED: usize = 32;
+
+/// Asks for the folders directly in `parent`, each with the sums that the
+/// index keeps for it, so that the answer holds at least `folders`, given by
+/// their full paths. A few are named, because the parent can hold many more. A
+/// totals search would also count the folders that the links below it lead to,
+/// and a copy makes a link a link.
+fn subfolders(parent: String, folders: &[&str]) -> SearchRequest {
+    let term = |test| Term {
+        negated: false,
+        test,
+    };
+    // gozlerd reads only the children of a `parent:` that is alone in its
+    // clause.
+    let mut clauses = vec![
+        Clause {
+            terms: vec![term(Test::Parent(parent.clone()))],
+        },
+        Clause {
+            terms: vec![term(Test::Kind(Kind::Folder))],
+        },
+    ];
+    if folders.len() <= NAMED {
+        let names = folders.iter().filter_map(|path| path.rsplit('\\').next());
+        clauses.push(Clause {
+            terms: names
+                .map(|name| term(Test::NameWildcard(name.to_owned())))
+                .collect(),
+        });
+    }
+    SearchRequest {
+        query: ParsedQuery {
+            clauses,
+            match_case: false,
+        },
+        scope: Some(parent),
+        more_scopes: Vec::new(),
+        returns: Returns::Rows(Rows {
+            sort: SortSpec::default(),
+            offset: 0,
+            limit: None,
+            wants: vec![Want::Size, Want::Counts],
+        }),
+        my_permissions: false,
+    }
+}
+
+/// The path of each folder in a `page` of the answer to [`subfolders`], and
+/// what is below it. None while the index does not hold everything.
+fn sums(page: QueryResults) -> impl Iterator<Item = (String, Total)> {
+    let exact = !page.volumes_incomplete && !page.metadata_pending;
+    (page.items.into_iter())
+        .filter(move |_| exact)
+        .filter_map(|folder| {
+            let counts = folder.counts?;
+            let total = Total {
+                items: u64::from(counts.files) + u64::from(counts.folders),
+                bytes: folder.size?,
+            };
+            Some((folder.path, total))
+        })
+}
+
 #[cfg(windows)]
 pub(crate) use gozlerd::{Counting, Gozlerd, entered, totals};
 
 #[cfg(windows)]
 mod gozlerd {
+    use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -100,7 +172,7 @@ mod gozlerd {
     use gozler_core::query::{Clause, Kind, ParsedQuery, SizeRange, Term, Test};
     use gozler_core::types::{SortDir, SortKey, SortSpec};
 
-    use super::{Index, LARGEST, Largest, scope};
+    use super::{Index, LARGEST, Largest, scope, subfolders, sums};
     use crate::identity::Identity;
     use crate::listing::{BACKSLASH, is_folder};
     use crate::names::fold;
@@ -111,34 +183,43 @@ mod gozlerd {
     pub(crate) struct Gozlerd;
 
     impl Index for Gozlerd {
-        fn below(&self, folders: &[&Identity], cancel: &Arc<AtomicBool>) -> Option<Vec<Total>> {
+        fn below(&self, folders: &[&Identity], cancel: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+            let mut totals = vec![None; folders.len()];
             if folders.is_empty() {
-                return Some(Vec::new());
+                return totals;
             }
             let cancel = CancelToken::from(Arc::clone(cancel));
-            let mut client = Client::connect(PIPE_NAME, true, cancel).ok()?;
-            let status = client.status(None).ok()?;
-            (folders.iter())
-                .map(|folder| {
-                    let request = SearchRequest {
-                        query: ParsedQuery {
-                            clauses: Vec::new(),
-                            match_case: false,
-                        },
-                        scope: Some(scope(&status, folder)?),
-                        more_scopes: Vec::new(),
-                        returns: Returns::Totals,
-                        my_permissions: false,
-                    };
-                    // A query with no clauses has no part to skip.
-                    let (totals, _) = client.totals(request).ok()?;
-                    let exact = !totals.volumes_incomplete && !totals.metadata_pending;
-                    exact.then_some(Total {
-                        items: totals.count,
-                        bytes: totals.size,
-                    })
-                })
-                .collect()
+            let Ok(mut client) = Client::connect(PIPE_NAME, true, cancel) else {
+                return totals;
+            };
+            let Ok(status) = client.status(None) else {
+                return totals;
+            };
+            // Most selections are in one folder, and one request answers for
+            // all folders in it.
+            let mut parents: BTreeMap<String, HashMap<String, usize>> = BTreeMap::new();
+            for (at, folder) in folders.iter().enumerate() {
+                if let Some(parent) = folder.parent()
+                    && let Some(parent) = scope(&status, &parent)
+                    && let Some(path) = scope(&status, folder)
+                {
+                    parents.entry(parent).or_default().insert(path, at);
+                }
+            }
+            for (parent, places) in parents {
+                let selected: Vec<&str> = places.keys().map(String::as_str).collect();
+                // A request that fails leaves its folders without a total,
+                // and the others still get theirs.
+                let _ = client.query(subfolders(parent, &selected), |page| {
+                    for (path, total) in sums(page) {
+                        if let Some(&at) = places.get(&path) {
+                            totals[at] = Some(total);
+                        }
+                    }
+                    Ok::<(), ClientError>(())
+                });
+            }
+            totals
         }
 
         fn largest(&self, folders: &[&Identity], from: u64, cancel: &Arc<AtomicBool>) -> Largest {
@@ -243,8 +324,8 @@ mod gozlerd {
     }
 
     /// Each entry's total: the entry, and everything below a folder that
-    /// the walks enter. `None` for each such folder when `index` cannot
-    /// answer for all of them.
+    /// the walks enter. `None` for such a folder when `index` cannot answer
+    /// for it.
     pub(crate) fn totals(
         entries: &[&Selected],
         index: &dyn Index,
@@ -254,11 +335,11 @@ mod gozlerd {
             .filter(|entry| entered(entry))
             .map(|entry| &entry.identity)
             .collect();
-        let mut below = index.below(&folders, cancel).map(Vec::into_iter);
+        let mut below = index.below(&folders, cancel).into_iter();
         (entries.iter())
             .map(|&entry| {
                 if entered(entry) {
-                    let below = below.as_mut()?.next().expect("one total for each folder");
+                    let below = below.next().expect("one answer for each folder")?;
                     Some(Total {
                         items: 1 + below.items,
                         bytes: below.bytes,
@@ -297,9 +378,10 @@ mod gozlerd {
         /// progress counts entries.
         pub(crate) fn total(&self, index: &dyn Index, cancel: &Arc<AtomicBool>) -> Option<Total> {
             let folders: Vec<&Identity> = self.folders.iter().collect();
-            let below = index.below(&folders, cancel)?;
+            let below = index.below(&folders, cancel);
+            let below = below.into_iter().sum::<Option<Total>>()?;
             Some(Total {
-                items: self.selected + below.iter().map(|total| total.items).sum::<u64>(),
+                items: self.selected + below.items,
                 bytes: 0,
             })
         }
@@ -308,12 +390,26 @@ mod gozlerd {
 
 #[cfg(test)]
 mod tests {
-    use gozler_core::include::IndexSettings;
-    use gozler_core::proto::{CallerSees, DaemonStatus, VolumeStatus};
-    use gozler_core::types::VolumePhase;
+    use std::sync::atomic::AtomicBool;
 
-    use super::scope;
+    use gozler_core::include::IndexSettings;
+    use gozler_core::index::{NTFS_ROOT_FRN, VolumeIndex};
+    use gozler_core::links::{FolderLink, Links};
+    use gozler_core::proto::{
+        CallerSees, DaemonStatus, Response, Returns, SentFolders, VolumeStatus,
+        decode_response_frame, encode_page,
+    };
+    use gozler_core::query::{
+        CompiledQuery, HeldVolume, IndexedVolume, ResultNames, ResultRows, Viewer,
+    };
+    use gozler_core::scope::VolumeMounts;
+    use gozler_core::types::{Frn, VolumePhase};
+    use gozler_core::usn::ParsedUsnRecord;
+    use gozler_core::usn::record::{FILE_ATTRIBUTE_DIRECTORY, USN_REASON_FILE_CREATE};
+
+    use super::{scope, subfolders, sums};
     use crate::identity::Identity;
+    use crate::operation::Total;
 
     fn identity(path: &str) -> Identity {
         Identity::new(path.encode_utf16().collect())
@@ -386,5 +482,108 @@ mod tests {
         assert_eq!(scope(&status(Some(hidden_left_out)), &users), None);
         let every_entry = status(Some(IndexSettings::default()));
         assert_eq!(scope(&every_entry, &users).as_deref(), Some(r"C:\Users"));
+    }
+
+    /// An index of `C:` that holds everything.
+    struct Whole<'v>(&'v VolumeIndex, &'v [String]);
+
+    impl IndexedVolume for Whole<'_> {
+        type Index<'a>
+            = &'a VolumeIndex
+        where
+            Self: 'a;
+
+        fn read(&self) -> HeldVolume<&VolumeIndex> {
+            HeldVolume {
+                index: self.0,
+                complete: true,
+                metadata_pending: false,
+            }
+        }
+
+        fn mounts(&self) -> VolumeMounts<'_> {
+            VolumeMounts {
+                mounts: self.1,
+                guid: "",
+            }
+        }
+    }
+
+    /// A copy makes a link a link. When the total counts what the link leads
+    /// to, the progress bar never reaches its end, and a copy that fits is
+    /// refused. A folder beside the selected one stays out of the answer, which
+    /// would otherwise hold every folder there.
+    #[test]
+    fn a_total_counts_a_folder_link_and_not_what_it_leads_to() {
+        let frn = |n: u64| Frn::ntfs(n, 1);
+        let mut index = VolumeIndex::new(NTFS_ROOT_FRN);
+        for (n, parent, name, size) in [
+            (100, NTFS_ROOT_FRN, "work", None),
+            (101, frn(100), "tree", None),
+            (102, frn(101), "link", None),
+            (103, NTFS_ROOT_FRN, "far", None),
+            (104, frn(100), "beside", None),
+            (200, frn(101), "a.txt", Some(5)),
+            (201, frn(103), "b.txt", Some(1000)),
+        ] {
+            index.insert_enum(&ParsedUsnRecord {
+                frn: frn(n),
+                parent_frn: parent,
+                reason: USN_REASON_FILE_CREATE,
+                attributes: size.map_or(FILE_ATTRIBUTE_DIRECTORY, |_| 0),
+                name: name.as_bytes().to_vec(),
+                time: 0,
+            });
+            if let Some(size) = size {
+                index.set_stat(frn(n), size, 0);
+            }
+        }
+        index.compute_folder_sizes();
+        let links = Links::new(vec![FolderLink {
+            link: r"C:\work\tree\link".to_owned(),
+            target: r"C:\far".to_owned(),
+        }]);
+
+        let folder = r"C:\work";
+        let request = subfolders(folder.to_owned(), &[r"C:\work\tree"]);
+        let Returns::Rows(wanted) = &request.returns else {
+            panic!("rows")
+        };
+        let query = CompiledQuery::with_links(&request.query, &links, &[folder], &[]);
+        let query = query.expect("compiles");
+        let mounts = [r"C:\".to_owned()];
+        let mut rows = ResultRows::search(
+            vec![Whole(&index, &mounts)],
+            &query,
+            &[folder],
+            wanted.spec(),
+            Viewer::Everything,
+            &AtomicBool::new(false),
+        )
+        .expect("the folder is on the volume");
+        let (frame, more) = encode_page(
+            &mut rows,
+            &wanted.wants,
+            &mut SentFolders::default(),
+            Vec::new(),
+        );
+        assert!(!more);
+        // The payload follows its length.
+        let page = decode_response_frame(&frame[4..], &mut ResultNames::default());
+        let Ok(Response::Results(page)) = page else {
+            panic!("results")
+        };
+        let found: Vec<(String, Total)> = sums(page).collect();
+        let total = Total { items: 2, bytes: 5 };
+        assert_eq!(found, [(r"C:\work\tree".to_owned(), total)]);
+    }
+
+    /// gozlerd refuses a query with a name for each of 300 selected folders,
+    /// and every one of them would lose its total.
+    #[test]
+    fn a_large_selection_still_makes_a_query_that_gozlerd_accepts() {
+        let folders = vec![r"C:\work\tree"; 300];
+        let request = subfolders(r"C:\work".to_owned(), &folders);
+        assert!(CompiledQuery::new(&request.query).is_ok());
     }
 }

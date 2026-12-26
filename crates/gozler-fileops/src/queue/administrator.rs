@@ -23,10 +23,10 @@ use serde::de::DeserializeOwned;
 
 use super::{Done, Execution, Start, not_in_work, run};
 use crate::again::{self, Paths, Rerun, Retry};
+use crate::at_once::Kept;
 use crate::conflicts::{Rule, Run};
 use crate::identity::Identity;
 use crate::io_threads::IoThreads;
-use crate::location::Reach;
 use crate::operation::{
     self, End, Listed, Outcome, Pause, Prepared, Progress, Reason, Request, Shortfalls,
 };
@@ -227,6 +227,7 @@ pub(super) fn ready(request: &Request, retry: &Rerun, session: Session) -> Ready
         work: vec![(plan, Work::Administrator(Box::new(session)))],
         failures: Vec::new(),
         claim: None,
+        paths: None,
         resolved: None,
     }
 }
@@ -278,6 +279,9 @@ fn hand_over(
     channel.send(&ToAdministrator::Orders(Box::new(orders)))?;
     let mut told_cancel = false;
     let mut told_pause = false;
+    // The error of a message that the process did not take. It can have ended
+    // by then, and its report then waits in the pipe.
+    let mut untaken = None;
     loop {
         // Exit leaves the retry saved, and the process stops when the pipe
         // closes.
@@ -285,15 +289,19 @@ fn hand_over(
             return Err(ERROR_OPERATION_ABORTED);
         }
         if cancel.load(Ordering::Relaxed) && !told_cancel {
-            channel.send(&ToAdministrator::Cancel)?;
+            untaken = untaken.or(channel.send(&ToAdministrator::Cancel).err());
             told_cancel = true;
         }
         if pause.is_paused() && !told_pause && !told_cancel {
-            channel.send(&ToAdministrator::Pause)?;
+            untaken = untaken.or(channel.send(&ToAdministrator::Pause).err());
             told_pause = true;
         }
         match channel.receive(LOOK)? {
-            None => {}
+            None => {
+                if let Some(error) = untaken {
+                    return Err(error);
+                }
+            }
             Some(ToWindow::Progress { items, bytes }) => {
                 pause.beat();
                 count(progress, items, bytes);
@@ -302,7 +310,7 @@ fn hand_over(
                 // This gives the drives back until Resume.
                 drop(active.take());
                 active = Some(pause.enter(cancel));
-                channel.send(&ToAdministrator::Resume)?;
+                untaken = untaken.or(channel.send(&ToAdministrator::Resume).err());
                 told_pause = false;
             }
             Some(ToWindow::Ended(report)) => {
@@ -371,12 +379,20 @@ struct Controls {
     cancel: Arc<AtomicBool>,
     pause: Pause,
     progress: Progress,
+    io: Arc<IoThreads>,
 }
 
 impl Controls {
     fn stop(&self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        if self.cancel.swap(true, Ordering::Relaxed) {
+            return;
+        }
         self.pause.yield_to_priority(false);
+        // Some drivers cannot cancel a call, and Windows then returns only
+        // when the drive answers. The answers to the window do not wait for
+        // that. Once only: a second time would end the calls that clean up.
+        let io = Arc::clone(&self.io);
+        std::thread::spawn(move || io.cancel());
     }
 }
 
@@ -499,6 +515,7 @@ fn carry_out(ordered: &Ordered, controls: &Controls) -> Report {
         cancel,
         pause,
         progress,
+        io,
     } = controls;
     let mut end = End::Complete;
     let mut listed = Vec::new();
@@ -558,7 +575,7 @@ fn carry_out(ordered: &Ordered, controls: &Controls) -> Report {
                         choice: rule.choice,
                         run: rule.run,
                     };
-                    let reach = Reach::new(plan.locations);
+                    let reach = plan.reach();
                     let done = run(
                         start,
                         &Execution {
@@ -570,8 +587,9 @@ fn carry_out(ordered: &Ordered, controls: &Controls) -> Report {
                             pause,
                             reach: &reach,
                             progress,
-                            io: &IoThreads::default(),
+                            io,
                             index: &Gozlerd,
+                            kept: &Kept::default(),
                             ahead: &|_: &[u16]| 0,
                             held: Some(&held),
                         },
