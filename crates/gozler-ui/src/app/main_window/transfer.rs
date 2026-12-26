@@ -818,7 +818,7 @@ impl DialogProc for Transfer<'_> {
         }
     }
 
-    fn colors_changed(&self, dialog: Hwnd) {
+    fn icons_outdated(&self, dialog: Hwnd) {
         if let Some(list) = self.list.get() {
             list.set_glyphs(&[Glyph::Warning]);
         }

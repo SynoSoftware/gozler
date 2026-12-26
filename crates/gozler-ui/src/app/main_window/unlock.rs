@@ -9,7 +9,7 @@ use crate::core::ids::{ControlId, DialogId};
 use crate::core::layout::Px;
 use crate::core::status_bar::Notice;
 use crate::core::text::{Strings, name_of};
-use crate::core::unlock::{Asked, Proposal, Purpose, Refusal, Step, Words};
+use crate::core::unlock::{Asked, ICONS, Proposal, Purpose, Refusal, Step, Words};
 use crate::core::work::{BUSY, Retirement, SLOW};
 use crate::win::controls::{Button, CheckList, Tooltip};
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
@@ -577,6 +577,7 @@ impl DialogProc for Unlock<'_> {
                 (text("unlock.items"), 23, false),
                 (text("unlock.happens"), 47, false),
             ],
+            [ICONS, &[], ICONS],
         );
         let items = CheckList::of_dialog(
             dialog,
@@ -586,6 +587,7 @@ impl DialogProc for Unlock<'_> {
                 (text("header.folder"), 44, false),
                 (text("unlock.used_as"), 20, false),
             ],
+            [ICONS, &[], &[]],
         );
         if let Some(lists) = programs.zip(items) {
             let _ = self.lists.set(lists.into());
@@ -680,7 +682,7 @@ impl DialogProc for Unlock<'_> {
         self.show_unchecked(dialog);
     }
 
-    fn colors_changed(&self, dialog: Hwnd) {
+    fn icons_outdated(&self, dialog: Hwnd) {
         if let Some(lists) = self.lists.get() {
             for list in lists {
                 list.set_icons();

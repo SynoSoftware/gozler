@@ -27,8 +27,8 @@ use super::work::{
     ReleasePurpose, ShellPurpose, ShellTarget, Surface,
 };
 use crate::core::captions::{
-    self, ButtonIcon, DialogCaptions, FilterCaptions, IndexCaptions, Inspected, InspectorCaptions,
-    JobCaption, ListCaption, MODIFIED_ROW, Question, StatusCaptions, StatusWidest, WindowCaptions,
+    self, ButtonIcon, DialogCaptions, FilterCaptions, Inspected, InspectorCaptions, JobCaption,
+    ListCaption, MODIFIED_ROW, Question, StatusCaptions, StatusWidest, WindowCaptions,
 };
 use crate::core::clipboard::ClipboardFormat;
 use crate::core::commands::{
@@ -1269,16 +1269,7 @@ impl MainWindow {
     fn main_waiting(&self) -> Option<Awaited> {
         {
             let model = self.model.borrow();
-            if model.can_cancel_job()
-                || model.fix().running()
-                || matches!(
-                    model.operation(),
-                    Some(crate::core::file_operations::StatusOperation::Pending {
-                        phase: crate::core::file_operations::Pending::Cancelling,
-                        ..
-                    })
-                )
-            {
+            if model.can_cancel_job() || model.fix().running() {
                 return None;
             }
         }
@@ -3467,7 +3458,6 @@ impl MainWindow {
         let labels = self.created().work.borrow_mut().settings.take_labels();
         if let Some(labels) = labels {
             self.settings.accept_labels(self, labels);
-            self.settings.post_settings_reply();
         }
         let names = self
             .created()
@@ -3537,12 +3527,19 @@ impl MainWindow {
                 self.defer(hwnd, ModalStep::SettingsNotSaved(error));
             }
         }
-        let fetched = {
+        let programs = {
             let mut work = self.created().work.borrow_mut();
             let programs = work.programs.drain();
-            work.requests.set_programs(programs);
             let retired = work.programs.take_retired();
             work.retire(retired);
+            programs
+        };
+        if let Some(programs) = programs {
+            let accepted = self.model.borrow_mut().set_programs(programs);
+            self.apply(hwnd, accepted);
+        }
+        let fetched = {
+            let mut work = self.created().work.borrow_mut();
             let fetched = work.requests.drain();
             let retired = work.requests.take_retired();
             work.retire(retired);
@@ -3555,16 +3552,8 @@ impl MainWindow {
                 retired.push(fetched, items);
                 continue;
             }
-            {
-                let model = self.model.borrow();
-                if model.awaits(fetched.purpose, fetched.generation) {
-                    if let crate::core::fetch::Outcome::Status(status, _, _) = &fetched.outcome {
-                        self.settings.observe_status(model.service(), status);
-                    }
-                    if fetched.purpose == Purpose::IncludeCount {
-                        self.settings.include_preview_changed();
-                    }
-                }
+            if matches!(fetched.purpose, Purpose::Status | Purpose::IncludeCount) {
+                self.settings.post_settings_reply();
             }
             let accepted = self.model.borrow_mut().accept(fetched);
             self.apply(hwnd, accepted);
@@ -5440,7 +5429,7 @@ impl MainWindow {
                 }
                 None => strings.text("tray.notice").to_owned(),
             };
-            (strings.text("window.title").to_owned(), text)
+            (strings.text("tray.notice_title").to_owned(), text)
         };
         if let Some(tray) = &mut self.created().work.borrow_mut().tray {
             tray.notify(&title, &text);
@@ -6162,8 +6151,7 @@ impl WindowProc for MainWindow {
                 regional_format: true,
             } => {
                 self.numbers.replace(WindowsNumbers::new());
-                self.settings.include_summary_changed();
-                self.settings.include_preview_changed();
+                self.settings.post_settings_reply();
                 self.model.borrow_mut().operation_text_changed();
                 if let Some(operations) = self.file_operations.get() {
                     operations.set_numbers(&self.numbers.borrow());

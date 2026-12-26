@@ -7,7 +7,7 @@
 
 use super::fetch::{
     CachedRows, Chunk, ChunkAsk, DaemonFailure, FromSnapshot, Generation, Local, LocalService,
-    Needs, SelectionAsk, ValuesAsk,
+    Needs, Programs, SelectionAsk, ValuesAsk,
 };
 use super::selection::{CaptureKey, Sums, push_rows};
 use super::work::{INLINE_ITEMS, Retirement};
@@ -88,6 +88,8 @@ pub(crate) const CHUNK_ROWS: u64 = 16_384;
 const CACHE_ROWS: u64 = 32_768;
 
 /// What the list area shows. Rows and a message never show together.
+// A list holds one, so boxing the large rows would save no memory.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub(crate) enum Shown {
     /// Before the first reply.
@@ -160,16 +162,18 @@ impl ListButton {
 
 impl ListMessage {
     /// The message's fixes, in the order their buttons show.
-    pub(crate) fn fixes(&self) -> Vec<Fix> {
+    pub(crate) fn fixes(&self, programs: &Programs) -> Vec<Fix> {
         match self {
             ListMessage::Parse(_)
             | ListMessage::MissingFolder(_)
             | ListMessage::TypeToSearch
             | ListMessage::NotIndexed { .. } => Vec::new(),
-            ListMessage::Failure(failure) => [Fix::use_local(failure), Fix::of(failure)]
-                .into_iter()
-                .flatten()
-                .collect(),
+            ListMessage::Failure(failure) => {
+                [Fix::use_local(Some(failure), programs), Fix::of(failure)]
+                    .into_iter()
+                    .flatten()
+                    .collect()
+            }
         }
     }
 }
@@ -181,7 +185,7 @@ impl Fix {
             DaemonFailure::NotRunning(why) => {
                 Some(why.repair().map_or(Fix::OpenServices, Fix::Repair))
             }
-            DaemonFailure::TooOld { .. } => Some(Fix::Update),
+            DaemonFailure::TooOld => Some(Fix::Update),
             // The owner check is a security check, whose fix is not the
             // window's; the others end by themselves or by a new search.
             DaemonFailure::NotReady
@@ -192,15 +196,14 @@ impl Fix {
         }
     }
 
-    /// The Use local fix of `failure`, which shows before its other fix:
-    /// a service older than the window, with a gozlerd.exe beside the
-    /// window that serves the window's protocol.
-    pub(crate) fn use_local(failure: &DaemonFailure) -> Option<Fix> {
-        match failure {
-            DaemonFailure::TooOld { programs } => match &programs.local {
-                Local::Offered(local) => Some(Fix::UseLocal(local.clone())),
-                Local::NotOffered | Local::Mismatched => None,
-            },
+    /// The Use local fix, which shows before the other fix of `failure`: for
+    /// a service that is older than the window, or that has no failure, with
+    /// a gozlerd.exe beside the window that serves the window's protocol.
+    pub(crate) fn use_local(failure: Option<&DaemonFailure>, programs: &Programs) -> Option<Fix> {
+        match (failure, &programs.local) {
+            (None | Some(DaemonFailure::TooOld), Local::Offered(local)) => {
+                Some(Fix::UseLocal(local.clone()))
+            }
             _ => None,
         }
     }
@@ -222,7 +225,7 @@ impl Fix {
 
     /// The fix buttons that show together, each as its catalogue key and
     /// whether it shows the administrator shield: Use local beside each
-    /// other fix. The Service group shows Use local, disabled when it has
+    /// other fix. Settings > Service shows Use local, disabled when it has
     /// nothing to offer, beside every fix, and the list's message shows
     /// each fix alone or beside Use local, so each group's access keys
     /// differ, and the buttons are as wide as the widest of them from the

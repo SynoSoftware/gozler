@@ -47,7 +47,7 @@ pub(crate) fn list_message(model: &Model) -> Option<ListCaption> {
     let buttons = model
         .list_buttons()
         .iter()
-        .map(|button| MessageButton::new(model, button))
+        .map(|button| MessageButton::new(model, strings, button))
         .collect();
     Some(ListCaption { text, buttons })
 }

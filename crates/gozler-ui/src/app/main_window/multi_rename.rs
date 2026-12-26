@@ -2099,16 +2099,8 @@ impl DialogProc for MultiRename<'_> {
             saved.set_cue(self.strings.text("multi_rename.saved"));
         }
         self.show_saved(dialog);
-        // The icon buttons show only their icon, as Total Commander's do;
-        // the caption is their name for screen readers.
-        for (id, glyph) in [
-            (C::MultiRenameNames, Glyph::Edit),
-            (C::MultiRenameNextStep, Glyph::Redo),
-        ] {
-            if let Some(button) = Button::of_dialog(dialog, id.id()) {
-                button.set_lone_icon(Some(glyph));
-            }
-        }
+        // Nothing has drawn the icon buttons yet.
+        self.icons_outdated(dialog);
         for (id, tip) in SYMBOLS {
             if let Some(control) = dialog::item(dialog, id.id()) {
                 set_accessible_name(control, Some(self.strings.text(tip)));
@@ -2343,6 +2335,19 @@ impl DialogProc for MultiRename<'_> {
 
     fn keeps_width(&self, id: u16) -> bool {
         FIXED.iter().any(|control| control.id() == id)
+    }
+
+    /// The icon buttons show only their icon, as Total Commander's do; the
+    /// caption is their name for screen readers.
+    fn icons_outdated(&self, dialog: Hwnd) {
+        for (id, glyph) in [
+            (C::MultiRenameNames, Glyph::Edit),
+            (C::MultiRenameNextStep, Glyph::Redo),
+        ] {
+            if let Some(button) = Button::of_dialog(dialog, id.id()) {
+                button.set_lone_icon(Some(glyph));
+            }
+        }
     }
 
     fn buttons_sized(&self, dialog: Hwnd, _width: Px) {

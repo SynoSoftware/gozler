@@ -5,10 +5,9 @@
 
 use super::captions::{Guard, Question, QuestionBody};
 use super::file_operations::retries::Retrial;
-use super::glyph::Glyph;
+use super::glyph::{Cell, Glyph, Icon, Tone};
 use super::model::Column;
 use super::text::{Numbers, Strings, name_of, path_part};
-use gozler_core::alarm::Severity;
 use gozler_fileops::{Reason, Request};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -454,31 +453,28 @@ pub(crate) struct Step {
     pub(crate) locks: Vec<usize>,
 }
 
-/// A row of either list: the cells, each with the icon before it.
+/// A row of either list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Row {
-    pub(crate) cells: [(Option<Icon>, String); 3],
+    pub(crate) cells: [Cell; 3],
     /// `None` for a row without a check box.
     pub(crate) checked: Option<bool>,
 }
 
-/// An icon and the colour that says how much it matters.
-pub(crate) type Icon = (Glyph, Severity);
-
 /// Every icon that a row shows.
 pub(crate) const ICONS: &[Icon] = &[
-    (Glyph::Favicon, Severity::Normal),
-    (Glyph::CommandPrompt, Severity::Normal),
-    (Glyph::Processing, Severity::Normal),
-    (Glyph::HardDrive, Severity::Normal),
-    (Glyph::Folder, Severity::Normal),
-    (Glyph::Page, Severity::Normal),
-    (Glyph::Accept, Severity::Normal),
-    (Glyph::Cancel, Severity::Normal),
-    (Glyph::Lock, Severity::Normal),
-    (Glyph::Refresh, Severity::Normal),
-    (Glyph::Unlock, Severity::Normal),
-    (Glyph::Warning, Severity::Elevated),
+    (Glyph::Favicon, Tone::Plain),
+    (Glyph::CommandPrompt, Tone::Plain),
+    (Glyph::Processing, Tone::Plain),
+    (Glyph::HardDrive, Tone::Plain),
+    (Glyph::Folder, Tone::Plain),
+    (Glyph::Page, Tone::Plain),
+    (Glyph::Accept, Tone::Plain),
+    (Glyph::Cancel, Tone::Plain),
+    (Glyph::Lock, Tone::Plain),
+    (Glyph::Refresh, Tone::Plain),
+    (Glyph::Unlock, Tone::Plain),
+    (Glyph::Warning, Tone::Caution),
 ];
 
 /// What the texts are written with.
@@ -1108,7 +1104,7 @@ impl Proposal {
             let (mark, text) = self.status(words, row, plan.on[row], &stays);
             Row {
                 cells: [
-                    (Some((icon, Severity::Normal)), name),
+                    (Some((icon, Tone::Plain)), name),
                     (None, items_text(words, holder)),
                     (Some(mark), text),
                 ],
@@ -1123,8 +1119,8 @@ impl Proposal {
     /// What happens to the program in `row`, or what did.
     fn status(&self, words: &Words, row: usize, on: bool, stays: &[bool]) -> (Icon, String) {
         let holder = &self.holders[row];
-        let calm = |glyph| (glyph, Severity::Normal);
-        let caution = (Glyph::Warning, Severity::Elevated);
+        let calm = |glyph| (glyph, Tone::Plain);
+        let caution = (Glyph::Warning, Tone::Caution);
         if !holder.holds_any() {
             let key = match holder.done {
                 Some(Way::Close) | None => "unlock.done_close",
@@ -1243,7 +1239,7 @@ impl Proposal {
                 };
                 Row {
                     cells: [
-                        (Some((icon, Severity::Normal)), file_name(&lock.path)),
+                        (Some((icon, Tone::Plain)), file_name(&lock.path)),
                         (None, folder_of(&lock.path)),
                         (None, words.text(lock.usage.label())),
                     ],
