@@ -24,7 +24,11 @@
 //!   CSV and TSV print the size in bytes. Plain text separates columns with a
 //!   space, as es's console does: it groups the size's digits, right-aligns
 //!   the size and pads the date and the attributes to es's widths, except
-//!   after the last value of a line.
+//!   after the last value of a line. A name, folder, path or extension before
+//!   another column is padded to the widest one so far, so the columns after
+//!   it line up; a later page can only move them right. On a console the
+//!   padding stops where it would make every row wrap, and a longer text moves
+//!   only its own row.
 //! - Attributes print as letters in plain text (`HA`) and as their
 //!   `FILE_ATTRIBUTE_*` number in CSV and TSV (`34`), as es prints them;
 //!   empty when the daemon did not send them.
@@ -71,6 +75,9 @@ pub struct TableOptions {
     pub header: bool,
     /// Quote every CSV text column, not only those that need quotes.
     pub double_quote: bool,
+    /// The characters of a line on the console that shows plain text; `None`
+    /// for text that no console wraps, such as a file or a pipe.
+    pub line_width: Option<usize>,
 }
 
 /// Writes one result set, page by page, so a large export never waits for or
@@ -79,6 +86,11 @@ pub struct TableOptions {
 pub struct TableWriter {
     format: Format,
     columns: Vec<EsColumn>,
+    /// The width that plain text pads each text column to: its widest text so
+    /// far, within `room`.
+    widths: Vec<usize>,
+    /// The characters of a line that the text columns may fill together.
+    room: usize,
     /// The byte order mark and the header, which the first page writes.
     preamble: Vec<u8>,
     double_quote: bool,
@@ -129,8 +141,13 @@ impl TableWriter {
             preamble.extend_from_slice(b"\r\n");
         }
 
+        let others: usize = (columns.iter())
+            .map(|&column| 1 + Layout::of(column).fixed())
+            .sum();
         Self {
             format: options.format,
+            widths: vec![0; columns.len()],
+            room: (options.line_width).map_or(usize::MAX, |width| width.saturating_sub(others)),
             columns,
             preamble,
             double_quote: options.double_quote,
@@ -141,26 +158,39 @@ impl TableWriter {
     /// Appends one page of results to `out`.
     pub fn write_page(&mut self, items: &[ResultItem], out: &mut Vec<u8>) {
         out.append(&mut self.preamble);
+        if self.format == Format::Plain {
+            self.widen(items);
+        }
         for item in items {
             self.write_row(item, out);
         }
     }
 
+    /// Makes room for the texts of `items` in each column but the last, which
+    /// is not padded.
+    fn widen(&mut self, items: &[ResultItem]) {
+        let Some((_, padded)) = self.columns.split_last() else {
+            return;
+        };
+        let mut room = self.room;
+        for (width, &column) in self.widths.iter_mut().zip(padded) {
+            let texts = items.iter().filter_map(|item| text_cell(column, item));
+            let widest = texts.map(|text| text.chars().count()).max();
+            *width = (*width).max(widest.unwrap_or(0)).min(room);
+            room -= *width;
+        }
+    }
+
     fn write_row(&self, item: &ResultItem, out: &mut Vec<u8>) {
         let plain = self.format == Format::Plain;
-        let (folder, name) = item.path.rsplit_once('\\').unwrap_or(("", &item.path));
+        // The spaces after a text column, written once a value follows it.
+        let mut padding = 0;
         for (i, &column) in self.columns.iter().enumerate() {
             let last = i + 1 == self.columns.len();
             let cell: Cow<str> = match column {
-                EsColumn::Name => name.into(),
-                EsColumn::Path => folder.into(),
-                EsColumn::FullPath => item.path.as_str().into(),
-                EsColumn::Extension => extension(name.as_bytes(), item.is_dir)
-                    .map(|ext| {
-                        std::str::from_utf8(ext).expect("a split at an ASCII dot keeps UTF-8 whole")
-                    })
-                    .unwrap_or("")
-                    .into(),
+                EsColumn::Name | EsColumn::Path | EsColumn::FullPath | EsColumn::Extension => {
+                    text_cell(column, item).unwrap_or("").into()
+                }
                 EsColumn::Size => match item.size {
                     Some(size) if plain => grouped(size).into(),
                     Some(size) => size.to_string().into(),
@@ -200,42 +230,33 @@ impl TableWriter {
                 if plain && last && cell.is_empty() {
                     break;
                 }
+                out.extend(std::iter::repeat_n(b' ', padding));
                 out.extend_from_slice(separator(self.format).as_bytes());
             }
-            match column {
-                EsColumn::Name | EsColumn::Path | EsColumn::FullPath | EsColumn::Extension => {
+            padding = 0;
+            match Layout::of(column) {
+                Layout::Text => {
                     self.write_text(&cell, out);
-                }
-                EsColumn::Size if plain => {
-                    out.extend_from_slice(format!("{cell:>PLAIN_SIZE_WIDTH$}").as_bytes());
-                }
-                EsColumn::Written if plain => {
-                    out.extend_from_slice(format!("{cell:>PLAIN_WRITTEN_WIDTH$}").as_bytes());
-                }
-                EsColumn::Written => {
-                    out.extend_from_slice(cell.as_bytes());
-                    out.extend_from_slice(separator(self.format).as_bytes());
-                    if matches!(written(item), Some(Written::AtLeast(_))) {
-                        out.push(b'1');
+                    if plain && !last {
+                        padding = self.widths[i].saturating_sub(cell.chars().count());
                     }
                 }
-                EsColumn::Files | EsColumn::Folders | EsColumn::Writes if plain => {
-                    out.extend_from_slice(format!("{cell:>PLAIN_COUNT_WIDTH$}").as_bytes());
+                Layout::Right(width) if plain => {
+                    out.extend_from_slice(format!("{cell:>width$}").as_bytes());
                 }
-                EsColumn::DateModified | EsColumn::DateCreated if plain && !last => {
-                    out.extend_from_slice(format!("{cell:<PLAIN_DATE_WIDTH$}").as_bytes());
+                Layout::Left(width) if plain && !last => {
+                    out.extend_from_slice(format!("{cell:<width$}").as_bytes());
                 }
-                EsColumn::Attributes if plain && !last => {
-                    out.extend_from_slice(format!("{cell:<PLAIN_ATTRIBUTES_WIDTH$}").as_bytes());
-                }
-                EsColumn::Size
-                | EsColumn::DateModified
-                | EsColumn::DateCreated
-                | EsColumn::Attributes
-                | EsColumn::Files
-                | EsColumn::Folders
-                | EsColumn::Writes => {
+                Layout::Right(_) | Layout::Left(_) => {
                     out.extend_from_slice(cell.as_bytes());
+                    // CSV and TSV say in a column of its own whether the
+                    // Written is the least.
+                    if column == EsColumn::Written && !plain {
+                        out.extend_from_slice(separator(self.format).as_bytes());
+                        if matches!(written(item), Some(Written::AtLeast(_))) {
+                            out.push(b'1');
+                        }
+                    }
                 }
             }
         }
@@ -256,6 +277,57 @@ impl TableWriter {
             write_quoted(text, out);
         } else {
             out.extend_from_slice(text.as_bytes());
+        }
+    }
+}
+
+/// The text of `item` in one of the text columns; `None` for a column of
+/// another kind and for a missing extension.
+fn text_cell(column: EsColumn, item: &ResultItem) -> Option<&str> {
+    let (folder, name) = item.path.rsplit_once('\\').unwrap_or(("", &item.path));
+    match column {
+        EsColumn::Name => Some(name),
+        EsColumn::Path => Some(folder),
+        EsColumn::FullPath => Some(&item.path),
+        EsColumn::Extension => extension(name.as_bytes(), item.is_dir).map(|ext| {
+            std::str::from_utf8(ext).expect("a split at an ASCII dot keeps UTF-8 whole")
+        }),
+        _ => None,
+    }
+}
+
+/// How plain text shows a column.
+#[derive(Clone, Copy)]
+enum Layout {
+    /// As wide as its texts.
+    Text,
+    /// Right-aligned in this width.
+    Right(usize),
+    /// Padded on the right to this width, except as a line's last column.
+    Left(usize),
+}
+
+impl Layout {
+    fn of(column: EsColumn) -> Layout {
+        match column {
+            EsColumn::Name | EsColumn::Path | EsColumn::FullPath | EsColumn::Extension => {
+                Layout::Text
+            }
+            EsColumn::Size => Layout::Right(PLAIN_SIZE_WIDTH),
+            EsColumn::Written => Layout::Right(PLAIN_WRITTEN_WIDTH),
+            EsColumn::Files | EsColumn::Folders | EsColumn::Writes => {
+                Layout::Right(PLAIN_COUNT_WIDTH)
+            }
+            EsColumn::DateModified | EsColumn::DateCreated => Layout::Left(PLAIN_DATE_WIDTH),
+            EsColumn::Attributes => Layout::Left(PLAIN_ATTRIBUTES_WIDTH),
+        }
+    }
+
+    /// The width that the text columns cannot use.
+    fn fixed(self) -> usize {
+        match self {
+            Layout::Text => 0,
+            Layout::Right(width) | Layout::Left(width) => width,
         }
     }
 }
@@ -368,6 +440,7 @@ mod tests {
             bom: true,
             header,
             double_quote,
+            line_width: None,
         }
     }
 
@@ -410,6 +483,7 @@ mod tests {
             bom: false,
             header,
             double_quote: false,
+            line_width: None,
         };
         assert_eq!(
             write(options(Format::Tsv, true), &[folder.clone(), file]),
@@ -450,6 +524,7 @@ mod tests {
             bom: false,
             header,
             double_quote: false,
+            line_width: None,
         };
         assert_eq!(
             write(options(Format::Csv, true), &items),
@@ -463,6 +538,59 @@ mod tests {
             b"      412        1,234,567 C:\\a.log\n\
               \x20     412                  C:\\b.db\n\
               \x20     412          >=4,096 C:\\c.tmp\n"
+        );
+    }
+
+    /// The columns after a name line up in plain text, with no spaces after
+    /// a line's last value, and a page never moves them back left.
+    #[test]
+    fn plain_text_lines_up_the_columns_after_a_name() {
+        let options = TableOptions {
+            format: Format::Plain,
+            columns: vec![EsColumn::Name, EsColumn::Size],
+            bom: false,
+            header: false,
+            double_quote: false,
+            line_width: None,
+        };
+        let mut writer = TableWriter::new(options, TimeZone::UTC);
+        let mut out = Vec::new();
+        let first = [
+            item(r"C:\BENCHMARKS.md", Some(31_382), None, false),
+            item(r"C:\ağaç", Some(1_905), None, false),
+            item(r"C:\b.db", None, None, false),
+        ];
+        writer.write_page(&first, &mut out);
+        writer.write_page(&[item(r"C:\c", Some(7), None, false)], &mut out);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "BENCHMARKS.md         31,382\n\
+             ağaç                   1,905\n\
+             b.db\n\
+             c                          7\n"
+        );
+    }
+
+    /// One long folder does not pad the short rows past the console's edge,
+    /// where every row would wrap.
+    #[test]
+    fn a_text_longer_than_the_console_moves_only_its_own_row() {
+        let options = TableOptions {
+            format: Format::Plain,
+            columns: vec![EsColumn::Path, EsColumn::Size],
+            bom: false,
+            header: false,
+            double_quote: false,
+            line_width: Some(30),
+        };
+        let items = [
+            item(r"C:\repo\a.md", Some(1_905), None, false),
+            item(r"C:\repo\node_modules\left-pad\b.md", Some(7), None, false),
+        ];
+        assert_eq!(
+            String::from_utf8(write(options, &items)).unwrap(),
+            "C:\\repo                 1,905\n\
+             C:\\repo\\node_modules\\left-pad              7\n"
         );
     }
 
@@ -563,6 +691,7 @@ mod tests {
                 bom,
                 header,
                 double_quote,
+                line_width: None,
             };
             let items: Vec<ResultItem> = rows
                 .iter()

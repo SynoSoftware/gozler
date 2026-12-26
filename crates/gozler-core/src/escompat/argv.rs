@@ -204,7 +204,8 @@ impl EsPlan {
 
     /// How the rows are written. Only an export file gets the byte order
     /// mark, as in es, because on stdout it would reach the next program in a
-    /// pipe as part of the first line.
+    /// pipe as part of the first line. The caller sets the line width, because
+    /// only it knows the console.
     pub fn table_options(&self) -> TableOptions {
         TableOptions {
             format: self.format,
@@ -212,6 +213,7 @@ impl EsPlan {
             bom: self.bom && self.export.is_some(),
             header: self.header,
             double_quote: self.double_quote,
+            line_width: None,
         }
     }
 

@@ -117,7 +117,7 @@ mod win {
         drop_scopes,
     };
     use gozler_core::links::Links;
-    use gozler_core::output::{ResultWriter, write_status};
+    use gozler_core::output::{ResultFormat, ResultWriter, write_status};
     use gozler_core::proto::{DaemonStatus, PIPE_NAME, ProtoError, typed_parts};
     use gozler_core::query::QueryStart;
     use gozler_core::scope::Coverage;
@@ -317,7 +317,11 @@ mod win {
             };
             let destination = plan.export.as_deref().unwrap_or("stdout");
             let time_zone = start.time_zone.clone();
-            let mut writer = ResultWriter::new(plan.result_format(), time_zone, out);
+            let mut format = plan.result_format();
+            if let ResultFormat::Table(options) = &mut format {
+                options.line_width = super::console_width();
+            }
+            let mut writer = ResultWriter::new(format, time_zone, out);
             let left_out = connection
                 .query(request, |page| {
                     answer.add_page(&page);
