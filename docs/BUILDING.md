@@ -3,11 +3,11 @@
 Build on Windows with Rust 1.94 or newer and PowerShell 7. The installer
 also needs Inno Setup 7.1 or newer.
 
-From the repository root, validate the workspace, then build the release
-programs:
+From the repository root, validate the workspace with its tests, then build
+the release programs:
 
 ```powershell
-pwsh ./build.ps1
+pwsh ./build.ps1 -AllTests
 pwsh ./build.ps1 -Release
 ```
 
