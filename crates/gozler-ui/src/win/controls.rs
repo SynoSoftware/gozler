@@ -1,11 +1,13 @@
 //! The common controls of the main window, which are created here, and the
 //! wrappers of the dialogs' controls, which their templates create.
 
+mod cell_list;
 mod check_list;
 mod folder_tree;
 mod list_view;
 mod status_bar;
 
+pub(crate) use cell_list::CellList;
 pub(crate) use check_list::CheckList;
 pub(crate) use folder_tree::{FolderTree, TreeItem};
 pub(crate) use list_view::{ListColumn, ListView, ScrollEdge};
@@ -1460,43 +1462,6 @@ impl IconList {
     }
 }
 
-/// Shows `glyph` in `icon` before `title`, the heading of a group of a
-/// dialog's page, and places the title after it; while icons are hidden
-/// (DESIGN.md: Look), it hides the icon and the title takes its place. The
-/// owner calls this again when icons are shown or hidden.
-pub(crate) fn show_heading_icon(icon: GlyphLabel, title: Hwnd, glyph: Glyph) {
-    let parent = title.parent();
-    let dpi = title.dpi();
-    let side = layout::icon::TEXT_HEIGHT.to_px(dpi);
-    let shown = icons_shown();
-    icon.show_glyph(glyph, side);
-    icon.0.set_visible(shown);
-    let place = icon.0.rect_in(parent);
-    let heading = title.rect_in(parent);
-    let x = if shown {
-        place.x + side + layout::icon::GAP.to_px(dpi)
-    } else {
-        place.x
-    };
-    super::move_children(&[
-        (
-            icon.0,
-            layout::Rect {
-                width: side,
-                ..place
-            },
-        ),
-        (
-            title,
-            layout::Rect {
-                x,
-                width: heading.right() - x,
-                ..heading
-            },
-        ),
-    ]);
-}
-
 /// A balloon tip that points at a control and says what to enter there
 /// (DESIGN.md: Dialogs). Windows destroys it with its owner.
 pub(crate) struct Balloon {
@@ -1635,9 +1600,18 @@ impl Tooltip {
     }
 
     /// Shows `text` while the mouse rests on `control`, one of the
-    /// tooltip's controls; an empty text shows no tip.
+    /// tooltip's controls; an empty text shows no tip. The values of
+    /// "label\tvalue" lines show in one column.
     pub(crate) fn set(&self, control: Hwnd, text: &str) {
-        set_tool_text(self.tip, self.tool(control, &mut []), text);
+        let tool = self.tool(control, &mut []);
+        if text.contains('\t')
+            && let Ok(font) = Font::of(self.tip)
+        {
+            let aligned = TextMeter::new(&font).align_values(text);
+            set_tool_text(self.tip, tool, &aligned);
+        } else {
+            set_tool_text(self.tip, tool, text);
+        }
     }
 
     /// A tooltip for `areas` places in `parent`, numbered from 0, such as
@@ -2003,9 +1977,7 @@ impl ReportList {
     /// in percent, and the first what the others leave, so the columns fill
     /// the list without a horizontal scroll bar.
     pub(crate) fn fit_columns(self, shares: impl IntoIterator<Item = i32>) {
-        // The vertical scroll bar takes its width when the rows fill the
-        // list.
-        let width = (self.0.client_size().width - scroll_bar_width(self.0.dpi())).0;
+        let width = self.columns_width().0;
         let mut left = width;
         for (index, share) in shares.into_iter().enumerate().skip(1) {
             let column = width * share / 100;
@@ -2013,6 +1985,12 @@ impl ReportList {
             send(self.0, LVM_SETCOLUMNWIDTH, index, column as isize);
         }
         send(self.0, LVM_SETCOLUMNWIDTH, 0, left.max(0) as isize);
+    }
+
+    /// The width that the columns share: the vertical scroll bar takes its
+    /// own when the rows fill the list.
+    fn columns_width(self) -> Px {
+        self.0.client_size().width - scroll_bar_width(self.0.dpi())
     }
 
     /// Sets the header of the column `index` and keeps its width.

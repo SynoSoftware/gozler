@@ -1,6 +1,6 @@
-//! The Indexed folders dialog, which Settings > Include's Modify… opens: a
+//! The Indexed folders dialog, which Settings > Index's Modify… opens: a
 //! tree of each drive's folders with a check box on each, and the summary
-//! of the indexed folders under it (DESIGN.md: The Include page). It edits
+//! of the indexed folders under it (DESIGN.md: The Index page). It edits
 //! its own copy of the Include settings, which OK gives back to the page.
 
 use super::main_window::MainWindow;
@@ -190,12 +190,12 @@ impl<'a> IndexedFolders<'a> {
         let index = tree.data(item);
         let mut nodes = self.nodes.borrow_mut();
         let node = nodes.get_mut(index)?;
-        let root = self.drives[node.drive].root.as_ref()?;
-        if node.listing != Listing::NotListed {
+        let drive = &self.drives[node.drive];
+        if !drive.connected || node.listing != Listing::NotListed {
             return None;
         }
         node.listing = Listing::Pending;
-        Some((index, node.drive, format!("{root}{}", node.path)))
+        Some((index, node.drive, format!("{}{}", drive.prefix, node.path)))
     }
 
     /// Reads the disk rather than the index, so a folder left out can be
@@ -250,11 +250,10 @@ impl<'a> IndexedFolders<'a> {
         for listed in listed {
             let item = self.pending.borrow_mut().remove(&listed.node);
             let current = self.nodes.borrow().get(listed.node).is_some_and(|node| {
+                let drive = &self.drives[node.drive];
                 node.listing == Listing::Pending
-                    && self.drives[node.drive]
-                        .root
-                        .as_ref()
-                        .is_some_and(|root| listed.folder == format!("{root}{}", node.path))
+                    && drive.connected
+                    && listed.folder == format!("{}{}", drive.prefix, node.path)
             });
             if let Some(item) = item.filter(|_| current) {
                 if let Some(adding) = self.listed(tree, item, listed.folders) {
@@ -499,8 +498,8 @@ impl DialogProc for IndexedFolders<'_> {
                     None,
                     index,
                     String::new(),
-                    &drive.name,
-                    drive.root.is_some(),
+                    &drive.name(),
+                    drive.connected,
                 );
                 // Each drive opens one level deep once listed, so the
                 // folders to uncheck are in view; each volume has its own
@@ -512,18 +511,14 @@ impl DialogProc for IndexedFolders<'_> {
         }
         if let Some(list) = Self::summary(dialog) {
             list.set_columns(&[
+                (self.strings.text("settings_index.folder_column"), 30, false),
                 (
-                    self.strings.text("settings_include.folder_column"),
-                    30,
-                    false,
-                ),
-                (
-                    self.strings.text("settings_include.left_out_column"),
+                    self.strings.text("settings_index.left_out_column"),
                     18,
                     true,
                 ),
                 (
-                    self.strings.text("settings_include.folders_column"),
+                    self.strings.text("indexed_folders.folders_column"),
                     52,
                     false,
                 ),

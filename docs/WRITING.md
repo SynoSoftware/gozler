@@ -73,6 +73,22 @@ To start it, open a terminal as administrator and run:
   `--help`; a missing `gozlerd.exe` names the releases page. A message
   with no step the reader can take ends after its first line.
 
+## Texts of several sentences in the window
+
+**Owner ruling: a person scans a message, so a block of sentences is a
+defect.** Tooltips and message boxes start a new line at `\n` in the catalogue:
+
+- **A message box** says what happened, with Windows' reason on the next line.
+  After an empty line it says what to do.
+- **A tooltip** starts with what the control does, in one sentence. After an
+  empty line, each other fact has a line of its own: a label without a colon,
+  such as "Example", "Cause" or "Watches", then `\t` and the value, which
+  starts with a capital letter. The window lines up the values in one column.
+  A value fits on one line, because a wrapped one starts again under the
+  labels. The same fact has the same label in every tooltip.
+- **A text that also shows on one line,** such as in the status bar, has no
+  `\n`.
+
 ## What's new
 
 `docs/WHATS-NEW.md` tells a person why to install a release. Setup and the

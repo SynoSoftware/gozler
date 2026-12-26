@@ -277,7 +277,7 @@ impl DialogProc for Showing<'_> {
         true
     }
 
-    fn colors_changed(&self, dialog: Hwnd) {
+    fn icons_outdated(&self, dialog: Hwnd) {
         self.show_shield(dialog);
     }
 
@@ -524,35 +524,18 @@ fn widest_line(meter: &TextMeter, text: &str) -> Px {
         .unwrap_or_default()
 }
 
-/// `lines` of labels and values as one text, with spaces after each shorter
-/// label, so the values start within half a space of each other in `font`,
-/// which is proportional; with one space when the font is not known.
+/// `lines` of labels and values as one text, with the values in one column in
+/// `font`.
 fn aligned(font: Option<&Font>, lines: &[(String, String)]) -> String {
-    let Some(font) = font else {
-        return lines
-            .iter()
-            .map(|(label, value)| format!("{label} {value}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-    };
-    let meter = TextMeter::new(font);
-    // Measured between letters, because a line's width leaves out a
-    // trailing space.
-    let space = (meter.plain_width("x x").0 - meter.plain_width("xx").0).max(1);
-    let widths: Vec<i32> = lines
+    let text = lines
         .iter()
-        .map(|(label, _)| meter.plain_width(label).0)
-        .collect();
-    let widest = widths.iter().copied().max().unwrap_or(0);
-    lines
-        .iter()
-        .zip(widths)
-        .map(|((label, value), width)| {
-            let spaces = 1 + ((widest - width + space / 2) / space).max(0) as usize;
-            format!("{label}{}{value}", " ".repeat(spaces))
-        })
+        .map(|(label, value)| format!("{label}\t{value}"))
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    match font {
+        Some(font) => TextMeter::new(font).align_values(&text),
+        None => text,
+    }
 }
 
 /// Windows' caption of the OK button in the Windows display language, as a

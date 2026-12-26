@@ -7,6 +7,36 @@
 //! window uses are declared: a new one is one line here, picked by name from
 //! that table among the rows whose Windows 10 column says "yes".
 
+use gozler_core::alarm::Severity;
+
+/// An icon and the colour that says how much it matters.
+pub(crate) type Icon = (Glyph, Tone);
+
+/// A list's cell: its text, and the icon before it.
+pub(crate) type Cell = (Option<Icon>, String);
+
+/// How much an icon matters, which `win::gdi` shows as its colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tone {
+    /// The colour of the text beside it.
+    Plain,
+    /// Gray, for a state that asks for nothing.
+    Muted,
+    Good,
+    Caution,
+    Critical,
+}
+
+impl From<Severity> for Tone {
+    fn from(severity: Severity) -> Tone {
+        match severity {
+            Severity::Normal => Tone::Plain,
+            Severity::Elevated => Tone::Caution,
+            Severity::Critical => Tone::Critical,
+        }
+    }
+}
+
 /// One icon of the Windows icon fonts.
 #[allow(clippy::upper_case_acronyms)] // Microsoft's own names, such as USB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -17,15 +47,13 @@ pub(crate) enum Glyph {
     Add,
     /// An arrow pointing left: the Back command.
     Back,
-    /// A window coming back to the front: Show window, and the Keyboard
-    /// page's group of the shortcut that shows Gozler.
+    /// A window coming back to the front: Show window.
     BackToWindow,
-    /// A bulleted list: the Context menu page and its item group.
+    /// A bulleted list: the Context menu page.
     BulletedList,
-    /// A thin cross: Cancel, Close, Exit, and cancels a file operation.
+    /// A thin cross: Cancel, Close, Exit, a hidden item on the Context menu
+    /// page, and cancels a file operation.
     Cancel,
-    /// A list with check marks: the Include page.
-    CheckList,
     ChromeMaximize,
     ChromeRestore,
     Switch,
@@ -41,10 +69,12 @@ pub(crate) enum Glyph {
     ClosePane,
     /// A console window: the Executables kind.
     CommandPrompt,
+    /// A check mark in a circle: a service that runs and a drive that is up
+    /// to date.
+    Completed,
     /// A processor chip: the service's memory in the status bar.
     Component,
-    /// Two pages: Copy, the File operations page's copying group, and the
-    /// inspector's copy icons.
+    /// Two pages: Copy, Settings > Files and the inspector's copy icons.
     Copy,
     /// Two pages with an arrow in a circle, as Move's has: Copy to folder…,
     /// and a copy in the status bar and the File operations window.
@@ -61,6 +91,9 @@ pub(crate) enum Glyph {
     Edit,
     /// An eraser: every Clear, which empties its box, and Clear filters.
     EraseTool,
+    /// A cross in a circle: a service that does not run and a drive that
+    /// failed.
+    Error,
     /// An arrow leaving a box: Export results.
     Export,
     /// A window with a title bar: the app's memory in the status bar.
@@ -69,28 +102,23 @@ pub(crate) enum Glyph {
     FileExplorer,
     /// A funnel: a panel's filter.
     Filter,
-    /// A closed folder: Copy folder, the Folders kind, the folders of the
-    /// status bar's totals and the Include page's folder group.
+    /// A closed folder: Copy folder, the Folders kind and the folders of the
+    /// status bar's totals.
     Folder,
     /// An open folder: Open file location.
     FolderOpen,
     /// An arrow pointing right: the Forward command.
     Forward,
-    /// A globe: the General page's Language and display group.
-    Globe,
-    /// A hard drive: the Drives and service page and its drive group, and
-    /// the file system driver's memory in the status bar.
+    /// A hard drive: the Index page, and the file system driver's memory in
+    /// the status bar.
     HardDrive,
     /// A question mark: Search syntax.
     Help,
-    /// An "i" in a circle: Properties and About.
+    /// An "i" in a circle: Properties, About, and a state that asks for
+    /// nothing.
     Info,
     /// A keyboard: the Keyboard page.
     KeyboardClassic,
-    /// A keyboard key: the Keyboard page's group of command shortcuts.
-    KeyboardShortcut,
-    /// Books on a shelf: the group of what the index holds.
-    Library,
     /// Two chain links: Copy path.
     Link,
     /// A closed padlock: what Unlock leaves in place.
@@ -104,8 +132,7 @@ pub(crate) enum Glyph {
     Network,
     /// A folder with a star: New folder….
     NewFolder,
-    /// A page with an arrow: Open, the Context menu page's Open with group
-    /// and the Search page's results group.
+    /// A page with an arrow: Open.
     OpenFile,
     /// An arrow pointing left, into a bar at the left: hides the filter
     /// pane, which closes to the left.
@@ -119,16 +146,14 @@ pub(crate) enum Glyph {
     Paste,
     /// Two bars: pauses a file operation.
     Pause,
-    /// Two people: the Visibility page and its list.
+    /// Two people: the Visibility page.
     People,
     /// A framed picture: the Pictures kind.
     Picture,
     /// A triangle pointing right: resumes a paused file operation, and
     /// continues an interrupted one.
     Play,
-    /// A power symbol: the General page's Starting group.
-    PowerButton,
-    /// Gears: the group of the service.
+    /// Gears: the Service page, and a service in the Unlock dialog.
     Processing,
     /// A crescent moon: Dark mode, in the menu bar.
     QuietHours,
@@ -138,15 +163,13 @@ pub(crate) enum Glyph {
     Refresh,
     /// A minus: Remove, and Hide in the File operations window.
     Remove,
-    /// A text cursor in a box: Copy name, and the Include page's name
-    /// group.
+    /// A text cursor in a box: Copy name.
     Rename,
     /// A memory card, on the File operations page.
     SDCard,
     /// A diskette: Apply.
     Save,
-    /// A magnifying glass: Find, Search in this folder, and the Search page
-    /// and its search box group.
+    /// A magnifying glass: Find, Search in this folder and the Search page.
     Search,
     /// A square of dashed corners: Select all.
     SelectAll,
@@ -156,13 +179,14 @@ pub(crate) enum Glyph {
     Shield,
     /// A chip with contacts: an SSD on the File operations page.
     SmartcardVirtual,
-    /// A speedometer: the File operations page.
-    SpeedHigh,
-    /// Two arrows in a circle: the File operations page's ring copy group.
+    /// Two arrows in a circle: Settings > SSD wear, and a state that is about
+    /// to change.
     Sync,
     TwoPage,
     /// An arrow turning back: Reset and Reset all.
     Undo,
+    /// A wide arrow pointing up: an item that shows only with Shift.
+    UpArrowShiftKey,
     /// An arrow up onto a line: Run first.
     Upload,
     /// A USB stick, on the File operations page.
@@ -171,24 +195,25 @@ pub(crate) enum Glyph {
     Unlock,
     /// A film camera: the Videos kind.
     Video,
-    /// An eye: View.
+    /// An eye: View, a shown item on the Context menu page, and what the
+    /// person sees on the Visibility page.
     View,
     /// Four squares: the All kind.
     ViewAll,
-    /// A triangle with an exclamation mark: what can cost the person work,
-    /// and what did not come free, in the Unlock dialog.
+    /// A triangle with an exclamation mark: a state that needs the person,
+    /// and in the Unlock dialog what can cost them work and what did not
+    /// come free.
     Warning,
 }
 
 impl Glyph {
-    pub(crate) const ALL: [Glyph; 78] = [
+    pub(crate) const ALL: [Glyph; 75] = [
         Glyph::Accept,
         Glyph::Add,
         Glyph::Back,
         Glyph::BackToWindow,
         Glyph::BulletedList,
         Glyph::Cancel,
-        Glyph::CheckList,
         Glyph::ChromeMaximize,
         Glyph::ChromeRestore,
         Glyph::Switch,
@@ -197,6 +222,7 @@ impl Glyph {
         Glyph::ChevronUp,
         Glyph::ClosePane,
         Glyph::CommandPrompt,
+        Glyph::Completed,
         Glyph::Component,
         Glyph::Copy,
         Glyph::CopyTo,
@@ -206,6 +232,7 @@ impl Glyph {
         Glyph::Download,
         Glyph::Edit,
         Glyph::EraseTool,
+        Glyph::Error,
         Glyph::Export,
         Glyph::Favicon,
         Glyph::FileExplorer,
@@ -213,13 +240,10 @@ impl Glyph {
         Glyph::Folder,
         Glyph::FolderOpen,
         Glyph::Forward,
-        Glyph::Globe,
         Glyph::HardDrive,
         Glyph::Help,
         Glyph::Info,
         Glyph::KeyboardClassic,
-        Glyph::KeyboardShortcut,
-        Glyph::Library,
         Glyph::Link,
         Glyph::Lock,
         Glyph::MoveToFolder,
@@ -235,7 +259,6 @@ impl Glyph {
         Glyph::People,
         Glyph::Picture,
         Glyph::Play,
-        Glyph::PowerButton,
         Glyph::Processing,
         Glyph::QuietHours,
         Glyph::Redo,
@@ -249,10 +272,10 @@ impl Glyph {
         Glyph::Settings,
         Glyph::Shield,
         Glyph::SmartcardVirtual,
-        Glyph::SpeedHigh,
         Glyph::Sync,
         Glyph::TwoPage,
         Glyph::Undo,
+        Glyph::UpArrowShiftKey,
         Glyph::Upload,
         Glyph::USB,
         Glyph::Unlock,
@@ -275,12 +298,12 @@ impl Glyph {
             Glyph::ChromeRestore => '\u{E923}',
             Glyph::Switch => '\u{E8AB}',
             Glyph::TwoPage => '\u{E89A}',
-            Glyph::CheckList => '\u{E9D5}',
             Glyph::ChevronDown => '\u{E70D}',
             Glyph::ChevronRight => '\u{E76C}',
             Glyph::ChevronUp => '\u{E70E}',
             Glyph::ClosePane => '\u{E89F}',
             Glyph::CommandPrompt => '\u{E756}',
+            Glyph::Completed => '\u{E930}',
             Glyph::Component => '\u{E950}',
             Glyph::Copy => '\u{E8C8}',
             Glyph::CopyTo => '\u{F413}',
@@ -290,6 +313,7 @@ impl Glyph {
             Glyph::Download => '\u{E896}',
             Glyph::Edit => '\u{E70F}',
             Glyph::EraseTool => '\u{E75C}',
+            Glyph::Error => '\u{E783}',
             Glyph::Export => '\u{EDE1}',
             Glyph::Favicon => '\u{E737}',
             Glyph::FileExplorer => '\u{EC50}',
@@ -297,13 +321,10 @@ impl Glyph {
             Glyph::Folder => '\u{E8B7}',
             Glyph::FolderOpen => '\u{E838}',
             Glyph::Forward => '\u{E72A}',
-            Glyph::Globe => '\u{E774}',
             Glyph::HardDrive => '\u{EDA2}',
             Glyph::Help => '\u{E897}',
             Glyph::Info => '\u{E946}',
             Glyph::KeyboardClassic => '\u{E765}',
-            Glyph::KeyboardShortcut => '\u{EDA7}',
-            Glyph::Library => '\u{E8F1}',
             Glyph::Link => '\u{E71B}',
             Glyph::Lock => '\u{E72E}',
             Glyph::MoveToFolder => '\u{E8DE}',
@@ -319,7 +340,6 @@ impl Glyph {
             Glyph::People => '\u{E716}',
             Glyph::Picture => '\u{E8B9}',
             Glyph::Play => '\u{E768}',
-            Glyph::PowerButton => '\u{E7E8}',
             Glyph::Processing => '\u{E9F5}',
             Glyph::QuietHours => '\u{E708}',
             Glyph::Redo => '\u{E7A6}',
@@ -333,9 +353,9 @@ impl Glyph {
             Glyph::Settings => '\u{E713}',
             Glyph::Shield => '\u{EA18}',
             Glyph::SmartcardVirtual => '\u{E964}',
-            Glyph::SpeedHigh => '\u{EC4A}',
             Glyph::Sync => '\u{E895}',
             Glyph::Undo => '\u{E7A7}',
+            Glyph::UpArrowShiftKey => '\u{E752}',
             Glyph::Upload => '\u{E898}',
             Glyph::USB => '\u{E88E}',
             Glyph::Unlock => '\u{E785}',

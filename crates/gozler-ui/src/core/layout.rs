@@ -676,22 +676,6 @@ pub(crate) fn sized_buttons(
     (placed, shrunk)
 }
 
-/// A link control placed at `link` narrowed to its text, `text_width`
-/// wide, keeping its right edge, and the control `beside` on its line
-/// widened or narrowed to end `gap` before it.
-pub(crate) fn link_beside(link: Rect, text_width: Px, beside: Rect, gap: Px) -> (Rect, Rect) {
-    let link = Rect {
-        x: link.right() - text_width,
-        width: text_width,
-        ..link
-    };
-    let beside = Rect {
-        width: link.x - gap - beside.x,
-        ..beside
-    };
-    (link, beside)
-}
-
 /// Where the list's message and its buttons go, inside the list below its
 /// header, so the message reads where the rows would.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

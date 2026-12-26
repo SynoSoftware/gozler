@@ -49,11 +49,11 @@ owner has run it, and file an issue for each item that fails.
 
 ## The ntfs.sys memory warning
 
-- Settings > SSD wear shows "Warn me when ntfs.sys holds too much memory"
-  under the folder-copy warning, on by default on a fresh install. The page,
+- Settings > SSD wear shows "Too much memory held by ntfs.sys" under the
+  folder-copy warning, on by default on a fresh install. The page,
   the Disk health list and Reset still fit. Settings > General has no new
   check box.
-- With "Show memory use in the status bar" on, the status bar's right end
+- With "Memory use in the status bar" on, the status bar's right end
   shows "NTFS 134 MB", "Service" and "UI", each after its icon, within
   5 minutes of the service starting. The NTFS icon is normal below 256 MB,
   yellow from 256 MB and red from 2 GB; the text never changes colour. With
@@ -95,12 +95,12 @@ owner has run it, and file an issue for each item that fails.
 - With the Settings dialog open, stop the service: the dialog stays usable,
   its Index page shows the failure, and the main window shows it behind the
   dialog.
-- Settings > Drives and service > Rebuild shows the administrator shield and
+- Settings > Index > Rebuild all shows the administrator shield and
   its tooltip. After Windows' permission prompt, each drive reads Indexing,
   then Live again, and `gozler --status` shows each rebuilt; saying no to the
   prompt changes nothing. Clicking it again while the drives index rebuilds
   them once more, not twice.
-- Settings > Drives and service > Dates created, then OK, shows the
+- Settings > Index > Dates created, then OK, shows the
   administrator shield on OK. After Windows' permission prompt, each drive
   reads Indexing, then Live; View > Columns > Date created then shows the
   dates File Explorer shows, and `gozler dc:today -dc` finds the files
@@ -129,8 +129,8 @@ owner has run it, and file an issue for each item that fails.
 ## The selection and its actions
 
 - Open, Open file location and Properties act on the selected entries. Open on
-  a folder and on a file uses the open commands, or File Explorer's way when
-  they are empty, and `Enter` on a found file opens it.
+  a folder and on a file uses the open commands, or shows it in Commander when
+  they are empty.
 - Copy followed by a paste in File Explorer copies the selected files; Copy as
   path and Copy name followed by a paste in a text editor give the quoted paths
   and the names.
@@ -196,10 +196,11 @@ owner has run it, and file an issue for each item that fails.
 - Apply and OK after an Include change, with the permission prompt accepted,
   declined and failing. While the prompt shows, the main window keeps working,
   and OK, Cancel, Apply and Reset are disabled.
-- Each open command runs for its own case, and emptying a box brings back File
-  Explorer's way. Enter, double-click and Open follow that rule in Search,
-  folder panels and search panels. Show in Commander navigates to the selected
-  folder, or shows the file's containing folder with the file focused.
+- In Search, each open command runs for its own case, for Enter, double-click
+  and Open alike. An empty Folders or Files box shows the result in Commander,
+  and an empty File location box opens File Explorer. Show in Commander
+  navigates to the selected folder, or shows the file's containing folder with
+  the file focused.
 - Total Commander fills
   `"C:\Program Files\totalcmd\TOTALCMD64.EXE" /O /A /P=L /L="%1"` into Open
   folders and Open files. Then Open on a folder and on a file opens it in
@@ -294,8 +295,8 @@ visual style, with Windows' app mode dark:
 - The status bar shows light text and icons, its dividers, a working Cancel
   and a moving and a measuring progress bar. Text too long for its part ends
   in an ellipsis, and its tooltip still shows.
-- Settings > General: the check boxes, option buttons and the Selection box
-  have light text. They change under the pointer, on a click and with
+- Settings > General and Files: the check boxes, option buttons and drop-down
+  lists have light text. They change under the pointer, on a click and with
   `Space`; `Tab` shows the focus rectangle and `Alt` the underlines.
   A disabled one is gray.
 - The scroll bars are dark in the results list, the Folders tree and Help >
@@ -380,7 +381,7 @@ visual style, with Windows' app mode dark:
 
 - On a sleeping disk, typing a Location uses its last observation; F5 refreshes
   it. With a share offline, Enter, F3 and Properties leave the UI usable. Pull a
-  USB drive during a read; Settings > Drives and service and Include stay usable
+  USB drive during a read; Settings > Index and Service stay usable
   with the drive asleep or offline.
 - Check focus after Enter, Esc, Tab and a mode switch, including while work is
   pending. A cancelled folder recovery stays on Retry when another operation ends.
@@ -432,6 +433,14 @@ visual style, with Windows' app mode dark:
   files, inside the selected folder's destination, leaving siblings alone.
   A file or multiple selection disables the extra actions; F6 hides them.
 
+- Copy over a backup while a program has a newer file locked. The file is
+  listed, and the backup's old file is still there.
+- Press Run first on a waiting copy, then on the one that it stopped. The one
+  pressed last runs.
+- Copy one folder with very many files. The first files are there at once.
+- Copy from the SSD to a USB stick, then start a second copy on the SSD. Both
+  run.
+- Copy a folder that holds a folder link. The bar reaches its end.
 - Open a waiting transfer's context menu, including by right-clicking a row
   that was not selected. Move up and Move down update while the native menu
   stays open; choosing one moves that row only when Queue still allows it.
@@ -453,7 +462,7 @@ of [DESIGN.md](../DESIGN.md), "The copy, move and delete engine".
   partitions, where the ring's hard-disk profile should help most, and to a
   USB drive; and a small-file copy to a share with 1, 2 and 16 workers,
   which also times the listing of each destination folder there. Their
-  winners replace the Automatic preset's hard-disk, USB and share values
+  winners replace Automatic's hard-disk, USB and share values
   (D7).
 - Showing the current file costs one allocation and one lock for each file
   copied or deleted. The measurement's small-file copy and a delete of the

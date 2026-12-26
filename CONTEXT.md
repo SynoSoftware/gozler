@@ -235,8 +235,8 @@ Each filter adds one clause to the typed search. In Commander mode, the
 filter is the text that leaves only the matching entries in a panel.
 
 **Include**:
-The Settings page whose folder tree and file patterns decide what the
-service indexes, for every user. Unlike a filter, it changes the index, not
+The settings of Settings > Index: the folder tree and the names that decide
+what the service indexes, for every user. Unlike a filter, it changes the index, not
 one search.
 _Avoid_: index filter, exclude list
 
@@ -281,7 +281,7 @@ Commander and Show in Commander.
 _Avoid_: Two panels, SynapseCommander
 
 **Open**:
-In Search, running the entry's command from Settings > Context menu, or
+In Search, running the entry's command from Settings > Search, or
 without one showing it in Commander mode. In Commander mode, showing one
 folder in its panel, or opening files as Windows does.
 

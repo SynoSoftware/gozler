@@ -1,5 +1,5 @@
 //! The check of the two gozlerd.exe files that Use local and Settings >
-//! Index show (DESIGN.md: Daemon failures): which file runs, in which order,
+//! Service show (DESIGN.md: Daemon failures): which file runs, in which order,
 //! and when a check runs again. `app::work::local_service` reads and runs the
 //! files through the closures of [`check`]; `app::work::programs` owns the
 //! [`Cache`] and admits the checks.
@@ -440,7 +440,7 @@ mod tests {
         assert!(cache.ask(&current).start);
         cache.finish(&current, checked(true));
         assert!(cache.ask(&current).start);
-        // Settings > Index keeps the first check's programs meanwhile.
+        // Settings > Service keeps the first check's programs meanwhile.
         assert_eq!(cache.ask(&current).programs, checked(true).programs);
         cache.finish(&current, checked(true));
         let asked = cache.ask(&current);

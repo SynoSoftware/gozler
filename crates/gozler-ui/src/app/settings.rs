@@ -11,54 +11,53 @@ use super::indexed_folders::IndexedFolders;
 use super::main_window::{MainWindow, PreparedShortcuts};
 use super::status_bar::{Entry as StatusEntry, Slot as StatusSlot, StatusBar};
 use crate::core::captions::{
-    self, ButtonIcon, DialogCaptions, DialogItem, IndexCaptions, JobCaption, JobProgress,
-    SETTINGS_GROUPS, failure_text,
+    self, Answer, ButtonIcon, CONDITION_ICONS, DialogCaptions, DialogItem, JobCaption, JobProgress,
+    SETTINGS_GROUPS, STATE_ICONS, ServiceCaptions, TableRow, VISIBILITY_ICONS, failure_text,
 };
 use crate::core::commands::{CommandId, Key, Keystroke, kept_by_commander};
 use crate::core::dates::DateFormat;
 use crate::core::fetch::Purpose;
+use crate::core::file_operations::policy_names;
 use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::ids::{ControlId, DialogId};
-use crate::core::include::{AfterOk, SummaryRow};
-use crate::core::layout::{Px, Rect, StatusLayout, StatusWidths};
+use crate::core::include::AfterOk;
+use crate::core::layout::{Px, Rect, StatusLayout, StatusWidths, icon};
 use crate::core::model::Model;
 use crate::core::open::{browse_command, browse_compare_command};
 use crate::core::results::Fix;
 use crate::core::settings::{
-    ContextItem, ItemVisibility, Mode, NumberBox, ServiceChanges, SettingsDraft, SettingsPage,
-    SettingsValues, WearAlarm, WearLine,
+    Choices, ContextItem, ContextMenu, ItemVisibility, Mode, ServiceChanges, SettingsDraft,
+    SettingsPage, SettingsValues, WearAlarm, WearLine,
 };
 use crate::core::shortcuts::{
     CommandRow, CommandShortcuts, ShowShortcut, command_place, command_rows, sort_rows,
 };
-use crate::core::speed::{self, ENGINES, Speed, SpeedNumber, SpeedPreset, ring_blocks};
 use crate::core::text::{LANGUAGES, LanguageChoice, SizeFormat, Strings, without_access_key};
 use crate::core::theme::Theme;
 use crate::core::work::{self, Id, Interest, Waiting};
 use crate::win::controls::{
-    Balloon, Button, CheckBox, DropDownList, Edit, GlyphLabel, HotkeyControl, HotkeyValue,
-    IconList, ListBox, ReportList, Tooltip, show_heading_icon,
+    Balloon, Button, CellList, CheckBox, DropDownList, Edit, GlyphLabel, HotkeyControl,
+    HotkeyValue, IconList, ListBox, ReportList, Tooltip, set_accessible_name,
 };
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
-use crate::win::gdi::{Font, TextMeter};
+use crate::win::gdi::{Font, TextMeter, tone_color};
 use crate::win::shortcut::{self, Capture};
 use crate::win::{self, Hwnd};
 use gozler_core::alarm::{DAY_FLOOR, LEAST_DAYS, NTFS_MEMORY_LEVELS, TYPICAL_DAY, week_allowance};
 use gozler_core::include::IndexSettings;
 use gozler_core::index::repeats::EVENT_COPIES;
-use gozler_core::proto::CallerSees;
-use gozler_fileops::{DeleteWorkers, Engine, RingBlock, SpeedSettings};
+use gozler_fileops::Policy;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::time::Instant;
 
-/// The Index page's timer, which shows the service's latest state.
-const INDEX_TIMER: usize = 1;
-const INDEX_REFRESH_MS: u32 = 2_000;
-/// The Include page's timer, which asks for the preview's count once the
-/// person stops changing the settings for a moment.
-const PREVIEW_TIMER: usize = 2;
-const PREVIEW_DELAY_MS: u32 = 300;
+/// Shows the service's latest state while a page about it shows.
+const SERVICE_TIMER: usize = 1;
+const SERVICE_REFRESH_MS: u32 = 2_000;
+/// Asks for the count of the entries that the edited Include settings keep,
+/// once the person stops changing them for a moment.
+const COUNT_TIMER: usize = 2;
+const COUNT_DELAY_MS: u32 = 300;
 const WAIT_TIMER: usize = 3;
 const WAIT_POLL_MS: u32 = 250;
 /// The SSD wear page's timer, which shows the disk list with "Waiting…"
@@ -75,8 +74,23 @@ enum AfterSave {
     Close,
 }
 
+/// The save that runs.
+struct Saving {
+    /// When it began. A step that follows another keeps it, and so does the
+    /// save of what changed since OK, because the dialog waits for them as
+    /// one: with a new start, buttons disabled for a slow save would be
+    /// enabled and disabled again.
+    since: Instant,
+    step: Awaited,
+}
+
 enum Awaited {
-    Shortcut(Box<Applying>),
+    /// Registers the shortcuts, before the rest is applied.
+    Shortcut {
+        registration: PreparedShortcuts,
+        applying: Box<Applying>,
+        accepted: Instant,
+    },
     SignIn {
         id: Id,
         on: bool,
@@ -89,29 +103,129 @@ enum Awaited {
     Rebuild,
 }
 
+/// The values that OK or Apply captured, which later edits do not change.
 struct Applying {
-    registration: PreparedShortcuts,
     edited: SettingsValues,
     last: SettingsValues,
     after: AfterSave,
-    accepted: Instant,
 }
 
-/// The page's heading, which shows its name in semibold.
+/// The page's heading, which shows its name.
 fn heading(page: SettingsPage) -> ControlId {
     match page {
         SettingsPage::General => ControlId::GeneralHeading,
         SettingsPage::Search => ControlId::SearchHeading,
+        SettingsPage::Files => ControlId::FilesHeading,
         SettingsPage::ContextMenu => ControlId::ContextMenuHeading,
         SettingsPage::Keyboard => ControlId::KeyboardHeading,
-        SettingsPage::FileOperations => ControlId::FileOperationsSettingsHeading,
-        SettingsPage::Performance => ControlId::SpeedHeading,
-        SettingsPage::Index => ControlId::IndexHeading,
         SettingsPage::SsdWear => ControlId::SsdWearHeading,
-        SettingsPage::Include => ControlId::IncludeHeading,
+        SettingsPage::Index => ControlId::IndexHeading,
+        SettingsPage::Service => ControlId::ServiceHeading,
         SettingsPage::Visibility => ControlId::VisibilityHeading,
     }
 }
+
+/// The answer that each page about the service starts with: its icon, its
+/// title and its note.
+const ANSWERS: [(SettingsPage, [ControlId; 3]); 3] = [
+    (
+        SettingsPage::Index,
+        [
+            ControlId::IndexAnswerIcon,
+            ControlId::IndexAnswer,
+            ControlId::IndexAnswerNote,
+        ],
+    ),
+    (
+        SettingsPage::Service,
+        [
+            ControlId::ServiceAnswerIcon,
+            ControlId::ServiceAnswer,
+            ControlId::ServiceAnswerNote,
+        ],
+    ),
+    (
+        SettingsPage::Visibility,
+        [
+            ControlId::VisibilityAnswerIcon,
+            ControlId::VisibilityAnswer,
+            ControlId::VisibilityAnswerNote,
+        ],
+    ),
+];
+
+/// The shield before the note that a page's changes need an administrator.
+const ADMIN_ICONS: [(SettingsPage, ControlId); 2] = [
+    (SettingsPage::Index, ControlId::IndexAdminIcon),
+    (SettingsPage::Visibility, ControlId::VisibilityAdminIcon),
+];
+
+/// The controls that need the title before them to be understood: a check box
+/// or option button whose caption goes on from it, and a list. A screen reader
+/// reads the title as part of their name.
+const TITLED: [(SettingsPage, ControlId, &[ControlId]); 10] = [
+    (
+        SettingsPage::General,
+        ControlId::GeneralShow,
+        &[
+            ControlId::GeneralShowIcons,
+            ControlId::GeneralShowMemory,
+            ControlId::GeneralShowKeyBar,
+        ],
+    ),
+    (
+        SettingsPage::Search,
+        ControlId::SearchSelectGroup,
+        &[
+            ControlId::SearchSelectOnClick,
+            ControlId::SearchSelectOnActivate,
+        ],
+    ),
+    (
+        SettingsPage::Files,
+        ControlId::FilesSelectGroup,
+        &[ControlId::FilesSelectFiles, ControlId::FilesSelectFolders],
+    ),
+    (
+        SettingsPage::ContextMenu,
+        ControlId::ContextMenuHeading,
+        &[ControlId::ContextMenuItems],
+    ),
+    (
+        SettingsPage::ContextMenu,
+        ControlId::ContextMenuItemGroup,
+        &[
+            ControlId::ContextMenuShow,
+            ControlId::ContextMenuShowWithShift,
+            ControlId::ContextMenuHide,
+        ],
+    ),
+    (
+        SettingsPage::Keyboard,
+        ControlId::KeyboardCommandsGroup,
+        &[ControlId::KeyboardCommands],
+    ),
+    (
+        SettingsPage::Index,
+        ControlId::IndexHeading,
+        &[ControlId::IndexFolders],
+    ),
+    (
+        SettingsPage::Index,
+        ControlId::IndexLeaveOutGroup,
+        &[ControlId::IndexHidden, ControlId::IndexSystem],
+    ),
+    (
+        SettingsPage::Index,
+        ControlId::IndexAlsoGroup,
+        &[ControlId::IndexDatesCreated],
+    ),
+    (
+        SettingsPage::Visibility,
+        ControlId::VisibilityGroup,
+        &[ControlId::VisibilityEveryone, ControlId::VisibilityList],
+    ),
+];
 
 /// The value of [`SettingsValues`] that a control shows.
 type Field<T> = fn(&mut SettingsValues) -> &mut T;
@@ -161,44 +275,131 @@ const CHECK_BOXES: [(SettingsPage, ControlId, Field<bool>); 13] = [
     ),
 ];
 
-/// Each command of the Open with group's box, its Browse… button, its cue
-/// and the command it shows: the open commands, the External viewer, the
-/// Editor and the Comparison tool.
-const OPEN_COMMANDS: [(ControlId, ControlId, &str, Field<String>); 6] = [
+/// A drop-down list of a page and the setting it shows.
+#[derive(Clone, Copy)]
+struct DropDown {
+    page: SettingsPage,
+    control: ControlId,
+    names: fn(&Strings) -> Vec<String>,
+    /// The item that shows the setting.
+    place: fn(&Choices) -> usize,
+    /// Sets the setting to the item at an index, which outside the list
+    /// changes nothing.
+    choose: fn(&mut Choices, usize),
+}
+
+const DROP_DOWNS: [DropDown; 5] = [
+    DropDown {
+        page: SettingsPage::General,
+        control: ControlId::GeneralLanguage,
+        // Windows default, then the shipped languages as the Language menu
+        // lists them (DESIGN.md: Language).
+        names: |strings| {
+            let shipped = LANGUAGES
+                .iter()
+                .map(|language| without_access_key(&language.label(strings)));
+            std::iter::once(strings.text("settings_general.windows_default").to_owned())
+                .chain(shipped)
+                .collect()
+        },
+        // A saved tag that no longer ships shows as Windows default; it
+        // stays saved unless the person chooses.
+        place: |choices| choices.language.shipped().map_or(0, |index| index + 1),
+        choose: |choices, place| {
+            if place <= LANGUAGES.len() {
+                choices.language = LanguageChoice::at(place.checked_sub(1));
+            }
+        },
+    },
+    DropDown {
+        page: SettingsPage::General,
+        control: ControlId::GeneralTheme,
+        names: |strings| texts(strings, Theme::ALL.map(Theme::label)),
+        place: |choices| place_in(&Theme::ALL, choices.theme),
+        choose: |choices, place| choose_from(&Theme::ALL, place, &mut choices.theme),
+    },
+    DropDown {
+        page: SettingsPage::General,
+        control: ControlId::GeneralSizes,
+        names: |strings| texts(strings, SizeFormat::ALL.map(SizeFormat::label)),
+        place: |choices| place_in(&SizeFormat::ALL, choices.size_format),
+        choose: |choices, place| choose_from(&SizeFormat::ALL, place, &mut choices.size_format),
+    },
+    DropDown {
+        page: SettingsPage::General,
+        control: ControlId::GeneralDates,
+        names: |strings| texts(strings, DateFormat::ALL.map(DateFormat::label)),
+        place: |choices| place_in(&DateFormat::ALL, choices.date_format),
+        choose: |choices, place| choose_from(&DateFormat::ALL, place, &mut choices.date_format),
+    },
+    DropDown {
+        page: SettingsPage::Files,
+        control: ControlId::FilesPolicy,
+        names: |strings| policy_names(strings).map(str::to_owned).to_vec(),
+        place: |choices| place_in(&Policy::ALL, choices.copy_policy),
+        choose: |choices, place| choose_from(&Policy::ALL, place, &mut choices.copy_policy),
+    },
+];
+
+fn texts(strings: &Strings, keys: [&'static str; 3]) -> Vec<String> {
+    keys.map(|key| strings.text(key).to_owned()).to_vec()
+}
+
+/// The index of `value` in `all`, or 0 for a value that the list does not
+/// offer.
+fn place_in<T: PartialEq>(all: &[T], value: T) -> usize {
+    all.iter().position(|each| *each == value).unwrap_or(0)
+}
+
+fn choose_from<T: Copy>(all: &[T], place: usize, value: &mut T) {
+    if let Some(chosen) = all.get(place) {
+        *value = *chosen;
+    }
+}
+
+/// Each program box, its page, its Browse… button, its cue and the command
+/// it shows.
+const PROGRAMS: [(SettingsPage, ControlId, ControlId, &str, Field<String>); 6] = [
     (
-        ControlId::ContextMenuOpenFolders,
-        ControlId::ContextMenuOpenFoldersBrowse,
-        "settings_context_menu.cue_commander",
+        SettingsPage::Search,
+        ControlId::SearchOpenFolders,
+        ControlId::SearchOpenFoldersBrowse,
+        "settings_search.cue_commander",
         |v| &mut v.choices.open_folders,
     ),
     (
-        ControlId::ContextMenuOpenFiles,
-        ControlId::ContextMenuOpenFilesBrowse,
-        "settings_context_menu.cue_commander",
+        SettingsPage::Search,
+        ControlId::SearchOpenFiles,
+        ControlId::SearchOpenFilesBrowse,
+        "settings_search.cue_commander",
         |v| &mut v.choices.open_files,
     ),
     (
-        ControlId::ContextMenuOpenLocation,
-        ControlId::ContextMenuOpenLocationBrowse,
-        "settings_context_menu.cue_explorer",
+        SettingsPage::Search,
+        ControlId::SearchOpenLocation,
+        ControlId::SearchOpenLocationBrowse,
+        "settings_search.cue_explorer",
         |v| &mut v.choices.open_file_location,
     ),
     (
-        ControlId::ContextMenuExternalViewer,
-        ControlId::ContextMenuExternalViewerBrowse,
-        "settings_context_menu.cue_default",
+        SettingsPage::Files,
+        ControlId::FilesViewer,
+        ControlId::FilesViewerBrowse,
+        "settings_files.cue_default",
         |v| &mut v.choices.external_viewer,
     ),
     (
-        ControlId::ContextMenuEditor,
-        ControlId::ContextMenuEditorBrowse,
-        "settings_context_menu.cue_editor",
+        SettingsPage::Files,
+        ControlId::FilesEditor,
+        ControlId::FilesEditorBrowse,
+        "settings_files.cue_editor",
         |v| &mut v.choices.editor,
     ),
     (
-        ControlId::ContextMenuCompareTool,
-        ControlId::ContextMenuCompareToolBrowse,
-        "settings_context_menu.cue_compare",
+        SettingsPage::Files,
+        ControlId::FilesCompare,
+        ControlId::FilesCompareBrowse,
+        "settings_files.cue_compare",
         |v| &mut v.choices.compare_tool,
     ),
 ];
@@ -236,74 +437,25 @@ fn shortcut_control(mode: Mode) -> ControlId {
 /// The Include setting that a check box shows.
 type IncludeField = fn(&mut IndexSettings) -> &mut bool;
 
-/// Each check box of the Include page and the setting it shows.
-const INCLUDE_CHECK_BOXES: [(ControlId, IncludeField); 3] = [
-    (ControlId::IncludeNewDrives, |i| &mut i.include_new_drives),
-    (ControlId::IncludeHidden, |i| &mut i.exclude_hidden),
-    (ControlId::IncludeSystem, |i| &mut i.exclude_system),
+/// Each check box of the Index page and the setting it shows.
+const INCLUDE_CHECK_BOXES: [(ControlId, IncludeField); 4] = [
+    (ControlId::IndexNewDrives, |i| &mut i.include_new_drives),
+    (ControlId::IndexHidden, |i| &mut i.exclude_hidden),
+    (ControlId::IndexSystem, |i| &mut i.exclude_system),
+    (ControlId::IndexDatesCreated, |i| &mut i.dates_created),
 ];
 
-/// The Include page's controls that change the settings, which are
-/// disabled while the service gives none.
-const INCLUDE_CONTROLS: [ControlId; 7] = [
-    ControlId::IncludeFolders,
-    ControlId::IncludeModify,
-    ControlId::IncludeNewDrives,
-    ControlId::IncludeNames,
-    ControlId::IncludeHidden,
-    ControlId::IncludeSystem,
-    ControlId::IncludeRestore,
-];
-
-/// The speed setting that a control of the File operations page shows.
-type SpeedField<T> = fn(&mut SpeedSettings) -> &mut T;
-
-/// The File operations page's number boxes and the number each shows.
-const SPEED_NUMBERS: [(ControlId, SpeedNumber); 9] = [
-    (ControlId::SpeedLargeFileLimit, SpeedNumber::LargeFileLimit),
-    (ControlId::SpeedWorkersSsd, SpeedNumber::WorkersSsd),
-    (ControlId::SpeedWorkersUsb, SpeedNumber::WorkersUsb),
-    (
-        ControlId::SpeedWorkersHardDisk,
-        SpeedNumber::WorkersHardDisk,
-    ),
-    (ControlId::SpeedWorkersShare, SpeedNumber::WorkersShare),
-    (
-        ControlId::SpeedRingSsdInFlight,
-        SpeedNumber::RingSsdInFlight,
-    ),
-    (
-        ControlId::SpeedRingHardDiskInFlight,
-        SpeedNumber::RingHardDiskInFlight,
-    ),
-    (
-        ControlId::SpeedRingHardDiskBuffer,
-        SpeedNumber::RingHardDiskBuffer,
-    ),
-    (ControlId::SpeedDeleteWorkers, SpeedNumber::DeleteWorkers),
-];
-
-/// The File operations page's engine lists, the name each gives the
-/// Windows copy function, and the setting each shows.
-const SPEED_ENGINES: [(ControlId, &str, SpeedField<Engine>); 2] = [
-    (
-        ControlId::SpeedLargeBetweenSsds,
-        "settings_file_operations.engine_windows_unbuffered",
-        |s| &mut s.large_between_ssds,
-    ),
-    (
-        ControlId::SpeedHardDisk,
-        "settings_file_operations.engine_windows",
-        |s| &mut s.hard_disk,
-    ),
-];
-
-/// The File operations page's block size lists and the block each shows.
-const SPEED_BLOCKS: [(ControlId, SpeedField<RingBlock>); 2] = [
-    (ControlId::SpeedRingSsdBlock, |s| &mut s.ring_ssd.block),
-    (ControlId::SpeedRingHardDiskBlock, |s| {
-        &mut s.ring_hard_disk.block
-    }),
+/// The Index page's controls that change the settings, which are disabled
+/// while the service gives none.
+const INCLUDE_CONTROLS: [ControlId; 8] = [
+    ControlId::IndexFolders,
+    ControlId::IndexModify,
+    ControlId::IndexNewDrives,
+    ControlId::IndexHidden,
+    ControlId::IndexSystem,
+    ControlId::IndexNames,
+    ControlId::IndexDatesCreated,
+    ControlId::IndexRestore,
 ];
 
 /// Each line of the SSD wear page's alarm: its check box, its number box
@@ -348,18 +500,14 @@ const WEAR_LINES: [(WearLine, ControlId, ControlId, &str); 6] = [
 ];
 
 /// Each page's Reset.
-const RESTORE: [(SettingsPage, ControlId); 8] = [
+const RESTORE: [(SettingsPage, ControlId); 7] = [
     (SettingsPage::General, ControlId::GeneralRestore),
     (SettingsPage::Search, ControlId::SearchRestore),
+    (SettingsPage::Files, ControlId::FilesRestore),
     (SettingsPage::ContextMenu, ControlId::ContextMenuRestore),
     (SettingsPage::Keyboard, ControlId::KeyboardRestore),
-    (
-        SettingsPage::FileOperations,
-        ControlId::FileOperationsRestore,
-    ),
-    (SettingsPage::Performance, ControlId::SpeedRestore),
     (SettingsPage::SsdWear, ControlId::SsdWearRestore),
-    (SettingsPage::Include, ControlId::IncludeRestore),
+    (SettingsPage::Index, ControlId::IndexRestore),
 ];
 
 fn is(id: u16, control: ControlId) -> bool {
@@ -377,6 +525,49 @@ fn focus_off(dialog: Hwnd, control: Hwnd) {
     }
 }
 
+/// A page's table: its list, and the tooltip of each of its rows.
+struct Table<const N: usize> {
+    list: CellList<N>,
+    tips: RefCell<Vec<String>>,
+}
+
+impl<const N: usize> Table<N> {
+    fn new(list: CellList<N>) -> Table<N> {
+        Table {
+            list,
+            tips: RefCell::default(),
+        }
+    }
+
+    fn update(&self, rows: Vec<TableRow<N>>) {
+        let (cells, tips) = rows.into_iter().map(|row| (row.cells, row.tip)).unzip();
+        self.tips.replace(tips);
+        self.list.update(cells);
+    }
+
+    /// Draws its icons again, when icons are shown or hidden or the system
+    /// colours or the DPI change.
+    fn redraw_icons(&self) {
+        self.list.set_icons();
+    }
+
+    fn tip(&self, row: usize) -> Option<String> {
+        self.tips
+            .borrow()
+            .get(row)
+            .filter(|tip| !tip.is_empty())
+            .cloned()
+    }
+}
+
+/// A page that showed at least once.
+struct Page {
+    hwnd: Hwnd,
+    /// Its tooltip, when it has one; those of the answer and the fix buttons
+    /// follow the service.
+    tips: OnceCell<Tooltip>,
+}
+
 /// The Settings dialog (DESIGN.md: Settings dialog).
 pub(super) struct SettingsDialog<'a> {
     main: &'a MainWindow,
@@ -388,9 +579,9 @@ pub(super) struct SettingsDialog<'a> {
     /// showed. A page is made then, not when the dialog opens, so the
     /// dialog shows without waiting for every page's controls; the draft
     /// holds the values of a page not made yet.
-    pages: [Cell<Option<Hwnd>>; SettingsPage::ALL.len()],
-    /// The pages' heading fonts, which live until the dialog ends, because
-    /// `WM_SETFONT` does not take ownership.
+    pages: [OnceCell<Page>; SettingsPage::ALL.len()],
+    /// The fonts of the pages' titles, which live until the dialog ends,
+    /// because `WM_SETFONT` does not take ownership.
     fonts: RefCell<Vec<Font>>,
     /// The one width of the push buttons, which a page made later gets.
     button_width: Cell<Option<Px>>,
@@ -402,14 +593,19 @@ pub(super) struct SettingsDialog<'a> {
     commands: RefCell<Vec<CommandRow>>,
     /// `None` while the commands show in the menus' order.
     command_sort: Cell<Option<HeaderSort>>,
-    /// What the Index page shows, so a refresh sets only what changed.
-    index: RefCell<Option<IndexCaptions>>,
-    /// The rows that Folders Gozler indexes shows, whose tooltips list the
-    /// full paths of the folders left out.
-    include_rows: RefCell<Vec<SummaryRow>>,
-    /// What the Visibility page's line says, so a refresh sets it only when
-    /// it changed.
-    seen: RefCell<String>,
+    /// The Context menu page's items, once the page is made, as the tables
+    /// below.
+    items: OnceCell<Table<2>>,
+    /// The item that the Context menu page's option buttons set, an index in
+    /// [`ContextItem::all`]: the one selected last, because a click below the
+    /// rows leaves none selected.
+    item: Cell<usize>,
+    /// The Index page's drives and folders.
+    folders: OnceCell<Table<4>>,
+    /// The Service page's programs.
+    programs: OnceCell<Table<5>>,
+    /// The accounts that the Visibility page lists.
+    accounts: OnceCell<Table<2>>,
     /// Whether the dialog is setting its controls, whose notifications then
     /// change nothing.
     filling: Cell<bool>,
@@ -425,13 +621,7 @@ pub(super) struct SettingsDialog<'a> {
     resets: Cell<bool>,
     /// Accepted settings work keeps its captured edits and continuation while
     /// the dialog remains usable; its command buttons wait for acknowledgment.
-    saving: RefCell<Option<Awaited>>,
-    /// When the dialog first saw the save that runs, a step that follows
-    /// another included ([`Self::saving_for`]).
-    saving_since: Cell<Option<Instant>>,
-    /// The Drives and service page's tooltip, whose fix buttons' tips
-    /// follow their fix.
-    index_tips: OnceCell<Tooltip>,
+    saving: RefCell<Option<Saving>>,
     /// The pages' font and its bold form, for the captions that the search
     /// finds; they outlive the dialog's controls.
     highlight: OnceCell<(Font, Font)>,
@@ -463,17 +653,17 @@ impl<'a> SettingsDialog<'a> {
             shown: Cell::new(None),
             commands: RefCell::new(Vec::new()),
             command_sort: Cell::new(None),
-            index: RefCell::new(None),
-            include_rows: RefCell::new(Vec::new()),
-            seen: RefCell::new(String::new()),
+            items: OnceCell::new(),
+            item: Cell::new(0),
+            folders: OnceCell::new(),
+            programs: OnceCell::new(),
+            accounts: OnceCell::new(),
             filling: Cell::new(false),
             balloon: OnceCell::new(),
             note: RefCell::new(None),
             capture: Cell::new(None),
             resets: Cell::new(false),
             saving: RefCell::new(None),
-            saving_since: Cell::new(None),
-            index_tips: OnceCell::new(),
             highlight: OnceCell::new(),
             status: OnceCell::new(),
             status_widths: OnceCell::new(),
@@ -539,9 +729,22 @@ impl<'a> SettingsDialog<'a> {
         IconList::of_dialog(dialog, ControlId::SettingsPages.id())
     }
 
+    /// The place in `pages` of `page`.
+    fn slot(&self, page: SettingsPage) -> &OnceCell<Page> {
+        let index = (SettingsPage::ALL.iter())
+            .position(|each| *each == page)
+            .expect("ALL holds every page");
+        &self.pages[index]
+    }
+
+    /// The window of `page`, once it was made.
     fn page(&self, page: SettingsPage) -> Option<Hwnd> {
-        let index = SettingsPage::ALL.iter().position(|p| *p == page)?;
-        self.pages[index].get()
+        self.slot(page).get().map(|page| page.hwnd)
+    }
+
+    /// The tooltip of `page`.
+    fn tips(&self, page: SettingsPage) -> Option<Tooltip> {
+        self.slot(page).get()?.tips.get().copied()
     }
 
     fn control(&self, page: SettingsPage, control: ControlId) -> Option<Hwnd> {
@@ -559,32 +762,8 @@ impl<'a> SettingsDialog<'a> {
         )
     }
 
-    fn language_list(&self) -> Option<DropDownList> {
-        DropDownList::of_dialog(
-            self.page(SettingsPage::General)?,
-            ControlId::GeneralLanguage.id(),
-        )
-    }
-
-    fn theme_list(&self) -> Option<DropDownList> {
-        DropDownList::of_dialog(
-            self.page(SettingsPage::General)?,
-            ControlId::GeneralTheme.id(),
-        )
-    }
-
-    fn size_list(&self) -> Option<DropDownList> {
-        DropDownList::of_dialog(
-            self.page(SettingsPage::General)?,
-            ControlId::GeneralSizes.id(),
-        )
-    }
-
-    fn date_list(&self) -> Option<DropDownList> {
-        DropDownList::of_dialog(
-            self.page(SettingsPage::General)?,
-            ControlId::GeneralDates.id(),
-        )
+    fn drop_down(&self, page: SettingsPage, control: ControlId) -> Option<DropDownList> {
+        DropDownList::of_dialog(self.page(page)?, control.id())
     }
 
     fn command_list(&self) -> Option<ReportList> {
@@ -616,7 +795,10 @@ impl<'a> SettingsDialog<'a> {
         }
         let mut values = self.draft.borrow().edited.clone();
         self.filling(|| match page {
-            SettingsPage::General | SettingsPage::Search | SettingsPage::SsdWear => {
+            SettingsPage::General
+            | SettingsPage::Search
+            | SettingsPage::Files
+            | SettingsPage::SsdWear => {
                 for (on, control, value) in CHECK_BOXES {
                     if on == page
                         && let Some(check_box) = self.check_box(page, control)
@@ -624,104 +806,46 @@ impl<'a> SettingsDialog<'a> {
                         check_box.set_checked(*value(&mut values));
                     }
                 }
-                if page == SettingsPage::General {
+                for (on, control, _, _, command) in PROGRAMS {
+                    if on == page
+                        && let Some(edit) = self.control(page, control)
+                    {
+                        edit.set_text(command(&mut values));
+                    }
+                }
+                for each in DROP_DOWNS {
+                    if each.page == page
+                        && let Some(list) = self.drop_down(page, each.control)
+                    {
+                        list.select((each.place)(&values.choices));
+                    }
+                }
+                if page == SettingsPage::Files {
                     for (control, checked) in [
-                        (
-                            ControlId::GeneralSelectFiles,
-                            !values.choices.select_folders,
-                        ),
-                        (
-                            ControlId::GeneralSelectFolders,
-                            values.choices.select_folders,
-                        ),
+                        (ControlId::FilesSelectFiles, !values.choices.select_folders),
+                        (ControlId::FilesSelectFolders, values.choices.select_folders),
                     ] {
                         if let Some(button) = self.check_box(page, control) {
                             button.set_checked(checked);
                         }
                     }
-                    if let Some(list) = self.language_list() {
-                        // A saved tag that no longer ships shows as Windows
-                        // default; it stays saved unless the person chooses.
-                        let place = values.choices.language.shipped();
-                        list.select(place.map_or(0, |index| index + 1));
-                    }
-                    let theme = values.choices.theme;
-                    let place = Theme::ALL.iter().position(|each| *each == theme);
-                    if let (Some(list), Some(place)) = (self.theme_list(), place) {
-                        list.select(place);
-                    }
-                    let format = values.choices.size_format;
-                    let place = SizeFormat::ALL.iter().position(|each| *each == format);
-                    if let (Some(list), Some(place)) = (self.size_list(), place) {
-                        list.select(place);
-                    }
-                    let format = values.choices.date_format;
-                    let place = DateFormat::ALL.iter().position(|each| *each == format);
-                    if let (Some(list), Some(place)) = (self.date_list(), place) {
-                        list.select(place);
-                    }
+                    self.show_policy_note(values.choices.copy_policy);
                 }
                 if page == SettingsPage::SsdWear {
                     self.fill_wear(&values.choices.wear_alarm);
                     self.show_wear_note();
                 }
             }
-            SettingsPage::ContextMenu => self.fill_context_menu(&mut values),
+            SettingsPage::ContextMenu => self.fill_context_menu(&values.choices.context_menu),
             SettingsPage::Keyboard => {
                 self.show_shortcut();
                 self.fill_commands(self.selected_command());
             }
-            SettingsPage::FileOperations => {
-                if let Some(list) = self.file_operations_list(ControlId::SpeedTransfers) {
-                    list.select((values.choices.transfers_per_device.get() - 1) as usize);
-                }
-                if let Some(list) = self.file_operations_list(ControlId::FileOperationsPolicy) {
-                    let selected = gozler_fileops::Policy::ALL
-                        .iter()
-                        .position(|policy| *policy == values.choices.copy_policy)
-                        .unwrap_or(0);
-                    list.select(selected);
-                }
-            }
-            SettingsPage::Performance => self.fill_speed(&values.choices.speed),
-            SettingsPage::Index => self.fill_dates_created(values.include.as_ref()),
-            SettingsPage::Include => self.fill_include(values.include.as_mut()),
+            SettingsPage::Index => self.fill_include(values.include.as_mut()),
+            // It holds no setting: `refresh_service` shows all of it.
+            SettingsPage::Service => {}
             SettingsPage::Visibility => self.fill_visibility(None),
         });
-    }
-
-    /// Sets the Performance page's controls from `speed`.
-    fn fill_speed(&self, speed: &Speed) {
-        self.draft.borrow_mut().speed_shown();
-        self.show_preset(speed.preset);
-        let page = SettingsPage::Performance;
-        let mut settings = speed.settings();
-        for (control, number) in SPEED_NUMBERS {
-            if let Some(edit) = self.control(page, control) {
-                edit.set_text(&number.get(&settings).to_string());
-            }
-        }
-        let per_processor = settings.delete_workers == DeleteWorkers::PerProcessor;
-        if let Some(check_box) = self.check_box(page, ControlId::SpeedPerProcessor) {
-            check_box.set_checked(per_processor);
-        }
-        if let Some(edit) = self.control(page, ControlId::SpeedDeleteWorkers) {
-            edit.set_enabled(!per_processor);
-        }
-        for (control, _, engine) in SPEED_ENGINES {
-            let shown = *engine(&mut settings);
-            let place = ENGINES.iter().position(|each| *each == shown);
-            if let (Some(list), Some(place)) = (self.speed_list(control), place) {
-                list.select(place);
-            }
-        }
-        for (control, block) in SPEED_BLOCKS {
-            let shown = *block(&mut settings);
-            let place = ring_blocks().position(|each| each == shown);
-            if let (Some(list), Some(place)) = (self.speed_list(control), place) {
-                list.select(place);
-            }
-        }
     }
 
     /// Sets the SSD wear page's alarm lines from `alarm`: each check box, and
@@ -741,115 +865,74 @@ impl<'a> SettingsDialog<'a> {
         }
     }
 
-    /// Selects `preset` in the Speed settings list, with the sentence under
-    /// it that says what it does.
-    fn show_preset(&self, preset: SpeedPreset) {
-        let place = SpeedPreset::ALL.iter().position(|each| *each == preset);
-        if let (Some(list), Some(place)) = (self.speed_list(ControlId::SpeedPreset), place) {
-            list.select(place);
+    /// The note beside the policy, which only Update changed files needs,
+    /// because its name does not say that it replaces newer files.
+    fn show_policy_note(&self, policy: Policy) {
+        if let Some(note) = self.control(SettingsPage::Files, ControlId::FilesPolicyNote) {
+            note.set_text(match policy {
+                Policy::UpdateChanged => self.strings.text("settings_files.newer_note"),
+                _ => "",
+            });
         }
-        if let Some(label) = self.control(SettingsPage::Performance, ControlId::SpeedDescription) {
-            label.set_text(self.strings.text(preset.texts().1));
-        }
-    }
-
-    fn file_operations_list(&self, control: ControlId) -> Option<DropDownList> {
-        DropDownList::of_dialog(self.page(SettingsPage::FileOperations)?, control.id())
-    }
-
-    fn speed_list(&self, control: ControlId) -> Option<DropDownList> {
-        DropDownList::of_dialog(self.page(SettingsPage::Performance)?, control.id())
-    }
-
-    /// Changes one of the Performance page's values, which makes its
-    /// choice Custom.
-    fn change_speed(&self, change: impl FnOnce(&mut SpeedSettings)) {
-        let preset = {
-            let speed = &mut self.draft.borrow_mut().edited.choices.speed;
-            speed.change(change);
-            speed.preset
-        };
-        self.show_preset(preset);
     }
 
     /// The first number box whose text its range refuses, with its page and
     /// the message that says the range; such a box is refused when OK or
     /// Apply is pressed (DESIGN.md: Dialogs).
     fn read_numbers(&self) -> Result<(), (SettingsPage, ControlId, String)> {
-        let Some((number, range)) = self.draft.borrow().refused() else {
+        let Some(line) = self.draft.borrow().refused() else {
             return Ok(());
         };
-        let (page, control) = match number {
-            NumberBox::Speed(number) => {
-                let control = (SPEED_NUMBERS.into_iter())
-                    .find_map(|(control, each)| (each == number).then_some(control))
-                    .expect("every speed number has its box");
-                (SettingsPage::Performance, control)
-            }
-            NumberBox::Wear(line) => {
-                let control = (WEAR_LINES.into_iter())
-                    .find_map(|(each, _, control, _)| (each == line).then_some(control))
-                    .expect("every wear line has its box");
-                (SettingsPage::SsdWear, control)
-            }
-        };
+        let control = (WEAR_LINES.into_iter())
+            .find_map(|(each, _, control, _)| (each == line).then_some(control))
+            .expect("every wear line has its box");
+        let range = line.range();
         let message = self.strings.format(
-            "settings_file_operations.out_of_range",
-            &[&range.min.to_string(), &range.max.to_string()],
+            "settings_ssd_wear.out_of_range",
+            &[&range.start().to_string(), &range.end().to_string()],
         );
-        Err((page, control, message))
+        Err((SettingsPage::SsdWear, control, message))
     }
 
-    /// The item that the Context menu page's list selects.
-    fn selected_context_item(&self) -> Option<ContextItem> {
-        let list = ListBox::of_dialog(
-            self.page(SettingsPage::ContextMenu)?,
-            ControlId::ContextMenuItems.id(),
-        )?;
-        ContextItem::all().get(list.selected()?).copied()
-    }
-
-    /// Sets the Context menu page's controls from `values`: the open
-    /// commands, and the group of the item that its list selects.
-    fn fill_context_menu(&self, values: &mut SettingsValues) {
-        for (control, _, _, command) in OPEN_COMMANDS {
-            if let Some(edit) = self.control(SettingsPage::ContextMenu, control) {
-                edit.set_text(command(values));
-            }
-        }
-        let (Some(item), Some(page)) = (
-            self.selected_context_item(),
-            self.page(SettingsPage::ContextMenu),
-        ) else {
+    /// Sets the Context menu page's list and the option buttons of its item
+    /// from `menu`.
+    fn fill_context_menu(&self, menu: &ContextMenu) {
+        let (Some(table), Some(page)) = (self.items.get(), self.page(SettingsPage::ContextMenu))
+        else {
             return;
         };
-        if let Some(group) = dialog::item(page, ControlId::ContextMenuItemGroup.id()) {
-            group.set_text(&without_access_key(self.strings.text(item.label())));
+        let items = ContextItem::all();
+        let name = |item: ContextItem| without_access_key(self.strings.text(item.label()));
+        let rows = (items.iter())
+            .map(|&item| TableRow {
+                cells: [
+                    (None, name(item)),
+                    captions::visibility_cell(&self.strings, menu.visibility(item)),
+                ],
+                tip: String::new(),
+            })
+            .collect();
+        table.update(rows);
+        if table.list.selected().is_none() {
+            table.list.select(Some(self.item.get()));
         }
-        let visibility = values.choices.context_menu.visibility(item);
+        let item = items[self.item.get()];
+        if let Some(group) = dialog::item(page, ControlId::ContextMenuItemGroup.id()) {
+            group.set_text(&format!("{}:", name(item)));
+        }
+        self.name_controls(SettingsPage::ContextMenu);
         for (control, shown) in VISIBILITY_BUTTONS {
             if let Some(button) = CheckBox::of_dialog(page, control.id()) {
-                button.set_checked(shown == visibility);
+                button.set_checked(shown == menu.visibility(item));
             }
         }
     }
 
-    /// Sets Dates created from `include`; without it, the service gave no
-    /// settings, so it is disabled.
-    fn fill_dates_created(&self, include: Option<&IndexSettings>) {
-        if let Some(control) = self.control(SettingsPage::Index, ControlId::IndexDatesCreated) {
-            control.set_enabled(include.is_some());
-        }
-        if let Some(check_box) = self.check_box(SettingsPage::Index, ControlId::IndexDatesCreated) {
-            check_box.set_checked(include.is_some_and(|i| i.dates_created));
-        }
-    }
-
-    /// Sets the Include page's controls from `include`; without it, the
-    /// service gave no settings, so they are disabled.
+    /// Sets the Index page's controls from `include`; without it, the service
+    /// gave no settings, so they are disabled.
     fn fill_include(&self, include: Option<&mut IndexSettings>) {
         for control in INCLUDE_CONTROLS {
-            if let Some(control) = self.control(SettingsPage::Include, control) {
+            if let Some(control) = self.control(SettingsPage::Index, control) {
                 control.set_enabled(include.is_some());
             }
         }
@@ -857,46 +940,64 @@ impl<'a> SettingsDialog<'a> {
             return;
         };
         for (control, value) in INCLUDE_CHECK_BOXES {
-            if let Some(check_box) = self.check_box(SettingsPage::Include, control) {
+            if let Some(check_box) = self.check_box(SettingsPage::Index, control) {
                 check_box.set_checked(*value(include));
             }
         }
-        if let Some(edit) = self.control(SettingsPage::Include, ControlId::IncludeNames) {
+        if let Some(edit) = self.control(SettingsPage::Index, ControlId::IndexNames) {
             edit.set_text(&include.excluded_names);
         }
-        self.refresh_include_rows(include);
     }
 
-    fn refresh_include_rows(&self, include: &IndexSettings) {
-        self.main.settings.take_include_summary_changed();
-        let Some(list) = self.include_folders() else {
+    /// Shows the service's latest state on the shown page, when it is about
+    /// the service; `show_page` calls this before a hidden one shows. The
+    /// controls take only what changed, because the memory and the entry
+    /// counts change at nearly every refresh.
+    fn refresh_service(&self, dialog: Hwnd) {
+        self.adopt_include();
+        match self.shown.get() {
+            Some(SettingsPage::Index) => {
+                let after = self.after_ok();
+                let (answer, note) =
+                    (self.main.settings).service_pages(self.main, &self.strings, |pages| {
+                        (pages.index_answer(after), pages.dates_created_note())
+                    });
+                self.show_answer(SettingsPage::Index, &answer);
+                if let Some(control) =
+                    self.control(SettingsPage::Index, ControlId::IndexDatesCreatedNote)
+                {
+                    control.set_text(&note);
+                }
+                self.show_folders();
+                self.update_rebuild(dialog);
+            }
+            Some(SettingsPage::Service) => self.show_service(dialog),
+            Some(SettingsPage::Visibility) => {
+                let answer =
+                    (self.main.settings)
+                        .service_pages(self.main, &self.strings, |pages| pages.visibility_answer());
+                self.show_answer(SettingsPage::Visibility, &answer);
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the Include settings once the service gives them, when the
+    /// dialog opened without them.
+    fn adopt_include(&self) {
+        let missing = self.draft.borrow().edited.include.is_none();
+        if !missing {
             return;
-        };
-        let drives = self.main.settings.include_drives(self.main, include);
-        let rows = self
-            .main
-            .settings
-            .include_summary(self.main, &self.strings, &drives, include);
-        let cells: Vec<[String; 3]> = rows.iter().map(|row| row.cells.clone()).collect();
-        let shown = self.include_rows.replace(rows);
-        let shown: Vec<[String; 3]> = shown.into_iter().map(|row| row.cells).collect();
-        list.update_rows(&shown, &cells);
+        }
+        if let Some(applied) = self.main.settings.applied_include(self.main) {
+            self.draft.borrow_mut().include_arrived(applied);
+            self.fill(SettingsPage::Index);
+        }
     }
 
-    /// The Include page's list of the indexed folders.
-    fn include_folders(&self) -> Option<ReportList> {
-        self.page(SettingsPage::Include)
-            .and_then(|page| ReportList::of_dialog(page, ControlId::IncludeFolders.id()))
-    }
-
-    /// Shows the preview line: the entries indexed now and, after OK, the
-    /// service's count of the edited settings (DESIGN.md: The Include
-    /// page).
-    fn show_preview(&self) {
-        self.main.settings.take_include_preview_changed();
-        let Some(label) = self.control(SettingsPage::Include, ControlId::IncludePreview) else {
-            return;
-        };
+    /// What the index holds once the edited settings apply: the service's
+    /// count of them (DESIGN.md: The Index page).
+    fn after_ok(&self) -> AfterOk {
         let (edited, applied) = {
             let draft = self.draft.borrow();
             (
@@ -905,49 +1006,102 @@ impl<'a> SettingsDialog<'a> {
             )
         };
         let (Some(edited), Some(applied)) = (edited, applied) else {
-            // The service's state or failure, as the Index page says it.
-            label.set_text(&self.main.settings.index_captions(self.main).service);
-            return;
+            return AfterOk::Unchanged;
         };
-        let now = self.main.settings.indexed_entries(self.main);
-        let after = if edited == applied {
-            AfterOk::Counted(now)
-        } else if !self.counts_included() {
-            AfterOk::NotCounted
-        } else {
-            match self.main.settings.included_count(self.main) {
-                Some(Ok(entries)) => AfterOk::Counted(entries),
-                Some(Err(failure)) => {
-                    label.set_text(&failure_text(&self.strings, &failure));
-                    return;
+        if edited == applied {
+            return AfterOk::Unchanged;
+        }
+        if !self.counts_included() {
+            return AfterOk::NotCounted;
+        }
+        match self.main.settings.included_count(self.main) {
+            Some(Ok(entries)) => {
+                let volumes = self.main.settings.connected_volumes(self.main);
+                let volumes: Vec<&str> = volumes.iter().map(String::as_str).collect();
+                AfterOk::Counted {
+                    entries,
+                    adds: edited.adds_to(&applied, &volumes),
                 }
-                None => AfterOk::Counting,
             }
-        };
-        let volumes = self.main.settings.connected_volumes(self.main);
-        let volumes: Vec<&str> = volumes.iter().map(String::as_str).collect();
-        let adds = edited.adds_to(&applied, &volumes);
-        let text = self
-            .main
-            .settings
-            .include_preview(self.main, &self.strings, now, after, adds);
-        label.set_text(&text);
+            Some(Err(failure)) => AfterOk::Failed(failure),
+            None => AfterOk::Counting,
+        }
     }
 
-    /// The Include settings changed: the preview asks the service for a new
-    /// count once the person stops changing them for a moment.
+    /// Shows `answer` on `page`, its icon in the system colours of now. The
+    /// icon shows also while icons are hidden, because it says something that
+    /// the text beside it does not.
+    fn show_answer(&self, page: SettingsPage, answer: &Answer) {
+        let Some(hwnd) = self.page(page) else {
+            return;
+        };
+        let Some((_, [icon, title, note])) = ANSWERS.into_iter().find(|(each, _)| *each == page)
+        else {
+            return;
+        };
+        for (control, text) in [(title, &answer.title), (note, &answer.note)] {
+            if let Some(control) = dialog::item(hwnd, control.id()) {
+                control.set_text(text);
+                if let Some(tips) = self.tips(page) {
+                    tips.set(control, &answer.tip);
+                }
+            }
+        }
+        if let Some(label) = GlyphLabel::of_dialog(hwnd, icon.id()) {
+            let (glyph, tone) = answer.icon;
+            label.show_colored(glyph, icon::LARGE.to_px(hwnd.dpi()), tone_color(tone));
+        }
+    }
+
+    /// Draws `page`'s administrator shield as [`Self::show_answer`] draws the
+    /// answer's icon.
+    fn show_admin_icon(&self, page: SettingsPage) {
+        let Some(hwnd) = self.page(page) else {
+            return;
+        };
+        for (each, shield) in ADMIN_ICONS {
+            if each == page
+                && let Some(label) = GlyphLabel::of_dialog(hwnd, shield.id())
+            {
+                label.show_glyph(Glyph::Shield, icon::TEXT_HEIGHT.to_px(hwnd.dpi()));
+            }
+        }
+    }
+
+    /// Lists the drives with their state, and what the edited settings leave
+    /// out of each.
+    fn show_folders(&self) {
+        let include = self.draft.borrow().edited.include.clone();
+        let (Some(table), Some(include)) = (self.folders.get(), include) else {
+            return;
+        };
+        let drives = self.main.settings.include_drives(self.main, &include);
+        let rows = (self.main.settings).service_pages(self.main, &self.strings, |pages| {
+            pages.folders(&drives, &include)
+        });
+        self.filling(|| table.update(rows));
+    }
+
+    /// The Include settings changed: shows them, and asks the service for a
+    /// new count once the person stops changing them for a moment.
     fn include_changed(&self, dialog: Hwnd) {
         self.main
             .settings
             .forget_included_count(self.main, self.window);
-        self.show_preview();
-        dialog.set_timer(PREVIEW_TIMER, PREVIEW_DELAY_MS);
+        self.refresh_service(dialog);
+        dialog.set_timer(COUNT_TIMER, COUNT_DELAY_MS);
+    }
+
+    /// Whether the service counts edited Include settings for this person.
+    fn counts_included(&self) -> bool {
+        (self.main.settings)
+            .service_pages(self.main, &self.strings, |pages| pages.counts_included())
     }
 
     /// Asks the service to count the edited Include settings, unless they
     /// are the applied ones, whose count is the index's.
-    fn count_preview(&self, dialog: Hwnd) {
-        dialog.kill_timer(PREVIEW_TIMER);
+    fn count_included(&self, dialog: Hwnd) {
+        dialog.kill_timer(COUNT_TIMER);
         let (edited, applied) = {
             let draft = self.draft.borrow();
             (
@@ -963,13 +1117,6 @@ impl<'a> SettingsDialog<'a> {
         }
     }
 
-    /// Whether to ask the service to count the entries that edited Include
-    /// settings keep: not for a filtered user, whom it refuses. Any other
-    /// refusal or failure shows as the count's failure.
-    fn counts_included(&self) -> bool {
-        self.main.settings.caller_sees(self.main) != Some(CallerSees::Filtered)
-    }
-
     /// Modify… opens Indexed folders, whose OK puts its choices on the page.
     fn modify_folders(&self, dialog: Hwnd) {
         let Some(include) = self.draft.borrow().edited.include.clone() else {
@@ -981,30 +1128,39 @@ impl<'a> SettingsDialog<'a> {
         let ended = dialog::run_modal(dialog, DialogId::IndexedFolders, &captions, &state);
         if matches!(ended, Ok(DialogEnd::Ok)) {
             self.draft.borrow_mut().edited.include = Some(state.into_settings());
-            self.fill(SettingsPage::Include);
+            self.fill(SettingsPage::Index);
             self.include_changed(dialog);
         }
     }
 
-    /// Saves the captured service settings; later edits remain in the
-    /// draft.
-    fn save_service(&self, service: Option<ServiceChanges>, after: AfterSave) -> bool {
+    /// Makes `step` the one whose answer the dialog awaits. It belongs to the
+    /// save that began at `since`, or begins one.
+    fn await_step(&self, step: Awaited, since: Option<Instant>) {
+        let since = since.unwrap_or_else(Instant::now);
+        self.saving.replace(Some(Saving { since, step }));
+    }
+
+    /// Saves the captured service settings, as a step of the save that began
+    /// at `since`, if one did; later edits remain in the draft.
+    fn save_service(
+        &self,
+        service: Option<ServiceChanges>,
+        after: AfterSave,
+        since: Option<Instant>,
+    ) -> bool {
         let Some(service) = service else {
             return false;
         };
-        self.saving
-            .replace(Some(Awaited::Service(service.clone(), after)));
+        self.await_step(Awaited::Service(service.clone(), after), since);
         self.main
             .settings
             .run_as_administrator(self.main, self.window, Elevated::Save(service));
         true
     }
 
-    fn visibility_list(&self) -> Option<ReportList> {
-        ReportList::of_dialog(
-            self.page(SettingsPage::Visibility)?,
-            ControlId::VisibilityList.id(),
-        )
+    /// The row of the account that the Visibility page's list selects.
+    fn selected_account(&self) -> Option<usize> {
+        self.accounts.get()?.list.selected()
     }
 
     /// Sets the Visibility page's controls from the edited list, with the
@@ -1028,24 +1184,28 @@ impl<'a> SettingsDialog<'a> {
         {
             self.filling(|| check.set_checked(everyone));
         }
+        let readable = sids.is_some();
         let sids = sids.unwrap_or_default();
-        let rows: Vec<[String; 1]> = (self.main.settings)
-            .account_rows(self.main, &self.strings, &sids)
-            .into_iter()
-            .map(|row| [row])
-            .collect();
-        if let Some(list) = self.visibility_list() {
-            self.filling(|| list.set_rows(&rows, selected));
+        let rows = (self.main.settings).account_rows(self.main, &self.strings, &sids);
+        if let Some(table) = self.accounts.get() {
+            self.filling(|| {
+                table.update(rows);
+                table.list.select(selected);
+            });
+        }
+        if let Some(note) = self.control(SettingsPage::Visibility, ControlId::VisibilityNote) {
+            note.set_text(if readable && !everyone {
+                self.strings.text("settings_visibility.note")
+            } else {
+                ""
+            });
         }
         self.update_visibility_buttons();
     }
 
     /// Remove needs a selected row of a list that was read.
     fn update_visibility_buttons(&self) {
-        let selected = self
-            .visibility_list()
-            .and_then(ReportList::selected)
-            .is_some();
+        let selected = self.selected_account().is_some();
         let readable = self.draft.borrow().edited.see_every_file.is_ok();
         if let Some(remove) = self.control(SettingsPage::Visibility, ControlId::VisibilityRemove) {
             let enabled = selected && readable;
@@ -1061,30 +1221,6 @@ impl<'a> SettingsDialog<'a> {
         }
     }
 
-    /// Says what the person sees in searches, as the service last said, or
-    /// the service's state while it has not answered or a later request
-    /// failed (DESIGN.md: The Visibility page). Each reply runs it, because
-    /// a failed request changes it too.
-    fn show_seen(&self) {
-        let Some(label) = self.control(SettingsPage::Visibility, ControlId::VisibilitySeen) else {
-            return;
-        };
-        let key = match self.main.settings.caller_sees(self.main) {
-            Some(CallerSees::EveryFile) => Some("settings_visibility.seen_every_file"),
-            Some(CallerSees::Filtered) => Some("settings_visibility.seen_filtered"),
-            Some(CallerSees::Unidentified) => Some("settings_visibility.seen_unidentified"),
-            None => None,
-        };
-        let text = match key {
-            Some(key) => self.strings.text(key).to_owned(),
-            None => self.main.settings.index_captions(self.main).service,
-        };
-        if *self.seen.borrow() != text {
-            label.set_text(&text);
-            self.seen.replace(text);
-        }
-    }
-
     fn disk_list(&self) -> Option<ReportList> {
         ReportList::of_dialog(
             self.page(SettingsPage::SsdWear)?,
@@ -1093,9 +1229,9 @@ impl<'a> SettingsDialog<'a> {
     }
 
     /// Shows the SSD wear page's disk list (DESIGN.md: The SSD wear page):
-    /// the rows once the service answered, or the list's empty text. The
-    /// template makes it as tall as its header and 6 rows. The list is hidden until the
-    /// answer or [`DISKS_TIMER`], so a quick answer shows only itself.
+    /// the rows once the service answered, or the list's empty text. The list
+    /// is hidden until the answer or [`DISKS_TIMER`], so a quick answer shows
+    /// only itself.
     fn show_disks(&self, dialog: Hwnd) {
         dialog.kill_timer(DISKS_TIMER);
         let (Some(list), Some(control)) = (
@@ -1110,17 +1246,16 @@ impl<'a> SettingsDialog<'a> {
         control.set_visible(true);
     }
 
-    /// Shows under the page's heading that the warnings need a newer
-    /// service while the service refuses the watch, which stops them all.
-    /// Its caption is not in the page's caption table, because a hidden
-    /// note would make Settings' search list the page.
+    /// Shows in the warnings' title that they need a newer service while the
+    /// service refuses the watch, which stops them all.
     fn show_wear_note(&self) {
-        if let Some(note) = self.control(SettingsPage::SsdWear, ControlId::SsdWearNote) {
-            let refused = self.main.wear.refused();
-            if refused {
-                note.set_text(self.strings.text("settings_ssd_wear.warnings_need_newer"));
-            }
-            note.set_visible(refused);
+        if let Some(title) = self.control(SettingsPage::SsdWear, ControlId::SsdWearWarnGroup) {
+            let key = if self.main.wear.refused() {
+                "settings_ssd_wear.warnings_need_newer"
+            } else {
+                "settings_ssd_wear.warn_me"
+            };
+            title.set_text(self.strings.text(key));
         }
     }
 
@@ -1157,7 +1292,7 @@ impl<'a> SettingsDialog<'a> {
     /// Remove takes the selected row off the list and selects the row that
     /// takes its place.
     fn remove_account(&self) {
-        let Some(index) = self.visibility_list().and_then(ReportList::selected) else {
+        let Some(index) = self.selected_account() else {
             return;
         };
         let left = {
@@ -1172,12 +1307,12 @@ impl<'a> SettingsDialog<'a> {
     }
 
     /// Asks the service to rebuild the index, as administrator (DESIGN.md:
-    /// The Drives and service page).
+    /// The Index page).
     fn rebuild(&self, dialog: Hwnd) {
         if self.saving.borrow().is_some() {
             return;
         }
-        self.saving.replace(Some(Awaited::Rebuild));
+        self.await_step(Awaited::Rebuild, None);
         self.main
             .settings
             .run_as_administrator(self.main, self.window, Elevated::Rebuild);
@@ -1189,37 +1324,43 @@ impl<'a> SettingsDialog<'a> {
     /// closes; refused ones stay edited, and a failure says why. The
     /// service shows a rebuild in its drives' state.
     fn save_answered(&self, dialog: Hwnd) {
-        if matches!(self.saving.borrow().as_ref(), Some(Awaited::Shortcut(..))) {
+        if matches!(
+            self.saving.borrow().as_ref().map(|saving| &saving.step),
+            Some(Awaited::Shortcut { .. })
+        ) {
             self.shortcut_answered(dialog);
             return;
         }
-        if matches!(self.saving.borrow().as_ref(), Some(Awaited::SignIn { .. })) {
+        if matches!(
+            self.saving.borrow().as_ref().map(|saving| &saving.step),
+            Some(Awaited::SignIn { .. })
+        ) {
             self.sign_in_answered(dialog);
             return;
         }
         let Some(answer) = self.main.settings.take_elevated_answer() else {
             return;
         };
-        let Some(awaited) = self.saving.take() else {
+        let Some(Saving { since, step }) = self.saving.take() else {
             return;
         };
-        match (awaited, answer) {
+        match (step, answer) {
             (Awaited::Service(service, after), Ok(())) => {
                 self.draft.borrow_mut().service_saved(service);
-                if after == AfterSave::Close && self.apply(dialog, AfterSave::Close) {
+                if after == AfterSave::Close && self.apply(dialog, AfterSave::Close, Some(since)) {
                     dialog::end(dialog, DialogEnd::Ok);
                     return;
                 }
             }
             (Awaited::Rebuild, Ok(())) | (_, Err(NotSaved::Declined)) => {}
-            (Awaited::SignIn { .. } | Awaited::Shortcut(..), Ok(())) => {
+            (Awaited::SignIn { .. } | Awaited::Shortcut { .. }, Ok(())) => {
                 unreachable!("shortcut and registry replies are handled separately")
             }
-            (awaited, Err(NotSaved::Failed(reason))) => {
-                let key = match awaited {
+            (step, Err(NotSaved::Failed(reason))) => {
+                let key = match step {
                     Awaited::Service(..) => "settings.not_saved",
                     Awaited::Rebuild => "settings_index.not_rebuilt",
-                    Awaited::SignIn { .. } | Awaited::Shortcut(..) => {
+                    Awaited::SignIn { .. } | Awaited::Shortcut { .. } => {
                         unreachable!("shortcut and registry replies are handled separately")
                     }
                 };
@@ -1227,34 +1368,40 @@ impl<'a> SettingsDialog<'a> {
                 win::dialog::error_box(Some(dialog), &text, self.strings.text("settings.title"));
             }
         }
-        self.show_preview();
+        self.refresh_service(dialog);
         self.update_apply(dialog);
     }
 
     fn shortcut_answered(&self, dialog: Hwnd) {
         let answer = {
             let mut saving = self.saving.borrow_mut();
-            let Some(Awaited::Shortcut(applying)) = saving.as_mut() else {
+            let Some(Saving {
+                step: Awaited::Shortcut { registration, .. },
+                ..
+            }) = saving.as_mut()
+            else {
                 return;
             };
-            applying.registration.poll()
+            registration.poll()
         };
         let Some(answer) = answer else { return };
-        let Some(Awaited::Shortcut(applying)) = self.saving.take() else {
+        let Some(Saving { since, step }) = self.saving.take() else {
             return;
         };
-        let Applying {
+        let Awaited::Shortcut {
             registration,
-            edited,
-            last,
-            after,
+            applying,
             ..
-        } = *applying;
+        } = step
+        else {
+            return;
+        };
+        let after = applying.after;
         match answer {
             Ok(()) => {
-                if self.apply_ready(dialog, edited, last, after, Some(registration))
+                if self.apply_ready(dialog, *applying, Some(registration), Some(since))
                     && after == AfterSave::Close
-                    && self.apply(dialog, AfterSave::Close)
+                    && self.apply(dialog, AfterSave::Close, Some(since))
                 {
                     dialog::end(dialog, DialogEnd::Ok);
                 }
@@ -1275,7 +1422,11 @@ impl<'a> SettingsDialog<'a> {
     fn sign_in_answered(&self, dialog: Hwnd) {
         let (id, on, answer) = {
             let saving = self.saving.borrow();
-            let Some(Awaited::SignIn { id, on, .. }) = saving.as_ref() else {
+            let Some(Saving {
+                step: Awaited::SignIn { id, on, .. },
+                ..
+            }) = saving.as_ref()
+            else {
                 return;
             };
             (*id, *on, self.main.settings.take_sign_in_saved(*id))
@@ -1309,15 +1460,20 @@ impl<'a> SettingsDialog<'a> {
         if !self.main.settings.sign_in_is_current(self.main, id) || win::window::quit_pending() {
             return;
         }
-        let Some(Awaited::SignIn { service, after, .. }) = self.saving.take() else {
+        let Some(Saving {
+            since,
+            step: Awaited::SignIn { service, after, .. },
+        }) = self.saving.take()
+        else {
             return;
         };
-        let saving = self.save_service(service, after);
-        if !saving && after == AfterSave::Close && self.apply(dialog, AfterSave::Close) {
+        let saving = self.save_service(service, after, Some(since));
+        if !saving && after == AfterSave::Close && self.apply(dialog, AfterSave::Close, Some(since))
+        {
             dialog::end(dialog, DialogEnd::Ok);
             return;
         }
-        self.show_preview();
+        self.refresh_service(dialog);
         self.update_apply(dialog);
     }
 
@@ -1407,6 +1563,19 @@ impl<'a> SettingsDialog<'a> {
             }
             None => Vec::new(),
         };
+        let title = match self.selected_command() {
+            Some(command) => self.strings.format(
+                "settings_keyboard.keys",
+                &[&command_place(&self.strings, command)],
+            ),
+            None => self
+                .strings
+                .text("settings_keyboard.keys_column")
+                .to_owned(),
+        };
+        if let Some(label) = self.control(SettingsPage::Keyboard, ControlId::KeyboardKeysLabel) {
+            label.set_text(&title);
+        }
         if let Some(list) = self.key_list() {
             self.filling(|| list.set_items(&keys, selected.min(keys.len().saturating_sub(1))));
         }
@@ -1465,9 +1634,10 @@ impl<'a> SettingsDialog<'a> {
         self.show_shortcut_hint();
     }
 
-    /// The line under the shortcut boxes, which says what taking a Windows
-    /// key over does for the shortcut being edited and is empty otherwise.
-    /// Its height is fixed, so the page never moves while the person types.
+    /// The two lines under the shortcut boxes, which say what taking a
+    /// Windows key over does for the shortcut being edited and are empty
+    /// otherwise. Their height is fixed, so the page never moves while the
+    /// person types.
     fn show_shortcut_hint(&self) {
         let capture = self.capture.take();
         let mode = capture.as_ref().map_or(Mode::Search, |(mode, _)| *mode);
@@ -1476,14 +1646,30 @@ impl<'a> SettingsDialog<'a> {
         if let Some(hint) = self.control(SettingsPage::Keyboard, ControlId::KeyboardShortcutHint) {
             let text = if let Some(shortcut) = shortcut.filter(|shortcut| shortcut.windows()) {
                 let keys = shortcut.text(&self.strings);
+                // Explorer gives up a key at the next sign-in, unless a
+                // shortcut in use took it already.
+                let later = shortcut.explorer_key().is_some_and(|key| {
+                    !(Mode::ALL.into_iter())
+                        .filter_map(|mode| self.main.shortcuts.registered(mode))
+                        .any(|registered| registered.explorer_key() == Some(key))
+                });
                 let warning = match shortcut.windows_action() {
                     Some(action) => self.strings.format(
-                        "settings_keyboard.windows_use",
+                        if later {
+                            "settings_keyboard.windows_use_later"
+                        } else {
+                            "settings_keyboard.windows_use"
+                        },
                         &[&keys, self.strings.text(action)],
                     ),
-                    None => self
-                        .strings
-                        .format("settings_keyboard.windows_unknown", &[&keys]),
+                    None => self.strings.format(
+                        if later {
+                            "settings_keyboard.windows_unknown_later"
+                        } else {
+                            "settings_keyboard.windows_unknown"
+                        },
+                        &[&keys],
+                    ),
                 };
                 let detail = match shortcut.explorer_key() {
                     Some(key) => self.strings.format(
@@ -1495,7 +1681,7 @@ impl<'a> SettingsDialog<'a> {
                         .text("settings_keyboard.windows_hook_hint")
                         .to_owned(),
                 };
-                format!("{warning} {detail}")
+                format!("{warning}\n{detail}")
             } else {
                 String::new()
             };
@@ -1545,7 +1731,7 @@ impl<'a> SettingsDialog<'a> {
     }
 
     /// Apply is enabled while a value differs from what was applied
-    /// (DESIGN.md: Dialogs), a refused speed included. OK and Apply show
+    /// (DESIGN.md: Dialogs), a refused number included. OK and Apply show
     /// the administrator shield while a service setting differs, because
     /// saving it asks Windows for permission. Rebuild is enabled while the
     /// service answers.
@@ -1587,14 +1773,17 @@ impl<'a> SettingsDialog<'a> {
         self.show_status(dialog);
     }
 
+    fn service_runs(&self) -> bool {
+        (self.main.settings).service_pages(self.main, &self.strings, |pages| pages.runs())
+    }
+
     fn update_rebuild(&self, dialog: Hwnd) {
-        let slow = self.save_slow();
-        let answers = self.index.borrow().as_ref().is_some_and(|c| c.has_report);
         if let Some(rebuild) = self.control(SettingsPage::Index, ControlId::IndexRebuild) {
-            if slow || !answers {
+            let enabled = self.service_runs() && !self.save_slow();
+            if !enabled {
                 focus_off(dialog, rebuild);
             }
-            rebuild.set_enabled(answers && !slow);
+            rebuild.set_enabled(enabled);
         }
     }
 
@@ -1603,10 +1792,8 @@ impl<'a> SettingsDialog<'a> {
     /// disabled from [`work::SLOW`], so a quick save flashes nothing;
     /// `message` and `rebuild` refuse them meanwhile.
     fn saving_for(&self, now: Instant) -> Option<std::time::Duration> {
-        let since =
-            (self.saving.borrow().is_some()).then(|| self.saving_since.get().unwrap_or(now));
-        self.saving_since.set(since);
-        since.map(|since| now.saturating_duration_since(since))
+        let saving = self.saving.borrow();
+        (saving.as_ref()).map(|saving| now.saturating_duration_since(saving.since))
     }
 
     fn save_slow(&self) -> bool {
@@ -1626,17 +1813,18 @@ impl<'a> SettingsDialog<'a> {
             let saving = self.saving.borrow();
             let shown = saving_for.is_some_and(|ran| ran >= work::BUSY);
             match saving.as_ref().filter(|_| shown) {
-                Some(awaited) => {
-                    let waiting = match awaited {
-                        Awaited::Shortcut(applying) => Interest::Awaited
-                            .after(now.saturating_duration_since(applying.accepted)),
+                Some(Saving { step, .. }) => {
+                    let waiting = match step {
+                        Awaited::Shortcut { accepted, .. } => {
+                            Interest::Awaited.after(now.saturating_duration_since(*accepted))
+                        }
                         Awaited::SignIn { id, .. } => self.main.sign_in_waiting(*id, now),
                         Awaited::Service(..) | Awaited::Rebuild => self.main.elevated_waiting(now),
                     };
-                    let key = match awaited {
-                        Awaited::Shortcut(..) | Awaited::SignIn { .. } | Awaited::Service(..) => {
-                            "settings.saving"
-                        }
+                    let key = match step {
+                        Awaited::Shortcut { .. }
+                        | Awaited::SignIn { .. }
+                        | Awaited::Service(..) => "settings.saving",
                         Awaited::Rebuild => "settings.rebuilding",
                     };
                     (
@@ -1698,8 +1886,8 @@ impl<'a> SettingsDialog<'a> {
 
     fn request_waiting(&self, now: Instant) -> Option<(Purpose, Waiting)> {
         let purpose = match self.shown.get()? {
-            SettingsPage::ContextMenu => Purpose::Program,
-            SettingsPage::Include => Purpose::IncludeCount,
+            SettingsPage::Search => Purpose::Program,
+            SettingsPage::Index => Purpose::IncludeCount,
             _ => return None,
         };
         self.main
@@ -1740,10 +1928,7 @@ impl<'a> SettingsDialog<'a> {
     /// Makes `page`, unless it was made: its controls, their lists and
     /// tooltips, and their values from the draft.
     fn make_page(&self, dialog: Hwnd, page: SettingsPage) {
-        let Some(index) = SettingsPage::ALL.iter().position(|p| *p == page) else {
-            return;
-        };
-        if self.pages[index].get().is_some() {
+        if self.page(page).is_some() {
             return;
         }
         let id = page.dialog();
@@ -1759,19 +1944,14 @@ impl<'a> SettingsDialog<'a> {
         ) {
             hwnd.place_after(list, area.rect_in(dialog));
         }
-        if let Some(heading) = dialog::item(hwnd, heading(page).id())
-            && let Ok(font) = Font::of(heading).and_then(|font| font.semibold())
-        {
-            heading.set_font(&font);
-            for &(title, _, _) in SETTINGS_GROUPS {
-                if let Some(title) = dialog::item(hwnd, title.id()) {
-                    title.set_font(&font);
-                }
-            }
-            self.fonts.borrow_mut().push(font);
-        }
-        self.show_group_icons(hwnd);
-        self.pages[index].set(Some(hwnd));
+        // Before the steps below, which find the page's controls through it.
+        let _ = self.slot(page).set(Page {
+            hwnd,
+            tips: OnceCell::new(),
+        });
+        self.set_title_fonts(page, hwnd);
+        self.show_admin_icon(page);
+        self.name_controls(page);
         // The first page is made before the dialog sizes its buttons.
         if let Some(width) = self.button_width.get() {
             dialog::size_page_buttons(hwnd, self, width);
@@ -1796,44 +1976,77 @@ impl<'a> SettingsDialog<'a> {
         }
     }
 
+    /// Shows the page's heading and its answer in the heading font, and its
+    /// groups' titles in semibold.
+    fn set_title_fonts(&self, page: SettingsPage, hwnd: Hwnd) {
+        let Ok(normal) = Font::of(hwnd) else {
+            return;
+        };
+        let answers = ANSWERS
+            .into_iter()
+            .filter(|(each, _)| *each == page)
+            .map(|(_, [_, title, _])| title);
+        let headings: Vec<ControlId> = answers.chain([heading(page)]).collect();
+        for (font, titles) in [
+            (normal.heading(), headings.as_slice()),
+            (normal.semibold(), SETTINGS_GROUPS),
+        ] {
+            let Ok(font) = font else {
+                continue;
+            };
+            for title in titles {
+                if let Some(title) = dialog::item(hwnd, title.id()) {
+                    title.set_font(&font);
+                }
+            }
+            self.fonts.borrow_mut().push(font);
+        }
+    }
+
+    /// Gives the controls of `page` in [`TITLED`] their name for a screen
+    /// reader.
+    fn name_controls(&self, page: SettingsPage) {
+        for (_, title, controls) in TITLED.into_iter().filter(|(each, ..)| *each == page) {
+            let Some(title) = self.control(page, title).map(Hwnd::text) else {
+                continue;
+            };
+            for &control in controls {
+                if let Some(control) = self.control(page, control) {
+                    let caption = without_access_key(&control.text());
+                    let name = if caption.is_empty() {
+                        title.trim_end_matches(':').to_owned()
+                    } else {
+                        format!("{title} {caption}")
+                    };
+                    set_accessible_name(control, Some(&name));
+                }
+            }
+        }
+    }
+
     /// Gives the lists of `page` their items or columns, and the boxes
     /// their cues.
     fn set_up_lists(&self, page: SettingsPage) {
         let text = |key: &'static str| self.strings.text(key);
-        match page {
-            SettingsPage::General => {
-                if let Some(list) = self.language_list() {
-                    // As the Language menu lists them (DESIGN.md: Language).
-                    let names = LANGUAGES
-                        .iter()
-                        .map(|language| without_access_key(&language.label(&self.strings)));
-                    let items: Vec<String> =
-                        std::iter::once(text("settings_general.windows_default").to_owned())
-                            .chain(names)
-                            .collect();
-                    list.set_items(&items, 0);
-                }
-                if let Some(list) = self.theme_list() {
-                    let names: Vec<&str> =
-                        Theme::ALL.iter().map(|theme| text(theme.label())).collect();
-                    list.set_items(&names, 0);
-                }
-                if let Some(list) = self.size_list() {
-                    let names: Vec<&str> = SizeFormat::ALL
-                        .iter()
-                        .map(|format| text(format.label()))
-                        .collect();
-                    list.set_items(&names, 0);
-                }
-                if let Some(list) = self.date_list() {
-                    let names: Vec<&str> = DateFormat::ALL
-                        .iter()
-                        .map(|format| text(format.label()))
-                        .collect();
-                    list.set_items(&names, 0);
-                }
+        let Some(hwnd) = self.page(page) else {
+            return;
+        };
+        for (on, control, _, cue, _) in PROGRAMS {
+            if on == page
+                && let Some(edit) = Edit::of_dialog(hwnd, control.id())
+            {
+                edit.set_cue(text(cue));
             }
-            SettingsPage::Search => {}
+        }
+        for each in DROP_DOWNS {
+            if each.page == page
+                && let Some(list) = self.drop_down(page, each.control)
+            {
+                list.set_items(&(each.names)(&self.strings), 0);
+            }
+        }
+        match page {
+            SettingsPage::General | SettingsPage::Search | SettingsPage::Files => {}
             SettingsPage::SsdWear => {
                 if let Some(list) = self.disk_list() {
                     list.set_columns(&[
@@ -1845,39 +2058,29 @@ impl<'a> SettingsDialog<'a> {
                 }
             }
             SettingsPage::ContextMenu => {
-                let Some(page) = self.page(SettingsPage::ContextMenu) else {
-                    return;
-                };
-                if let Some(list) = ListBox::of_dialog(page, ControlId::ContextMenuItems.id()) {
-                    let names: Vec<String> = ContextItem::all()
-                        .into_iter()
-                        .map(|item| without_access_key(text(item.label())))
-                        .collect();
-                    list.set_items(&names, 0);
-                }
-                for (control, _, cue, _) in OPEN_COMMANDS {
-                    if let Some(edit) = Edit::of_dialog(page, control.id()) {
-                        edit.set_cue(text(cue));
-                    }
-                }
-                // The link ends the hint's line, at the Browse… buttons'
-                // right edge.
-                if let (Some(link), Some(hint)) = (
-                    dialog::item(page, ControlId::ContextMenuTotalCommander.id()),
-                    dialog::item(page, ControlId::ContextMenuCommandHint.id()),
+                if let Some(list) = CellList::fitted(
+                    hwnd,
+                    ControlId::ContextMenuItems.id(),
+                    [
+                        (text("settings_context_menu.item_column"), false, &[]),
+                        (
+                            text("settings_context_menu.menu_column"),
+                            false,
+                            VISIBILITY_ICONS,
+                        ),
+                    ],
+                    0,
                 ) {
-                    dialog::fit_link(link, hint);
+                    let _ = self.items.set(Table::new(list));
                 }
             }
             SettingsPage::Keyboard => {
-                if let Some(page) = self.page(SettingsPage::Keyboard) {
-                    for control in [
-                        ControlId::KeyboardShortcut,
-                        ControlId::KeyboardCommanderShortcut,
-                    ] {
-                        if let Some(edit) = Edit::of_dialog(page, control.id()) {
-                            edit.set_cue(text("settings_keyboard.shortcut_hint"));
-                        }
+                for control in [
+                    ControlId::KeyboardShortcut,
+                    ControlId::KeyboardCommanderShortcut,
+                ] {
+                    if let Some(edit) = Edit::of_dialog(hwnd, control.id()) {
+                        edit.set_cue(text("settings_keyboard.shortcut_hint"));
                     }
                 }
                 if let Some(list) = self.command_list() {
@@ -1887,95 +2090,59 @@ impl<'a> SettingsDialog<'a> {
                     ]);
                 }
             }
-            SettingsPage::FileOperations => {
-                if let Some(list) = self.file_operations_list(ControlId::SpeedTransfers) {
-                    list.set_items(&["1", "2", "3"], 0);
-                }
-                if let Some(list) = self.file_operations_list(ControlId::FileOperationsPolicy) {
-                    list.set_items(
-                        &crate::core::file_operations::policy_names(&self.strings),
-                        0,
-                    );
-                }
-            }
-            SettingsPage::Performance => {
-                if let Some(list) = self.speed_list(ControlId::SpeedPreset) {
-                    let names: Vec<&str> = SpeedPreset::ALL
-                        .iter()
-                        .map(|preset| text(preset.texts().0))
-                        .collect();
-                    list.set_items(&names, 0);
-                }
-                for (control, windows, _) in SPEED_ENGINES {
-                    if let Some(list) = self.speed_list(control) {
-                        let names: Vec<&str> = ENGINES
-                            .iter()
-                            .map(|engine| match engine {
-                                Engine::Windows => text(windows),
-                                Engine::Ring => text("settings_file_operations.engine_ring"),
-                            })
-                            .collect();
-                        list.set_items(&names, 0);
-                    }
-                }
-                let blocks: Vec<String> = ring_blocks()
-                    .map(|block| {
-                        let kib = block.bytes() / 1024;
-                        if kib < 1024 {
-                            self.strings
-                                .format("settings_file_operations.block_kib", &[&kib.to_string()])
-                        } else {
-                            self.strings.format(
-                                "settings_file_operations.block_mib",
-                                &[&(kib / 1024).to_string()],
-                            )
-                        }
-                    })
-                    .collect();
-                for (control, _) in SPEED_BLOCKS {
-                    if let Some(list) = self.speed_list(control) {
-                        list.set_items(&blocks, 0);
-                    }
-                }
-            }
             SettingsPage::Index => {
-                if let Some(list) = self
-                    .page(SettingsPage::Index)
-                    .and_then(|page| ReportList::of_dialog(page, ControlId::IndexDrives.id()))
-                {
-                    list.set_columns(&[
-                        (text("settings_index.drive_column"), 38, false),
-                        (text("settings_index.state_column"), 42, false),
-                        (text("settings_index.entries_column"), 20, true),
-                    ]);
+                if let Some(list) = CellList::fitted(
+                    hwnd,
+                    ControlId::IndexFolders.id(),
+                    [
+                        (text("settings_index.folder_column"), false, &[]),
+                        (text("settings_index.state_column"), false, STATE_ICONS),
+                        (text("settings_index.entries_column"), true, &[]),
+                        (text("settings_index.left_out_column"), false, &[]),
+                    ],
+                    3,
+                ) {
+                    let _ = self.folders.set(Table::new(list));
                 }
             }
-            SettingsPage::Include => {
-                if let Some(list) = self.include_folders() {
-                    list.set_columns(&[
-                        (text("settings_include.folder_column"), 30, false),
-                        (text("settings_include.left_out_column"), 18, true),
-                        (text("settings_include.folders_column"), 52, false),
-                    ]);
-                    list.show_info_tips();
+            SettingsPage::Service => {
+                if let Some(list) = CellList::fitted(
+                    hwnd,
+                    ControlId::ServicePrograms.id(),
+                    [
+                        (text("settings_service.program_column"), false, &[]),
+                        (text("settings_service.state_column"), false, STATE_ICONS),
+                        (text("settings_service.version_column"), false, &[]),
+                        (text("settings_service.modified_column"), false, &[]),
+                        (text("settings_service.folder_column"), false, &[]),
+                    ],
+                    4,
+                ) {
+                    let _ = self.programs.set(Table::new(list));
                 }
             }
             SettingsPage::Visibility => {
-                if let Some(list) = self.visibility_list() {
-                    list.set_columns(&[("", 100, false)]);
+                if let Some(list) = CellList::fitted(
+                    hwnd,
+                    ControlId::VisibilityList.id(),
+                    [
+                        (text("settings_visibility.account_column"), false, &[]),
+                        (
+                            text("settings_visibility.condition_column"),
+                            false,
+                            CONDITION_ICONS,
+                        ),
+                    ],
+                    0,
+                ) {
+                    let _ = self.accounts.set(Table::new(list));
                 }
             }
         }
     }
 
-    /// Gives `page`, whose window is `hwnd`, its tooltip: its Reset says
-    /// which settings it restores, the copy warning's and the driver
-    /// memory warning's check boxes say what they warn about, each alarm
-    /// line's check box and number box say what the
-    /// line counts, the Use Total Commander link says what it
-    /// does, the Service group's fix buttons say what their fix does, Clear
-    /// says its name, because it can show only its icon, and the shortcut
-    /// boxes say when their shortcut works.
+    /// Gives the controls of `page`, whose window is `hwnd`, their tooltips.
+    /// Clear's says its name, because the button can show only its icon.
     fn add_tooltips(&self, page: SettingsPage, hwnd: Hwnd) {
         let text = |key: &'static str| self.strings.text(key);
         let clear = without_access_key(text("button.clear"));
@@ -2015,10 +2182,29 @@ impl<'a> SettingsDialog<'a> {
             .collect();
         let others: &[(ControlId, &str)] = match page {
             SettingsPage::SsdWear => &wear,
-            SettingsPage::ContextMenu => &[(
-                ControlId::ContextMenuTotalCommander,
-                text("settings_context_menu.total_commander_tooltip"),
-            )],
+            SettingsPage::Search => &[
+                (
+                    ControlId::SearchOpenFolders,
+                    text("settings_search.command_tip"),
+                ),
+                (
+                    ControlId::SearchOpenFiles,
+                    text("settings_search.command_tip"),
+                ),
+                (
+                    ControlId::SearchOpenLocation,
+                    text("settings_search.location_tip"),
+                ),
+                (
+                    ControlId::SearchTotalCommander,
+                    text("settings_search.total_commander_tooltip"),
+                ),
+            ],
+            SettingsPage::Files => &[
+                (ControlId::FilesViewer, text("settings_files.viewer_tip")),
+                (ControlId::FilesEditor, text("settings_files.editor_tip")),
+                (ControlId::FilesCompare, text("settings_files.compare_tip")),
+            ],
             SettingsPage::Keyboard => &[
                 (ControlId::KeyboardClear, clear.as_str()),
                 (ControlId::KeyboardCommanderClear, clear.as_str()),
@@ -2031,16 +2217,29 @@ impl<'a> SettingsDialog<'a> {
                     text("settings_keyboard.shortcut_tip"),
                 ),
             ],
-            // `refresh_index` gives these their tips, but Rebuild's.
+            // `refresh_service` gives the empty ones their tips.
             SettingsPage::Index => &[
+                (ControlId::IndexAnswer, ""),
+                (ControlId::IndexAnswerNote, ""),
                 (
                     ControlId::IndexRebuild,
                     text("settings_index.rebuild_tooltip"),
                 ),
-                (ControlId::IndexUseLocal, ""),
-                (ControlId::IndexFix, ""),
-                (ControlId::IndexServiceProgramPath, ""),
-                (ControlId::IndexBesidePath, ""),
+                (ControlId::IndexNames, text("settings_index.names_tip")),
+                (
+                    ControlId::IndexDatesCreated,
+                    text("settings_index.dates_created_tip"),
+                ),
+            ],
+            SettingsPage::Service => &[
+                (ControlId::ServiceAnswer, ""),
+                (ControlId::ServiceAnswerNote, ""),
+                (ControlId::ServiceUseLocal, ""),
+                (ControlId::ServiceFix, ""),
+            ],
+            SettingsPage::Visibility => &[
+                (ControlId::VisibilityAnswer, ""),
+                (ControlId::VisibilityAnswerNote, ""),
             ],
             _ => &[],
         };
@@ -2059,16 +2258,14 @@ impl<'a> SettingsDialog<'a> {
         for (control, tip) in tipped {
             tips.set(control, tip);
         }
-        if page == SettingsPage::Index {
-            // Its tips hold paths, which stay on one line.
-            let _ = self.index_tips.set(tips);
-        } else {
-            tips.wrap();
+        tips.wrap();
+        if let Some(made) = self.slot(page).get() {
+            let _ = made.tips.set(tips);
         }
     }
 
     /// Shows `page`, or no page, and has the main window follow the service
-    /// while the Index page shows (DESIGN.md: Settings dialog).
+    /// while a page about it shows (DESIGN.md: Settings dialog).
     fn show_page(&self, dialog: Hwnd, page: Option<SettingsPage>) {
         if let Some(page) = page {
             self.make_page(dialog, page);
@@ -2079,26 +2276,22 @@ impl<'a> SettingsDialog<'a> {
         if previous == page {
             return;
         }
-        for (each, hwnd) in SettingsPage::ALL.into_iter().zip(&self.pages) {
-            if let Some(hwnd) = hwnd.get() {
+        let follows = page.is_some_and(SettingsPage::shows_service);
+        if follows {
+            self.refresh_service(dialog);
+        }
+        for each in SettingsPage::ALL {
+            if let Some(hwnd) = self.page(each) {
                 hwnd.set_visible(Some(each) == page);
             }
-        }
-        if page == Some(SettingsPage::Include) {
-            // The index changes while the dialog is open.
-            self.show_preview();
-        }
-        if page == Some(SettingsPage::Visibility) {
-            self.show_seen();
         }
         self.main
             .settings
             .show_settings_page(self.main, self.window, page);
-        if page == Some(SettingsPage::Index) {
-            dialog.set_timer(INDEX_TIMER, INDEX_REFRESH_MS);
-            self.refresh_index(dialog);
-        } else if previous == Some(SettingsPage::Index) {
-            dialog.kill_timer(INDEX_TIMER);
+        if follows {
+            dialog.set_timer(SERVICE_TIMER, SERVICE_REFRESH_MS);
+        } else {
+            dialog.kill_timer(SERVICE_TIMER);
         }
     }
 
@@ -2131,17 +2324,29 @@ impl<'a> SettingsDialog<'a> {
         }
     }
 
-    /// Gives each group's title on `page` its icon, again when icons are
-    /// shown or hidden.
-    fn show_group_icons(&self, page: Hwnd) {
-        for &(title, icon, glyph) in SETTINGS_GROUPS {
-            if let (Some(title), Some(icon)) = (
-                dialog::item(page, title.id()),
-                GlyphLabel::of_dialog(page, icon.id()),
-            ) {
-                show_heading_icon(icon, title, glyph);
-            }
+    /// Draws every icon of the dialog again, when icons are shown or hidden or
+    /// the system colours or the DPI change. The answers' and the fix buttons'
+    /// follow the service, so its refresh draws them, with the text of the
+    /// same state beside them.
+    fn redraw_icons(&self, dialog: Hwnd) {
+        self.show_page_icons(dialog);
+        if let Some(table) = self.items.get() {
+            table.redraw_icons();
         }
+        if let Some(table) = self.folders.get() {
+            table.redraw_icons();
+        }
+        if let Some(table) = self.programs.get() {
+            table.redraw_icons();
+        }
+        if let Some(table) = self.accounts.get() {
+            table.redraw_icons();
+        }
+        for page in SettingsPage::ALL {
+            self.show_admin_icon(page);
+        }
+        self.show_button_glyphs(dialog);
+        self.refresh_service(dialog);
     }
 
     /// Keeps the pages that the search box's words find. The shown page
@@ -2185,9 +2390,7 @@ impl<'a> SettingsDialog<'a> {
         }
         for (control, hit) in captions::settings_page_hits(&self.strings, page, search) {
             if control != heading(page)
-                && !SETTINGS_GROUPS
-                    .iter()
-                    .any(|(title, _, _)| *title == control)
+                && !SETTINGS_GROUPS.contains(&control)
                 && let Some(control) = self.control(page, control)
             {
                 control.set_font(if hit { bold } else { normal });
@@ -2195,107 +2398,41 @@ impl<'a> SettingsDialog<'a> {
         }
     }
 
-    /// Shows the service's latest state, its programs and its failure's
-    /// fix on the Index page. It sets only what changed since the last
-    /// refresh, because setting a control redraws it, and the memory and
-    /// the entry counts change at nearly every 2-second refresh.
-    fn refresh_index(&self, dialog: Hwnd) {
-        // The page refreshes when it is made, so it shows the latest state.
-        if self.page(SettingsPage::Index).is_none() {
-            return;
-        }
-        let captions = self.main.settings.index_captions(self.main);
-        // Stored first, because the drive list asks for its empty text
-        // while its rows change.
-        let shown = self.index.replace(Some(captions.clone()));
-        let shown = shown.as_ref();
-        if shown == Some(&captions) {
-            return;
-        }
-        let changed = |part: fn(&IndexCaptions) -> &str| {
-            shown.is_none_or(|shown| part(shown) != part(&captions))
-        };
-        if let Some(list) = self
-            .page(SettingsPage::Index)
-            .and_then(|page| ReportList::of_dialog(page, ControlId::IndexDrives.id()))
-        {
-            // Replacing the rows makes the list ask for its empty text again.
-            match shown.filter(|shown| shown.no_drives == captions.no_drives) {
-                Some(shown) => list.update_rows(&shown.drives, &captions.drives),
-                None => list.set_rows(&captions.drives, None),
+    /// Shows the Service page's answer, its programs and its failure's fix.
+    fn show_service(&self, dialog: Hwnd) {
+        let page = SettingsPage::Service;
+        let ServiceCaptions {
+            answer,
+            programs,
+            use_local,
+            fix,
+        } = (self.main.settings).service_pages(self.main, &self.strings, |pages| pages.service());
+        if let Some(report) = self.control(page, ControlId::ServiceReport) {
+            let runs = self.service_runs();
+            if !runs {
+                focus_off(dialog, report);
             }
+            report.set_enabled(runs);
         }
-        // The paths end in an ellipsis, so their tooltips show them whole.
-        type Text = fn(&IndexCaptions) -> &str;
-        let texts: [(ControlId, Text, bool); 7] = [
-            (ControlId::IndexService, |c| c.service.as_str(), false),
-            (
-                ControlId::IndexServiceProgramPath,
-                |c| c.service_program.path.as_str(),
-                true,
-            ),
-            (
-                ControlId::IndexServiceProgramBuild,
-                |c| c.service_program.build.as_str(),
-                false,
-            ),
-            (ControlId::IndexBesidePath, |c| c.beside.path.as_str(), true),
-            (
-                ControlId::IndexBesideBuild,
-                |c| c.beside.build.as_str(),
-                false,
-            ),
-            (ControlId::IndexNote, |c| c.note.as_str(), false),
-            (
-                ControlId::IndexDatesCreatedNote,
-                |c| c.dates_created_note.as_str(),
-                false,
-            ),
-        ];
-        for (control, text, tipped) in texts {
-            let Some(hwnd) = self
-                .control(SettingsPage::Index, control)
-                .filter(|_| changed(text))
-            else {
-                continue;
-            };
-            hwnd.set_text(text(&captions));
-            if tipped && let Some(tips) = self.index_tips.get() {
-                tips.set(hwnd, text(&captions));
-            }
+        if let Some(table) = self.programs.get() {
+            self.filling(|| table.update(programs));
         }
+        self.show_answer(page, &answer);
         // A button with nothing to offer stays in its place, disabled, with
-        // the caption paired with it here (DESIGN.md: The Drives and service
-        // page).
+        // the caption paired with it here (DESIGN.md: The Service page).
         let fixes = [
-            (
-                ControlId::IndexUseLocal,
-                &captions.use_local,
-                shown.map(|shown| &shown.use_local),
-                "fix.use_local",
-            ),
-            (
-                ControlId::IndexFix,
-                &captions.fix,
-                shown.map(|shown| &shown.fix),
-                "fix.start_service",
-            ),
+            (ControlId::ServiceUseLocal, use_local, "fix.use_local"),
+            (ControlId::ServiceFix, fix, "fix.start_service"),
         ];
-        for (control, fix, shown_fix, idle) in fixes {
-            if shown_fix == Some(fix) {
-                continue;
-            }
+        for (control, fix, idle) in fixes {
             let Some(button) = self
-                .page(SettingsPage::Index)
+                .page(page)
                 .and_then(|page| Button::of_dialog(page, control.id()))
             else {
                 continue;
             };
             let hwnd = button.hwnd();
-            if !fix.as_ref().is_some_and(|fix| fix.enabled) {
-                focus_off(dialog, hwnd);
-            }
-            let (label, icon, enabled, tooltip) = match fix {
+            let (label, icon, enabled, tooltip) = match &fix {
                 Some(fix) => (
                     fix.label.as_str(),
                     fix.icon,
@@ -2304,23 +2441,15 @@ impl<'a> SettingsDialog<'a> {
                 ),
                 None => (self.strings.text(idle), None, false, ""),
             };
+            if !enabled {
+                focus_off(dialog, hwnd);
+            }
             hwnd.set_text(label);
             button.set_icon(icon);
             hwnd.set_enabled(enabled);
-            if let Some(tips) = self.index_tips.get() {
+            if let Some(tips) = self.tips(page) {
                 tips.set(hwnd, tooltip);
             }
-        }
-        if shown.is_none_or(|shown| shown.has_report != captions.has_report)
-            && let Some(report) = self.control(SettingsPage::Index, ControlId::IndexReport)
-        {
-            if !captions.has_report {
-                focus_off(dialog, report);
-            }
-            report.set_enabled(captions.has_report);
-        }
-        if shown.is_none_or(|shown| shown.has_report != captions.has_report) {
-            self.update_rebuild(dialog);
         }
     }
 
@@ -2341,8 +2470,8 @@ impl<'a> SettingsDialog<'a> {
             },
         );
         // The service may have stopped while the report was open, which
-        // disabled Show report, and Windows gives the focus back to it.
-        if let Some(report) = self.control(SettingsPage::Index, ControlId::IndexReport)
+        // disabled Report, and Windows gives the focus back to it.
+        if let Some(report) = self.control(SettingsPage::Service, ControlId::ServiceReport)
             && !report.is_enabled()
         {
             focus_off(dialog, report);
@@ -2368,27 +2497,26 @@ impl<'a> SettingsDialog<'a> {
     }
 
     /// Gives the edited values to the main window, and answers whether they
-    /// were applied; a speed that cannot be one, or a shortcut that another
+    /// were applied; a number that its range refuses, or a shortcut that another
     /// program holds, keeps the dialog open (DESIGN.md: Dialogs). Changed
     /// service settings are applied once they are saved, and `after` says
-    /// what the dialog does then.
-    fn apply(&self, dialog: Hwnd, after: AfterSave) -> bool {
+    /// what the dialog does then. `since` is when the save that this one
+    /// follows began.
+    fn apply(&self, dialog: Hwnd, after: AfterSave, since: Option<Instant>) -> bool {
         if let Err((page, control, message)) = self.read_numbers() {
             self.refuse(dialog, page, control, &message);
             return false;
         }
-        let (mut edited, last) = {
-            let draft = self.draft.borrow();
-            (draft.edited.clone(), draft.last_applied().clone())
-        };
-        if edited == last {
-            return true;
-        }
         // The warnings come only while Gozler runs, so turning one on asks
         // to turn on what keeps Gozler running.
-        let (sign_in, keep_running) = (edited.start_at_sign_in, edited.choices.keep_running);
-        if edited.choices.turns_on_wear(&last.choices)
-            && !(sign_in && keep_running)
+        let asked = {
+            let draft = self.draft.borrow();
+            let (edited, last) = (&draft.edited, draft.last_applied());
+            let (sign_in, keep_running) = (edited.start_at_sign_in, edited.choices.keep_running);
+            (edited.choices.turns_on_wear(&last.choices) && !(sign_in && keep_running))
+                .then_some((sign_in, keep_running))
+        };
+        if let Some((sign_in, keep_running)) = asked
             && dialog::ask(
                 dialog,
                 &captions::keep_running_question(&self.strings, sign_in, keep_running),
@@ -2398,9 +2526,19 @@ impl<'a> SettingsDialog<'a> {
                 let mut draft = self.draft.borrow_mut();
                 draft.edited.start_at_sign_in = true;
                 draft.edited.choices.keep_running = true;
-                edited = draft.edited.clone();
             }
             self.fill(SettingsPage::General);
+        }
+        // The time the person took to answer is not part of the save.
+        let since = since.filter(|_| asked.is_none());
+        // Read together, and after the question: while it is open, the
+        // service's Include settings can arrive in both.
+        let (edited, last) = {
+            let draft = self.draft.borrow();
+            (draft.edited.clone(), draft.last_applied().clone())
+        };
+        if edited == last {
+            return true;
         }
         let registration = match self.main.shortcuts.prepare(
             self.main,
@@ -2420,17 +2558,20 @@ impl<'a> SettingsDialog<'a> {
             }
             Ok(registration) => registration,
         };
+        let applying = Applying {
+            edited,
+            last,
+            after,
+        };
         let registration = if let Some(mut prepared) = registration {
             match prepared.poll() {
                 None => {
-                    self.saving
-                        .replace(Some(Awaited::Shortcut(Box::new(Applying {
-                            registration: prepared,
-                            edited,
-                            last,
-                            after,
-                            accepted: Instant::now(),
-                        }))));
+                    let step = Awaited::Shortcut {
+                        registration: prepared,
+                        applying: Box::new(applying),
+                        accepted: Instant::now(),
+                    };
+                    self.await_step(step, since);
                     self.update_apply(dialog);
                     return false;
                 }
@@ -2450,17 +2591,24 @@ impl<'a> SettingsDialog<'a> {
         } else {
             None
         };
-        self.apply_ready(dialog, edited, last, after, registration)
+        self.apply_ready(dialog, applying, registration, since)
     }
 
+    /// Applies the captured values once their shortcuts are registered, and
+    /// answers whether nothing waits to be saved; `since` as [`Self::apply`]
+    /// takes it.
     fn apply_ready(
         &self,
         dialog: Hwnd,
-        edited: SettingsValues,
-        last: SettingsValues,
-        after: AfterSave,
+        applying: Applying,
         registration: Option<PreparedShortcuts>,
+        since: Option<Instant>,
     ) -> bool {
+        let Applying {
+            edited,
+            last,
+            after,
+        } = applying;
         self.main.settings.apply_choices(
             self.main,
             self.window,
@@ -2477,15 +2625,16 @@ impl<'a> SettingsDialog<'a> {
                 .main
                 .settings
                 .set_sign_in(self.main, edited.start_at_sign_in);
-            self.saving.replace(Some(Awaited::SignIn {
+            let step = Awaited::SignIn {
                 id,
                 on: edited.start_at_sign_in,
                 service,
                 after,
-            }));
+            };
+            self.await_step(step, since);
             true
         } else {
-            self.save_service(service, after)
+            self.save_service(service, after, since)
         };
         if Mode::ALL
             .into_iter()
@@ -2496,16 +2645,11 @@ impl<'a> SettingsDialog<'a> {
         }
         let icons_changed = edited.choices.show_icons != last.choices.show_icons;
         if icons_changed {
-            // The page list's rows, the group titles and the
-            // buttons follow.
-            self.show_page_icons(dialog);
-            for page in self.pages.iter().filter_map(Cell::get) {
-                self.show_group_icons(page);
-            }
-            self.show_button_glyphs(dialog);
-            self.refresh_index(dialog);
+            // The page list's rows, the tables and the buttons follow.
+            self.redraw_icons(dialog);
+        } else {
+            self.refresh_service(dialog);
         }
-        self.show_preview();
         self.update_apply(dialog);
         if icons_changed {
             let width = dialog::size_buttons(dialog, self);
@@ -2515,7 +2659,8 @@ impl<'a> SettingsDialog<'a> {
     }
 
     /// Gives the push buttons of the dialog and its pages their icons, as
-    /// they show while icons show or are hidden.
+    /// they show while icons show or are hidden; `show_service` gives the fix
+    /// buttons theirs.
     fn show_button_glyphs(&self, dialog: Hwnd) {
         self.apply_shield.set(None);
         dialog::show_glyphs(
@@ -2527,34 +2672,24 @@ impl<'a> SettingsDialog<'a> {
                 dialog::show_glyphs(hwnd, &DialogCaptions::new(page.dialog(), &self.strings));
             }
         }
-        let Some(page) = self.page(SettingsPage::Index) else {
-            return;
-        };
-        let [use_local, fix] = (self.index.borrow().as_ref()).map_or([None; 2], |shown| {
-            [&shown.use_local, &shown.fix].map(|fix| fix.as_ref().and_then(|fix| fix.icon))
-        });
-        for (control, icon) in [
-            (ControlId::IndexUseLocal, use_local),
-            (ControlId::IndexFix, fix),
-            (ControlId::IndexRebuild, Some(ButtonIcon::Shield)),
-        ] {
-            if let Some(button) = Button::of_dialog(page, control.id()) {
-                button.set_icon(icon);
-            }
+        if let Some(index) = self.page(SettingsPage::Index)
+            && let Some(rebuild) = Button::of_dialog(index, ControlId::IndexRebuild.id())
+        {
+            rebuild.set_icon(Some(ButtonIcon::Shield));
         }
     }
 
-    /// Writes the program that the person chooses into the open command
-    /// box `edit`, as `"<program>" "%1"`, or for the Comparison tool as
+    /// Writes the program that the person chooses into the program box `edit`
+    /// of `page`, as `"<program>" "%1"`, or for the Comparison tool as
     /// `"<program>" "%1" "%2"`.
-    fn browse(&self, dialog: Hwnd, edit: ControlId) {
-        let title = self.strings.text("settings_context_menu.browse_title");
-        let programs = self.strings.text("settings_context_menu.programs");
+    fn browse(&self, dialog: Hwnd, page: SettingsPage, edit: ControlId) {
+        let title = self.strings.text("settings.browse_title");
+        let programs = self.strings.text("settings.programs");
         if let Some(program) = win::shell::pick_program(dialog, title, programs)
-            && let Some(control) = self.control(SettingsPage::ContextMenu, edit)
+            && let Some(control) = self.control(page, edit)
         {
             // EN_CHANGE then puts it in the draft.
-            control.set_text(&if edit == ControlId::ContextMenuCompareTool {
+            control.set_text(&if edit == ControlId::FilesCompare {
                 browse_compare_command(&program)
             } else {
                 browse_command(&program)
@@ -2569,25 +2704,22 @@ impl<'a> SettingsDialog<'a> {
         let Some(found) = self.main.settings.take_total_commander() else {
             return;
         };
-        let link = self.control(
-            SettingsPage::ContextMenu,
-            ControlId::ContextMenuTotalCommander,
-        );
+        let link = self.control(SettingsPage::Search, ControlId::SearchTotalCommander);
         let note = match found {
             Ok(Some(path)) => {
                 let changed = self.draft.borrow_mut().use_total_commander(&path);
                 if changed {
-                    self.fill(SettingsPage::ContextMenu);
+                    self.fill(SettingsPage::Search);
                     self.update_apply(dialog);
                     return;
                 }
                 self.strings
-                    .text("settings_context_menu.total_commander_set")
+                    .text("settings_search.total_commander_set")
                     .to_owned()
             }
             Ok(None) => self
                 .strings
-                .text("settings_context_menu.no_total_commander")
+                .text("settings_search.no_total_commander")
                 .to_owned(),
             Err(failure) => failure_text(&self.strings, &failure),
         };
@@ -2684,45 +2816,34 @@ impl<'a> SettingsDialog<'a> {
         } else if is(id, ControlId::SettingsSearch) {
             self.search_changed(dialog);
         } else if is(id, ControlId::ContextMenuItems) {
-            self.fill(SettingsPage::ContextMenu);
-        } else if let Some((control, _, _, command)) = OPEN_COMMANDS
+            // A list view also tells of the item that lost the selection.
+            let selected = self.items.get().and_then(|items| items.list.selected());
+            if let Some(item) = selected {
+                self.item.set(item);
+                self.fill(SettingsPage::ContextMenu);
+            }
+        } else if let Some((page, control, _, _, command)) = PROGRAMS
             .into_iter()
-            .find(|(control, ..)| is(id, *control))
+            .find(|(_, control, ..)| is(id, *control))
         {
             let text = self
-                .control(SettingsPage::ContextMenu, control)
+                .control(page, control)
                 .map(Hwnd::text)
                 .unwrap_or_default();
             *command(&mut self.draft.borrow_mut().edited) = text;
-        } else if is(id, ControlId::GeneralLanguage) {
-            // Windows default first, then the shipped languages.
-            if let Some(index) = self.language_list().and_then(DropDownList::selected) {
-                self.draft.borrow_mut().edited.choices.language =
-                    LanguageChoice::at(index.checked_sub(1));
-            }
-        } else if is(id, ControlId::GeneralTheme) {
-            let chosen = self
-                .theme_list()
-                .and_then(DropDownList::selected)
-                .and_then(|place| Theme::ALL.get(place).copied());
-            if let Some(theme) = chosen {
-                self.draft.borrow_mut().edited.choices.theme = theme;
-            }
-        } else if is(id, ControlId::GeneralSizes) {
-            let chosen = self
-                .size_list()
-                .and_then(DropDownList::selected)
-                .and_then(|place| SizeFormat::ALL.get(place).copied());
-            if let Some(format) = chosen {
-                self.draft.borrow_mut().edited.choices.size_format = format;
-            }
-        } else if is(id, ControlId::GeneralDates) {
-            let chosen = self
-                .date_list()
-                .and_then(DropDownList::selected)
-                .and_then(|place| DateFormat::ALL.get(place).copied());
-            if let Some(format) = chosen {
-                self.draft.borrow_mut().edited.choices.date_format = format;
+        } else if let Some(each) = DROP_DOWNS.into_iter().find(|each| is(id, each.control)) {
+            let selected = self
+                .drop_down(each.page, each.control)
+                .and_then(DropDownList::selected);
+            if let Some(place) = selected {
+                let policy = {
+                    let mut draft = self.draft.borrow_mut();
+                    (each.choose)(&mut draft.edited.choices, place);
+                    draft.edited.choices.copy_policy
+                };
+                if is(id, ControlId::FilesPolicy) {
+                    self.show_policy_note(policy);
+                }
             }
         } else if SHOW_SHORTCUTS
             .into_iter()
@@ -2737,46 +2858,6 @@ impl<'a> SettingsDialog<'a> {
             self.fill_keys(0);
         } else if is(id, ControlId::KeyboardKeys) {
             self.update_key_buttons();
-        } else if is(id, ControlId::FileOperationsPolicy) {
-            if let Some(policy) = self
-                .file_operations_list(ControlId::FileOperationsPolicy)
-                .and_then(DropDownList::selected)
-                .and_then(|i| gozler_fileops::Policy::ALL.get(i).copied())
-            {
-                self.draft.borrow_mut().edited.choices.copy_policy = policy;
-            }
-        } else if is(id, ControlId::SpeedTransfers) {
-            if let Some(place) = self
-                .file_operations_list(ControlId::SpeedTransfers)
-                .and_then(DropDownList::selected)
-            {
-                self.draft.borrow_mut().edited.choices.transfers_per_device =
-                    gozler_fileops::TransferLimit::try_from(place as u32 + 1)
-                        .expect("the list contains transfer limits 1 through 3");
-            }
-        } else if is(id, ControlId::SpeedPreset) {
-            let chosen = self
-                .speed_list(ControlId::SpeedPreset)
-                .and_then(DropDownList::selected)
-                .and_then(|place| SpeedPreset::ALL.get(place).copied());
-            if let Some(preset) = chosen {
-                self.draft.borrow_mut().edited.choices.speed.preset = preset;
-                self.fill(SettingsPage::Performance);
-            }
-        } else if let Some((control, number)) = SPEED_NUMBERS.into_iter().find(|(c, _)| is(id, *c))
-        {
-            let text = self
-                .control(SettingsPage::Performance, control)
-                .map(Hwnd::text)
-                .unwrap_or_default();
-            // A number out of its range is refused when OK or Apply is
-            // pressed.
-            let preset = {
-                let mut draft = self.draft.borrow_mut();
-                draft.type_number(number, &text);
-                draft.edited.choices.speed.preset
-            };
-            self.show_preset(preset);
         } else if let Some((line, _, control, _)) =
             WEAR_LINES.into_iter().find(|(_, _, c, _)| is(id, *c))
         {
@@ -2787,29 +2868,11 @@ impl<'a> SettingsDialog<'a> {
             // A number out of its range is refused when OK or Apply is
             // pressed.
             self.draft.borrow_mut().type_limit(line, &text);
-        } else if let Some((control, _, engine)) =
-            SPEED_ENGINES.into_iter().find(|(c, ..)| is(id, *c))
-        {
-            let chosen = self
-                .speed_list(control)
-                .and_then(DropDownList::selected)
-                .and_then(|place| ENGINES.get(place).copied());
-            if let Some(chosen) = chosen {
-                self.change_speed(|settings| *engine(settings) = chosen);
-            }
-        } else if let Some((control, block)) = SPEED_BLOCKS.into_iter().find(|(c, _)| is(id, *c)) {
-            let chosen = self
-                .speed_list(control)
-                .and_then(DropDownList::selected)
-                .and_then(|place| ring_blocks().nth(place));
-            if let Some(chosen) = chosen {
-                self.change_speed(|settings| *block(settings) = chosen);
-            }
         } else if is(id, ControlId::VisibilityList) {
             self.update_visibility_buttons();
-        } else if is(id, ControlId::IncludeNames) {
+        } else if is(id, ControlId::IndexNames) {
             let text = self
-                .control(SettingsPage::Include, ControlId::IncludeNames)
+                .control(SettingsPage::Index, ControlId::IndexNames)
                 .map(Hwnd::text)
                 .unwrap_or_default();
             if let Some(include) = &mut self.draft.borrow_mut().edited.include {
@@ -2822,9 +2885,9 @@ impl<'a> SettingsDialog<'a> {
     /// A click on a button or a check box of a page; answers whether it was
     /// one of the pages'.
     fn clicked(&self, dialog: Hwnd, id: u16) -> bool {
-        if is(id, ControlId::GeneralSelectFiles) || is(id, ControlId::GeneralSelectFolders) {
+        if is(id, ControlId::FilesSelectFiles) || is(id, ControlId::FilesSelectFolders) {
             self.draft.borrow_mut().edited.choices.select_folders =
-                is(id, ControlId::GeneralSelectFolders);
+                is(id, ControlId::FilesSelectFolders);
         } else if let Some((page, control, value)) =
             CHECK_BOXES.into_iter().find(|(_, c, _)| is(id, *c))
         {
@@ -2850,57 +2913,41 @@ impl<'a> SettingsDialog<'a> {
                 edit.set_enabled(checked);
             }
         } else if let Some((_, shown)) = VISIBILITY_BUTTONS.into_iter().find(|(c, _)| is(id, *c)) {
-            if let Some(item) = self.selected_context_item() {
-                *self
-                    .draft
-                    .borrow_mut()
-                    .edited
-                    .choices
-                    .context_menu
-                    .visibility_mut(item) = shown;
-            }
-        } else if let Some((edit, ..)) = OPEN_COMMANDS.into_iter().find(|(_, b, ..)| is(id, *b)) {
-            self.browse(dialog, edit);
+            let item = ContextItem::all()[self.item.get()];
+            *self
+                .draft
+                .borrow_mut()
+                .edited
+                .choices
+                .context_menu
+                .visibility_mut(item) = shown;
+            self.fill(SettingsPage::ContextMenu);
+        } else if let Some((page, edit, ..)) = PROGRAMS.into_iter().find(|(_, _, b, ..)| is(id, *b))
+        {
+            self.browse(dialog, page, edit);
         } else if let Some((control, value)) =
             INCLUDE_CHECK_BOXES.into_iter().find(|(c, _)| is(id, *c))
         {
             let checked = self
-                .check_box(SettingsPage::Include, control)
+                .check_box(SettingsPage::Index, control)
                 .is_some_and(CheckBox::is_checked);
             if let Some(include) = &mut self.draft.borrow_mut().edited.include {
                 *value(include) = checked;
-            }
-            if control == ControlId::IncludeNewDrives {
-                self.main.settings.include_summary_changed();
-            }
-            self.include_changed(dialog);
-        } else if is(id, ControlId::IndexDatesCreated) {
-            let checked = self
-                .check_box(SettingsPage::Index, ControlId::IndexDatesCreated)
-                .is_some_and(CheckBox::is_checked);
-            if let Some(include) = &mut self.draft.borrow_mut().edited.include {
-                include.dates_created = checked;
             }
             self.include_changed(dialog);
         } else if let Some((page, _)) = RESTORE.into_iter().find(|(_, c)| is(id, *c)) {
             self.draft.borrow_mut().edited.restore_defaults(page);
             self.fill(page);
-            if page == SettingsPage::Include {
+            if page == SettingsPage::Index {
                 self.include_changed(dialog);
             }
-        } else if is(id, ControlId::SpeedPerProcessor) {
-            let per_processor = self
-                .check_box(SettingsPage::Performance, ControlId::SpeedPerProcessor)
-                .is_some_and(CheckBox::is_checked);
-            self.change_speed(|settings| speed::set_per_processor(settings, per_processor));
-            self.fill(SettingsPage::Performance);
-        } else if is(id, ControlId::IncludeModify) {
+        } else if is(id, ControlId::IndexModify) {
             self.modify_folders(dialog);
         } else if is(id, ControlId::VisibilityEveryone) {
             let checked = self
                 .check_box(SettingsPage::Visibility, ControlId::VisibilityEveryone)
                 .is_some_and(CheckBox::is_checked);
-            let selected = self.visibility_list().and_then(ReportList::selected);
+            let selected = self.selected_account();
             let selected = match &mut self.draft.borrow_mut().edited.see_every_file {
                 // Everyone may sit above the selected row, so the selection
                 // follows its account, not its row, or Remove would act on
@@ -2940,17 +2987,20 @@ impl<'a> SettingsDialog<'a> {
 }
 
 impl DialogProc for SettingsDialog<'_> {
-    fn colors_changed(&self, dialog: Hwnd) {
-        self.show_page_icons(dialog);
-        for page in self.pages.iter().filter_map(Cell::get) {
-            self.show_group_icons(page);
-        }
-        self.show_button_glyphs(dialog);
+    fn icons_outdated(&self, dialog: Hwnd) {
+        self.redraw_icons(dialog);
         self.update_apply(dialog);
     }
 
     fn closed(&self, dialog: Hwnd) {
         dialog.kill_timer(WAIT_TIMER);
+        for (page, _, controls) in TITLED {
+            for &control in controls {
+                if let Some(control) = self.control(page, control) {
+                    set_accessible_name(control, None);
+                }
+            }
+        }
         self.capture.take();
         self.saving.take();
         self.main.settings.settings_closed(dialog);
@@ -3029,7 +3079,7 @@ impl DialogProc for SettingsDialog<'_> {
                 true
             }
             DialogMessage::Command { id } if id == DialogItem::Ok.id() => {
-                if self.apply(dialog, AfterSave::Close) {
+                if self.apply(dialog, AfterSave::Close, None) {
                     dialog::end(dialog, DialogEnd::Ok);
                 }
                 return true;
@@ -3042,22 +3092,22 @@ impl DialogProc for SettingsDialog<'_> {
                 true
             }
             DialogMessage::Command { id } if is(id, ControlId::SettingsApply) => {
-                self.apply(dialog, AfterSave::Stay);
+                self.apply(dialog, AfterSave::Stay, None);
                 return true;
             }
             DialogMessage::Command { id } if is(id, ControlId::StatusCancel) => {
                 self.cancel_status(dialog);
                 return true;
             }
-            DialogMessage::Command { id } if is(id, ControlId::IndexUseLocal) => {
+            DialogMessage::Command { id } if is(id, ControlId::ServiceUseLocal) => {
                 self.main.run_shown_fix(self.window, Model::use_local_fix);
                 return true;
             }
-            DialogMessage::Command { id } if is(id, ControlId::IndexFix) => {
+            DialogMessage::Command { id } if is(id, ControlId::ServiceFix) => {
                 self.main.run_shown_fix(self.window, Model::service_fix);
                 return true;
             }
-            DialogMessage::Command { id } if is(id, ControlId::IndexReport) => {
+            DialogMessage::Command { id } if is(id, ControlId::ServiceReport) => {
                 self.show_report(dialog);
                 return true;
             }
@@ -3112,10 +3162,9 @@ impl DialogProc for SettingsDialog<'_> {
                 true
             }
             // A row's folders are the ones Indexed folders lists in full.
-            DialogMessage::DoubleClicked { id } if is(id, ControlId::IncludeFolders) => {
-                let on_row = self
-                    .include_folders()
-                    .and_then(ReportList::selected)
+            DialogMessage::DoubleClicked { id } if is(id, ControlId::IndexFolders) => {
+                let on_row = (self.folders.get())
+                    .and_then(|folders| folders.list.selected())
                     .is_some();
                 if on_row {
                     self.modify_folders(dialog);
@@ -3126,14 +3175,16 @@ impl DialogProc for SettingsDialog<'_> {
                 self.sort_commands(column);
                 true
             }
-            DialogMessage::Timer { id: INDEX_TIMER } => {
-                self.main.settings.refresh_volume_labels(self.main);
-                self.refresh_index(dialog);
+            DialogMessage::Timer { id: SERVICE_TIMER } => {
+                if self.shown.get() == Some(SettingsPage::Index) {
+                    self.main.settings.refresh_volume_labels(self.main);
+                }
+                self.refresh_service(dialog);
                 self.show_status(dialog);
                 return true;
             }
-            DialogMessage::Timer { id: PREVIEW_TIMER } => {
-                self.count_preview(dialog);
+            DialogMessage::Timer { id: COUNT_TIMER } => {
+                self.count_included(dialog);
                 self.show_status(dialog);
                 return true;
             }
@@ -3148,38 +3199,24 @@ impl DialogProc for SettingsDialog<'_> {
                 return true;
             }
             DialogMessage::Reply => {
+                self.main.settings.reply_arrived();
                 self.total_commander_found(dialog);
                 if self.main.settings.take_account_names_changed()
                     && self.page(SettingsPage::Visibility).is_some()
                 {
-                    let selected = self.visibility_list().and_then(ReportList::selected);
-                    self.fill_visibility(selected);
+                    self.fill_visibility(self.selected_account());
                 }
-                self.show_seen();
                 self.show_wear_note();
                 if self.main.settings.take_disks_changed() {
                     self.show_disks(dialog);
                 }
-                if self.main.settings.take_include_summary_changed()
-                    && self.include_folders().is_some()
-                {
-                    let include = self.draft.borrow().edited.include.clone();
-                    if let Some(include) = include {
-                        self.refresh_include_rows(&include);
-                    }
-                }
-                if self.main.settings.take_include_preview_changed()
-                    || self.draft.borrow().edited.include.is_none()
-                {
-                    self.show_preview();
-                }
                 self.save_answered(dialog);
                 // A fix moved on, which the fix button follows.
-                self.refresh_index(dialog);
+                self.refresh_service(dialog);
                 self.show_status(dialog);
                 return true;
             }
-            DialogMessage::LinkActivated { id } if is(id, ControlId::ContextMenuTotalCommander) => {
+            DialogMessage::LinkActivated { id } if is(id, ControlId::SearchTotalCommander) => {
                 self.main.settings.find_total_commander(self.main);
                 true
             }
@@ -3233,8 +3270,8 @@ impl DialogProc for SettingsDialog<'_> {
         self.show_status(dialog);
     }
 
-    /// Every caption the Service group's fix buttons can show, OK and
-    /// Apply with the shield, which they show while Include has changes,
+    /// Every caption the Service page's fix buttons can show, OK and Apply
+    /// with the shield, which they show while a service setting differs,
     /// Rebuild with its shield, and every page's push buttons but Clear,
     /// because a page is made when it first shows. Each of them shows an
     /// icon also without the shield while icons show.
@@ -3286,17 +3323,19 @@ impl DialogProc for SettingsDialog<'_> {
                     .format("settings_visibility.unreadable", &[reason.as_str()]),
             });
         }
-        let index = self.index.borrow();
-        let text = &index.as_ref()?.no_drives;
-        (is(id, ControlId::IndexDrives) && !text.is_empty()).then(|| text.clone())
+        None
     }
 
     fn info_tip(&self, id: u16, row: usize) -> Option<String> {
-        let rows = self.include_rows.borrow();
-        let row = rows
-            .get(row)
-            .filter(|_| is(id, ControlId::IncludeFolders))?;
-        row.tip()
+        if is(id, ControlId::IndexFolders) {
+            self.folders.get()?.tip(row)
+        } else if is(id, ControlId::ServicePrograms) {
+            self.programs.get()?.tip(row)
+        } else if is(id, ControlId::VisibilityList) {
+            self.accounts.get()?.tip(row)
+        } else {
+            None
+        }
     }
 }
 

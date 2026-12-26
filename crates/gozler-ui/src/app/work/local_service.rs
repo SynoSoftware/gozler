@@ -1,6 +1,6 @@
 //! The gozlerd.exe beside the window, which Use local offers over a service
 //! older than the window or of a different build (DESIGN.md: Service fixes),
-//! and the service's program, which Settings > Index shows beside it.
+//! and the service's program, which Settings > Service shows beside it.
 //! `programs` owns admission and the cache; these functions inspect and
 //! run the files off the window thread without delaying a status request.
 

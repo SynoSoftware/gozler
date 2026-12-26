@@ -519,7 +519,7 @@ impl Kinds {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KindsChoice {
-    /// Settings > General > Selection's choice: files and folders, or files
+    /// Settings > Files' choice: files and folders, or files
     /// only.
     Setting,
     Fixed(Kinds),

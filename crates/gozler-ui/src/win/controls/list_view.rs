@@ -674,7 +674,7 @@ impl ListView {
         .flat_map(|color| glyphs.iter().map(move |&glyph| (glyph, color)))
         .collect();
         let images = icons_shown()
-            .then(|| colored_glyph_list(&icons, icon::TEXT_HEIGHT.to_px(self.0.dpi())))
+            .then(|| colored_glyph_list(&icons, icon::TEXT_HEIGHT.to_px(self.0.dpi()), Px(0)))
             .flatten()
             .unwrap_or_default();
         // The list shares the image list, which `colored_glyph_list` keeps

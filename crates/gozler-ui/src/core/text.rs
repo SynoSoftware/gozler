@@ -10,6 +10,7 @@
 //! with all its forms. A message that neither has, or whose placeholders
 //! differ from English, shows its dotted key, so the gap is visible.
 
+use super::layout::Px;
 use super::model::Column;
 use gozler_core::index::writes::{Marks, Written};
 use gozler_core::proto::{ItemWrites, ResultItem};
@@ -676,6 +677,28 @@ pub(crate) fn menu_label(label: &str, shortcut: Option<String>) -> String {
     }
 }
 
+/// `text` with the values of its "label\tvalue" lines in one column, for a
+/// control that moves each tab to the next multiple of `tab`. `width`
+/// measures a label in the control's font.
+pub(crate) fn align_values(text: &str, tab: Px, width: &dyn Fn(&str) -> Px) -> String {
+    let labels = text.lines().filter_map(|line| line.split_once('\t'));
+    let widest = labels.map(|(label, _)| width(label).0).max().unwrap_or(0);
+    // An eighth of a tab, one average character, keeps the widest label
+    // clear of its value.
+    let column = (widest + tab.0 / 8) / tab.0 + 1;
+    let lines: Vec<String> = text
+        .lines()
+        .map(|line| match line.split_once('\t') {
+            Some((label, value)) => {
+                let tabs = column - width(label).0 / tab.0;
+                format!("{label}{}{value}", "\t".repeat(tabs as usize))
+            }
+            None => line.to_owned(),
+        })
+        .collect();
+    lines.join("\n")
+}
+
 #[cfg(test)]
 /// The access key of `text`, lowercased: the letter after its `&`.
 pub(crate) fn access_key(text: &str) -> Option<char> {
@@ -913,5 +936,16 @@ pub(crate) mod tests {
         };
         assert_eq!(size_cell(true), "");
         assert_eq!(size_cell(false), "Unknown");
+    }
+
+    #[test]
+    fn labels_on_both_sides_of_a_tab_stop_put_their_values_in_one_column() {
+        // Each character is 10 px wide, and a tab stop comes every 80 px.
+        let width = |label: &str| Px(10 * label.len() as i32);
+        let text = "Warns.\n\nCounts\ta\nDoesn't count\tb\nExamples\tc";
+        assert_eq!(
+            align_values(text, Px(80), &width),
+            "Warns.\n\nCounts\t\ta\nDoesn't count\tb\nExamples\tc"
+        );
     }
 }

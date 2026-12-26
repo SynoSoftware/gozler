@@ -1418,7 +1418,7 @@ pub(crate) fn tab_stop(from: Option<TabStop>, backward: bool) -> TabStop {
 pub(crate) enum KeyAction {
     Run(CommandId),
     /// A number pad key that runs one of two selection commands, as
-    /// Settings > General > Selection says: `with_folders` while it
+    /// Settings > Files says: `with_folders` while it
     /// includes folders, else `files_only` (DESIGN.md: Selecting entries).
     Choice {
         with_folders: CommandId,
@@ -1463,7 +1463,7 @@ pub(crate) enum ViewKey {
     /// `Shift+F3`: the Viewer shows only that file, also while other files
     /// are selected.
     Focused,
-    /// `Alt+F3`: the External viewer of Settings > Context menu opens it,
+    /// `Alt+F3`: the External viewer of Settings > Files opens it,
     /// or Windows' default program when none is set.
     External,
 }
@@ -3047,10 +3047,9 @@ mod tests {
         assert!(shown(Mode::Search, CommandId::Find) && shown(Mode::Commander, CommandId::Find));
     }
 
-    /// A command that clears changes folders too, whatever Settings >
-    /// General > Selection says, because a folder that `Num -` left
-    /// selected was deleted by the next Delete (DESIGN.md: Selecting
-    /// entries).
+    /// A command that clears changes folders too, whatever Settings > Files
+    /// says, because a folder that `Num -` left selected was deleted by the
+    /// next Delete (DESIGN.md: Selecting entries).
     #[test]
     fn no_clearing_command_keeps_folders_by_the_setting() {
         for command in CommandId::ALL {

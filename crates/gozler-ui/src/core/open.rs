@@ -1,6 +1,6 @@
-//! The open commands of Settings > Context menu (DESIGN.md: The Context
-//! menu page): Open folders, Open files and Open file location, in which
-//! `%1` is the entry's full path, as in Everything and in Windows' own
+//! The open commands of Settings > Search (DESIGN.md: The Search page):
+//! Folders, Files and File location, in which `%1` is the entry's full
+//! path, as in Everything and in Windows' own
 //! commands. Enter, double-click and menu Open are one command, and
 //! [`Commands::open_route`] decides where it goes.
 
@@ -109,7 +109,7 @@ pub(crate) struct Commands {
 
 /// Where Open goes for the selected entries.
 pub(crate) enum OpenRoute {
-    /// Each entry's command from Settings > Context menu, or Windows' default
+    /// Each entry's command from Settings > Search, or Windows' default
     /// when its command is empty.
     Run,
     /// The entry in Commander: its folder, or its containing folder with
@@ -138,7 +138,7 @@ impl Commands {
     }
 
     /// **Owner ruling (DESIGN.md: Searching, "where Open goes").** A command
-    /// set in Settings > Context menu always runs. In Search, a result
+    /// set in Settings > Search always runs. In Search, a result
     /// without one shows in Commander, so Open from Search never opens
     /// Explorer; in Commander mode, whose `self` is [`Commands::for_list`]'s,
     /// an entry opens as Windows opens it.
@@ -210,7 +210,7 @@ pub(crate) struct CommandLine {
     pub(crate) parameters: String,
 }
 
-/// The command that edits a file while Settings > Context menu names no
+/// The command that edits a file while Settings > Files names no
 /// editor: Notepad by its full path, so that a `notepad.exe` beside the file
 /// never runs.
 pub(crate) fn notepad_command(windows: &str) -> String {
@@ -356,7 +356,7 @@ mod tests {
         assert_eq!(
             in_panel.expand(EntryAction::Open, &folder(r"D:\Music")),
             None,
-            "Commander mode never runs the Open with commands"
+            "Commander mode never runs the open commands"
         );
         let commander = |route| matches!(route, OpenRoute::Commander { .. });
         assert!(matches!(

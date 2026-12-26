@@ -1,321 +1,690 @@
 use super::status::{JobCaption, StatusWidest, fix_status};
 use super::{CaptionTable, DialogItem, MessageButton, failure_text};
-use crate::core::fetch::{Beside, DaemonFailure, Local, ProgramFile, Programs};
-use crate::core::glyph::Glyph;
+use crate::core::fetch::{Beside, DaemonFailure, Local, ProgramFile};
+use crate::core::glyph::{Cell, Glyph, Icon, Tone};
 use crate::core::ids::ControlId;
+use crate::core::include::{AfterOk, IncludeDrive, indexed_entries};
 use crate::core::model::{Job, Model};
 use crate::core::results::{Fix, ListButton};
-use crate::core::settings::SettingsPage;
+use crate::core::settings::{ADMINISTRATORS, ItemVisibility, SettingsPage};
 use crate::core::text::{self, Numbers, Strings};
+use gozler_client::NotRunning;
+use gozler_core::include::IndexSettings;
 use gozler_core::index::CREATED_ENTRY_BYTES;
-use gozler_core::proto::Disk;
+use gozler_core::proto::{CallerSees, DaemonStatus, Disk, VolumeStatus};
 use gozler_core::types::{IndexProgress, VolumePhase};
 
-/// The groups of the Settings pages: each title, the static icon before it
-/// and the icon it shows.
-pub(crate) const SETTINGS_GROUPS: &[(ControlId, ControlId, Glyph)] = &[
-    (
-        ControlId::GeneralDisplay,
-        ControlId::GeneralDisplayIcon,
-        Glyph::Globe,
-    ),
-    (
-        ControlId::GeneralFormats,
-        ControlId::GeneralFormatsIcon,
-        Glyph::BulletedList,
-    ),
-    (
-        ControlId::GeneralStarting,
-        ControlId::GeneralStartingIcon,
-        Glyph::PowerButton,
-    ),
-    (
-        ControlId::SearchBoxGroup,
-        ControlId::SearchBoxGroupIcon,
-        Glyph::Search,
-    ),
-    (
-        ControlId::SearchResultsGroup,
-        ControlId::SearchResultsGroupIcon,
-        Glyph::OpenFile,
-    ),
-    (
-        ControlId::ContextMenuItemGroup,
-        ControlId::ContextMenuItemGroupIcon,
-        Glyph::BulletedList,
-    ),
-    (
-        ControlId::ContextMenuOpenGroup,
-        ControlId::ContextMenuOpenGroupIcon,
-        Glyph::OpenFile,
-    ),
-    (
-        ControlId::KeyboardShowGroup,
-        ControlId::KeyboardShowGroupIcon,
-        Glyph::BackToWindow,
-    ),
-    (
-        ControlId::KeyboardCommandsGroup,
-        ControlId::KeyboardCommandsGroupIcon,
-        Glyph::KeyboardShortcut,
-    ),
-    (
-        ControlId::IndexDrivesGroup,
-        ControlId::IndexDrivesGroupIcon,
-        Glyph::HardDrive,
-    ),
-    (
-        ControlId::IndexHoldsGroup,
-        ControlId::IndexHoldsGroupIcon,
-        Glyph::Library,
-    ),
-    (
-        ControlId::IndexServiceGroup,
-        ControlId::IndexServiceGroupIcon,
-        Glyph::Processing,
-    ),
-    (
-        ControlId::SsdWearDisksGroup,
-        ControlId::SsdWearDisksGroupIcon,
-        Glyph::HardDrive,
-    ),
-    (
-        ControlId::VisibilityGroup,
-        ControlId::VisibilityGroupIcon,
-        Glyph::People,
-    ),
-    (
-        ControlId::IncludeFoldersGroup,
-        ControlId::IncludeFoldersGroupIcon,
-        Glyph::Folder,
-    ),
-    (
-        ControlId::IncludeNamesGroup,
-        ControlId::IncludeNamesGroupIcon,
-        Glyph::Rename,
-    ),
-    (
-        ControlId::SpeedCopyingGroup,
-        ControlId::SpeedCopyingGroupIcon,
-        Glyph::Copy,
-    ),
-    (
-        ControlId::SpeedRingGroup,
-        ControlId::SpeedRingGroupIcon,
-        Glyph::Sync,
-    ),
-    (
-        ControlId::SpeedDeleteGroup,
-        ControlId::SpeedDeleteGroupIcon,
-        Glyph::Delete,
-    ),
+/// The titles of the Settings pages' groups, which show in semibold.
+pub(crate) const SETTINGS_GROUPS: &[ControlId] = &[
+    ControlId::GeneralDisplay,
+    ControlId::GeneralShow,
+    ControlId::GeneralFormats,
+    ControlId::GeneralStarting,
+    ControlId::GeneralClosing,
+    ControlId::SearchBoxGroup,
+    ControlId::SearchSelectGroup,
+    ControlId::SearchOpenGroup,
+    ControlId::FilesCopyGroup,
+    ControlId::FilesProgramsGroup,
+    ControlId::FilesSelectGroup,
+    ControlId::ContextMenuItemGroup,
+    ControlId::KeyboardShowGroup,
+    ControlId::KeyboardCommandsGroup,
+    ControlId::KeyboardKeysLabel,
+    ControlId::SsdWearWarnGroup,
+    ControlId::SsdWearDisksGroup,
+    ControlId::IndexDrivesGroup,
+    ControlId::IndexLeaveOutGroup,
+    ControlId::IndexAlsoGroup,
+    ControlId::ServiceProgramsGroup,
+    ControlId::VisibilityGroup,
 ];
 
-/// What Settings > Index shows (DESIGN.md: The Drives and service page):
-/// each drive by its mount prefix and label, its state and its entry count,
-/// the service's state and memory, the gozlerd.exe files, the failure's fix,
-/// and whether the service has a report to show.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IndexCaptions {
-    /// Each drive's name, state and entry count, as the list's columns.
-    pub(crate) drives: Vec<[String; 3]>,
-    /// What the drive list's empty area says, or empty.
-    pub(crate) no_drives: String,
-    pub(crate) service: String,
-    pub(crate) service_program: ProgramLines,
-    /// The gozlerd.exe beside the window.
-    pub(crate) beside: ProgramLines,
-    /// Why Use local is not offered, or empty.
+/// The notes of the Settings pages, whose text is muted.
+pub(crate) const SETTINGS_NOTES: &[ControlId] = &[
+    ControlId::FilesPolicyNote,
+    ControlId::KeyboardShortcutHint,
+    ControlId::IndexAdminNote,
+    ControlId::IndexAnswerNote,
+    ControlId::IndexDatesCreatedNote,
+    ControlId::ServiceAnswerNote,
+    ControlId::VisibilityAdminNote,
+    ControlId::VisibilityAnswerNote,
+    ControlId::VisibilityNote,
+];
+
+/// The icons of a state, on Settings > Index, Service and Visibility.
+const GOOD: Icon = (Glyph::Completed, Tone::Good);
+const CAUTION: Icon = (Glyph::Warning, Tone::Caution);
+const BAD: Icon = (Glyph::Error, Tone::Critical);
+const CHANGING: Icon = (Glyph::Sync, Tone::Plain);
+const NEUTRAL: Icon = (Glyph::Info, Tone::Muted);
+/// Every icon of a state.
+pub(crate) const STATE_ICONS: &[Icon] = &[GOOD, CAUTION, BAD, CHANGING, NEUTRAL];
+
+const AS_ADMINISTRATOR: Icon = (Glyph::Shield, Tone::Plain);
+/// Every icon of an account's condition.
+pub(crate) const CONDITION_ICONS: &[Icon] = &[AS_ADMINISTRATOR];
+
+/// Every icon of a context menu item's visibility.
+pub(crate) const VISIBILITY_ICONS: &[Icon] = &[
+    visibility_icon(ItemVisibility::Shown),
+    visibility_icon(ItemVisibility::WithShift),
+    visibility_icon(ItemVisibility::Hidden),
+];
+
+const fn visibility_icon(visibility: ItemVisibility) -> Icon {
+    match visibility {
+        ItemVisibility::Shown => (Glyph::View, Tone::Plain),
+        ItemVisibility::WithShift => (Glyph::UpArrowShiftKey, Tone::Plain),
+        ItemVisibility::Hidden => (Glyph::Cancel, Tone::Muted),
+    }
+}
+
+/// How Settings > Context menu's list shows `visibility`, in the words of
+/// the option buttons below it.
+pub(crate) fn visibility_cell(strings: &Strings, visibility: ItemVisibility) -> Cell {
+    let key = match visibility {
+        ItemVisibility::Shown => "settings_context_menu.shown",
+        ItemVisibility::WithShift => "settings_context_menu.with_shift",
+        ItemVisibility::Hidden => "settings_context_menu.hidden",
+    };
+    let text = text::without_access_key(strings.text(key));
+    (Some(visibility_icon(visibility)), text)
+}
+
+/// A row of a table on a Settings page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TableRow<const N: usize> {
+    pub(crate) cells: [Cell; N],
+    /// What its tooltip shows, or empty.
+    pub(crate) tip: String,
+}
+
+/// The row of an account that sees every file: its `name`, and the condition
+/// under which the service counts its `sid`.
+pub(crate) fn account_row(strings: &Strings, name: String, sid: &str) -> TableRow<2> {
+    let (condition, tip) = if sid.eq_ignore_ascii_case(ADMINISTRATORS) {
+        (
+            (
+                Some(AS_ADMINISTRATOR),
+                strings
+                    .text("settings_visibility.as_administrator")
+                    .to_owned(),
+            ),
+            strings
+                .text("settings_visibility.as_administrator_tip")
+                .to_owned(),
+        )
+    } else {
+        ((None, String::new()), String::new())
+    };
+    TableRow {
+        tip,
+        cells: [(None, name), condition],
+    }
+}
+
+/// What Settings > Index, Service and Visibility say first: a large icon, a
+/// few words and a note (DESIGN.md: Settings dialog).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Answer {
+    pub(crate) icon: Icon,
+    pub(crate) title: String,
     pub(crate) note: String,
-    /// The note under Dates created, with the memory it costs once the
-    /// service has told its entries.
-    pub(crate) dates_created_note: String,
-    /// The Use local button, which shows before the fix's.
+    /// What the tooltip shows, or empty.
+    pub(crate) tip: String,
+}
+
+/// What Settings > Service shows (DESIGN.md: The Service page).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ServiceCaptions {
+    pub(crate) answer: Answer,
+    /// The gozlerd.exe files: Program, State, Version, Modified and Folder.
+    pub(crate) programs: Vec<TableRow<5>>,
     pub(crate) use_local: Option<MessageButton>,
     pub(crate) fix: Option<MessageButton>,
-    pub(crate) has_report: bool,
 }
 
-/// A gozlerd.exe file's path and build, each empty while unknown.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct ProgramLines {
-    pub(crate) path: String,
-    pub(crate) build: String,
+/// The service as the pages about it see it.
+enum State<'a> {
+    /// It has not answered yet.
+    Checking,
+    Running(&'a DaemonStatus),
+    Failed(Problem, &'a DaemonFailure),
 }
 
-impl ProgramLines {
-    fn of(strings: &Strings, numbers: &dyn Numbers, file: &ProgramFile) -> ProgramLines {
-        let modified = numbers.date_time_seconds(file.modified);
-        // Without the time in parentheses, which `ProgramFile::modified`
-        // replaces.
-        let number = file
-            .version
-            .as_deref()
-            .and_then(|version| version.split_whitespace().next());
-        let build = match number {
-            Some(number) => strings.format("settings_index.version_modified", &[number, &modified]),
-            None => strings.format("settings_index.modified", &[&modified]),
-        };
-        ProgramLines {
-            path: file.path.display().to_string(),
-            build,
-        }
-    }
-
-    /// The service's program and the gozlerd.exe beside the window.
-    fn both(strings: &Strings, numbers: &dyn Numbers, programs: &Programs) -> [ProgramLines; 2] {
-        let service = programs
-            .service
-            .as_ref()
-            .map(|file| ProgramLines::of(strings, numbers, file))
-            .unwrap_or_default();
-        let beside = match &programs.beside {
-            Beside::Unknown => ProgramLines::default(),
-            Beside::SameAsService(path) => ProgramLines {
-                path: path.display().to_string(),
-                build: strings.text("settings_index.same_as_service").to_owned(),
-            },
-            Beside::Other(file) => ProgramLines::of(strings, numbers, file),
-        };
-        [service, beside]
-    }
+/// How a page names a failure of the service.
+struct Problem {
+    icon: Icon,
+    /// On the Service page, whose heading already names the service, and in
+    /// its table.
+    title: &'static str,
+    /// On the other pages.
+    named: &'static str,
+    note: &'static str,
 }
 
-impl IndexCaptions {
-    /// `label` gives the volume label of a mount prefix, such as "Windows"
-    /// for `C:\`, which only Windows knows.
-    pub(crate) fn new(
-        model: &Model,
-        numbers: &dyn Numbers,
-        label: &dyn Fn(&str) -> Option<String>,
-    ) -> IndexCaptions {
-        let strings = model.strings();
-        let (status, failure) = model.service();
-        let programs = model.programs();
-        let [service_program, beside] = programs
-            .map(|programs| ProgramLines::both(strings, numbers, programs))
-            .unwrap_or_default();
-        let note = match programs.map(|programs| &programs.local) {
-            Some(Local::Mismatched) => strings.text("fixing.use_local_not_paired").to_owned(),
-            Some(Local::NotOffered | Local::Offered(_)) | None => String::new(),
-        };
-        let files = IndexCaptions {
-            service_program,
-            beside,
+impl Problem {
+    fn of(failure: &DaemonFailure) -> Problem {
+        let problem = |icon, title, named, note| Problem {
+            icon,
+            title,
+            named,
             note,
-            dates_created_note: strings.text("settings_index.dates_created_note").to_owned(),
-            ..IndexCaptions::default()
         };
-        if let Some(failure) = failure {
-            let fix_button = |fix: Fix| MessageButton::new(model, &ListButton::Fix(fix));
-            return IndexCaptions {
-                no_drives: strings.text("settings_index.no_drives").to_owned(),
-                service: failure_text(strings, failure),
-                use_local: model.use_local_fix().map(fix_button),
-                fix: model.service_fix().map(fix_button),
-                ..files
-            };
+        match failure {
+            DaemonFailure::NotRunning(NotRunning::Stopped) => problem(
+                BAD,
+                "settings_service.stopped",
+                "settings_service.service_stopped",
+                "settings_service.until_started",
+            ),
+            DaemonFailure::NotRunning(NotRunning::Disabled) => problem(
+                BAD,
+                "settings_service.turned_off",
+                "settings_service.service_turned_off",
+                "settings_service.until_turned_on",
+            ),
+            DaemonFailure::NotRunning(NotRunning::NotInstalled { .. }) => problem(
+                BAD,
+                "settings_service.not_installed",
+                "settings_service.service_not_installed",
+                "settings_service.until_installed",
+            ),
+            DaemonFailure::NotRunning(NotRunning::Unknown(_)) => problem(
+                CAUTION,
+                "settings_service.state_unknown",
+                "settings_service.service_state_unknown",
+                "settings_service.unreadable",
+            ),
+            DaemonFailure::TooOld => problem(
+                CAUTION,
+                "settings_service.out_of_date",
+                "settings_service.service_out_of_date",
+                "settings_service.until_updated",
+            ),
+            DaemonFailure::NotReady => problem(
+                CHANGING,
+                "settings_service.starting",
+                "settings_service.service_starting",
+                "settings_service.until_ready",
+            ),
+            DaemonFailure::NotGozler => problem(
+                BAD,
+                "settings_service.wrong_program",
+                "settings_service.wrong_program",
+                "settings_service.another_answered",
+            ),
+            DaemonFailure::Lost => problem(
+                CAUTION,
+                "settings_service.connection_lost",
+                "settings_service.connection_lost",
+                "settings_service.reconnecting",
+            ),
+            DaemonFailure::Refused { .. } | DaemonFailure::Unreadable { .. } => problem(
+                CAUTION,
+                "settings_service.state_unknown",
+                "settings_service.service_state_unknown",
+                "settings_service.request_refused",
+            ),
         }
-        let Some(status) = status else {
-            return IndexCaptions {
-                service: strings.text("settings_index.asking").to_owned(),
-                ..files
-            };
+    }
+}
+
+/// What a page other than Service tells the person to do about a failure
+/// that the Service page can fix.
+struct Advice {
+    /// While the service is only stopped.
+    start: &'static str,
+    /// For any other failure.
+    fix: &'static str,
+}
+
+/// The latest status of a service that runs, which it also does after it
+/// refused a request.
+fn running(model: &Model) -> Option<&DaemonStatus> {
+    match model.service() {
+        (status, None | Some(DaemonFailure::Refused { .. } | DaemonFailure::Unreadable { .. })) => {
+            status
+        }
+        _ => None,
+    }
+}
+
+/// Writes the pages of Settings that show the service's state: Index,
+/// Service and Visibility.
+pub(crate) struct ServicePages<'a> {
+    pub(crate) model: &'a Model,
+    /// The dialog's, which keeps its language until it closes.
+    pub(crate) strings: &'a Strings,
+    pub(crate) numbers: &'a dyn Numbers,
+}
+
+impl ServicePages<'_> {
+    fn text(&self, key: &str) -> String {
+        self.strings.text(key).to_owned()
+    }
+
+    fn state(&self) -> State<'_> {
+        match (running(self.model), self.model.service().1) {
+            (Some(status), _) => State::Running(status),
+            (None, Some(failure)) => State::Failed(Problem::of(failure), failure),
+            (None, None) => State::Checking,
+        }
+    }
+
+    /// Whether the service answers, so it can report on itself and rebuild
+    /// the index.
+    pub(crate) fn runs(&self) -> bool {
+        matches!(self.state(), State::Running(_))
+    }
+
+    fn checking(&self) -> Answer {
+        Answer {
+            icon: CHANGING,
+            title: self.text("settings_service.checking"),
+            note: String::new(),
+            tip: String::new(),
+        }
+    }
+
+    /// How a page other than Service says that the service failed.
+    fn failed(&self, problem: &Problem, failure: &DaemonFailure, advice: Advice) -> Answer {
+        let note = match failure {
+            DaemonFailure::NotRunning(NotRunning::Stopped) => advice.start,
+            _ if Fix::of(failure).is_some() => advice.fix,
+            _ => problem.note,
         };
-        let name = |prefix: &str| match label(prefix).filter(|label| !label.is_empty()) {
-            Some(label) => format!("{prefix} {label}"),
-            None => prefix.to_owned(),
+        Answer {
+            icon: problem.icon,
+            title: self.text(problem.named),
+            note: self.text(note),
+            tip: failure_text(self.strings, failure),
+        }
+    }
+
+    pub(crate) fn service(&self) -> ServiceCaptions {
+        let state = self.state();
+        let button = |fix: Fix| MessageButton::new(self.model, self.strings, &ListButton::Fix(fix));
+        let answer = match &state {
+            State::Checking => self.checking(),
+            State::Running(_) => Answer {
+                icon: GOOD,
+                title: self.text("settings_service.running"),
+                note: self
+                    .model
+                    .service_working_set()
+                    .map_or_else(String::new, |bytes| {
+                        self.strings.format(
+                            "settings_service.memory",
+                            &[&text::bytes(self.strings, self.numbers, bytes)],
+                        )
+                    }),
+                tip: String::new(),
+            },
+            State::Failed(problem, failure) => Answer {
+                icon: problem.icon,
+                title: self.text(problem.title),
+                note: self.text(problem.note),
+                tip: failure_text(self.strings, failure),
+            },
         };
-        let indexed = status.volumes.iter().map(|volume| {
-            let state = match volume.phase {
-                VolumePhase::Live if volume.metadata_pending => "settings_index.live_pending",
-                VolumePhase::Live => "settings_index.live",
-                VolumePhase::Snapshot => "settings_index.snapshot",
-                VolumePhase::Bootstrapping | VolumePhase::Rescanning => "settings_index.indexing",
-                VolumePhase::Offline => "settings_index.offline",
-                VolumePhase::Failed { .. } => "settings_index.failed",
-            };
-            let mut state = strings.text(state).to_owned();
-            let mut entries = volume.entries;
-            if matches!(
-                volume.phase,
-                VolumePhase::Bootstrapping | VolumePhase::Rescanning
-            ) {
-                match volume.progress {
-                    Some(IndexProgress::Scanning {
-                        entries: found,
-                        percent,
-                    }) => {
-                        entries = found;
-                        if let Some(percent) = percent {
-                            state = strings.format(
-                                "status.progress_percent",
-                                &[&state, &numbers.integer(u64::from(percent))],
-                            );
-                        }
-                    }
-                    Some(IndexProgress::Preparing { entries: found }) => {
-                        entries = found;
-                        state = strings.text("operation.preparing").to_owned();
-                    }
-                    None => {}
-                }
+        ServiceCaptions {
+            answer,
+            programs: self.programs(&state),
+            use_local: self.model.use_local_fix().map(button),
+            fix: match state {
+                State::Failed(_, failure) => Fix::of(failure).map(button),
+                State::Checking | State::Running(_) => None,
+            },
+        }
+    }
+
+    /// The program that the service runs, and the gozlerd.exe beside the
+    /// window when there is one.
+    fn programs(&self, state: &State<'_>) -> Vec<TableRow<5>> {
+        let programs = self.model.programs();
+        let installed = match state {
+            State::Checking => None,
+            State::Running(_) => Some((GOOD, "settings_service.in_use")),
+            State::Failed(
+                _,
+                DaemonFailure::NotRunning(NotRunning::Unknown(_))
+                | DaemonFailure::NotGozler
+                | DaemonFailure::Refused { .. }
+                | DaemonFailure::Unreadable { .. }
+                | DaemonFailure::Lost,
+            ) => Some((CAUTION, "settings_service.unknown")),
+            State::Failed(problem, _) => Some((problem.icon, problem.title)),
+        };
+        let mut rows = vec![self.program(
+            "settings_service.installed",
+            installed,
+            programs.service.as_ref(),
+        )];
+        match &programs.beside {
+            Beside::Unknown => {}
+            Beside::SameAsService(path) => {
+                let same = (NEUTRAL, "settings_service.same_build");
+                // It is the service's build, so it has its version and date.
+                let file = programs.service.clone().map(|service| ProgramFile {
+                    path: path.clone(),
+                    ..service
+                });
+                rows.push(self.program("settings_service.local", Some(same), file.as_ref()));
             }
+            Beside::Other(file) => {
+                let state = match programs.local {
+                    Local::Offered(_) => (GOOD, "settings_service.fits"),
+                    Local::NotOffered | Local::Mismatched => {
+                        (NEUTRAL, "settings_service.other_build")
+                    }
+                };
+                let mut row = self.program("settings_service.local", Some(state), Some(file));
+                if programs.local == Local::Mismatched {
+                    row.tip.push_str("\r\n\r\n");
+                    row.tip
+                        .push_str(self.strings.text("fixing.use_local_not_paired"));
+                }
+                rows.push(row);
+            }
+        }
+        rows
+    }
+
+    fn program(
+        &self,
+        name: &str,
+        state: Option<(Icon, &str)>,
+        file: Option<&ProgramFile>,
+    ) -> TableRow<5> {
+        let state = state.map_or((None, String::new()), |(icon, key)| {
+            (Some(icon), self.text(key))
+        });
+        let [version, modified, folder, path] = file.map_or_else(Default::default, |file| {
+            // A local build's version ends in its time, which Modified shows.
+            let number = file
+                .version
+                .as_deref()
+                .and_then(|version| version.split_whitespace().next());
             [
-                name(volume.mounted().display_prefix()),
+                number.map_or_else(|| self.text("settings_service.unknown"), str::to_owned),
+                self.numbers.date_time_seconds(file.modified),
+                (file.path.parent())
+                    .unwrap_or(&file.path)
+                    .display()
+                    .to_string(),
+                file.path.display().to_string(),
+            ]
+        });
+        TableRow {
+            cells: [
+                (None, self.text(name)),
                 state,
-                numbers.integer(entries),
-            ]
-        });
-        // A drive the Include settings leave out has no entries.
-        let left_out = status.left_out.iter().map(|volume| {
-            [
-                name(volume.mounted().display_prefix()),
-                strings.text("settings_index.left_out").to_owned(),
-                String::new(),
-            ]
-        });
-        let drives = indexed.chain(left_out).collect();
-        let service = match model.service_working_set() {
-            None => strings.text("settings_index.running").to_owned(),
-            Some(bytes) => strings.format(
-                "settings_index.running_memory",
-                &[&text::bytes(strings, numbers, bytes)],
+                (None, version),
+                (None, modified),
+                (None, folder),
+            ],
+            tip: path,
+        }
+    }
+
+    /// Settings > Index's answer: the entries the index holds now and,
+    /// while the settings differ from the applied ones, what it holds
+    /// `after` OK.
+    pub(crate) fn index_answer(&self, after: AfterOk) -> Answer {
+        let status = match self.state() {
+            State::Checking => return self.checking(),
+            State::Failed(problem, failure) => {
+                let advice = Advice {
+                    start: "settings_index.start_service",
+                    fix: "settings_index.fix_service",
+                };
+                return self.failed(&problem, failure, advice);
+            }
+            State::Running(status) => status,
+        };
+        let mut tip = String::new();
+        let note = match after {
+            AfterOk::Unchanged => self.strings.count(
+                "settings_index.on_drives",
+                (status.volumes.iter())
+                    .filter(|volume| !matches!(volume.phase, VolumePhase::Failed { .. }))
+                    .count() as u64,
+                self.numbers,
+                &[],
+            ),
+            AfterOk::Counting => self.text("settings_index.counting"),
+            AfterOk::Counted { entries, adds } => {
+                let key = if adds {
+                    "settings_index.after_ok_added"
+                } else {
+                    "settings_index.after_ok"
+                };
+                self.strings.format(key, &[&self.numbers.integer(entries)])
+            }
+            AfterOk::NotCounted => self.text("settings_index.after_ok_hidden"),
+            AfterOk::Failed(failure) => {
+                tip = failure_text(self.strings, &failure);
+                self.text("settings_index.after_ok_failed")
+            }
+        };
+        Answer {
+            icon: (Glyph::HardDrive, Tone::Plain),
+            title: self.strings.count(
+                "settings_index.entries",
+                indexed_entries(status),
+                self.numbers,
+                &[],
+            ),
+            note,
+            tip,
+        }
+    }
+
+    /// Settings > Index's list: each drive with its state and entries as the
+    /// service last told them, and what `settings` leave out. A folder that
+    /// they index inside a left-out one has its own row below its drive.
+    pub(crate) fn folders(
+        &self,
+        drives: &[IncludeDrive],
+        settings: &IndexSettings,
+    ) -> Vec<TableRow<4>> {
+        let state = self.state();
+        let mut rows = Vec::new();
+        for drive in drives {
+            let volume = match &state {
+                State::Running(status) => (status.volumes.iter())
+                    .find(|volume| volume.guid.eq_ignore_ascii_case(&drive.volume)),
+                State::Checking | State::Failed(..) => None,
+            };
+            let (shown, entries) = match (&state, volume) {
+                (State::Running(_), Some(volume)) => self.volume(volume),
+                (State::Running(_), None) => {
+                    let key = if drive.connected {
+                        "settings_index.left_out"
+                    } else {
+                        "settings_index.not_connected"
+                    };
+                    ((Some(NEUTRAL), self.text(key)), String::new())
+                }
+                (State::Checking | State::Failed(..), _) => (
+                    (Some(CAUTION), self.text("settings_service.unknown")),
+                    String::new(),
+                ),
+            };
+            let incomplete = volume
+                .is_some_and(|volume| volume.phase == VolumePhase::Live && volume.metadata_pending);
+            let tip = |path: &str, left_out: &[String]| {
+                let mut tip = path.to_owned();
+                if incomplete {
+                    tip.push_str("\r\n\r\n");
+                    tip.push_str(self.strings.text("settings_index.incomplete_tip"));
+                }
+                if !left_out.is_empty() {
+                    tip.push_str("\r\n\r\n");
+                    tip.push_str(self.strings.text("settings_index.left_out_column"));
+                    for folder in left_out {
+                        tip.push_str("\r\n");
+                        tip.push_str(&drive.prefix);
+                        tip.push_str(folder);
+                    }
+                }
+                tip
+            };
+            let names = |left_out: &[String]| {
+                if left_out.is_empty() {
+                    self.text("settings_index.none")
+                } else {
+                    left_out.join("; ")
+                }
+            };
+            let mut folders = settings.summary(&drive.volume);
+            let root = (folders.first().is_some_and(|folder| folder.path.is_empty()))
+                .then(|| folders.remove(0).left_out);
+            let (left_out, paths) = match &root {
+                Some(left_out) => (names(left_out), left_out.as_slice()),
+                None if folders.is_empty() => (self.text("settings_index.whole_drive"), &[][..]),
+                None => (self.text("settings_index.other_folders"), &[][..]),
+            };
+            rows.push(TableRow {
+                cells: [
+                    (None, drive.label(self.strings)),
+                    shown.clone(),
+                    (None, entries),
+                    (None, left_out),
+                ],
+                tip: tip(&drive.prefix, paths),
+            });
+            rows.extend(folders.into_iter().map(|folder| {
+                let path = format!("{}{}", drive.prefix, folder.path);
+                TableRow {
+                    tip: tip(&path, &folder.left_out),
+                    cells: [
+                        (None, path),
+                        shown.clone(),
+                        (None, String::new()),
+                        (None, names(&folder.left_out)),
+                    ],
+                }
+            }));
+        }
+        rows
+    }
+
+    /// The state and the entries of `volume`.
+    fn volume(&self, volume: &VolumeStatus) -> (Cell, String) {
+        let (icon, key) = match volume.phase {
+            VolumePhase::Live if volume.metadata_pending => (CAUTION, "settings_index.incomplete"),
+            VolumePhase::Live => (GOOD, "settings_index.live"),
+            VolumePhase::Snapshot => (NEUTRAL, "settings_index.snapshot"),
+            VolumePhase::Bootstrapping | VolumePhase::Rescanning => {
+                (CHANGING, "settings_index.indexing")
+            }
+            VolumePhase::Offline => (CAUTION, "settings_index.offline"),
+            VolumePhase::Failed { .. } => (BAD, "settings_index.failed"),
+        };
+        let mut state = self.text(key);
+        let mut entries = volume.entries;
+        if matches!(
+            volume.phase,
+            VolumePhase::Bootstrapping | VolumePhase::Rescanning
+        ) {
+            match volume.progress {
+                Some(IndexProgress::Scanning {
+                    entries: found,
+                    percent,
+                }) => {
+                    entries = found;
+                    if let Some(percent) = percent {
+                        state = self.strings.format(
+                            "status.progress_percent",
+                            &[&state, &self.numbers.integer(u64::from(percent))],
+                        );
+                    }
+                }
+                Some(IndexProgress::Preparing { entries: found }) => {
+                    entries = found;
+                    state = self.text("operation.preparing");
+                }
+                None => {}
+            }
+        }
+        ((Some(icon), state), self.numbers.integer(entries))
+    }
+
+    /// The note under Dates created, with the memory it costs once the
+    /// service has told its entries.
+    pub(crate) fn dates_created_note(&self) -> String {
+        let entries = match self.state() {
+            State::Running(status) => indexed_entries(status),
+            State::Checking | State::Failed(..) => 0,
+        };
+        if entries == 0 {
+            return self.text("settings_index.dates_created_note");
+        }
+        let bytes = entries.saturating_mul(CREATED_ENTRY_BYTES);
+        self.strings.format(
+            "settings_index.dates_created_note_size",
+            &[&text::bytes(self.strings, self.numbers, bytes)],
+        )
+    }
+
+    /// Whether to ask the service to count the entries that edited Include
+    /// settings keep: not for a filtered user, whom it refuses. Any other
+    /// refusal or failure shows as the count's failure.
+    pub(crate) fn counts_included(&self) -> bool {
+        running(self.model).is_none_or(|status| status.caller_sees != CallerSees::Filtered)
+    }
+
+    /// Settings > Visibility's answer: what the person sees in searches, as
+    /// the service last said.
+    pub(crate) fn visibility_answer(&self) -> Answer {
+        let sees = match self.state() {
+            State::Checking => return self.checking(),
+            State::Failed(problem, failure) => {
+                let advice = Advice {
+                    start: "settings_visibility.start_service",
+                    fix: "settings_visibility.fix_service",
+                };
+                return self.failed(&problem, failure, advice);
+            }
+            State::Running(status) => status.caller_sees,
+        };
+        let seen = (Glyph::View, Tone::Plain);
+        let (icon, title, note) = match sees {
+            CallerSees::EveryFile => (
+                seen,
+                "settings_visibility.seen_every_file",
+                "settings_visibility.every_file_note",
+            ),
+            CallerSees::Filtered => (
+                seen,
+                "settings_visibility.seen_filtered",
+                "settings_visibility.filtered_note",
+            ),
+            CallerSees::Unidentified => (
+                BAD,
+                "settings_visibility.seen_unidentified",
+                "settings_visibility.unidentified_note",
             ),
         };
-        let entries: u64 = status.volumes.iter().map(|volume| volume.entries).sum();
-        let dates_created_note = if entries == 0 {
-            files.dates_created_note.clone()
-        } else {
-            strings.format(
-                "settings_index.dates_created_note_size",
-                &[&text::bytes(
-                    strings,
-                    numbers,
-                    entries * CREATED_ENTRY_BYTES,
-                )],
-            )
-        };
-        IndexCaptions {
-            drives,
-            dates_created_note,
-            service,
-            use_local: model
-                .use_local_fix()
-                .map(|fix| MessageButton::new(model, &ListButton::Fix(fix))),
-            has_report: true,
-            ..files
+        let note = self.text(note);
+        Answer {
+            icon,
+            title: self.text(title),
+            tip: note.clone(),
+            note,
         }
     }
 }
 
 /// The text that `gozler --status` prints for the service's latest status,
-/// with its times in `tz`, which Show report shows; `None` while the service
-/// does not answer.
+/// with its times in `tz`, which Report shows; `None` while the service does
+/// not run.
 pub(crate) fn service_report(model: &Model, tz: &jiff::tz::TimeZone) -> Option<String> {
-    let (Some(status), None) = model.service() else {
-        return None;
-    };
+    let status = running(model)?;
     let mut report = Vec::new();
     gozler_core::output::write_status(status, tz, &mut report)
         .expect("writing to memory cannot fail");
@@ -471,7 +840,7 @@ pub(crate) fn disks_empty_text(
         None => crate::core::work::waiting(strings, None),
         Some(Ok(_)) => strings.text("settings_ssd_wear.no_disks").to_owned(),
         // A service that cannot read the request is older than the window.
-        Some(Err(DaemonFailure::TooOld { .. } | DaemonFailure::Unreadable { .. })) => {
+        Some(Err(DaemonFailure::TooOld | DaemonFailure::Unreadable { .. })) => {
             strings.text("settings_ssd_wear.needs_newer").to_owned()
         }
         Some(Err(failure)) => failure_text(strings, failure),
@@ -528,12 +897,9 @@ mod tests {
     fn a_settings_search_matches_the_start_of_words() {
         let strings = Strings::load(&LANGUAGES[0]);
         let pages = |search| settings_pages_matching(&strings, search);
-        assert_eq!(
-            pages("UPD"),
-            [SettingsPage::General, SettingsPage::FileOperations]
-        );
+        assert_eq!(pages("UPD"), [SettingsPage::General]);
         assert!(pages("pdates").is_empty());
-        assert_eq!(pages("cont ite"), [SettingsPage::ContextMenu]);
+        assert_eq!(pages("cont shi"), [SettingsPage::ContextMenu]);
         assert_eq!(pages(" "), SettingsPage::ALL);
         let bold: Vec<ControlId> = settings_page_hits(&strings, SettingsPage::General, "upd start")
             .into_iter()
@@ -569,8 +935,8 @@ mod tests {
         };
         let strings = english();
         let shielded = [
-            ControlId::IndexUseLocal.id(),
-            ControlId::IndexFix.id(),
+            ControlId::ServiceUseLocal.id(),
+            ControlId::ServiceFix.id(),
             ControlId::IndexRebuild.id(),
         ];
         // Each part but the first starts with a template and ends with the
