@@ -29,7 +29,9 @@ param(
     # criterion benches only, not ssd_copy, and records nothing in
     # benches/results.csv.
     [string] $Against,
-    # Runs an ignored synthetic timing test in an optimized build.
+    # Runs the ignored synthetic timing tests whose names contain this filter,
+    # in an optimized build. A filter that is the name of a file in a crate's
+    # tests folder, such as fake_drives, compiles only that file's program.
     [string] $Timing,
     # Builds the release executables, which the probe measures, because the
     # memory budget is measured on what ships.
@@ -156,9 +158,13 @@ try {
     New-Item -ItemType Directory -Force $targetDir | Out-Null
     Set-Content $toolchainFile $toolchain -NoNewline
     if ($Timing) {
-        Invoke-Cargo test --release --workspace --no-run $Timing
+        # The optimized tests of every crate take far longer to compile than
+        # one test file's program, which needs only the crates it uses.
+        $files = (Get-ChildItem crates/*/tests/*.rs).BaseName
+        $program = @(if ($files -contains $Timing) { '--test', $Timing })
+        Invoke-Cargo test --release --workspace @program --no-run $Timing
         $process.PriorityClass = $priority
-        Invoke-Cargo test --release --workspace --no-fail-fast $Timing '--' --ignored --nocapture --test-threads=1
+        Invoke-Cargo test --release --workspace @program --no-fail-fast $Timing '--' --ignored --nocapture --test-threads=1
     }
     elseif ($Test) {
         Invoke-Cargo test --workspace @exclude --no-fail-fast $Test

@@ -341,6 +341,13 @@ such run waits out its timeout on the owner's shared laptop, and a process
 that stays open keeps its executable locked, so the next build cannot replace
 it.
 
+**Owner ruling: fake drives first.** A test or a measurement of a copy, move,
+delete or synchronization runs first on the drives that FakeDrive simulates
+(`pwsh ./build.ps1 -Timing fake_drives`, with `FAKEDRIVE` set to
+`C:\SynoSoftware\FakeDrive\build\fakedrive.exe`). It runs on a real drive once
+it has passed there. Start on the real drive only for what a fake drive cannot
+show, such as how a real file system or server behaves, and say so.
+
 **Keep diagnosis proportional.** Trace the failing behavior and choose the
 smallest credible check. Reuse existing tests and fixtures before building
 new infrastructure. If a new probe or fixture fails before it reaches the
