@@ -4,8 +4,8 @@
 #
 # CAVEAT: cargo takes rustflags from the FIRST matching source only, and the
 # RUSTFLAGS env var outranks these target entries. Any job that exports RUSTFLAGS
-# (CI does, for `-D warnings`) silently builds WITHOUT crt-static. That is
-# harmless today because CI ships no binaries; a future release job must either
-# leave RUSTFLAGS unset or carry `-C target-feature=+crt-static` itself.
+# (CI's MSRV job does, for `-D warnings`) silently builds WITHOUT crt-static.
+# That is harmless today because CI ships no binaries; a future release job must
+# either leave RUSTFLAGS unset or carry `-C target-feature=+crt-static` itself.
 [target.'cfg(all(target_family = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,16 +1,25 @@
 #Requires -Version 7
-# Runs the Windows half of CI's test job, cheapest check first. The full run
-# goes on after a failing step, so one run reports every error; it then exits
-# with the first failure's code. Cargo runs at below-normal priority, which every
-# rustc and linker process inherits, so a build does not slow interactive work
-# on the machine. Warnings are denied through clippy and RUSTDOCFLAGS, not
-# RUSTFLAGS, because a RUSTFLAGS change rebuilds every dependency and drops the
-# static CRT link set in .cargo/config.toml.
+# Checks the code without running it, cheapest check first; with -AllTests it
+# is the Windows half of CI's test job. The full run goes on after a failing
+# step, so one run reports every error, unless the code does not compile; it
+# then exits with the first failure's code. Cargo runs at below-normal
+# priority, which every rustc and linker process inherits, so a build does not
+# slow interactive work on the machine. Warnings are denied in the clippy step
+# and through RUSTDOCFLAGS, not RUSTFLAGS, because a RUSTFLAGS change rebuilds
+# every dependency and drops the static CRT link set in .cargo/config.toml.
 # Every mode builds with --workspace, because a narrower -p resolves dependency
 # features differently and rebuilds much of the dependency graph.
 param(
+    # Adds every test to the full run. They are left out otherwise, because
+    # they take most of its time and write files to the disk.
+    [switch] $AllTests,
     # Runs only the tests whose names contain this filter, to recheck a fix.
     [string] $Test,
+    # Leaves gozler-ui, most of the compile time, out of a full run or -Test.
+    # The other crates keep their dependency features, so nothing else
+    # rebuilds. A change below the window can still break it, so the last run
+    # includes it.
+    [switch] $NoWindow,
     # Runs only the criterion benchmarks whose names match this filter, such as
     # query_2M. --bench '*' selects the bench targets alone; plain cargo bench
     # would also build every library as a bench target.
@@ -39,6 +48,13 @@ if ($Against -and -not $Bench) {
     throw '-Against needs -Bench, the filter of the benches to compare'
 }
 if ($Only -and -not $Release) { throw '-Only needs -Release' }
+if ($NoWindow -and ($Bench -or $Timing -or $Release)) {
+    throw '-NoWindow works only with the full run and -Test'
+}
+if ($AllTests -and ($Test -or $Bench -or $Timing -or $Release)) {
+    throw '-AllTests works only with the full run'
+}
+$exclude = @(if ($NoWindow) { '--exclude', 'gozler-ui' })
 
 function Invoke-Cargo {
     Write-Host "cargo $args"
@@ -49,9 +65,8 @@ function Invoke-Cargo {
 $failures = [System.Collections.Generic.List[string]]::new()
 $exitCode = 0
 
-# Runs one step of the full run and records a failure instead of stopping. A
-# compile error then shows again in each later step; that costs seconds, while
-# stopping hid every test result behind one formatting or lint error.
+# Runs one step of the full run and records a failure instead of stopping,
+# because stopping hid every test result behind one formatting or lint error.
 function Invoke-CargoStep {
     Write-Host "cargo $args"
     & cargo @args
@@ -59,6 +74,30 @@ function Invoke-CargoStep {
         $script:failures.Add("cargo $args")
         if ($script:exitCode -eq 0) { $script:exitCode = $LASTEXITCODE }
     }
+}
+
+# Runs the clippy step and sets $compiles to whether the code compiles. Only
+# cargo's JSON tells a compile error from a denied lint: the error has an E
+# code, or none for a syntax error, and a place in the source, which rustc's
+# closing "aborting due to" lacks.
+function Invoke-ClippyStep {
+    $script:compiles = $true
+    # Not -D warnings, because a crate with a denied lint does not compile,
+    # which hides the errors of the crates that use it.
+    $env:CARGO_BUILD_WARNINGS = 'deny'
+    Invoke-CargoStep clippy --workspace @exclude --all-targets --keep-going --message-format=json |
+        ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object reason -eq 'compiler-message' |
+        ForEach-Object {
+            $message = $_.message
+            Write-Host $message.rendered
+            if ($message.level -eq 'error' -and $message.spans -and
+                (-not $message.code -or $message.code.code -match '^E\d')) {
+                $script:compiles = $false
+            }
+        }
+    # A warning would otherwise keep the tests from running.
+    $env:CARGO_BUILD_WARNINGS = $buildWarnings
 }
 
 # Builds the bench executables of the workspace at $root into $target, and
@@ -99,6 +138,7 @@ $process = Get-Process -Id $PID
 $priority = $process.PriorityClass
 $rustdocFlags = $env:RUSTDOCFLAGS
 $rustFlags = $env:RUSTFLAGS
+$buildWarnings = $env:CARGO_BUILD_WARNINGS
 $cargoTargetDir = $env:CARGO_TARGET_DIR
 $criterionHome = $env:CRITERION_HOME
 Push-Location $PSScriptRoot
@@ -121,7 +161,7 @@ try {
         Invoke-Cargo test --release --workspace --no-fail-fast $Timing '--' --ignored --nocapture --test-threads=1
     }
     elseif ($Test) {
-        Invoke-Cargo test --workspace --no-fail-fast $Test
+        Invoke-Cargo test --workspace @exclude --no-fail-fast $Test
     }
     elseif ($Release) {
         $features = if ($Pseudo) { @('--features', 'gozler-ui/pseudo-language') } else { @() }
@@ -311,14 +351,24 @@ try {
     }
     else {
         Invoke-CargoStep fmt --all --check
-        # A bare -- never reaches a PowerShell function, so it is quoted.
-        Invoke-CargoStep clippy --workspace --all-targets '--' -D warnings
-        # --no-fail-fast runs every test binary, so one run reports every
-        # failing test instead of only the first failing binary's.
-        Invoke-CargoStep test --workspace --no-fail-fast
-        # Set only for the doc step, as CI does, so doctests run as in CI.
-        $env:RUSTDOCFLAGS = '-D warnings'
-        Invoke-CargoStep doc --workspace --no-deps --document-private-items
+        Invoke-ClippyStep
+        if ($compiles) {
+            if ($AllTests) {
+                # --no-fail-fast runs every test binary, so one run reports
+                # every failing test instead of only the first failing binary's.
+                Invoke-CargoStep test --workspace @exclude --no-fail-fast
+            }
+            # Set only for the doc step, as CI does, so doctests run as in CI.
+            $env:RUSTDOCFLAGS = '-D warnings'
+            Invoke-CargoStep doc --workspace @exclude --no-deps --document-private-items
+        }
+        else {
+            # No test can run then, and the test step would still compile for
+            # minutes before it reports the same error.
+            Write-Host 'The code does not compile, so the later steps were not run.'
+        }
+        if (-not $AllTests) { Write-Host 'No test ran; add -AllTests to run them.' }
+        if ($NoWindow) { Write-Host 'gozler-ui was left out; the last run must include it.' }
         if ($failures.Count -gt 0) {
             Write-Host "Failed steps:"
             $failures | ForEach-Object { Write-Host "  $_" }
@@ -331,6 +381,7 @@ finally {
     $process.PriorityClass = $priority
     $env:RUSTDOCFLAGS = $rustdocFlags
     $env:RUSTFLAGS = $rustFlags
+    $env:CARGO_BUILD_WARNINGS = $buildWarnings
     $env:CARGO_TARGET_DIR = $cargoTargetDir
     $env:CRITERION_HOME = $criterionHome
     Pop-Location

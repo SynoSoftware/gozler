@@ -288,7 +288,7 @@ at hand; they do not authorize unrelated renaming.
 
 ## Tests
 
-Every test adds compile time to each `build.ps1` run and is code the next
+Every test adds compile time to each check and is code the next
 change must keep passing, so a test earns its place by the failure it watches.
 Write a test, take a capture or run a check only to answer an open question
 that the code, the compiler and the platform cannot settle, and write that
@@ -381,10 +381,12 @@ instructions differ.
 
 A build takes minutes of the owner's shared laptop, which interactive work and
 other agents also use, and a first build compiles every dependency. Build only
-through `build.ps1`; it owns the cargo commands and their priority, and says
-why `RUSTFLAGS` stays unset. It runs every step and lists each failure,
-because a script that stops at its first failure hides every test result
-behind one formatting error, and finding them then takes a full run for each.
+through `check.ps1`, which has GitHub do it, or `build.ps1`, which owns the
+local cargo commands and their priority, and says why `RUSTFLAGS` stays unset.
+`build.ps1` runs every step and lists each failure, because a script that stops
+at its first failure hides every later result behind one formatting error, and
+finding them then takes a full run for each. Only code that does not compile
+ends a run early, because no test can run then.
 A change only to Markdown or `ci.yml` needs no build. A change to `build.ps1`
 is verified by running it.
 
@@ -394,8 +396,8 @@ review it before you compile. Reuse valid review and verification evidence.
 
 **Owner ruling: every build needs the owner's approval.** The PC has a 15 W
 CPU, so a build is slow and slows down everything else. A build is any
-compilation or test run: `build.ps1` in any mode, a benchmark, a probe or a
-release package.
+compilation or test run: `check.ps1`, `build.ps1` in any mode, a benchmark, a
+probe or a release package.
 
 1. **Before you ask,** finish the code, and check that the code, `docs/` and
    the open issues cannot answer the question. A mechanism that a plan or
@@ -429,26 +431,42 @@ the code free of unused and commented-out lines, check each new comment
 against `docs/COMMENTS.md`, and for a changed contract (the wire protocol,
 command-line output, saved settings) name every consumer and what it needs.
 
-Final verification is a full `pwsh ./build.ps1` run. The work is ready for it
-when you have done that, traced each changed behavior from its callers, and
-named the failure each new test watches. After a fix, a focused
-`-Test <name filter>` may check the correction before the next full run. If a
-failure belongs to another session's work outside the authorized task, report
-it instead of changing those files without authorization.
+Final verification is the CI workflow on GitHub, which also checks the window,
+takes about 4 minutes and leaves the laptop free. Ask for it as for any build;
+the approval covers the push. The owner accepts that unfinished work is public
+there. Run `pwsh ./check.ps1`: it sends the whole working tree, other sessions'
+edits included, to the branch `work`, waits for the result, deletes the branch,
+and leaves `main`, the index and the files as they are. Name each new untracked
+file with `-Add`. When GitHub cannot run it, `pwsh ./build.ps1 -AllTests` is
+the final verification.
 
-`build.ps1` runs the Windows half of CI's test job. CI runs on pushes to
-`main` and on pull requests: it also compiles on Ubuntu, where the
-`cfg(not(windows))` code in `gozler-cli` and `gozler-daemon` is checked,
-asserts `gozler-core`'s dependency allowlist, builds with the minimum Rust
-version and runs cargo-deny. Locally, the full CI set passes when `build.ps1`
-is green and each of those checks that your change can affect is run or
-reported as left to CI. When you add a dependency and `cargo deny --version`
-answers, also run `cargo deny check advisories bans licenses sources`. Use the
-tools already installed; the owner installs new ones.
+**Owner ruling: tests run separately.** A plain `build.ps1` run checks
+formatting, clippy and the docs, and runs no test. Run tests on this laptop
+only when the owner asks for them or GitHub cannot run them:
+`-Test <name filter>` for the ones a fix touches, `-AllTests` for all.
 
-Report, in this order: `build.ps1` green and the number of full runs, the
-step it stopped at, or that no build ran and what that leaves unverified;
-each `-Test` and `-Bench` run; each new test with the
+The work is ready for final verification when you have read the diff, traced
+each changed behavior from its callers, and named the failure each new test
+watches. While the errors left to fix are all outside `gozler-ui`, add
+`-NoWindow` to each `build.ps1` run before the last: it leaves the window out,
+which takes most of the compile time. If a failure belongs to another
+session's work outside the authorized task, report it instead of changing
+those files without authorization.
+
+`build.ps1 -AllTests` runs the Windows half of CI's test job. CI runs on pushes
+to `main`, on pull requests and for `check.ps1`: it also compiles on Ubuntu,
+where the `cfg(not(windows))` code in `gozler-cli` and `gozler-daemon` is
+checked, asserts `gozler-core`'s dependency allowlist, builds with the minimum
+Rust version and runs cargo-deny. Locally, the full CI set passes when
+`build.ps1 -AllTests` is green and each of those checks that your change can
+affect is run or reported as left to CI. When you add a dependency and
+`cargo deny --version` answers, also run
+`cargo deny check advisories bans licenses sources`. Use the tools already
+installed; the owner installs new ones.
+
+Report, in this order: the CI run's link and result; `build.ps1` green and the
+number of full runs, the step it stopped at, or that no build ran and what that
+leaves unverified; each `-Test` and `-Bench` run; each new test with the
 failure it watches; each CI check left to CI that your change can affect.
 
 Commit subjects follow the log: `type(scope): imperative summary`, with the

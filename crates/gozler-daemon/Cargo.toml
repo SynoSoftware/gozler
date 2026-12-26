@@ -15,12 +15,16 @@ name = "gozlerd"
 path = "src/main.rs"
 
 [dependencies]
-gozler-core = { path = "../gozler-core" }
-gozler-winfs = { path = "../gozler-winfs" }
 anyhow.workspace = true
 clap.workspace = true
 
+[dev-dependencies]
+# The example deep_export builds on every OS.
+gozler-core = { path = "../gozler-core" }
+
 [target.'cfg(windows)'.dependencies]
+gozler-core = { path = "../gozler-core" }
+gozler-winfs = { path = "../gozler-winfs" }
 tokio.workspace = true
 jiff.workspace = true
 parking_lot.workspace = true

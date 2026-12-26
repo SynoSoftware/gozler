@@ -14,9 +14,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
 
 jobs:
+  # Each step runs although an earlier one failed, so one run reports every
+  # error that can be known. Only Clippy denies warnings: with -D warnings in
+  # RUSTFLAGS, an unused import would keep the tests from compiling.
   test:
     strategy:
       fail-fast: false
@@ -34,20 +36,27 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      # CARGO_BUILD_WARNINGS and not -D warnings, because a crate with a denied
+      # lint does not compile, which hides the errors of the crates that use it.
       - name: Clippy
-        run: cargo clippy --workspace --all-targets
+        if: ${{ !cancelled() }}
+        env:
+          CARGO_BUILD_WARNINGS: deny
+        run: cargo clippy --workspace --all-targets --keep-going
 
       # The ubuntu leg is the load-bearing half of the purity contract: gozler-core
       # holds most of the workspace's code, and green here means none of it
       # *calls* a Windows API. (Only *calls*: an unused platform dep would still
       # link. The declared-dep half is the allowlist below.)
       - name: Test
-        run: cargo test --workspace
+        if: ${{ !cancelled() }}
+        run: cargo test --workspace --no-fail-fast
 
       # The architecture doc comments in lib.rs are the design record, and
-      # RUSTFLAGS above does not reach rustdoc, so their intra-doc links rot
-      # unchecked. --document-private-items because these are internal docs.
+      # Clippy does not check their intra-doc links, so they rot unchecked.
+      # --document-private-items because these are internal docs.
       - name: Docs
+        if: ${{ !cancelled() }}
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --workspace --no-deps --document-private-items
@@ -62,6 +71,7 @@ jobs:
       # The other direction (gozler-winfs must not depend on gozler-core) is a
       # `wrappers` ban in deny.toml, enforced by the `deny` job below.
       - name: "gozler-core purity: direct deps are the allowed set"
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           set -euo pipefail
@@ -82,6 +92,8 @@ jobs:
   # (not test) because dev-dependencies need not honor the MSRV.
   msrv:
     runs-on: windows-latest
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
