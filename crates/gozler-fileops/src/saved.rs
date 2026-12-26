@@ -714,13 +714,16 @@ pub(crate) struct Loaded {
 
 /// Reads the saved file and the reports it names. A missing file holds
 /// nothing, and an entry that does not parse or restore is left out, so one
-/// damaged entry does not lose the others.
+/// damaged entry does not lose the others. A file that is no JSON at all
+/// gives way to the one before it ([`previous`]).
 pub(crate) fn read(path: &Path) -> Loaded {
     let Ok(text) = std::fs::read(path) else {
         return Loaded::default();
     };
     type Values = SavedFile<serde_json::Value, serde_json::Value, serde_json::Value>;
-    let Ok(file) = serde_json::from_slice::<Values>(&text) else {
+    let parse = |text: &[u8]| serde_json::from_slice::<Values>(text).ok();
+    let before = || parse(&std::fs::read(previous(path)).ok()?);
+    let Some(file) = parse(&text).or_else(before) else {
         return Loaded::default();
     };
     let folder = folder(path);
@@ -760,13 +763,24 @@ pub(crate) fn write<'a>(
         retries: retries.collect(),
     };
     let text = serde_json::to_vec_pretty(&file).map_err(io::Error::other)?;
-    replace(path, &text)
+    replace(path, &text, Some(&previous(path)))
+}
+
+/// Where the saved file at `path` stays when the next write replaces it. No
+/// write waits for the disk, because that would hold up the start and the
+/// end of every operation, so a power cut just after a write can leave the
+/// new file without its bytes. [`read`] then takes this one, which Windows
+/// has stored long since.
+fn previous(path: &Path) -> PathBuf {
+    let mut previous = path.as_os_str().to_owned();
+    previous.push(".bak");
+    previous.into()
 }
 
 /// Writes the report of `ended`, beside the saved file at `path`.
 pub(crate) fn write_report(path: &Path, ended: &Ended) -> io::Result<()> {
     let text = report::text(&ended.request, &ended.outcome.listed)?;
-    replace(&folder(path).join(&ended.report), &text)
+    replace(&folder(path).join(&ended.report), &text, None)
 }
 
 /// Deletes the report file `report`, beside the saved file at `path`. One
@@ -777,11 +791,16 @@ pub(crate) fn remove_report(path: &Path, report: &str) {
 }
 
 /// Writes `text` to a temporary file, then renames it over `path`, so a
-/// crash leaves the old file or the new one, never a part.
-fn replace(path: &Path, text: &[u8]) -> io::Result<()> {
+/// crash leaves the old file or the new one, never a part. The file at
+/// `path` becomes `kept` first, when that is given.
+fn replace(path: &Path, text: &[u8], kept: Option<&Path>) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
     std::fs::write(&temporary, text)?;
+    if let Some(kept) = kept {
+        // The first write has no file to keep, and a write counts without it.
+        let _ = std::fs::rename(path, kept);
+    }
     std::fs::rename(&temporary, path)
 }
 

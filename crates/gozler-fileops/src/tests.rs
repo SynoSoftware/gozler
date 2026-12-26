@@ -3287,6 +3287,30 @@ fn modified(path: &Path) -> SystemTime {
 
 /// Writes `request` to the saved file as a crash leaves it, with the time
 /// its first run started.
+/// No write of the saved file waits for the disk, so a power cut just after
+/// one can leave the file without its bytes. Without the file from the write
+/// before, Continue would then be offered for nothing.
+#[test]
+fn a_saved_file_without_its_bytes_gives_way_to_the_one_before() {
+    let scratch = Scratch::new("saved-before");
+    let request = Request::Synchronize {
+        source: scratch.path("source"),
+        destination: scratch.path("destination"),
+        mirror: true,
+    };
+    let saved = Saved::new(&request, system_time(), &SpeedSettings::automatic()).expect("saved");
+    let write = |operations: &[Saved]| {
+        let (ended, retries) = (std::iter::empty(), std::iter::empty());
+        saved::write(&scratch.saved(), operations.iter(), ended, retries).expect("written");
+    };
+    let interrupted = || saved::read(&scratch.saved()).interrupted.len();
+    write(std::slice::from_ref(&saved));
+    write(&[]);
+    assert_eq!(interrupted(), 0);
+    fs::write(scratch.saved(), [0u8; 64]).expect("the file without its bytes");
+    assert_eq!(interrupted(), 1);
+}
+
 fn save(scratch: &Scratch, request: &Request, choice: Option<Policy>, started: i64) {
     let request = with_policy(request.clone(), choice);
     let saved = Saved::new(&request, started, &small_blocks()).expect("saved");

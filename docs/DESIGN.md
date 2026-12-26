@@ -2571,6 +2571,7 @@ requires that Gozler never does.
 A crash, a power loss or a forced exit does not mean the person changed their mind, but the person must know what happened.
 
 - **The engine saves each running operation** before it changes a file. The window gives it the file `%LOCALAPPDATA%\Gozler\operations.json`, or the same name in the `--data-dir` folder.
+- **A power cut does not empty the saved file.** No write of it waits for the disk, because a flush would hold up the start and the end of every operation (owner decision of 2026-12-26). Each write instead keeps the file that it replaces as `operations.json.bak`, with one more rename. When `operations.json` is no JSON at the next start, the one before it is read. That one can name an operation that has ended since, which Continue finds done.
 - **At the next start,** saved transfers are available as Interrupted on the File operations page, with Continue and Dismiss; startup never opens the page automatically.
 - **The files that an operation did not finish survive Exit.** An operation that ended and still lists entries is loaded with them at the next start, and the status bar shows its report again until the person clears it. It does not count as one that just ended: no dialog opens, and no clipboard or drop source hears of it (`Operation::restored`).
 - **A copy or move to a new name is saved without `destination`,** under `named`, so v0.4.0, which knows no new name and needs `destination`, leaves it out instead of continuing it under the entry's old name, which Replace would overwrite.
