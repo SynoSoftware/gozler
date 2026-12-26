@@ -153,7 +153,9 @@ lists need checking.
   `bootstrapping`) reads `indexing 54%` with the entries found so far, then
   `preparing`, because the index it answers from is still empty. What a row
   cannot show, such as why a volume failed or that some sizes are unknown, is
-  a note under the rows, and only a volume that has one gets any. The text is
+  a note under the rows, and only a volume that has one gets any. A note wraps
+  at 79 characters under its own text, not under its label, in the console and
+  in the window's Report. The text is
   for people and may change; a script reads `--json`, which also holds what
   the text leaves out, such as the service's working set and the parts of
   each index's memory.
@@ -165,6 +167,12 @@ lists need checking.
   every hard link of a file has the same ID. The other formats print
   neither, because es names no such column, and an identity is two values
   where a column holds one.
+- **Plain text lines up its columns.** A name, folder, path or extension with
+  another column after it is padded to the widest one printed so far. Rows are
+  written as they arrive, in pages of 4,096 (`PAGE_ROWS`), so a longer text on
+  a later page moves the columns right from that page on. On a console the
+  padding stops where it would make every row wrap, so one long folder moves
+  only its own row; a file or a pipe has no such limit.
 - **`--files` and `--folders` add a folder's counts** as the Files and
   Folders columns, from the counts the index keeps (see "Sizes and dates"),
   so a listing of folders gives each folder's size and counts in one search

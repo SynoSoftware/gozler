@@ -91,13 +91,14 @@ const ROWS: &[Row] = &[
             "\n",
         ),
     },
-    // A Name column replaces Filename, and a line ends at its last value.
+    // A Name column replaces Filename and is as wide as its longest name, and
+    // a line ends at its last value.
     Row {
         args: &["report", "-name", "-size"],
         prints: concat!(
             "report.txt          4,096",
             "\n",
-            "docs          8,192",
+            "docs                8,192",
             "\n",
             "unread.bin",
             "\n",

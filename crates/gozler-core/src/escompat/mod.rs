@@ -38,5 +38,6 @@ pub use argv::{
     parse_argv,
 };
 pub use exit::ExitCode;
+pub(crate) use help::{LINE_WIDTH, wrap};
 pub use help::{help, search_syntax, set_linked, version};
 pub use request::{build_search, drop_scopes};

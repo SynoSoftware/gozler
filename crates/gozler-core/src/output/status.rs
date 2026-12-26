@@ -2,6 +2,7 @@
 
 use super::columns::write_columns;
 use super::table::grouped;
+use crate::escompat::{LINE_WIDTH, wrap};
 use crate::output::filetime::filetime_to_unix_ms;
 use crate::proto::{DaemonStatus, VolumeStatus};
 use crate::types::{IndexProgress, VolumePhase};
@@ -32,7 +33,10 @@ pub fn write_status(s: &DaemonStatus, tz: &TimeZone, out: &mut impl Write) -> io
             writeln!(out, "\n{}", v.mounted().display_prefix())?;
         }
         for (label, text) in notes {
-            writeln!(out, "  {label:<14}{text}")?;
+            let mut line = format!("  {label:<14}");
+            let column = line.len();
+            wrap(&mut line, column, &text, column, false, LINE_WIDTH);
+            out.write_all(line.as_bytes())?;
         }
     }
     if s.process_private_bytes > 0 {
@@ -311,6 +315,7 @@ mod tests {
                 },
                 VolumeStatus {
                     journal_max_bytes: Some(64 << 20),
+                    orphans: Some(3),
                     stale_slots: 166,
                     delete_of_unknown: 1_229,
                     memory: Some(VolumeMemory {
@@ -364,6 +369,8 @@ V:\     live            335,561       39.2 MB   64 MiB  2026-12-18 22:51
 X:\     failed                0             -        -  -
 
 V:\
+  Paths         3 entries with no full path, below a folder the index does not
+                hold or in a loop of folders; searches leave such entries out
   Drift           166 stale slots
                 1,229 unknown deletes
 

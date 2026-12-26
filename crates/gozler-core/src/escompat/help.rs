@@ -56,9 +56,9 @@ pub fn version() -> &'static str {
 /// 80 columns without a console, leaving one column free to avoid auto-wrap.
 pub fn help(screen: HelpScreen, color: bool, columns: Option<usize>) -> String {
     let line_width = match screen {
-        HelpScreen::Quick => DEFAULT_LINE_WIDTH,
+        HelpScreen::Quick => LINE_WIDTH,
         HelpScreen::Full | HelpScreen::Diff => {
-            columns.map_or(DEFAULT_LINE_WIDTH, |width| width.saturating_sub(1).max(1))
+            columns.map_or(LINE_WIDTH, |width| width.saturating_sub(1).max(1))
         }
     };
     let mut out = String::new();
@@ -645,9 +645,9 @@ pub fn search_syntax() -> String {
         search_functions(),
         attribute_letters("Attribute letters:"),
     ] {
-        render_section(&mut out, &section, false, DEFAULT_LINE_WIDTH);
+        render_section(&mut out, &section, false, LINE_WIDTH);
     }
-    render_notes(&mut out, Reader::SearchBox, false, DEFAULT_LINE_WIDTH);
+    render_notes(&mut out, Reader::SearchBox, false, LINE_WIDTH);
     // Each section starts with a blank line, which the first one does not
     // need.
     out.remove(0);
@@ -793,8 +793,9 @@ fn switch_usage(spelling: &Spelling) -> (String, Vec<String>) {
     }
 }
 
-/// The quick help and non-console text fit an 80-column console.
-const DEFAULT_LINE_WIDTH: usize = 79;
+/// The quick help, the `--status` notes and text that no console shows fit an
+/// 80-column console.
+pub(crate) const LINE_WIDTH: usize = 79;
 
 /// Writes the section's title and its entries, after a blank line.
 fn render_section(out: &mut String, section: &Section, color: bool, line_width: usize) {
@@ -979,7 +980,7 @@ fn word_width(word: &str) -> usize {
 ///
 /// Text between backticks is text the reader types, such as `` `-n` ``: the
 /// backticks are dropped, and the text is colored when `color` is set.
-fn wrap(
+pub(crate) fn wrap(
     out: &mut String,
     column: usize,
     text: &str,
