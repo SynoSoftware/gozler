@@ -97,12 +97,18 @@ tone.
 
 1. **Read first.** Read every earlier entry for its form, and every commit
    since the last release's tag.
-2. **Open with the reason to install,** in one sentence that names the two or
-   three biggest gains.
+2. **Open with the biggest gain,** as something the person can now do, such as
+   "Start a big copy and walk away." It is the biggest feature, or where most
+   of the work went. Say what was wrong before, so the gain is clear. Then name
+   up to three things to try first, each with its key or command.
 3. **Start each point with what the person gains,** in bold. Then say what to
-   select or type. Leave out how it works inside.
+   select or type. Leave out how it works inside. Each point has one gain:
+   split a point that has two. Any number of points is fine while each is short
+   and easy to read.
 4. **Put the most important first,** both the sections and the points in them.
-   Importance is how many people gain, and how much. Fixes come last.
+   Importance is how many people gain, and how much. Changed habits come under
+   "Changed", just before the fixes: say what is different and what to do now.
+   Fixes come last, each one sentence that says what went wrong.
 5. **Claim only what is new.** Compare with the code of the last release, not
    only with the commit message. When a part of it already existed, claim only
    the rest.

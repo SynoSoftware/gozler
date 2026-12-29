@@ -1,5 +1,61 @@
 # What's new
 
+## Gozler 0.6.5
+
+**Start a big copy and walk away.** One lost network share used to hold up every copy. Now only its own copy waits, and goes on when the share is back. And when a program keeps a file open, you see which one and can free the file.
+
+**Three keys to try first:** Ctrl+J shows all your copies on one page. Ctrl+Shift+U shows who has a file open. In Commander, Ctrl+T opens another folder in a tab.
+
+### Copy and move
+
+- **Know what a copy will do before it starts.** The dialog shows how many files it replaces, how much space it uses and what won't fit.
+- **Finish the files that failed.** Open the tab **Failures** and select **Retry**, **Replace** or **Keep both**. You don't have to wait for the copy to end.
+- **Get past "access denied".** **Retry** can run those files again as administrator.
+- **Follow everything on one page.** Press Ctrl+J to see every copy, move and delete, and how fast each drive works.
+- **Put a copy first.** Press Ctrl+J, select the copy, then select **Run first**.
+- **Change your mind.** Double-click a copy that hasn't started to edit it.
+
+### Files in use
+
+- **See who has a file open, and free it.** Select the file and press Ctrl+Shift+U. You see what will happen to each program before you select **Unlock**.
+- **Finish a delete or a move that got stuck.** Select **Retry** to free the file and complete the work.
+
+### Commander
+
+- **Keep several folders open.** Press Ctrl+T for a new tab. Your tabs are there again at the next start.
+- **Return to the folders you use most.** Press Ctrl+D to add a folder to your favorites or to go to one.
+- **Copy to and from File Explorer.** Cut, copy, paste and drop now work between it and the panels.
+- **Show only the files you need.** Press Ctrl+S and type part of a name, or a mask such as `*.pdf`.
+- **Go back and forward.** Press Alt+Left and Alt+Right, or use the side buttons of your mouse.
+- **Rename in place.** Press F2, type the new name and press Enter.
+- **Edit with F4.** The file opens in Notepad, or in the editor you choose in **File > Settings > Files**.
+
+### Also better
+
+- **Mirror to a NAS sooner.** Synchronize now reads only the folders that have something to copy.
+- **Use dark mode on more PCs.** It now works from Windows 10 version 1903.
+- **Hear about an unusual day.** You can get a warning when a disk writes far more than it usually does. It names the programs that wrote the most.
+- **Get fewer false alarms.** The limits for files and folders now watch only drives on an SSD.
+- **Find settings faster.** They are now on the pages **Search**, **Files**, **Index** and **Service**.
+- **Read results in straight columns.** `gozler` now lines them up in the console.
+
+### Changed
+
+- **Alt+Left no longer returns to Search.** Press Alt+F7 for that.
+- **The speed settings are gone.** The best number of files to copy at once is now measured for a drive that isn't recognized, such as a share.
+- **New installs keep your newer files.** They start with **Replace older files**. If you're updating, check your rule in **File > Settings > Files**.
+- **New installs don't limit what one program writes.** Windows also counts its writes to other drives, so the limit gave false alarms.
+
+### Fixed
+
+- Pressing Delete in the list of transfers could stop a copy that was already running.
+- After a power cut, **Continue** could have nothing to continue.
+- Moving a program while it was running left a copy in both folders.
+- Setup could ask you again and again to close a program that you couldn't see.
+- Tables in dialogs, such as **Multi-Rename**, cut off texts beside empty space.
+
+[Full changelog](https://github.com/SynoSoftware/gozler/compare/v0.6.4...v0.6.5)
+
 ## Gozler 0.6.4
 
 Copy big folders without waiting for one last file, find out when a program writes far too much to your disk, and see which folders hold the most files.
