@@ -1,4 +1,6 @@
-//! Accepted Paste reads are ordered; their retained apartment outlives feedback.
+//! Each Paste is read at once, by a reader that no other one keeps busy: the
+//! program that owns the clipboard can hang, and a read that waits is lost when
+//! the clipboard changes. A reader's apartment outlives the source that it read.
 
 use crate::core::work::{INLINE_ITEMS, Replacement, Retirement};
 use crate::win::clipboard::{ClipboardFiles, Completion, CompletionSender, Read};
@@ -17,9 +19,10 @@ struct Reading {
     batch: CancelToken,
 }
 
+type Reader = Task<Reading, (OperationId, Option<ClipboardFiles>)>;
+
 pub(in crate::app) struct Work {
-    reading: Task<Reading, (OperationId, Option<ClipboardFiles>)>,
-    pending: LinkedList<Reading>,
+    readers: Vec<Reader>,
     accepted: HashMap<OperationId, CancelToken>,
     batch: CancelToken,
     finishing: Task<LinkedList<Completion>, ()>,
@@ -33,8 +36,7 @@ impl Work {
     pub(in crate::app) fn new(waker: OpenWaker) -> Self {
         let (completion, completions) = CompletionSender::new(waker.clone());
         Self {
-            reading: reader(waker.clone()),
-            pending: LinkedList::new(),
+            readers: Vec::new(),
             accepted: HashMap::new(),
             batch: CancelToken::default(),
             finishing: finisher(waker.clone()),
@@ -48,7 +50,7 @@ impl Work {
     pub(in crate::app) fn read(&mut self, id: OperationId, sequence: u32) {
         let wanted = CancelToken::default();
         self.accepted.insert(id, wanted.clone());
-        self.pending.push_back(Reading {
+        let input = Reading {
             id,
             read: Read {
                 sequence,
@@ -56,25 +58,21 @@ impl Work {
             },
             wanted,
             batch: self.batch.clone(),
+        };
+        let free = self.readers.iter().position(|reader| !reader.is_running());
+        let at = free.unwrap_or_else(|| {
+            self.readers.push(reader(self.waker.clone()));
+            self.readers.len() - 1
         });
-        self.start();
-    }
-
-    fn start(&mut self) {
-        if !self.reading.is_running()
-            && let Some(input) = self.pending.pop_front()
-        {
-            self.reading.submit(input, |_, _| {
-                unreachable!("accepted reads wait in their FIFO")
-            });
-        }
+        self.readers[at].submit(input, |_, _| unreachable!("the reader is free"));
     }
 
     pub(in crate::app) fn take(&mut self) -> Option<(OperationId, Option<ClipboardFiles>)> {
         self.finish_sources();
-        let answer = self.reading.take().map(|(_, answer)| answer);
-        self.start();
-        if let Some((id, mut files)) = answer {
+        for reader in &mut self.readers {
+            let Some((_, (id, mut files))) = reader.take() else {
+                continue;
+            };
             if self.accepted.remove(&id).is_some() {
                 return Some((id, files));
             }
@@ -97,8 +95,6 @@ impl Work {
         self.batch = CancelToken::default();
         let accepted = std::mem::take(&mut self.accepted);
         self.retired.push(accepted, INLINE_ITEMS + 1);
-        let pending = std::mem::take(&mut self.pending);
-        self.retired.push(pending, INLINE_ITEMS + 1);
     }
 
     fn finish_sources(&mut self) {
@@ -120,7 +116,9 @@ impl Work {
 
     pub(in crate::app) fn take_retired(&mut self) -> Retirement {
         let mut retired = std::mem::take(&mut self.retired);
-        retired.append(self.reading.take_retired());
+        for reader in &mut self.readers {
+            retired.append(reader.take_retired());
+        }
         retired.append(self.finishing.take_retired());
         retired
     }
@@ -128,10 +126,12 @@ impl Work {
     /// Run separately from essential persistence; a provider may never return.
     pub(in crate::app) fn close(&mut self) -> impl FnOnce(&OffThread) + Send + 'static {
         self.cancel_all();
-        self.reading.cancel();
+        for reader in &mut self.readers {
+            reader.cancel();
+        }
         self.finish_sources();
         let retired = self.take_retired();
-        let mut reading = std::mem::replace(&mut self.reading, reader(self.waker.clone()));
+        let mut readers = std::mem::take(&mut self.readers);
         let mut finishing = std::mem::replace(&mut self.finishing, finisher(self.waker.clone()));
         let (sender, receiver) = CompletionSender::new(self.waker.clone());
         let old_sender = std::mem::replace(&mut self.completion, sender);
@@ -140,21 +140,23 @@ impl Work {
         move |worker| {
             drop(retired);
             drain_completions(&mut finishing, &completions, worker);
-            while reading.is_running() {
-                drop(reading.wait(worker));
-                drop(reading.take_retired());
-                drain_completions(&mut finishing, &completions, worker);
+            for reader in &mut readers {
+                while reader.is_running() {
+                    drop(reader.wait(worker));
+                    drop(reader.take_retired());
+                    drain_completions(&mut finishing, &completions, worker);
+                }
             }
             drain_completions(&mut finishing, &completions, worker);
             // All returned source leases have released on the feedback lane;
             // only now may the original data object's apartment stop pumping.
-            drop(reading);
+            drop(readers);
             drop(finishing);
         }
     }
 }
 
-fn reader(waker: OpenWaker) -> Task<Reading, (OperationId, Option<ClipboardFiles>)> {
+fn reader(waker: OpenWaker) -> Reader {
     Task::shell(waker, Replacement::Finish, read).with_size(|_| INLINE_ITEMS + 1)
 }
 

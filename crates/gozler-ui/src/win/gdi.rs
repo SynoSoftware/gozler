@@ -1077,6 +1077,17 @@ impl StaticColors {
         LRESULT(system_brush(COLOR_BTNFACE).0 as isize)
     }
 
+    /// Normal text on a dialog's own ground, for a control that stands on a
+    /// page of that colour.
+    pub(crate) fn on_ground(self) -> LRESULT {
+        // SAFETY: a stale DC makes the calls fail.
+        unsafe {
+            SetTextColor(self.0, system_color(COLOR_BTNTEXT));
+            SetBkColor(self.0, system_color(COLOR_BTNFACE));
+        }
+        LRESULT(system_brush(COLOR_BTNFACE).0 as isize)
+    }
+
     /// The brush of a divider between the main window's panes or a
     /// dialog's groups, which fills the whole control.
     pub(crate) fn divider(self) -> LRESULT {

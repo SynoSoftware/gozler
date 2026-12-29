@@ -14,6 +14,7 @@ use crate::core::file_operations::retries::{self, Chosen, LocalDrives, Retrial};
 use crate::core::file_operations::{self, Failure, QueueAction, Taskbar};
 use crate::core::header_sort::HeaderSort;
 use crate::core::ids::{ControlId, DialogId};
+use crate::core::layout::column_sizing::cell_width;
 use crate::core::layout::{Px, Rect};
 use crate::core::operations::{Presentation, QueueStep, Source, SourceStep};
 use crate::core::text::Strings;
@@ -41,6 +42,17 @@ pub(super) const DRAG_SCROLL_MS: u32 = 100;
 
 /// Item and Reason, in the failure dialog.
 const REPORT_COLUMNS: usize = 2;
+
+/// `path` as the cell in `column` of `list` has room for it, without its
+/// middle. The list measures the whole path when it fits its columns.
+fn compact_cell(list: ListView, column: usize, path: &str) -> String {
+    let font = (!list.is_measuring()).then(|| Font::of(list.hwnd()));
+    let Some(Ok(font)) = font else {
+        return path.to_owned();
+    };
+    let inset = cell_width(Px(0), Px(0), column == 0, list.hwnd().dpi());
+    TextMeter::new(&font).compact_path(path, list.column_width(column) - inset)
+}
 
 /// The queue and the File operations page.
 pub(super) struct FileOperations {
@@ -580,20 +592,17 @@ impl DialogProc for FailureDialog {
             body.set_text(&self.failure.body);
         }
         if let Some(list) = ListView::of_dialog(dialog, ControlId::FailedList.id()) {
-            let width = list.hwnd().client_size().width;
-            let path = Px(width.0 * 3 / 5);
-            for (index, (header, width)) in
-                self.columns.iter().zip([path, width - path]).enumerate()
-            {
+            for (index, header) in self.columns.iter().enumerate() {
                 list.insert_column(
                     index,
                     &ListColumn {
                         header,
-                        width,
+                        width: Px(0),
                         right_aligned: false,
                     },
                 );
             }
+            list.auto_fit();
             let _ = self.list.set(list);
             list.set_count(self.failure.rows.len() as u64);
             list.show_info_tips();
@@ -619,20 +628,10 @@ impl DialogProc for FailureDialog {
             return None;
         }
         let text = self.row(usize::try_from(row).ok()?)?.get(column)?;
-        if column == 0
-            && let Some(list) = self.list.get()
-            && let Ok(font) = Font::of(list.hwnd())
-        {
-            let room = list.column_width(0)
-                - crate::core::layout::column_sizing::cell_width(
-                    Px(0),
-                    Px(0),
-                    true,
-                    list.hwnd().dpi(),
-                );
-            return Some(TextMeter::new(&font).compact_path(text, room));
-        }
-        Some(text.clone())
+        Some(match self.list.get() {
+            Some(list) if column == 0 => compact_cell(*list, column, text),
+            _ => text.clone(),
+        })
     }
 
     /// The entry's whole path and reason, which the row can show cut off.

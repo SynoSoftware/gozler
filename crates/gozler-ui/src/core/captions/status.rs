@@ -22,7 +22,7 @@ pub(crate) struct StatusCaptions {
     pub(crate) view: String,
     pub(crate) jobs: Vec<(Job, JobCaption)>,
     pub(crate) transfer: Option<crate::core::status_transfer::Caption>,
-    pub(crate) warning: Option<crate::core::status_transfer::Warning>,
+    pub(crate) warnings: Vec<crate::core::status_transfer::Warning>,
     pub(crate) indexing: Vec<IndexingCaption>,
     /// The service and index state, followed by the search's totals, each
     /// after its icon.
@@ -197,9 +197,14 @@ impl StatusCaptions {
                     selection_status(model, numbers),
                 )
             } else {
-                let (counts, free) =
-                    super::PanelCaptions::status(model, model.panels().active(), numbers);
-                joined(model.strings(), counts, free)
+                // The active panel's own line, directly above, has its counts.
+                let side = model.panels().active();
+                let (_, free) = super::PanelCaptions::status(model, side, numbers);
+                let root = model.panels().panel(side).root();
+                match free.as_str() {
+                    "" => String::new(),
+                    free => format!("{} {free}", root.trim_end_matches('\\')),
+                }
             },
             jobs: [Job::Export, Job::Fix, Job::Operation]
                 .into_iter()
@@ -233,7 +238,7 @@ impl StatusCaptions {
                 })
                 .collect(),
             transfer: model.transfer_caption(),
-            warning: model.transfer_warning(),
+            warnings: model.transfer_warnings().to_vec(),
             right: std::iter::once(ValuePart::plain(service))
                 .filter(|part| !part.text.is_empty())
                 .chain(

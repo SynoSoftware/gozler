@@ -7,6 +7,7 @@ use crate::core::drives::{self, Card, State};
 use crate::core::file_operations::{DriveRow, Metrics};
 use crate::core::glyph::Glyph;
 use crate::core::layout::{Dip, Px, Rect, icon};
+use crate::core::text::Strings;
 use crate::core::unlock::Words;
 use crate::win::controls::{Divider, GlyphLabel, Label, Tooltip};
 use crate::win::drive_arrow::Arrows;
@@ -22,23 +23,40 @@ const BADGE: Dip = Dip(28);
 /// The tooltip's area over the last place; those of the cards follow it.
 const MORE: usize = 0;
 
-/// The lines around a place of the row.
-struct Frame([Divider; 4]);
+/// The white ground of a place of the row, over a ground 1 pixel larger in the
+/// colour of a line, which shows as its frame.
+struct Ground {
+    /// Made first, so it lies over the other.
+    inside: Divider,
+    frame: Divider,
+}
 
-impl Frame {
-    fn create(page: Hwnd) -> windows::core::Result<Frame> {
-        let edge = || Divider::create(page);
-        Ok(Frame([edge()?, edge()?, edge()?, edge()?]))
+impl Ground {
+    fn create(page: Hwnd) -> windows::core::Result<Ground> {
+        Ok(Ground {
+            inside: Divider::create(page)?,
+            frame: Divider::create(page)?,
+        })
     }
 
-    fn hwnds(&self) -> [Hwnd; 4] {
-        self.0.map(Divider::hwnd)
+    /// In the order of [`DriveRow::frame`].
+    fn hwnds(&self) -> [Hwnd; 2] {
+        [self.frame.hwnd(), self.inside.hwnd()]
+    }
+
+    fn ink(&self, control: Hwnd) -> Option<Ink> {
+        if control == self.frame.hwnd() {
+            Some(Ink::Line)
+        } else {
+            (control == self.inside.hwnd()).then_some(Ink::Ground)
+        }
     }
 }
 
 /// The colour of a card's control.
 pub(super) enum Ink {
     Line,
+    Ground,
     Muted,
     State(State),
 }
@@ -48,6 +66,7 @@ impl Ink {
     pub(super) fn answer(self, colors: StaticColors) -> LRESULT {
         match self {
             Ink::Line => colors.divider(),
+            Ink::Ground => colors.window_background(),
             Ink::Muted => colors.muted_text(),
             Ink::State(state) => colors.drive(state),
         }
@@ -64,15 +83,16 @@ struct Look {
 
 /// The controls of one card.
 struct Slot {
-    frame: Frame,
     badge: GlyphLabel,
     name: Label,
     letters: Label,
     /// Or the warning of a drive that does not answer.
     arrow: GlyphLabel,
     word: Label,
-    /// The number, its unit and the percentage of both lines.
-    lines: [[Label; 3]; 2],
+    /// The number, its unit, the percentage and "of peak" of both lines.
+    lines: [[Label; 4]; 2],
+    /// Below all of them.
+    ground: Ground,
     look: Cell<Option<Look>>,
 }
 
@@ -80,14 +100,16 @@ impl Slot {
     fn create(page: Hwnd) -> windows::core::Result<Slot> {
         let line = || Label::create_line(page, 0);
         let right = || Label::create_right_line(page, 0);
+        let figures =
+            || -> windows::core::Result<[Label; 4]> { Ok([right()?, line()?, right()?, right()?]) };
         Ok(Slot {
-            frame: Frame::create(page)?,
             badge: GlyphLabel::create(page, 0)?,
             name: line()?,
             letters: line()?,
             arrow: GlyphLabel::create(page, 0)?,
             word: line()?,
-            lines: [[right()?, line()?, right()?], [right()?, line()?, right()?]],
+            lines: [figures()?, figures()?],
+            ground: Ground::create(page)?,
             look: Cell::new(None),
         })
     }
@@ -99,7 +121,7 @@ impl Slot {
     }
 
     fn hwnds(&self) -> impl Iterator<Item = Hwnd> {
-        (self.frame.hwnds().into_iter())
+        (self.ground.hwnds().into_iter())
             .chain([self.badge.hwnd(), self.arrow.hwnd()])
             .chain(self.labels().map(Label::hwnd))
     }
@@ -124,18 +146,22 @@ impl Slot {
                 limit = Some(at);
             }
             let texts = figure.map_or_else(Default::default, |figure| {
+                let share = figure.percent(words.strings, words.numbers);
+                let of_peak = (share.as_ref()).map(|_| words.text("drives.share_of_peak"));
                 [
                     figure.number(words.numbers),
                     figure.measure.unit(words.strings).to_owned(),
-                    (figure.percent(words.strings, words.numbers)).unwrap_or_default(),
+                    share.unwrap_or_default(),
+                    of_peak.unwrap_or_default(),
                 ]
             });
             for (label, text) in line.iter().zip(&texts) {
                 label.hwnd().set_text(text);
             }
             let font = if is_limit { &fonts.strong } else { &fonts.ui };
-            line[2].hwnd().set_font(font);
-            for label in &line[..2] {
+            let [number, unit, percent, of_peak] = line;
+            percent.hwnd().set_font(font);
+            for label in [number, unit, of_peak] {
                 label.hwnd().set_font(&fonts.ui);
             }
         }
@@ -159,15 +185,15 @@ impl Slot {
     }
 
     fn ink(&self, control: Hwnd) -> Option<Ink> {
-        let look = self.look.get()?;
-        if self.frame.hwnds().contains(&control) {
-            return Some(Ink::Line);
+        if let Some(ink) = self.ground.ink(control) {
+            return Some(ink);
         }
-        for (at, [_, unit, percent]) in self.lines.iter().enumerate() {
+        let look = self.look.get()?;
+        for (at, [_, unit, percent, of_peak]) in self.lines.iter().enumerate() {
             if control == percent.hwnd() && look.limit == Some(at) {
                 return Some(Ink::State(look.state));
             }
-            if control == unit.hwnd() {
+            if control == unit.hwnd() || control == of_peak.hwnd() {
                 return Some(Ink::Muted);
             }
         }
@@ -185,7 +211,7 @@ pub(super) struct DriveCards {
     slots: RefCell<Vec<Slot>>,
     /// The last place, which says how many drives have no card.
     more: Label,
-    more_frame: Frame,
+    more_ground: Ground,
     /// A static control lets the mouse through, so each tip belongs to a place
     /// of the page: [`MORE`], and one for each slot.
     tips: Tooltip,
@@ -200,7 +226,7 @@ impl DriveCards {
             cards: RefCell::default(),
             slots: RefCell::default(),
             more: Label::create_centred(page, 0)?,
-            more_frame: Frame::create(page)?,
+            more_ground: Ground::create(page)?,
             tips: Tooltip::create_areas(page, MORE + 1)?,
             arrows: RefCell::default(),
         })
@@ -218,6 +244,16 @@ impl DriveCards {
     /// The drive of the card at the place `at`.
     pub(super) fn drive(&self, at: usize) -> Option<Disk> {
         (self.cards.borrow().get(at)).map(|card| card.in_queue.clone())
+    }
+
+    /// What the card of `drive` calls it, such as "SSD 1"; `None` for a drive
+    /// without a card, or one that Windows did not describe yet.
+    pub(super) fn name(&self, drive: &Disk, strings: &Strings) -> Option<String> {
+        let cards = self.cards.borrow();
+        let [name, _] = (cards.iter())
+            .find(|card| card.in_queue == *drive)?
+            .title(strings);
+        (!name.is_empty()).then_some(name)
     }
 
     /// Shows the cards in `row`, and the rest in its last place.
@@ -247,8 +283,8 @@ impl DriveCards {
             let title = slot.fill(card, row.low, fonts, words);
             self.show_pictures(slot, card, metrics);
             let l = row.card(at, metrics, title);
-            for (edge, rect) in slot.frame.hwnds().into_iter().zip(l.edges) {
-                place(edge, rect, true);
+            for (ground, rect) in slot.ground.hwnds().into_iter().zip(l.frame) {
+                place(ground, rect, true);
             }
             place(slot.badge.hwnd(), l.badge, card.glyph().is_some());
             place(slot.name.hwnd(), l.name, true);
@@ -284,8 +320,8 @@ impl DriveCards {
             height: metrics.font,
         };
         place(self.more.hwnd(), middle, !rest.is_empty());
-        for (edge, rect) in (self.more_frame.hwnds().into_iter()).zip(DriveRow::edges(last)) {
-            place(edge, rect, !rest.is_empty());
+        for (ground, rect) in (self.more_ground.hwnds().into_iter()).zip(DriveRow::frame(last)) {
+            place(ground, rect, !rest.is_empty());
         }
         self.tips.place_area(MORE, last);
         self.show_tip(MORE, &tip);
@@ -334,8 +370,8 @@ impl DriveCards {
     /// The colour of `control`; `None` for one of the page's own, and for a
     /// text in the normal colour.
     pub(super) fn ink(&self, control: Hwnd) -> Option<Ink> {
-        if self.more_frame.hwnds().contains(&control) {
-            return Some(Ink::Line);
+        if let Some(ink) = self.more_ground.ink(control) {
+            return Some(ink);
         }
         if control == self.more.hwnd() {
             return Some(Ink::Muted);

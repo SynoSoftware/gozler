@@ -836,14 +836,19 @@ pub(crate) mod tests {
                     language.tag
                 );
                 let pair = match (key.strip_suffix("_one"), key.strip_suffix("_other")) {
-                    (Some(base), _) => Some(format!("{base}_other")),
-                    (_, Some(base)) => Some(format!("{base}_one")),
+                    (Some(base), _) => Some((base, format!("{base}_other"))),
+                    (_, Some(base)) => Some((base, format!("{base}_one"))),
                     _ => None,
                 };
-                if let Some(pair) = pair {
+                if let Some((base, pair)) = pair {
                     assert!(
                         keys.contains(pair.as_str()),
                         "{}.json has {key} without {pair}",
+                        language.tag
+                    );
+                    assert!(
+                        !keys.contains(base),
+                        "{}.json has {base} beside {key}, which hides it",
                         language.tag
                     );
                 }

@@ -1,16 +1,19 @@
 //! What the Copy and Move dialog finds out while it is open (DESIGN.md: Copy
-//! and Move), and the cost that the File operations page shows of an
-//! operation that waits. `core::file_operations::transfer` decides what the
-//! answers mean.
+//! and Move), and what the File operations page shows beside its operations:
+//! the cost of one that waits, and the two versions of a file that a rule left
+//! alone, or the target of a link. `core::file_operations::transfer` decides
+//! what the answers mean.
 
 use super::queue::Engine;
 use crate::core::file_operations::cost::Cost;
+use crate::core::file_operations::page::{Look, LookAt, Version};
 use crate::core::file_operations::transfer::{Found, Verdict, Weighing};
 use crate::core::work::{Replacement, Retirement};
 use crate::win::wake::OpenWaker;
 use crate::win::work::Task;
 use gozler_fileops::{Destination, OperationId, Policy, Request};
-use std::path::PathBuf;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What the dialog asks the engine about the destination that it names.
@@ -34,6 +37,30 @@ pub(in crate::app) struct Work {
     asking: Task<Question, Found>,
     weighing: Task<Weighing, Verdict>,
     pricing: Task<Pricing, (OperationId, Option<Cost>)>,
+    looking: Task<LookAt, (LookAt, Look)>,
+    /// The file that `looking` reads.
+    looked: Option<LookAt>,
+}
+
+fn look(file: LookAt) -> (LookAt, Look) {
+    let look = match &file.other {
+        Some(other) => Look::Files([&file.path, other].map(|path| version(path))),
+        // A relative target starts at the link's folder. Show can't open a path
+        // that still has its `..`.
+        None => Look::Link(std::fs::read_link(&file.path).ok().and_then(|target| {
+            let folder = file.path.parent().unwrap_or(Path::new(""));
+            std::path::absolute(folder.join(target)).ok()
+        })),
+    };
+    (file, look)
+}
+
+fn version(path: &Path) -> Option<Version> {
+    let found = std::fs::symlink_metadata(path).ok()?;
+    Some(Version {
+        bytes: found.file_size(),
+        modified: i64::try_from(found.last_write_time()).ok()?,
+    })
 }
 
 impl Work {
@@ -77,16 +104,22 @@ impl Work {
                 |weighing, _| weighing.run(),
             )
             .held(),
-            pricing: Task::new(waker, Replacement::Cancel, |pricing: Pricing, _, cancel| {
-                let policy = match &*pricing.request {
-                    Request::Copy { policy, .. } | Request::Move { policy, .. } => *policy,
-                    _ => return (pricing.id, None),
-                };
-                let stops = cancel.clone().into();
-                let facts = pricing.engine.facts(&pricing.request, None, &stops);
-                (pricing.id, Some(Cost::of_queued(&facts, policy)))
-            })
+            pricing: Task::new(
+                waker.clone(),
+                Replacement::Cancel,
+                |pricing: Pricing, _, cancel| {
+                    let policy = match &*pricing.request {
+                        Request::Copy { policy, .. } | Request::Move { policy, .. } => *policy,
+                        _ => return (pricing.id, None),
+                    };
+                    let stops = cancel.clone().into();
+                    let facts = pricing.engine.facts(&pricing.request, None, &stops);
+                    (pricing.id, Some(Cost::of_queued(&facts, policy)))
+                },
+            )
             .held(),
+            looking: Task::new(waker, Replacement::Cancel, |file: LookAt, _, _| look(file)).held(),
+            looked: None,
         }
     }
 
@@ -137,19 +170,36 @@ impl Work {
         self.pricing.take().map(|(_, priced)| priced)
     }
 
+    /// Reads `file`, in place of another, unless it does so already.
+    pub(in crate::app) fn look(&mut self, file: LookAt) {
+        if self.looked.as_ref() != Some(&file) {
+            self.looked = Some(file.clone());
+            self.looking.replace(file);
+        }
+    }
+
+    pub(in crate::app) fn take_looked(&mut self) -> Option<(LookAt, Look)> {
+        let (_, looked) = self.looking.take()?;
+        self.looked = None;
+        Some(looked)
+    }
+
     pub(super) fn take_retired(&mut self) -> Retirement {
         let mut retired = self.asking.take_retired();
         retired.append(self.weighing.take_retired());
         retired.append(self.pricing.take_retired());
+        retired.append(self.looking.take_retired());
         retired
     }
 
     pub(super) fn close(&mut self) -> Retirement {
         self.stop_asking();
         self.pricing.cancel();
+        self.looking.cancel();
         let mut retired = self.asking.close_delivery();
         retired.append(self.weighing.close_delivery());
         retired.append(self.pricing.close_delivery());
+        retired.append(self.looking.close_delivery());
         retired
     }
 }

@@ -17,6 +17,7 @@
 mod button;
 
 use super::Hwnd;
+use super::controls::ListView;
 use super::gdi::{draw_text, glyph_icon};
 use super::menu::bar_icon_side;
 use crate::core::glyph::Glyph;
@@ -411,9 +412,9 @@ thread_local! {
     /// still hold one after the palette changes, so none is ever deleted;
     /// the palette has a few colours.
     static BRUSHES: RefCell<HashMap<u32, HBRUSH>> = RefCell::new(HashMap::new());
-    /// The window classes that Gozler registered, by atom, whose
-    /// brush [`keep_class_brush`] keeps.
-    static CLASSES: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    /// The window classes that Gozler registered, by atom, and the system
+    /// colour of each one's ground, whose brush [`keep_class_brush`] keeps.
+    static CLASSES: RefCell<Vec<(u16, SYS_COLOR_INDEX)>> = const { RefCell::new(Vec::new()) };
     /// A flip to light left lists with system colours set by
     /// [`control`], which a high contrast change must set again.
     static SET_LIGHT: Cell<bool> = const { Cell::new(false) };
@@ -540,30 +541,46 @@ fn framed_edit(control: Hwnd) -> bool {
 ///
 /// # Errors
 /// When Windows refuses the class.
-pub(crate) fn register_class(mut class: WNDCLASSEXW) -> windows::core::Result<()> {
-    class.hbrBackground = class_brush();
+pub(crate) fn register_class(class: WNDCLASSEXW) -> windows::core::Result<()> {
+    register_class_on(class, COLOR_WINDOW)
+}
+
+/// [`register_class`] with the system colour `ground` as its ground.
+///
+/// # Errors
+/// When Windows refuses the class.
+pub(super) fn register_class_on(
+    mut class: WNDCLASSEXW,
+    ground: SYS_COLOR_INDEX,
+) -> windows::core::Result<()> {
+    class.hbrBackground = class_brush(ground);
     // SAFETY: the caller's class is complete, and RegisterClassExW copies
     // its name.
     let atom = unsafe { RegisterClassExW(&class) };
     if atom == 0 {
         return Err(windows::core::Error::from_thread());
     }
-    CLASSES.with_borrow_mut(|classes| classes.push(atom));
+    CLASSES.with_borrow_mut(|classes| classes.push((atom, ground)));
     Ok(())
 }
 
-fn class_brush() -> HBRUSH {
-    match color(COLOR_WINDOW) {
+fn class_brush(ground: SYS_COLOR_INDEX) -> HBRUSH {
+    match color(ground) {
         Some(color) => brush(color),
         // The documented way to name a system colour as a class brush.
-        None => HBRUSH((COLOR_WINDOW.0 + 1) as isize as *mut _),
+        None => HBRUSH((ground.0 + 1) as isize as *mut _),
     }
 }
 
-fn is_registered(window: Hwnd) -> bool {
+/// The ground of the class of `window`; `None` when Gozler did not register
+/// it.
+fn ground_of(window: Hwnd) -> Option<SYS_COLOR_INDEX> {
     // SAFETY: plain values; a stale handle gives 0.
     let atom = unsafe { GetClassLongPtrW(window.0, GCW_ATOM) } as u16;
-    CLASSES.with_borrow(|classes| classes.contains(&atom))
+    CLASSES.with_borrow(|classes| {
+        let class = classes.iter().find(|(known, _)| *known == atom)?;
+        Some(class.1)
+    })
 }
 
 /// Gives the class of `window`, if Gozler registered it, the brush of the
@@ -571,10 +588,10 @@ fn is_registered(window: Hwnd) -> bool {
 /// open window keeps the old brush until its next window is themed, before
 /// that window shows.
 fn keep_class_brush(window: Hwnd) {
-    if !is_registered(window) {
+    let Some(ground) = ground_of(window) else {
         return;
-    }
-    let wanted = class_brush().0 as isize;
+    };
+    let wanted = class_brush(ground).0 as isize;
     // SAFETY: plain values; the brush lives as long as the thread, or names
     // a system colour.
     unsafe {
@@ -657,7 +674,7 @@ pub(crate) fn control(control: Hwnd) {
         "edit" if scrolls(control) && (partial_palette().is_some() || record & THIN_EDGE != 0) => {
             record = edge(control, record);
         }
-        "syslink" => link_colours(control, dark),
+        "syslink" => link_colours(control),
         "richedit50w" => {
             let (system, color) = palette().map_or((1, 0), |palette| (0, palette.window.0));
             super::controls::send(control, EM_SETBKGNDCOLOR, system, color as isize);
@@ -685,7 +702,7 @@ pub(crate) fn control(control: Hwnd) {
 /// because `DarkMode_DarkTheme` draws a light line inside each column's
 /// right edge, which also cuts the cell's text short.
 fn dark_family(control: Hwnd, class: &str, record: usize) -> Option<PCWSTR> {
-    if record & EXPLORER != 0 || is_registered(control) {
+    if record & EXPLORER != 0 || ground_of(control).is_some() {
         return Some(w!("DarkMode_Explorer"));
     }
     if partial_palette().is_some() {
@@ -705,7 +722,7 @@ fn dark_family(control: Hwnd, class: &str, record: usize) -> Option<PCWSTR> {
     match class {
         "button" | "edit" | "combobox" | "listbox" | "static" | "msctls_statusbar32"
         | "toolbarwindow32" | "msctls_updown32" | "sysheader32" | "syslink"
-        | "tooltips_class32" => Some(w!("DarkMode_DarkTheme")),
+        | "tooltips_class32" | "systabcontrol32" => Some(w!("DarkMode_DarkTheme")),
         "systreeview32" | "syslistview32" | "richedit50w" | "combolbox" => {
             Some(w!("DarkMode_Explorer"))
         }
@@ -821,7 +838,7 @@ fn edge(list: Hwnd, record: usize) -> usize {
     // a text box answers 0 too.
     let column = super::controls::send(list, LVM_GETCOLUMNWIDTH, 0, 0);
     let change = (list.client_size().width - before).0 as isize;
-    if column > 0 && change != 0 {
+    if column > 0 && change != 0 && !ListView(list).border_changed() {
         super::controls::send(list, LVM_SETCOLUMNWIDTH, 0, column + change);
     }
     record ^ THIN_EDGE
@@ -887,7 +904,8 @@ fn tree_colours(tree: Hwnd) {
 /// A link's text is dark blue in every visual style, so while dark each
 /// link of the control draws in the label's text colour instead
 /// (`LIS_DEFAULTCOLORS`), and while light in its own.
-fn link_colours(link: Hwnd, dark: bool) {
+pub(super) fn link_colours(link: Hwnd) {
+    let dark = is_dark();
     for index in 0.. {
         let item = LITEM {
             mask: LIF_ITEMINDEX | LIF_STATE,

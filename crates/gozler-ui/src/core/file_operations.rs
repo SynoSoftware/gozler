@@ -21,7 +21,7 @@ pub(crate) mod unseen;
 #[cfg(windows)]
 pub(crate) use drive_row::{DriveMetrics, DriveRow};
 #[cfg(windows)]
-pub(crate) use layout::{Layout, LineRects, Metrics, Parts};
+pub(crate) use layout::{FactRects, Labels, Layout, LineRects, Metrics, Parts, SilentParts};
 
 use super::captions::{Guard, Question, QuestionBody};
 use super::commands::{Mark, MenuNode};
@@ -259,6 +259,10 @@ pub(crate) fn is_transfer(request: &Request) -> bool {
     request.is_transfer()
 }
 
+pub(crate) fn is_delete(request: &Request) -> bool {
+    matches!(request, Request::Delete { .. })
+}
+
 /// How far one operation is, as the page's bars and their texts show it.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Card {
@@ -367,10 +371,10 @@ pub(crate) struct Row {
     /// went away, because the queue lets nothing go before that.
     pub(crate) movable: bool,
     /// Why the operation cannot go on now, while its location does not
-    /// answer ([`stuck`]); the row's icon is yellow meanwhile.
+    /// answer ([`stuck`]).
     pub(crate) stuck: Option<String>,
-    /// The texts of [`page::COLUMNS`].
-    pub(crate) cells: [String; page::COLUMNS.len()],
+    /// The texts of the [`page::columns`] of its list.
+    pub(crate) cells: Vec<String>,
 }
 
 /// What the person can do to the transfer that the status bar shows, from its
@@ -532,13 +536,16 @@ fn renamed(request: &Request) -> Option<(String, String)> {
 }
 
 /// The icons the queue list shows, in the order [`icon_index`] numbers.
-pub(crate) const ROW_GLYPHS: [Glyph; 6] = [
+pub(crate) const ROW_GLYPHS: [Glyph; 9] = [
     Glyph::Refresh,
     Glyph::CopyTo,
     Glyph::MoveToFolder,
     Glyph::Delete,
     Glyph::Rename,
     Glyph::Folder,
+    Glyph::Recent,
+    Glyph::Pause,
+    Glyph::Warning,
 ];
 
 /// The index of the icon of `row` in the queue list, which holds
@@ -548,7 +555,7 @@ pub(crate) fn icon_index(row: &Row) -> usize {
         .iter()
         .position(|glyph| *glyph == row.glyph)
         .expect("every operation's glyph is a row glyph");
-    if row.stuck.is_some() {
+    if row.glyph == Glyph::Warning {
         ROW_GLYPHS.len() + glyph
     } else {
         glyph
@@ -593,7 +600,7 @@ struct Ends {
     to: Option<String>,
 }
 
-fn text_of(path: &Path) -> String {
+pub(crate) fn text_of(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
@@ -951,7 +958,7 @@ pub(crate) fn transfer_caption(
     let kind = kind_of(request).name;
     let active =
         matches!(operation, StatusOperation::Running { running, .. } if running.is_active());
-    let (activity, status) = if active {
+    let activity = if active {
         let sources = match &**request {
             Request::Copy { sources, .. } | Request::Move { sources, .. } => sources.as_slice(),
             _ => &[],
@@ -969,20 +976,14 @@ pub(crate) fn transfer_caption(
             Request::Synchronize { destination, .. } => name_of(&text_of(destination)).to_owned(),
             _ => name,
         };
-        (
-            strings.format(
-                "file_operations.running_label",
-                &[strings.text(state), &name],
-            ),
-            name,
+        strings.format(
+            "file_operations.running_label",
+            &[strings.text(state), &name],
         )
     } else {
-        (
-            strings.format(
-                "file_operations.state_label",
-                &[strings.text(kind), strings.text(state)],
-            ),
-            strings.text(state).to_owned(),
+        strings.format(
+            "file_operations.state_label",
+            &[strings.text(kind), strings.text(state)],
         )
     };
     let (progress, percent) = match batch.bar() {
@@ -1028,9 +1029,7 @@ pub(crate) fn transfer_caption(
     };
     Some(Caption {
         id: operation.id(),
-        name: strings.text(kind).to_owned(),
-        status,
-        activity: activity.clone(),
+        activity,
         glyph: Some(glyph_of(request)),
         progress,
         gap,
@@ -1050,7 +1049,7 @@ pub(crate) fn transfer_caption(
         }),
         cancel: operation.can_cancel().then_some(QueueAction::Cancel),
         report: None,
-        summary_tip: batch.waits().map_or(activity, |(request, location)| {
+        summary_tip: (batch.waits()).map_or_else(String::new, |(request, location)| {
             not_answering(strings, request, location)
         }),
     })
@@ -1067,9 +1066,7 @@ pub(crate) fn kept_caption(
     let activity = (words.strings).format("file_operations.state_label", &[&kind, &says]);
     super::status_transfer::Caption {
         id: report.id,
-        name: kind,
-        status: says,
-        activity: activity.clone(),
+        activity,
         glyph: Some(glyph_of(&report.request)),
         progress: super::captions::JobProgress::None,
         gap: None,
@@ -1081,7 +1078,7 @@ pub(crate) fn kept_caption(
         pause: None,
         cancel: None,
         report: Some(QueueAction::Report),
-        summary_tip: activity,
+        summary_tip: String::new(),
     }
 }
 
@@ -1533,7 +1530,7 @@ pub(crate) fn status_widest(
                 items: total,
                 bytes: total,
                 passed: 0,
-                failed: 0,
+                failures: Default::default(),
                 total: known,
                 renames: false,
                 paused: true,
@@ -1895,6 +1892,7 @@ pub(super) fn reason_text(
             strings.text("file_operations.reason_no_space").to_owned()
         }
         Reason::LeftOut(NoFit::FileTooLarge) => windows_text(FILE_TOO_LARGE),
+        Reason::LinkUnsupported => strings.text("operations_page.link_tip").to_owned(),
         Reason::Refused(refusal) => refusal_text(strings, numbers, refusal, windows_text),
         Reason::Skipped(_) => strings.text("file_operations.reason_skipped").to_owned(),
         Reason::SynchronizationChanged => strings.text("sync.changed").to_owned(),
@@ -1940,6 +1938,7 @@ impl failed::Cause {
             | Reason::LeftOut(NoFit::NoSpace)
             | Reason::Refused(Refusal::TooLittleSpace { .. }) => Cause::NoSpace,
             Reason::LeftOut(NoFit::FileTooLarge) => Cause::TooLarge,
+            Reason::LinkUnsupported => Cause::Link,
             Reason::Skipped(Skipped::Newer) => Cause::Newer,
             Reason::Skipped(Skipped::Exists) | Reason::SourceKept => Cause::Exists,
             Reason::SourceChanged if matches!(request, Request::Delete { .. }) => Cause::Another,
@@ -2243,6 +2242,7 @@ mod tests {
             folder: SourcesFolder::Pending,
             state: State::Ended(Arc::clone(&outcome)),
             restored: false,
+            asks: false,
             editable: false,
             devices: Vec::new(),
             retries: Vec::new(),
@@ -2321,7 +2321,7 @@ mod tests {
             items,
             bytes,
             passed,
-            failed: 0,
+            failures: Default::default(),
             total: Some(Total {
                 items: 10_000,
                 bytes: 100,
@@ -2359,6 +2359,7 @@ mod tests {
                 silent: None,
             },
             restored: false,
+            asks: false,
             editable: false,
             devices: Vec::new(),
             retries: Vec::new(),
@@ -2371,7 +2372,7 @@ mod tests {
             items: 1,
             bytes: 100,
             passed: 0,
-            failed: 0,
+            failures: Default::default(),
             total,
             renames: false,
             paused: false,

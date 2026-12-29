@@ -7,8 +7,7 @@ use gozler_fileops::OperationId;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Caption {
     pub(crate) id: OperationId,
-    pub(crate) name: String,
-    pub(crate) status: String,
+    /// "Copying Music and 2 more", or "Copy: Paused".
     pub(crate) activity: String,
     pub(crate) glyph: Option<Glyph>,
     pub(crate) progress: JobProgress,
@@ -23,17 +22,37 @@ pub(crate) struct Caption {
     pub(crate) pause: Option<QueueAction>,
     pub(crate) cancel: Option<QueueAction>,
     pub(crate) report: Option<QueueAction>,
+    /// What the tooltip adds to the activity, such as the location that does
+    /// not answer; empty without it.
     pub(crate) summary_tip: String,
 }
 
-/// What the person still has to look at: files that failed and operations that
+/// What the person still has to look at: files that failed, or operations that
 /// were interrupted (DESIGN.md: Status bar).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Warning {
     pub(crate) text: String,
+    /// The text for a bar without the room: "37 failed".
+    pub(crate) brief: String,
     pub(crate) tip: String,
     /// What a click opens the File operations page on.
     pub(crate) operations: Vec<OperationId>,
+    /// `None` for a warning without Clear.
+    pub(crate) clear: Option<Clear>,
+}
+
+/// What Clear after a warning takes off the list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Clear {
+    /// The ended operations that list the items.
+    pub(crate) operations: Vec<OperationId>,
+    /// How many items they list that no unfinished retry has. Clear is off
+    /// at 0.
+    pub(crate) items: u64,
+    /// What screen readers say for the button.
+    pub(crate) name: String,
+    /// The button's tooltip: what it does, or why it is off.
+    pub(crate) tip: String,
 }
 
 impl Caption {
@@ -63,17 +82,25 @@ impl Caption {
 pub(crate) enum Click {
     /// A click: opens the File operations page.
     Open,
-    /// A click on the warning: opens the page on what it warns of.
-    Warning,
+    /// A click on this warning: opens the page on what it warns of.
+    Warning(usize),
     /// A right click: the menu of what the transfer can do.
     Menu,
+    /// A right click on this warning: its menu, Show and Clear.
+    WarningMenu(usize),
+}
+
+impl Click {
+    /// Whether a menu answered the click, so Windows opens no other.
+    pub(crate) fn is_menu(self) -> bool {
+        matches!(self, Click::Menu | Click::WarningMenu(_))
+    }
 }
 
 /// What the entry needs, in pixels. The activity, the percent, the time
 /// left and the rates hold their widths (`Held`), so the entry does not move while they change.
 pub(crate) struct Widths {
     pub(crate) icon: Px,
-    pub(crate) name: Px,
     pub(crate) activity: Px,
     pub(crate) percent: Px,
     pub(crate) left: Px,
@@ -85,6 +112,32 @@ pub(crate) struct Widths {
     pub(crate) line: Px,
 }
 
+/// The least and the greatest width of the bar.
+const BAR: [Dip; 2] = [Dip(64), Dip(220)];
+
+/// The width down to which a long activity is cut. Without it, the name of one
+/// file would take the room of the warnings.
+const ACTIVITY: Dip = Dip(120);
+
+impl Widths {
+    /// The room of the entry without its rates, with the shortest bar and a
+    /// long activity cut.
+    pub(crate) fn least(&self, dpi: Dpi) -> Px {
+        self.icon + self.activity.min(ACTIVITY.to_px(dpi)) + self.after_activity(dpi)
+    }
+
+    /// The room of the shortest bar, the percent and the time, each with the
+    /// gap before it.
+    fn after_activity(&self, dpi: Dpi) -> Px {
+        let gap = COMPACT_GAP.to_px(dpi);
+        let bar = if self.bar { BAR[0].to_px(dpi) } else { Px(0) };
+        [bar, self.percent, self.left]
+            .into_iter()
+            .filter(|width| *width > Px(0))
+            .fold(Px(0), |sum, width| sum + gap + width)
+    }
+}
+
 /// Where the parts of the entry stand. A part that has no room is `None`,
 /// and every part after it too, so the entry loses its rates first, then
 /// its time left, its percent and its bar.
@@ -93,7 +146,6 @@ pub(crate) struct Layout {
     /// The whole entry, which the clicks and the tooltip belong to.
     pub(crate) entry: Rect,
     pub(crate) icon: Option<Rect>,
-    pub(crate) name: Rect,
     pub(crate) activity: Rect,
     pub(crate) progress: Option<Rect>,
     pub(crate) percent: Option<Rect>,
@@ -125,9 +177,8 @@ impl Layout {
             x = x + widths.icon;
             rect
         });
-        let name = line(x, widths.name.min((end - x).max(Px(0))));
-        x = (name.right() + gap).min(end);
-        let activity = line(x, widths.activity.min((end - x).max(Px(0))));
+        let beside = (end - x - widths.after_activity(dpi)).max(px(ACTIVITY));
+        let activity = line(x, widths.activity.min(beside).min((end - x).max(Px(0))));
         x = (activity.right() + gap).min(end);
         // Each part after the activity shows whole or not at all, and ends
         // the entry when it does not fit. A part with no width, such as a
@@ -144,18 +195,27 @@ impl Layout {
                 placed
             })
         };
-        // The bar takes the room that the parts after it leave, so it is long
-        // enough to show its pieces and never costs a rate its place.
-        let after = [
-            widths.percent,
-            widths.left,
-            widths.byte_rate,
-            widths.file_rate,
-        ]
-        .into_iter()
-        .filter(|width| *width > Px(0))
-        .fold(Px(0), |sum, width| sum + width + gap);
-        let bar = (end - activity.right() - gap - after).clamp(px(Dip(64)), px(Dip(220)));
+        // The bar takes the room that the percent and the time leave. A rate
+        // shows only beside a bar of its whole length, so its pieces stay long
+        // enough to see.
+        let mut room = [widths.percent, widths.left]
+            .into_iter()
+            .filter(|width| *width > Px(0))
+            .fold(end - activity.right() - gap, |room, width| {
+                room - width - gap
+            });
+        let [least, most] = BAR.map(px);
+        let whole = if widths.bar { most } else { Px(0) };
+        let [byte_rate, file_rate] = [widths.byte_rate, widths.file_rate].map(|width| {
+            let after = room - width - gap;
+            if width > Px(0) && after >= whole {
+                room = after;
+                width
+            } else {
+                Px(0)
+            }
+        });
+        let bar = room.clamp(least, most);
         let progress = widths
             .bar
             .then(|| {
@@ -169,8 +229,8 @@ impl Layout {
             .flatten();
         let percent = place(widths.percent, &line);
         let left = place(widths.left, &line);
-        let byte_rate = place(widths.byte_rate, &line);
-        let file_rate = place(widths.file_rate, &line);
+        let byte_rate = place(byte_rate, &line);
+        let file_rate = place(file_rate, &line);
         let last = [file_rate, byte_rate, left, percent, progress]
             .into_iter()
             .flatten()
@@ -182,7 +242,6 @@ impl Layout {
                 ..middle
             },
             icon,
-            name,
             activity,
             progress,
             percent,
@@ -200,8 +259,7 @@ mod tests {
     fn widths(bar: bool) -> Widths {
         Widths {
             icon: Px(20),
-            name: Px(30),
-            activity: Px(60),
+            activity: Px(90),
             percent: Px(30),
             left: Px(0),
             byte_rate: Px(60),
@@ -224,27 +282,48 @@ mod tests {
         Layout::compute(middle(width), &widths(bar), Dpi::new(96).unwrap())
     }
 
-    /// The last parts are the least needed, so a narrow bar loses them
-    /// first and never shows half of one.
+    /// The last parts are the least needed, so a narrow bar loses the rates,
+    /// then the length of its progress, and never shows half of a part.
     #[test]
-    fn a_narrow_room_drops_the_rates_before_the_percent_and_the_bar() {
-        let whole = compute(364, true);
-        assert_eq!(whole.progress.unwrap().width, Px(64));
-        assert!(whole.file_rate.is_some() && whole.progress.is_some());
+    fn a_narrow_room_drops_the_rates_then_shortens_the_bar() {
+        let whole = compute(600, true);
+        assert_eq!(whole.progress.unwrap().width, Px(220));
         assert_eq!(whole.entry.right(), whole.file_rate.unwrap().right());
 
-        let no_files = compute(whole.byte_rate.unwrap().right().0 - 100, true);
+        let exact = whole.entry.width.0;
+        let no_files = compute(exact - 1, true);
         assert!(no_files.byte_rate.is_some() && no_files.file_rate.is_none());
+        assert_eq!(no_files.progress.unwrap().width, Px(220));
 
-        let no_rates = compute(whole.percent.unwrap().right().0 - 100, true);
+        let no_rates = compute(no_files.entry.width.0 - 1, true);
         assert!(no_rates.percent.is_some() && no_rates.byte_rate.is_none());
 
-        let no_percent = compute(whole.progress.unwrap().right().0 - 100, true);
+        let least = widths(true).least(Dpi::new(96).unwrap()).0;
+        let short = compute(least, true);
+        assert_eq!(short.progress.unwrap().width, Px(64));
+        assert!(short.percent.is_some());
+
+        let no_percent = compute(least - 1, true);
         assert!(no_percent.progress.is_some() && no_percent.percent.is_none());
 
         let only_text = compute(50, true);
         assert!(only_text.progress.is_none() && only_text.percent.is_none());
         assert!(only_text.activity.right() <= middle(50).right());
+    }
+
+    /// A long file name must not take the room of the percent, nor that of the
+    /// warnings, which are the only sign of failed files.
+    #[test]
+    fn a_long_name_is_cut_before_the_bar_and_the_percent_go() {
+        let dpi = Dpi::new(96).unwrap();
+        let long = Widths {
+            activity: Px(900),
+            ..widths(true)
+        };
+        assert!(long.least(dpi) < Px(300));
+        let layout = Layout::compute(middle(400), &long, dpi);
+        assert_eq!(layout.progress.unwrap().width, Px(64));
+        assert_eq!(layout.percent.unwrap().right(), middle(400).right());
     }
 
     /// A transfer that has no bar still shows its rates, and its clicks
@@ -261,8 +340,6 @@ mod tests {
     fn the_menu_offers_what_the_caption_can_do() {
         let mut caption = Caption {
             id: OperationId::for_tests(1),
-            name: String::new(),
-            status: String::new(),
             activity: String::new(),
             glyph: None,
             progress: Default::default(),

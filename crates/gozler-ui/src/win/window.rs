@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
-    ScreenToClient,
+    COLOR_BTNFACE, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -55,11 +55,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ENABLE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
     WM_HOTKEY, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_LBUTTONDOWN,
     WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-    WM_NOTIFY, WM_PARENTNOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_SETCURSOR,
-    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSCOMMAND,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED,
-    WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_CONTROLPARENT, WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
+    WM_NCMOUSEMOVE, WM_NOTIFY, WM_PARENTNOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE,
+    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL,
+    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -283,10 +283,24 @@ pub(crate) fn set_icons(window: Hwnd, icon: u16) {
 /// Registers the class `name`, whose windows run `W`'s handler, with the
 /// executable's icon and the window colour as its ground.
 pub(crate) fn register_class<W: WindowProc>(name: &str, icon: u16) -> windows::core::Result<()> {
+    super::dark::register_class(class::<W>(&wide(name), icon)?)
+}
+
+/// [`register_class`] of a window with a dialog's ground, for a page of
+/// cards.
+pub(crate) fn register_page_class<W: WindowProc>(
+    name: &str,
+    icon: u16,
+) -> windows::core::Result<()> {
+    super::dark::register_class_on(class::<W>(&wide(name), icon)?, COLOR_BTNFACE)
+}
+
+/// The class of the windows that `W` answers for. `name` ends in a NUL and
+/// outlives the class's registration.
+fn class<W: WindowProc>(name: &[u16], icon: u16) -> windows::core::Result<WNDCLASSEXW> {
     // SAFETY: a null name asks for the executable's own module.
     let instance = unsafe { GetModuleHandleW(PCWSTR::null()) }?;
-    let name = wide(name);
-    let class = WNDCLASSEXW {
+    Ok(WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(procedure::<W>),
         hInstance: instance.into(),
@@ -296,8 +310,7 @@ pub(crate) fn register_class<W: WindowProc>(name: &str, icon: u16) -> windows::c
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }?,
         lpszClassName: PCWSTR(name.as_ptr()),
         ..Default::default()
-    };
-    super::dark::register_class(class)
+    })
 }
 
 /// Creates a hidden top-level window of the class `class`, owned by `state`.
@@ -509,9 +522,11 @@ thread_local! {
     static FILTERING: Cell<bool> = const { Cell::new(false) };
     /// How many times Shift went down in [`run_messages`] ([`shift_presses`]).
     static SHIFT_PRESSES: Cell<u32> = const { Cell::new(0) };
-    /// When a key or a mouse button last went down in [`run_messages`]
-    /// ([`since_press`]).
-    static LAST_PRESS: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// When [`run_messages`] last took input of the person
+    /// ([`since_input`]).
+    static LAST_INPUT: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Where the pointer was at the last mouse movement, on the screen.
+    static POINTER: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
 }
 
 /// Whether a menu, a drag or a move or size of a window holds this thread's
@@ -637,7 +652,8 @@ fn route_other(root: HWND, msg: &MSG) -> bool {
 /// then the access keys of the main window's toolbar buttons, which are not
 /// windows that `IsDialogMessageW` can match, then `IsDialogMessageW` for Tab,
 /// the access keys, `Enter` and `Esc` among the main window's controls
-/// (DESIGN.md: window rule 8). A key that `IsDialogMessageW` moves the focus
+/// (DESIGN.md: window rule 8). An access key pressed in such a child window
+/// stays among that window's controls. A key that `IsDialogMessageW` moves the focus
 /// with is reported to the main window, which no control notifies of it. A
 /// message for another top-level window that [`own_keys`] names, or for one
 /// of their controls, goes through `route_other`, and one for any other
@@ -706,16 +722,8 @@ fn run_messages(
     // SAFETY: `msg` is a local that each call fills in or reads.
     unsafe {
         while !done() && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-            if matches!(
-                msg.message,
-                WM_KEYDOWN
-                    | WM_SYSKEYDOWN
-                    | WM_HOTKEY
-                    | WM_LBUTTONDOWN
-                    | WM_RBUTTONDOWN
-                    | WM_MBUTTONDOWN
-            ) {
-                note_press();
+            if is_input(&msg) {
+                note_input();
             }
             // A thread message has no window, and belongs to the main one.
             let root = if msg.hwnd.is_invalid() {
@@ -795,7 +803,14 @@ fn run_messages(
                 continue;
             }
             let focused = GetFocus();
-            if IsDialogMessageW(main.0, &msg).as_bool() {
+            // Windows can match an access key to a hidden button behind the
+            // page, and then runs that button's command.
+            let dialog = if matches!(msg.message, WM_CHAR | WM_SYSCHAR) {
+                key_owner(main.0, msg.hwnd).unwrap_or(main.0)
+            } else {
+                main.0
+            };
+            if IsDialogMessageW(dialog, &msg).as_bool() {
                 let now = GetFocus();
                 if key && now != focused && !now.is_invalid() {
                     SendMessageW(main.0, FOCUS_MOVED, None, Some(LPARAM(now.0 as isize)));
@@ -1387,16 +1402,30 @@ fn keystroke(key: VIRTUAL_KEY) -> Option<Keystroke> {
     })
 }
 
-/// Counts this moment as a press. A dialog and a menu read their input in a
+/// Counts this moment as input. A dialog and a menu read their input in a
 /// loop of their own, so the caller that sees one open says so here.
-pub(crate) fn note_press() {
-    LAST_PRESS.set(Some(Instant::now()));
+pub(crate) fn note_input() {
+    LAST_INPUT.set(Some(Instant::now()));
 }
 
-/// The time since the person last pressed a key or a mouse button in a window
-/// of this thread.
-pub(crate) fn since_press() -> Duration {
-    (LAST_PRESS.get()).map_or(Duration::MAX, |pressed| pressed.elapsed())
+/// The time since the person last pressed a key or a mouse button, turned the
+/// wheel or moved the mouse in a window of this thread.
+pub(crate) fn since_input() -> Duration {
+    (LAST_INPUT.get()).map_or(Duration::MAX, |input| input.elapsed())
+}
+
+/// Whether `msg` is input of the person. Windows also sends a mouse movement
+/// when a window changes under a pointer that rests.
+fn is_input(msg: &MSG) -> bool {
+    match msg.message {
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_HOTKEY | WM_LBUTTONDOWN | WM_RBUTTONDOWN
+        | WM_MBUTTONDOWN | WM_MOUSEWHEEL => true,
+        WM_MOUSEMOVE | WM_NCMOUSEMOVE => {
+            let at = (msg.pt.x, msg.pt.y);
+            POINTER.replace(at) != at
+        }
+        _ => false,
+    }
 }
 
 /// Whether the person works in `window` or in a dialog that belongs to it.

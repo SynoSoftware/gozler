@@ -4,8 +4,9 @@
 
 use super::*;
 
-/// How long the person must leave the keys and the mouse buttons alone before
-/// the page opens by itself, so it takes no key that was meant for a panel.
+/// How long the person must leave the keys and the mouse alone before the
+/// Failures tab opens by itself, so it takes no key or click that was meant
+/// for what it covers.
 const QUIET: Duration = Duration::from_secs(2);
 
 /// An operation of this window, or a retry of one, that ended with failed
@@ -39,9 +40,10 @@ pub(crate) struct Moment {
     pub(crate) in_front: bool,
     /// A dialog, a menu, a drag or a rename is open.
     pub(crate) busy: bool,
-    /// The time since the last key or click in the window.
+    /// The time since the last key, click or mouse movement in the window.
     pub(crate) quiet: Duration,
-    pub(crate) page_open: bool,
+    /// The Failures tab is open.
+    pub(crate) in_sight: bool,
     /// Work goes on, so more can fail.
     pub(crate) runs: bool,
 }
@@ -53,7 +55,7 @@ pub(crate) enum Tell {
     /// Asks again soon, because no event comes when the person stops typing or
     /// closes a menu.
     Later,
-    /// Opens the page on the files of these operations.
+    /// Opens the Failures tab on the files of these operations.
     Open(Vec<OperationId>),
     /// Shows [`Unseen::notification`] and the red taskbar button.
     Notify,
@@ -87,7 +89,7 @@ impl Unseen {
     pub(crate) fn tell(&mut self, now: Moment) -> Tell {
         if now.in_front {
             self.notified = None;
-            if now.page_open {
+            if now.in_sight {
                 self.failing.clear();
             }
         }
@@ -173,7 +175,7 @@ mod tests {
         in_front: true,
         busy: false,
         quiet: QUIET,
-        page_open: false,
+        in_sight: false,
         runs: false,
     };
     const BEHIND: Moment = Moment {
@@ -233,7 +235,7 @@ mod tests {
         }
         unseen.add([failing(2, 1)]);
         let open = Moment {
-            page_open: true,
+            in_sight: true,
             ..FRONT
         };
         assert_eq!(unseen.tell(open), Tell::Nothing);
@@ -256,6 +258,7 @@ mod tests {
                 silent: None,
             },
             restored: false,
+            asks: false,
             editable: true,
             devices: Vec::new(),
             retries: Vec::new(),
@@ -278,7 +281,7 @@ mod tests {
         let mut unseen = Unseen::default();
         unseen.add([failing(1, 3)]);
         let open = Moment {
-            page_open: true,
+            in_sight: true,
             ..BEHIND
         };
         assert_eq!(unseen.tell(open), Tell::Notify);
@@ -287,7 +290,7 @@ mod tests {
             unseen.notification(&words),
             [
                 "Copy finished with errors",
-                "Documents: 3 files failed. Select to view."
+                "Documents: 3 items failed. Select to view."
             ]
         );
         unseen.add([failing(2, 2)]);
@@ -296,7 +299,7 @@ mod tests {
             unseen.notification(&words),
             [
                 "File operations finished with errors",
-                "5 files failed. Select to view."
+                "5 items failed. Select to view."
             ]
         );
         assert_eq!(unseen.take(), [id(1), id(2)]);

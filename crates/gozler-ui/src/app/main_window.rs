@@ -33,8 +33,8 @@ use crate::core::captions::{
 use crate::core::clipboard::ClipboardFormat;
 use crate::core::commands::{
     self, CommandButton, CommandId, Focus, HIDE_DETAILS, INSPECTOR_BUTTONS, INSPECTOR_COPY_FOLDER,
-    INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, KeyAction, Keystroke, MenuItem, SHOW_DETAILS,
-    SelectKey, State, TabStop, ViewKey,
+    INSPECTOR_COPY_NAME, INSPECTOR_COPY_PATH, KeyAction, Keystroke, Mark, MenuItem, MenuNode,
+    SHOW_DETAILS, SelectKey, State, TabStop, ViewKey,
 };
 use crate::core::dates::{DateFormat, Dates};
 use crate::core::drives::FilesChoice;
@@ -44,8 +44,8 @@ use crate::core::drop_target::{
 use crate::core::fetch::{
     ChunkAsk, DaemonFailure, Fetch, List, LocalService, Purpose, WriteFailure,
 };
-use crate::core::file_operations::page::{Change, Step};
-use crate::core::file_operations::retries::{self, Retrial};
+use crate::core::file_operations::page::{Change, Step, Tab, clear_question};
+use crate::core::file_operations::retries::{self, Press};
 use crate::core::file_operations::{QueueAction, delete_question, exit_question, menu_nodes};
 use crate::core::fixer::SetupFix;
 use crate::core::glyph::Glyph;
@@ -114,7 +114,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::ops::Range;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -247,6 +247,7 @@ impl Controls {
         ]
         .into_iter()
         .chain(self.status.show_details())
+        .chain(self.status.clear())
     }
 
     /// Gives every control the window's font, at creation and on a monitor
@@ -305,8 +306,8 @@ impl Controls {
         for copy in [inspector.copy_name, inspector.copy_folder] {
             copy.show_images(heights.copy);
         }
-        if let Some(show_details) = self.status.show_details() {
-            show_details.show_images(heights.status);
+        for tool in (self.status.show_details().into_iter()).chain(self.status.clear()) {
+            tool.show_images(heights.status);
         }
         self.filters.kind.set_icons(&Kind::ALL.map(Kind::glyph));
         for (button, control) in inspector.text_buttons() {
@@ -574,8 +575,11 @@ enum ModalStep {
     /// What the person asked for on the File operations page, and what it
     /// asks first.
     Page(PageAction, Question),
+    /// Clear after the status bar's warning: asks, then takes off the list
+    /// what these ended operations still list.
+    ClearListed(Vec<OperationId>, Question),
     /// Asks before files run again.
-    Retry(Arc<Retrial>, Question),
+    Retry(Press, Question),
     Request(StartupRequest),
     /// Asks whether to download the setup that the fix found.
     ConfirmSetup,
@@ -811,21 +815,23 @@ impl MainWindow {
                     .push(Effect::SearchAgain(vec![List::Search]));
                 self.apply(hwnd, accepted);
             }
-            StartupRequest::Reveal(path) => self.reveal_entry(hwnd, path, false),
+            StartupRequest::Reveal(path) => {
+                self.reveal_entry(hwnd, path.encode_utf16().collect(), false);
+            }
             // The shell worker reads whether the path is a folder.
-            StartupRequest::Open(path) => self.reveal_entry(hwnd, path, true),
+            StartupRequest::Open(path) => {
+                self.reveal_entry(hwnd, path.encode_utf16().collect(), true);
+            }
         }
     }
 
     /// Shows `path` in Commander once its folder opens: a file in its
     /// folder, with the cursor on it, or a folder itself.
-    fn reveal_entry(&self, hwnd: Hwnd, path: String, is_folder: bool) {
+    fn reveal_entry(&self, hwnd: Hwnd, path: Vec<u16>, is_folder: bool) {
         self.reveal
             .replace(Some(Reveal::Checking(self.model.borrow().navigation())));
-        self.created().work.borrow_mut().shell.reveal(Selected {
-            path: path.encode_utf16().collect(),
-            is_folder,
-        });
+        let entry = Selected { path, is_folder };
+        self.created().work.borrow_mut().shell.reveal(entry);
         self.poll_work(hwnd);
     }
 
@@ -1242,7 +1248,7 @@ impl MainWindow {
         );
         let queue = QueueCaptions {
             transfer: status.transfer.as_ref(),
-            warning: status.warning.as_ref(),
+            warnings: &status.warnings,
         };
         entries.push((StatusSlot::Center, StatusEntry::Transfer(queue)));
         if controls.status.render(&entries, layout.as_ref()) {
@@ -2990,7 +2996,16 @@ impl MainWindow {
                         self.run_page_action(hwnd, action);
                     }
                 }
-                ModalStep::Retry(retrial, question) => self.ask_retry(hwnd, retrial, &question),
+                ModalStep::ClearListed(ended, question) => {
+                    if win::dialog::ask(hwnd, &question)
+                        && let Some(operations) = self.file_operations.get()
+                    {
+                        for id in ended {
+                            operations.step(Step::Clear(id));
+                        }
+                    }
+                }
+                ModalStep::Retry(press, question) => self.ask_retry(hwnd, press, &question),
                 ModalStep::Restored {
                     command,
                     named,
@@ -3508,7 +3523,7 @@ impl MainWindow {
         }
         self.take_retrial(hwnd);
         self.take_unlock_answers(hwnd);
-        self.take_priced();
+        self.take_page_facts();
         let paired = self.created().work.borrow_mut().settings.take_pairing();
         if let Some((id, local, paired)) = paired {
             self.defer(hwnd, ModalStep::Paired(id, local, paired));
@@ -3698,6 +3713,8 @@ impl MainWindow {
             .is_some_and(|show| show.clicked(event) == Some(SHOW_DETAILS.control.id()))
         {
             self.run(hwnd, MenuItem::Run(SHOW_DETAILS.command));
+        } else if (controls.status.clear()).is_some_and(|clear| clear.clicked(event).is_some()) {
+            self.clear_warned(hwnd);
         } else {
             controls.filters.on_filter(self, hwnd, event);
         }
@@ -3706,13 +3723,77 @@ impl MainWindow {
     /// A press on the status bar's transfer entry (DESIGN.md: Status bar).
     fn on_transfer_click(&self, hwnd: Hwnd, click: Click) {
         match click {
-            Click::Open => self.open_page(),
-            Click::Warning => {
-                let warning = self.model.borrow().transfer_warning();
-                self.attend_page(warning.map_or_else(Vec::new, |warning| warning.operations));
-            }
+            Click::Open => self.open_page(Some(Tab::Queue)),
+            Click::Warning(at) => self.show_warned(at),
             Click::Menu => self.transfer_menu(hwnd),
+            Click::WarningMenu(at) => self.warning_menu(hwnd, at),
         }
+    }
+
+    /// Opens the File operations page on what the status bar's warning `at`
+    /// warns of.
+    fn show_warned(&self, at: usize) {
+        let warning = self.model.borrow().transfer_warnings().get(at).cloned();
+        if let Some(warning) = warning {
+            self.attend_page(warning.operations);
+        }
+    }
+
+    /// The context menu of the status bar's warning `at`: Show, and Clear for
+    /// the warning that has it.
+    fn warning_menu(&self, hwnd: Hwnd, at: usize) {
+        const SHOW: u16 = 1;
+        const CLEAR: u16 = 2;
+        let (nodes, states) = {
+            let model = self.model.borrow();
+            let Some(warning) = model.transfer_warnings().get(at) else {
+                return;
+            };
+            let item = |id, text: &str, glyph| MenuNode::Item {
+                id,
+                text: model.strings().text(text).to_owned(),
+                mark: Mark::None,
+                glyph,
+            };
+            let mut nodes = vec![item(SHOW, "operations_page.warning_show", None)];
+            let mut states = Vec::new();
+            if let Some(clear) = &warning.clear {
+                let erase = Some(Glyph::EraseTool);
+                nodes.push(item(CLEAR, "operations_page.clear_list", erase));
+                states.push((CLEAR, clear.items > 0, false));
+            }
+            (nodes, states)
+        };
+        let Some(point) = win::window::cursor_screen() else {
+            return;
+        };
+        // The menu runs its own message loop, so nothing is borrowed here.
+        match win::menu::Menu::track_popup(hwnd, &nodes, point, &states, Some(SHOW)) {
+            Some(SHOW) => self.show_warned(at),
+            Some(CLEAR) => self.clear_warned(hwnd),
+            _ => {}
+        }
+    }
+
+    /// Clear after the status bar's warning: asks as Clear on the page does,
+    /// then takes off the list what the ended operations still list.
+    fn clear_warned(&self, hwnd: Hwnd) {
+        let (model, numbers) = (self.model.borrow(), self.numbers.borrow());
+        let clear = (model.transfer_warnings().iter())
+            .find_map(|warning| warning.clear.as_ref())
+            .filter(|clear| clear.items > 0);
+        let Some(clear) = clear else {
+            return;
+        };
+        let words = Words {
+            strings: model.strings(),
+            numbers: &*numbers,
+            windows: &|code| win::error_text(&std::io::Error::from_raw_os_error(code as i32)),
+        };
+        let question = clear_question(&words, clear.items, 0);
+        let operations = clear.operations.clone();
+        drop((model, numbers));
+        self.defer(hwnd, ModalStep::ClearListed(operations, question));
     }
 
     /// The context menu of the transfer entry: what the transfer that the
@@ -3731,7 +3812,7 @@ impl MainWindow {
         // The menu runs its own message loop, so nothing is borrowed here.
         let chosen = win::menu::Menu::track_popup(hwnd, &nodes, point, &[], None);
         match chosen.and_then(QueueAction::from_id) {
-            Some(QueueAction::Report) => self.open_page(),
+            Some(QueueAction::Report) => self.open_page(None),
             Some(action) => self.act_operation(id, action),
             None => {}
         }
@@ -4655,18 +4736,24 @@ impl MainWindow {
             self.model.borrow_mut().close_page();
             self.refresh_operations();
         } else {
-            self.open_page();
+            self.open_page(None);
         }
     }
 
-    /// Opens the File operations page on what the core chooses. A page that
-    /// is open already stays as it is.
-    fn open_page(&self) {
-        let made = (self.file_operations.get()).is_some_and(FileOperations::make_page);
-        if made && !self.model.borrow().page_is_open() {
-            self.model.borrow_mut().open_page();
-            self.refresh_operations();
+    /// Opens the File operations page on what the core chooses, which with
+    /// `list` is first an unfinished operation of that tab. A page that is
+    /// open already goes to that tab.
+    fn open_page(&self, list: Option<Tab>) {
+        if !(self.file_operations.get()).is_some_and(FileOperations::make_page) {
+            return;
         }
+        let is_open = self.model.borrow().page_is_open();
+        match list {
+            Some(tab) if is_open => self.model.borrow_mut().change_page(Change::Turn(tab)),
+            None if is_open => return,
+            list => self.model.borrow_mut().open_page(list),
+        }
+        self.refresh_operations();
     }
 
     /// Shows the follower's newest sheet on the page, and brings the page to
@@ -4686,7 +4773,7 @@ impl MainWindow {
             let cards = self.model.borrow().drive_cards();
             operations.show_drives(cards);
             operations.show(next, current);
-            self.price_shown();
+            self.find_page_facts();
         }
         self.created()
             .work
@@ -4742,6 +4829,20 @@ impl MainWindow {
                     self.note_saved_state(hwnd);
                 }
             }
+            PageAction::Show(path) => {
+                self.reveal_entry(hwnd, path.as_os_str().encode_wide().collect(), false);
+            }
+            PageAction::CopyPaths(paths) => {
+                let entries = (paths.iter())
+                    .map(|path| Selected {
+                        path: path.as_os_str().encode_wide().collect(),
+                        is_folder: false,
+                    })
+                    .collect();
+                hwnd.kill_timer(Timer::Clipboard.id());
+                (self.created().work.borrow_mut().clipboard)
+                    .copy(Entries::Ready(entries), ClipboardFormat::Paths);
+            }
             PageAction::Log(text) => self.log_error(text),
             PageAction::Retry(files, how) => self.press_retry(files, how),
             PageAction::Run(..) | PageAction::Clear(..) => match self.page_question(&action) {
@@ -4768,6 +4869,8 @@ impl MainWindow {
             | PageAction::Move(..)
             | PageAction::FilesAtOnce(..)
             | PageAction::Retry(..)
+            | PageAction::Show(_)
+            | PageAction::CopyPaths(_)
             | PageAction::Log(_) => None,
         }
     }
@@ -4788,9 +4891,9 @@ impl MainWindow {
         for step in steps.unwrap_or_default() {
             match step {
                 Step::Continue(id)
-                    if operations.operation(id).is_some_and(|operation| {
-                        matches!(*operation.request, Request::Synchronize { .. })
-                    }) =>
+                    if operations
+                        .operation(id)
+                        .is_some_and(|operation| operation.asks) =>
                 {
                     self.defer(hwnd, ModalStep::Synchronize(id));
                     continue;
@@ -5198,39 +5301,41 @@ impl MainWindow {
         self.created().work.borrow_mut().paste.read(id, sequence);
     }
 
-    /// Paste's files, once their thread has read them from the clipboard.
+    /// The files of each Paste that a thread has read from the clipboard.
     fn finish_paste(&self) {
-        let answer = {
-            let mut work = self.created().work.borrow_mut();
-            let answer = work.paste.take();
-            let retired = work.paste.take_retired();
-            work.retire(retired);
-            answer
-        };
-        let Some((id, mut files)) = answer else {
-            return;
-        };
-        let destination = self.pasting.borrow_mut().remove(&id);
-        let Some(destination) = destination else {
-            if let Some(files) = &mut files {
-                files.release_source();
-            }
-            let mut retired = Retirement::default();
-            retired.push(files, crate::core::work::INLINE_ITEMS + 1);
-            self.created().work.borrow_mut().retire(retired);
-            return;
-        };
-        let (sources, moves) = files.as_mut().map_or_else(
-            || (Vec::new(), false),
-            |files| (files.take_paths(), files.cut),
-        );
-        self.resolve_transfer(
-            id,
-            sources,
-            destination,
-            moves,
-            files.map(FilesSource::Paste),
-        );
+        loop {
+            let answer = {
+                let mut work = self.created().work.borrow_mut();
+                let answer = work.paste.take();
+                let retired = work.paste.take_retired();
+                work.retire(retired);
+                answer
+            };
+            let Some((id, mut files)) = answer else {
+                return;
+            };
+            let destination = self.pasting.borrow_mut().remove(&id);
+            let Some(destination) = destination else {
+                if let Some(files) = &mut files {
+                    files.release_source();
+                }
+                let mut retired = Retirement::default();
+                retired.push(files, crate::core::work::INLINE_ITEMS + 1);
+                self.created().work.borrow_mut().retire(retired);
+                continue;
+            };
+            let (sources, moves) = files.as_mut().map_or_else(
+                || (Vec::new(), false),
+                |files| (files.take_paths(), files.cut),
+            );
+            self.resolve_transfer(
+                id,
+                sources,
+                destination,
+                moves,
+                files.map(FilesSource::Paste),
+            );
+        }
     }
 
     fn cancel_paste(&self, id: Option<OperationId>) {
@@ -5873,6 +5978,13 @@ impl WindowProc for MainWindow {
                     .find_map(|toolbar| toolbar.tip_request(&notification))
                 {
                     let tip = request.id().and_then(|id| {
+                        // Clear's tooltip changes with what it can take.
+                        if id == ControlId::StatusClear.id() {
+                            let model = self.model.borrow();
+                            return (model.transfer_warnings().iter())
+                                .find_map(|warning| warning.clear.as_ref())
+                                .map(|clear| clear.tip.clone());
+                        }
                         let tips = self.tool_tips.borrow();
                         tips.iter()
                             .find(|(tipped, _)| *tipped == id)
@@ -5905,7 +6017,11 @@ impl WindowProc for MainWindow {
                     self.on_transfer_click(hwnd, click);
                     // A right click that the menu answered gets no second
                     // WM_CONTEXTMENU.
-                    return Some(LRESULT(isize::from(click == Click::Menu)));
+                    return Some(LRESULT(isize::from(click.is_menu())));
+                }
+                if controls.status.work_click(&notification) == Some(WorkId::Job(Job::Operation)) {
+                    self.open_page(Some(Tab::Deletes));
+                    return Some(LRESULT(0));
                 }
                 if controls.status.service_clicked(&notification) {
                     self.on_status_click(hwnd);

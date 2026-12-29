@@ -1,13 +1,14 @@
 use super::controls::{GlyphLabel, Label, ProgressBar};
-use super::file_operations::GapBar;
+use super::file_operations::{GapBar, LinkLabel};
 use super::gdi::{Font, TextMeter, icons_shown, severity_color, system_color};
+use super::toolbar::{Tool, Toolbar};
 use super::{Hwnd, move_children};
 use crate::core::captions::JobProgress;
 use crate::core::glyph::Glyph;
 use crate::core::ids::ControlId;
-use crate::core::layout::{Dpi, Px, Rect, icon};
+use crate::core::layout::{COMPACT_GAP, Dpi, Px, Rect, icon};
 use crate::core::status_bar::Held;
-use crate::core::status_transfer::{Caption, Layout, Warning, Widths};
+use crate::core::status_transfer::{Caption, Clear, Layout, Widths};
 use gozler_core::alarm::Severity;
 use gozler_fileops::OperationId;
 use std::cell::Cell;
@@ -49,14 +50,29 @@ struct State {
     held: Cell<[Held; HELD]>,
 }
 
-/// The status entry of the transfers: a plain line of native static
-/// controls and a progress bar, which the main window's clicks on the status
-/// bar reach (DESIGN.md: Status bar).
+/// A link in the status bar, which lets the mouse through as the labels
+/// beside it do, so its owner's clicks and tooltips cover the whole entry.
+fn link(parent: Hwnd, id: u16) -> windows::core::Result<LinkLabel> {
+    let link = LinkLabel::create_untabbed(parent, id)?;
+    let_through(link.hwnd())?;
+    Ok(link)
+}
+
+fn let_through(control: Hwnd) -> windows::core::Result<()> {
+    // SAFETY: the subclass keeps no data, and removes itself at WM_NCDESTROY.
+    if unsafe { SetWindowSubclass(control.0, Some(transparent_procedure), 0, 0) }.as_bool() {
+        Ok(())
+    } else {
+        Err(windows::core::Error::from_thread())
+    }
+}
+
+/// The status entry of the transfers: a line of native controls, which the
+/// main window's clicks on the status bar reach (DESIGN.md: Status bar).
 #[derive(Clone, Copy)]
 pub(crate) struct Transfer {
     icon: GlyphLabel,
-    name: Label,
-    activity: Label,
+    activity: LinkLabel,
     /// The piece of `progress` whose location does not answer.
     gap: GapBar,
     progress: ProgressBar,
@@ -68,7 +84,7 @@ pub(crate) struct Transfer {
 
 impl Transfer {
     pub(crate) fn create(parent: Hwnd) -> windows::core::Result<Transfer> {
-        let name = Label::create_line(parent, ControlId::StatusTransferName.id())?;
+        let activity = link(parent, ControlId::StatusTransferActivity.id())?;
         let state = Box::into_raw(Box::new(State {
             id: Cell::new(None),
             entry: Cell::new(None),
@@ -78,29 +94,21 @@ impl Transfer {
             held: Cell::new([Held::default(); HELD]),
         }));
         // SAFETY: the subclass owns `state` until WM_NCDESTROY; it never
-        // changes the label's native drawing or keyboard handling.
+        // changes the link's native drawing or keyboard handling.
         unsafe {
-            if !SetWindowSubclass(name.hwnd().0, Some(state_procedure), 0, state as usize).as_bool()
-            {
+            let hwnd = activity.hwnd().0;
+            if !SetWindowSubclass(hwnd, Some(state_procedure), 0, state as usize).as_bool() {
                 drop(Box::from_raw(state));
                 return Err(windows::core::Error::from_thread());
             }
         }
         let gap = GapBar::create(parent)?;
         let progress = ProgressBar::create(parent, ControlId::StatusTransferProgress.id())?;
-        for bar in [gap.hwnd(), progress.hwnd()] {
-            // SAFETY: the subclass keeps no data, and removes itself at
-            // WM_NCDESTROY.
-            unsafe {
-                if !SetWindowSubclass(bar.0, Some(transparent_procedure), 0, 0).as_bool() {
-                    return Err(windows::core::Error::from_thread());
-                }
-            }
-        }
+        let_through(gap.hwnd())?;
+        let_through(progress.hwnd())?;
         let transfer = Transfer {
             icon: GlyphLabel::create(parent, ControlId::StatusTransferIcon.id())?,
-            name,
-            activity: Label::create_right_line(parent, ControlId::StatusTransferActivity.id())?,
+            activity,
             gap,
             progress,
             percent: Label::create_right_line(parent, ControlId::StatusTransferPercent.id())?,
@@ -112,9 +120,8 @@ impl Transfer {
         Ok(transfer)
     }
 
-    pub(crate) fn text_controls(self) -> [Hwnd; 6] {
+    pub(crate) fn text_controls(self) -> [Hwnd; 5] {
         [
-            self.name.hwnd(),
             self.activity.hwnd(),
             self.percent.hwnd(),
             self.left.hwnd(),
@@ -123,10 +130,9 @@ impl Transfer {
         ]
     }
 
-    fn controls(self) -> [Hwnd; 9] {
+    fn controls(self) -> [Hwnd; 8] {
         [
             self.icon.hwnd(),
-            self.name.hwnd(),
             self.activity.hwnd(),
             self.gap.hwnd(),
             self.progress.hwnd(),
@@ -142,7 +148,7 @@ impl Transfer {
             control.set_visible(false);
         }
         let mut moving = false;
-        with_state(self.name.hwnd(), |state| {
+        with_state(self.activity.hwnd(), |state| {
             moving = state.progress.take() == Some(JobProgress::Unmeasured);
             state.id.set(None);
             state.entry.set(None);
@@ -156,7 +162,7 @@ impl Transfer {
     /// coordinates: what a click on the bar is tested against.
     pub(crate) fn entry(self) -> Option<Rect> {
         let mut entry = None;
-        with_state(self.name.hwnd(), |state| entry = state.entry.get());
+        with_state(self.activity.hwnd(), |state| entry = state.entry.get());
         entry
     }
 
@@ -164,7 +170,7 @@ impl Transfer {
     /// ([`Held::remaining`]).
     pub(crate) fn remaining(self, now: Instant) -> Option<Duration> {
         let mut remaining = None;
-        with_state(self.name.hwnd(), |state| {
+        with_state(self.activity.hwnd(), |state| {
             if state.id.get().is_some() {
                 let held = state.held.get();
                 remaining = held.iter().filter_map(|held| held.remaining(now)).min();
@@ -173,20 +179,15 @@ impl Transfer {
         remaining
     }
 
-    /// Where the parts of `caption` stand in `middle`, with the widths that
-    /// its columns hold now.
-    fn measured(self, caption: &Caption, middle: Rect) -> Option<(Layout, Dpi)> {
-        if middle.width <= Px(0) {
-            return None;
-        }
-        let Ok(font) = Font::of(self.name.hwnd()) else {
-            return None;
-        };
+    /// What the parts of `caption` need, with the widths that its columns
+    /// hold now.
+    fn widths(self, caption: &Caption) -> Option<(Widths, Dpi)> {
+        let font = Font::of(self.activity.hwnd()).ok()?;
         let meter = TextMeter::new(&font);
-        let dpi = self.name.hwnd().dpi();
+        let dpi = self.activity.hwnd().dpi();
         let icons = icons_shown();
         let mut held = [Held::default(); HELD];
-        with_state(self.name.hwnd(), |state| {
+        with_state(self.activity.hwnd(), |state| {
             // Another transfer starts its columns again. One that ended
             // keeps them until they shrink, as they do while it runs.
             if state.id.get() != Some(caption.id) {
@@ -202,8 +203,7 @@ impl Transfer {
             } else {
                 Px(0)
             },
-            name: meter.plain_width(&caption.name),
-            activity: hold(0, meter.plain_width(&caption.status)),
+            activity: hold(0, LinkLabel::width(&caption.activity, &meter)),
             percent: hold(
                 1,
                 if caption.percent.is_empty() {
@@ -220,8 +220,22 @@ impl Transfer {
             bar: caption.progress != JobProgress::None,
             line: meter.height(),
         };
-        with_state(self.name.hwnd(), |state| state.held.set(held));
+        with_state(self.activity.hwnd(), |state| state.held.set(held));
+        Some((widths, dpi))
+    }
+
+    /// Where the parts of `caption` stand in `middle`.
+    fn measured(self, caption: &Caption, middle: Rect) -> Option<(Layout, Dpi)> {
+        if middle.width <= Px(0) {
+            return None;
+        }
+        let (widths, dpi) = self.widths(caption)?;
         Some((Layout::compute(middle, &widths, dpi), dpi))
+    }
+
+    /// The room that the entry needs without its rates.
+    pub(crate) fn least(self, caption: &Caption) -> Px {
+        (self.widths(caption)).map_or(Px(0), |(widths, dpi)| widths.least(dpi))
     }
 
     /// How wide the entry wants to be in `room`.
@@ -244,7 +258,7 @@ impl Transfer {
         let mut previous = None;
         let mut previous_progress = None;
         let mut previous_paused = false;
-        with_state(self.name.hwnd(), |state| {
+        with_state(self.activity.hwnd(), |state| {
             previous = state.applied.replace(Some(applied));
             previous_progress = state.progress.replace(Some(caption.progress));
             previous_paused = state.paused.replace(caption.paused);
@@ -255,9 +269,12 @@ impl Transfer {
         let appearance_changed = previous.is_none_or(|old| {
             old.dpi != dpi || old.icons != applied.icons || old.color != applied.color
         });
+        if let Ok(font) = Font::of(self.activity.hwnd()) {
+            let meter = TextMeter::new(&font);
+            let activity = LinkLabel::fit(&caption.activity, layout.activity.width, &meter);
+            self.activity.set_text(&activity);
+        }
         for (control, text) in [
-            (self.name.hwnd(), caption.name.as_str()),
-            (self.activity.hwnd(), caption.status.as_str()),
             (self.percent.hwnd(), caption.percent.as_str()),
             (self.left.hwnd(), caption.left.as_str()),
             (self.byte_rate.hwnd(), caption.byte_rate.as_str()),
@@ -271,10 +288,7 @@ impl Transfer {
             self.icon.show_glyph(glyph, icon::TEXT_HEIGHT.to_px(dpi));
         }
         if geometry_changed {
-            let mut children = vec![
-                (self.name.hwnd(), layout.name),
-                (self.activity.hwnd(), layout.activity),
-            ];
+            let mut children = vec![(self.activity.hwnd(), layout.activity)];
             let optional = [
                 (self.icon.hwnd(), layout.icon),
                 (self.progress.hwnd(), layout.progress),
@@ -290,7 +304,6 @@ impl Transfer {
             );
             move_children(&children);
         }
-        self.name.hwnd().set_visible(true);
         self.activity.hwnd().set_visible(true);
         self.icon.hwnd().set_visible(applied.glyph.is_some());
         self.progress.hwnd().set_visible(layout.progress.is_some());
@@ -314,70 +327,148 @@ impl Transfer {
     }
 }
 
-/// The status bar's warning: an icon and a line, which let the mouse through
-/// as the transfer entry does.
+/// The status bar's warnings: an icon and a link for each, which let the mouse
+/// through as the transfer entry does, and Clear after the first link.
 #[derive(Clone, Copy)]
 pub(crate) struct WarningEntry {
     icon: GlyphLabel,
-    text: Label,
+    links: [LinkLabel; WARNINGS],
+    /// Between the two links.
+    separator: Label,
+    /// A toolbar of its one icon, as Show inspector is.
+    clear: Toolbar,
 }
+
+/// How many warnings the bar shows: failed files, and interrupted operations.
+pub(crate) const WARNINGS: usize = 2;
+
+const SEPARATOR: &str = "·";
+
+const CLEAR: u16 = ControlId::StatusClear.id();
 
 impl WarningEntry {
     pub(crate) fn create(parent: Hwnd) -> windows::core::Result<WarningEntry> {
+        let clear = Tool::Icon {
+            id: CLEAR,
+            glyph: Glyph::EraseTool,
+        };
         let entry = WarningEntry {
             icon: GlyphLabel::create(parent, ControlId::StatusWarningIcon.id())?,
-            text: Label::create_line(parent, ControlId::StatusWarning.id())?,
+            links: [
+                link(parent, ControlId::StatusFailed.id())?,
+                link(parent, ControlId::StatusInterrupted.id())?,
+            ],
+            separator: Label::create_line(parent, ControlId::StatusWarningSeparator.id())?,
+            clear: Toolbar::create(parent, CLEAR, &[clear])?,
         };
+        entry.separator.hwnd().set_text(SEPARATOR);
         entry.hide();
         Ok(entry)
     }
 
-    pub(crate) fn text_control(self) -> Hwnd {
-        self.text.hwnd()
+    pub(crate) fn text_controls(self) -> [Hwnd; WARNINGS + 1] {
+        let [failed, interrupted] = self.links.map(LinkLabel::hwnd);
+        [failed, interrupted, self.separator.hwnd()]
+    }
+
+    /// Clear, whose images, clicks and tooltip the window handles as those of
+    /// its other toolbars.
+    pub(crate) fn clear(self) -> Toolbar {
+        self.clear
     }
 
     pub(crate) fn hide(self) {
         self.icon.hwnd().set_visible(false);
-        self.text.hwnd().set_visible(false);
+        self.clear.hwnd().set_visible(false);
+        for control in self.text_controls() {
+            control.set_visible(false);
+        }
     }
 
     fn icon_width(self) -> Px {
         if icons_shown() {
-            let dpi = self.text.hwnd().dpi();
+            let dpi = self.separator.hwnd().dpi();
             icon::TEXT_HEIGHT.to_px(dpi) + icon::GAP.to_px(dpi)
         } else {
             Px(0)
         }
     }
 
-    /// How wide `warning` is, measured in the status bar's font.
-    pub(crate) fn width(self, warning: &Warning, meter: &TextMeter) -> Px {
-        self.icon_width() + meter.plain_width(&warning.text)
+    /// The room from one link to the next, with the separator in its middle.
+    fn between(self, meter: &TextMeter) -> Px {
+        let gap = COMPACT_GAP.to_px(self.separator.hwnd().dpi());
+        gap + meter.plain_width(SEPARATOR) + gap
     }
 
-    pub(crate) fn show(self, warning: &Warning, place: Rect, meter: &TextMeter) {
-        let side = icon::TEXT_HEIGHT.to_px(self.text.hwnd().dpi());
-        let before = self.icon_width();
+    /// How wide `texts` are, measured in the status bar's font, with Clear
+    /// when the first has it.
+    pub(crate) fn width(self, texts: &[&str], clear: Option<&Clear>, meter: &TextMeter) -> Px {
+        let between = self.between(meter);
+        let button = clear.map_or(Px(0), |_| self.clear.width());
+        (texts.iter())
+            .map(|text| LinkLabel::width(text, meter))
+            .reduce(|all, width| all + between + width)
+            .map_or(Px(0), |width| self.icon_width() + width + button)
+    }
+
+    /// Shows `texts`, at most [`WARNINGS`], and returns where each stands. The
+    /// icon belongs to the first, and so does `clear`, which stands after it.
+    pub(crate) fn show(
+        self,
+        texts: &[&str],
+        clear: Option<&Clear>,
+        place: Rect,
+        meter: &TextMeter,
+    ) -> Vec<Rect> {
+        let side = icon::TEXT_HEIGHT.to_px(self.separator.hwnd().dpi());
         let line = |x: Px, width: Px, height: Px| Rect {
             x,
             y: place.y + Px((place.height - height).0 / 2),
-            width,
+            width: width.min(place.right() - x).max(Px(0)),
             height,
         };
-        set_text(self.text.hwnd(), &warning.text);
+        let before = self.icon_width();
         if before > Px(0) {
             (self.icon).show_colored(Glyph::Warning, side, severity_color(Severity::Elevated));
         }
-        let room = (place.width - before).max(Px(0));
-        move_children(&[
-            (self.icon.hwnd(), line(place.x, side, side)),
-            (
-                self.text.hwnd(),
-                line(place.x + before, room, meter.height()),
-            ),
-        ]);
+        let mut moves = vec![(self.icon.hwnd(), line(place.x, side, side))];
+        let mut x = place.x + before;
+        let mut places = Vec::new();
+        for (at, (link, text)) in self.links.iter().zip(texts).enumerate() {
+            if at > 0 {
+                let gap = COMPACT_GAP.to_px(self.separator.hwnd().dpi());
+                let dot = line(x + gap, meter.plain_width(SEPARATOR), meter.height());
+                moves.push((self.separator.hwnd(), dot));
+                x = x + self.between(meter);
+            }
+            let rect = line(x, LinkLabel::width(text, meter), meter.height());
+            link.set_text(&LinkLabel::fit(text, rect.width, meter));
+            moves.push((link.hwnd(), rect));
+            x = rect.right();
+            let start = if at == 0 { place.x } else { rect.x };
+            places.push(Rect {
+                x: start,
+                width: rect.right() - start,
+                ..place
+            });
+            if at == 0 && clear.is_some() {
+                let button = self.clear.width();
+                moves.push((self.clear.hwnd(), line(x, button, button)));
+                x = x + button;
+            }
+        }
+        move_children(&moves);
+        if let Some(clear) = clear {
+            self.clear.set_text(CLEAR, &clear.name);
+            self.clear.set_enabled(CLEAR, clear.items > 0);
+        }
+        self.clear.hwnd().set_visible(clear.is_some());
         self.icon.hwnd().set_visible(before > Px(0));
-        self.text.hwnd().set_visible(true);
+        self.separator.hwnd().set_visible(texts.len() > 1);
+        for (at, link) in self.links.iter().enumerate() {
+            link.hwnd().set_visible(at < texts.len());
+        }
+        places
     }
 }
 
@@ -398,7 +489,7 @@ fn with_state(hwnd: Hwnd, apply: impl FnOnce(&State)) {
     }
 }
 
-/// The subclass of the name, which holds the entry's state and forgets what
+/// The subclass of the activity, which holds the entry's state and forgets what
 /// it applied when the theme or the system settings change.
 unsafe extern "system" fn state_procedure(
     hwnd: HWND,
@@ -425,9 +516,9 @@ unsafe extern "system" fn state_procedure(
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
-/// The subclass of the progress bars, which lets the mouse through, so a
-/// click on the bar reaches the status bar as a click on the text beside it
-/// does (a static control answers the same).
+/// The subclass of the progress bars and the links, which lets the mouse
+/// through, so a click on them reaches the status bar as a click on the text
+/// beside them does (a static control answers the same).
 unsafe extern "system" fn transparent_procedure(
     hwnd: HWND,
     msg: u32,

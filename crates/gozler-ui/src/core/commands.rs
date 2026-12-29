@@ -3223,7 +3223,7 @@ mod tests {
         model.accept(rows(&fetch, 10));
         model.set_selection(List::Search, vec![0..1].into(), None);
         assert!(enabled(&model, CommandId::Delete));
-        model.open_page();
+        model.open_page(None);
         let pass = model.take_following().expect("the page needs a sheet");
         model.accept_followed(pass.run(&English, &|_| String::new()));
         assert!(model.page_shown());
@@ -3276,7 +3276,7 @@ mod tests {
         use crate::core::text::tests::English;
         for mode in Mode::ALL {
             let mut model = showing(10);
-            model.open_page();
+            model.open_page(None);
             let pass = model.take_following().expect("the page needs a sheet");
             model.accept_followed(pass.run(&English, &|_| String::new()));
             assert!(model.page_shown());

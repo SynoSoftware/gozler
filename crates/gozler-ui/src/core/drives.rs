@@ -517,33 +517,47 @@ impl Card {
             title.push_str(strings.text("file_operations.separator"));
             title.push_str(model);
         }
-        let mut lines = vec![title, self.status(strings, numbers)];
-        for measure in Measure::ALL {
-            let Some(peak) = self.peak.of(measure) else {
-                continue;
-            };
-            let peak = measure.number(peak, numbers);
-            let unit = measure.unit(strings);
-            lines.push(match self.load.and_then(|load| load.figure(measure)) {
-                Some(figure) => {
-                    strings.format("drives.of_peak", &[&figure.number(numbers), &peak, unit])
-                }
-                None => strings.format("drives.peak", &[&peak, unit]),
+        let mut lines = vec![title, self.status(strings), String::new()];
+        let mut say = |label: &str, value: String| {
+            if !value.is_empty() {
+                lines.push(format!("{}\t{value}", strings.text(label)));
+            }
+        };
+        // Such as "41.9 MB/s, 1,214 IOPS".
+        let both = |number: &dyn Fn(Measure) -> Option<String>| {
+            let known = Measure::ALL.into_iter().filter_map(|measure| {
+                Some(format!("{} {}", number(measure)?, measure.unit(strings)))
             });
-        }
-        lines.extend(at_once.map(|at_once| {
-            let files = strings.count("drives.at_once", at_once.number as u64, numbers, &[]);
+            let add =
+                |all: String, next: String| strings.format("operations_page.comma", &[&all, &next]);
+            known.reduce(add)
+        };
+        let now = both(&|measure| Some(self.load?.figure(measure)?.number(numbers)));
+        say("drives.now", now.unwrap_or_default());
+        let peak = both(&|measure| Some(measure.number(self.peak.of(measure)?, numbers)));
+        say(
+            "drives.peak",
+            peak.map_or_else(String::new, |peak| strings.format("drives.most", &[&peak])),
+        );
+        let files = at_once.map(|at_once| {
+            let files = numbers.integer(at_once.number as u64);
             match at_once.origin {
                 Origin::Set => files,
                 Origin::Detected => strings.format("drives.detected", &[&files]),
                 Origin::Detecting => strings.format("drives.detecting", &[&files]),
             }
-        }));
-        lines.extend(self.users.iter().cloned());
+        });
+        say("drives.menu_files", files.unwrap_or_default());
+        // Each on a line of its own, under the first.
+        say("drives.used_by", self.users.join("\n\t"));
+        if lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
         lines.join("\n")
     }
 
-    fn status(&self, strings: &Strings, numbers: &dyn Numbers) -> String {
+    /// What the drive does, and whether it can go faster.
+    fn status(&self, strings: &Strings) -> String {
         match self.state {
             State::Idle => return strings.text("drives.idle").to_owned(),
             State::Silent => return strings.text("drives.silent_tip").to_owned(),
@@ -555,21 +569,15 @@ impl Card {
             Some(Flow::Both) => "drives.reading_writing",
             None => "drives.in_use",
         });
-        let percent = |figure: Figure| figure.percent(strings, numbers);
-        let Some((limit, share)) = (self.load)
-            .and_then(|load| load.limit())
-            .and_then(|limit| Some((limit, percent(limit)?)))
-        else {
-            return does.to_owned();
+        let has_peak = (self.load).is_some_and(|load| load.limit().is_some());
+        let key = match (self.state, &self.device) {
+            (State::Overloaded, _) => "drives.at_limit",
+            (State::Full, _) => "drives.at_full",
+            // Nothing says how long a server was idle.
+            (_, Device::Disk(_)) if has_peak => "drives.has_room",
+            _ => return does.to_owned(),
         };
-        let speed = self.load.and_then(|load| percent(load.speed));
-        match (limit.measure, speed) {
-            (Measure::Operations, Some(speed)) if self.state == State::Overloaded => {
-                strings.format("drives.limited", &[does, &share, &speed])
-            }
-            (Measure::Operations, _) => strings.format("drives.at_operations", &[does, &share]),
-            (Measure::Speed, _) => strings.format("drives.at_speed", &[does, &share]),
-        }
+        strings.format(key, &[does])
     }
 }
 
@@ -623,6 +631,35 @@ impl FilesMenu {
         items.push(item(DETECT, detect, Mark::None));
         states.push((DETECT, at_once.origin != Origin::Detecting, false));
         FilesMenu { items, states }
+    }
+
+    /// The menu as a submenu of another, whose caption says what the numbers
+    /// are, with the IDs from `first` on.
+    pub(crate) fn within(self, first: u16) -> FilesMenu {
+        let is_title = |id: u16| id == FILES_TITLE;
+        let items = (self.items.into_iter())
+            .filter(|item| !matches!(item, MenuNode::Item { id, .. } if is_title(*id)))
+            .map(|item| match item {
+                MenuNode::Item {
+                    id,
+                    text,
+                    mark,
+                    glyph,
+                } => MenuNode::Item {
+                    id: first + id,
+                    text,
+                    mark,
+                    glyph,
+                },
+                other => other,
+            });
+        let states = (self.states.into_iter())
+            .filter(|(id, ..)| !is_title(*id))
+            .map(|(id, enabled, current)| (first + id, enabled, current));
+        FilesMenu {
+            items: items.collect(),
+            states: states.collect(),
+        }
     }
 
     pub(crate) fn choice(id: u16) -> Option<FilesChoice> {

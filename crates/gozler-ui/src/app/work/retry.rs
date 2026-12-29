@@ -2,7 +2,7 @@
 //! (DESIGN.md: What the queue and its failed files say), because a list can
 //! hold 100,000 files.
 
-use crate::core::file_operations::retries::{Chosen, LocalDrives, Retrial};
+use crate::core::file_operations::retries::{Chosen, LocalDrives, Press};
 use crate::core::work::{Replacement, Retirement, Waiting};
 use crate::win::wake::OpenWaker;
 use crate::win::work::{OffThread, Task};
@@ -11,10 +11,10 @@ use gozler_fileops::Retry;
 use std::sync::Arc;
 use std::time::Instant;
 
-type Press = (Chosen, Retry, Arc<LocalDrives>);
+type Pressed = (Chosen, Retry, Arc<LocalDrives>);
 
 pub(in crate::app) struct Work {
-    task: Task<Press, Arc<Retrial>>,
+    task: Task<Pressed, Press>,
 }
 
 impl Work {
@@ -25,8 +25,8 @@ impl Work {
         }
     }
 
-    pub(in crate::app) fn prepare(&mut self, press: Press) {
-        self.task.replace(press);
+    pub(in crate::app) fn prepare(&mut self, pressed: Pressed) {
+        self.task.replace(pressed);
     }
 
     /// Whether the files of the last press are not known yet.
@@ -34,8 +34,8 @@ impl Work {
         self.task.is_running()
     }
 
-    pub(in crate::app) fn take(&mut self) -> Option<Arc<Retrial>> {
-        self.task.take().map(|(_, retrial)| retrial)
+    pub(in crate::app) fn take(&mut self) -> Option<Press> {
+        self.task.take().map(|(_, press)| press)
     }
 
     pub(super) fn take_retired(&mut self) -> Retirement {
@@ -54,10 +54,6 @@ impl Work {
     }
 }
 
-fn prepare(
-    (chosen, how, local): Press,
-    _worker: &OffThread,
-    _cancel: &CancelToken,
-) -> Arc<Retrial> {
-    Arc::new(Retrial::of(&chosen, how, &local))
+fn prepare((chosen, how, local): Pressed, _worker: &OffThread, _cancel: &CancelToken) -> Press {
+    Press::of(&chosen, how, &local)
 }

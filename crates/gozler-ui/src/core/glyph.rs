@@ -157,6 +157,8 @@ pub(crate) enum Glyph {
     Processing,
     /// A crescent moon: Dark mode, in the menu bar.
     QuietHours,
+    /// A clock: a file operation that waits.
+    Recent,
     /// An arrow turning forward: Multi-Rename's Next step.
     Redo,
     /// A circular arrow: Refresh.
@@ -207,7 +209,7 @@ pub(crate) enum Glyph {
 }
 
 impl Glyph {
-    pub(crate) const ALL: [Glyph; 75] = [
+    pub(crate) const ALL: [Glyph; 76] = [
         Glyph::Accept,
         Glyph::Add,
         Glyph::Back,
@@ -261,6 +263,7 @@ impl Glyph {
         Glyph::Play,
         Glyph::Processing,
         Glyph::QuietHours,
+        Glyph::Recent,
         Glyph::Redo,
         Glyph::Refresh,
         Glyph::Remove,
@@ -342,6 +345,7 @@ impl Glyph {
             Glyph::Play => '\u{E768}',
             Glyph::Processing => '\u{E9F5}',
             Glyph::QuietHours => '\u{E708}',
+            Glyph::Recent => '\u{E823}',
             Glyph::Redo => '\u{E7A6}',
             Glyph::Refresh => '\u{E72C}',
             Glyph::Remove => '\u{E738}',

@@ -7,7 +7,7 @@ use super::captions::{Guard, Question, QuestionBody};
 use super::file_operations::retries::Retrial;
 use super::glyph::{Cell, Glyph, Icon, Tone};
 use super::model::Column;
-use super::text::{Numbers, Strings, name_of, path_part};
+use super::text::{Numbers, Strings, name_of, path_part, without_access_key};
 use gozler_fileops::{Reason, Request};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -784,8 +784,7 @@ impl Proposal {
     }
 
     /// How many items a press does and how many it leaves. A Retry counts a
-    /// file for each operation that tries it again, and also the files that no
-    /// program can hold.
+    /// file for each operation that tries it again.
     fn outcome(&self, plan: &Plan) -> (u64, u64) {
         let stays = self.stays(plan);
         let count = |weight: &dyn Fn(&Path) -> u64| -> u64 {
@@ -915,7 +914,7 @@ impl Proposal {
             )
         };
         Some(Question {
-            title: words.text(self.purpose.command()),
+            title: without_access_key(&words.text(self.purpose.command())),
             instruction,
             body: QuestionBody::Text(body),
             footer: None,
@@ -1325,7 +1324,7 @@ mod tests {
     }
 
     fn retry(items: usize) -> Purpose {
-        Purpose::Retry(Arc::new(in_use(&paths(items))))
+        Purpose::Retry(in_use(&paths(items)))
     }
 
     fn proposal(purpose: Purpose, items: usize, programs: Vec<Program>) -> Proposal {

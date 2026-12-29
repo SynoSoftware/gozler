@@ -1015,7 +1015,7 @@ impl DialogCaptions {
     pub(crate) fn unlock(strings: &Strings, purpose: &unlock::Purpose) -> DialogCaptions {
         let mut captions = DialogCaptions::new(DialogId::Unlock, strings);
         let command = strings.text(purpose.command());
-        command.clone_into(&mut captions.title);
+        captions.title = text::without_access_key(command);
         for (id, text) in &mut captions.items {
             if *id == DialogItem::Ok.id() {
                 command.clone_into(text);

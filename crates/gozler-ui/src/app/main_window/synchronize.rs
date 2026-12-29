@@ -206,10 +206,7 @@ impl Synchronize<'_> {
             compare.set_enabled(filled && !committing);
         }
         let ready = match &*self.preview.borrow() {
-            Preview::Comparing {
-                shown: Some(shown), ..
-            } if !slow => !shown.has_conflicts(),
-            Preview::Committing { .. } => !slow,
+            Preview::Comparing { shown: Some(_), .. } | Preview::Committing { .. } => !slow,
             preview => preview.can_commit(),
         };
         dialog::set_ok_enabled(dialog, ready);

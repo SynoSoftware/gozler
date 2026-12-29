@@ -339,8 +339,6 @@ mod tests {
         use super::super::file_operations::QueueAction;
         let caption = |id, running: bool| Caption {
             id: gozler_fileops::OperationId::for_tests(id),
-            name: String::new(),
-            status: String::new(),
             activity: String::new(),
             glyph: None,
             progress: Default::default(),

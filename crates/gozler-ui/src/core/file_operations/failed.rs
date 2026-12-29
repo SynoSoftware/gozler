@@ -1,11 +1,11 @@
-//! The two Failed tabs (DESIGN.md: What the queue and its failed files say):
-//! the files that ended operations list, in groups by reason or by folder. A
+//! The Failures tab (DESIGN.md: What the queue and its failed files say): the
+//! files that operations could not do, in groups by reason or by folder. A
 //! list can hold 100,000 files, so everything here is built with the
 //! presentation, off the window's thread, and the window asks for one cell at
 //! a time.
 
-use super::page::{clear_question, name};
-use super::retries::{self, Busy, LocalDrives, Tries};
+use super::page::{LookAt, clear_question, commas, name};
+use super::retries::{self, Busy, Hold, LocalDrives, Tried, Tries};
 use super::*;
 use crate::core::unlock::{Words, may_hold};
 use gozler_fileops::Place;
@@ -18,6 +18,8 @@ pub(crate) enum Cause {
     Denied,
     Unreadable,
     TooLarge,
+    /// A link that the destination can't hold.
+    Link,
     NoSpace,
     /// The rule kept a newer file at the destination.
     Newer,
@@ -41,10 +43,11 @@ impl Cause {
             Cause::Denied => 1,
             Cause::Unreadable => 2,
             Cause::TooLarge => 3,
-            Cause::NoSpace => 4,
-            Cause::Another | Cause::Other(_) => 5,
-            Cause::Newer => 6,
-            Cause::Exists => 7,
+            Cause::Link => 4,
+            Cause::NoSpace => 5,
+            Cause::Another | Cause::Other(_) => 6,
+            Cause::Newer => 7,
+            Cause::Exists => 8,
         }
     }
 
@@ -53,7 +56,7 @@ impl Cause {
             Cause::InUse => Glyph::Lock,
             Cause::Denied => Glyph::Shield,
             Cause::TooLarge | Cause::NoSpace => Glyph::HardDrive,
-            Cause::Unreadable | Cause::Other(_) => Glyph::Warning,
+            Cause::Unreadable | Cause::Link | Cause::Other(_) => Glyph::Warning,
             Cause::Newer | Cause::Exists | Cause::Another => Glyph::Info,
         }
     }
@@ -69,6 +72,7 @@ impl Cause {
                 "operations_page.unreadable_tip",
             ],
             Cause::TooLarge => ["operations_page.too_large", "operations_page.too_large_tip"],
+            Cause::Link => ["operations_page.link", "operations_page.link_tip"],
             Cause::NoSpace => [
                 "operations_page.no_space",
                 "file_operations.reason_no_space",
@@ -78,10 +82,94 @@ impl Cause {
             Cause::Another => ["operations_page.another", "operations_page.another_tip"],
             Cause::Other(reason) => {
                 let text = reason_text(words.strings, words.numbers, reason, words.windows);
-                return [text.clone(), text];
+                // Windows' message is a sentence, and a count follows the words.
+                return [text.trim_end_matches('.').to_owned(), text];
             }
         };
         keys.map(|key| words.text(key))
+    }
+
+    /// Counts one more file of it in `causes`.
+    pub(super) fn count_in(self, causes: &mut Vec<(Cause, u64)>) {
+        match causes.iter_mut().find(|(counted, _)| *counted == self) {
+            Some((_, count)) => *count += 1,
+            None => causes.push((self, 1)),
+        }
+    }
+}
+
+/// What the person does with some files.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Advice {
+    pub(crate) glyph: Glyph,
+    pub(crate) text: String,
+    /// The one path in `text`, which a press shows in its folder.
+    pub(crate) target: Option<PathBuf>,
+}
+
+/// What the advice for some files needs beside the files themselves.
+pub(super) struct Help<'a> {
+    /// Where their operation writes, "Z:".
+    pub(super) drive: Option<&'a str>,
+    /// What the only one of them, a link, points to.
+    pub(super) link: Option<&'a Path>,
+    /// The last retry left files that failed again.
+    pub(super) failed_again: bool,
+}
+
+impl Help<'_> {
+    /// The advice for the files that `footer` is about; `None` when it is
+    /// about none.
+    pub(super) fn advice(&self, words: &Words, footer: &Footer) -> Option<Advice> {
+        let &(cause, count) = footer.causes.first()?;
+        let advice = |glyph, text| Advice {
+            glyph,
+            text,
+            target: None,
+        };
+        if let Some(help) = (footer.tries).help(words, footer.causes.len() == 1) {
+            return Some(advice(Glyph::Info, help));
+        }
+        if let (Cause::Link, Some((link, drive))) = (cause, self.link.zip(self.drive)) {
+            let text =
+                (words.strings).format("operations_page.helps_link", &[&text_of(link), drive]);
+            return Some(Advice {
+                target: Some(link.to_owned()),
+                ..advice(cause.glyph(), text)
+            });
+        }
+        let text = self.text(words, &footer.tries, (cause, count));
+        Some(advice(cause.glyph(), text))
+    }
+
+    /// The advice for `count` files that `cause` alone is about.
+    fn text(&self, words: &Words, tries: &Tries, (cause, count): (Cause, u64)) -> String {
+        let never = tries.never();
+        let key = match cause {
+            Cause::Newer => return words.count("operations_page.helps_newer", count, &[]),
+            Cause::Exists => return words.count("operations_page.helps_exists", count, &[]),
+            // Windows' text alone tells few people what to do.
+            Cause::Other(Reason::Failed(code)) => {
+                let key = match never {
+                    None => "operations_page.helps_error",
+                    Some(_) => "operations_page.helps_error_only",
+                };
+                return words.strings.format(key, &[&code.to_string()]);
+            }
+            _ if never.is_some() => never.unwrap_or_default(),
+            Cause::InUse if tries.may_unlock() && !self.failed_again => {
+                "operations_page.helps_in_use"
+            }
+            Cause::InUse => "operations_page.helps_close",
+            Cause::Denied if tries.needs_administrator() => "operations_page.helps_rights",
+            Cause::Denied => "operations_page.helps_denied",
+            Cause::Unreadable => "operations_page.helps_unreadable",
+            Cause::NoSpace => "operations_page.helps_no_space",
+            Cause::TooLarge | Cause::Link | Cause::Another | Cause::Other(_) => {
+                "operations_page.helps_again"
+            }
+        };
+        words.text(key)
     }
 }
 
@@ -92,18 +180,14 @@ pub(super) fn causes_text(words: &Words, causes: &[(Cause, u64)]) -> String {
         let count = words.numbers.integer(count);
         (words.strings).format("file_operations.state_label", &[&caption, &count])
     });
-    counted
-        .reduce(|all, next| {
-            words
-                .strings
-                .format("operations_page.comma", &[&all, &next])
-        })
-        .unwrap_or_default()
+    commas(words, counted)
 }
 
 /// A group in the list at the left.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
+    /// Its group shows only over several others. The one group there is stands
+    /// for it otherwise.
     All,
     Operation(OperationId),
     Cause(OperationId, Cause),
@@ -120,7 +204,68 @@ impl Key {
     }
 }
 
-/// What the person chose on the Failed tabs.
+/// The files that an operation lists: with its outcome once it ended, and
+/// with its progress while it runs.
+#[derive(Clone, Debug)]
+pub(super) enum Source {
+    Ended(Arc<Outcome>),
+    Running(Arc<Vec<Arc<Listed>>>),
+}
+
+impl Source {
+    /// `None` when `operation` lists no file.
+    pub(super) fn of(operation: &Operation) -> Option<Source> {
+        match &operation.state {
+            State::Ended(outcome) if !outcome.listed.is_empty() => {
+                Some(Source::Ended(Arc::clone(outcome)))
+            }
+            State::Running(running) if !running.failures.is_empty() => {
+                Some(Source::Running(Arc::clone(&running.failures)))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Source::Ended(outcome) => outcome.listed.len(),
+            Source::Running(failures) => failures.len(),
+        }
+    }
+
+    pub(super) fn entry(&self, at: usize) -> &Listed {
+        match self {
+            Source::Ended(outcome) => &outcome.listed[at],
+            Source::Running(failures) => &failures[at],
+        }
+    }
+
+    pub(super) fn entries(&self) -> impl Iterator<Item = &Listed> {
+        (0..self.len()).map(|at| self.entry(at))
+    }
+
+    /// Whether the operation still runs, so nothing can try its files again
+    /// or take them off the list yet.
+    pub(super) fn runs(&self) -> bool {
+        matches!(self, Source::Running(_))
+    }
+
+    /// Whether `other` is the same list.
+    pub(super) fn is(&self, other: &Source) -> bool {
+        match (self, other) {
+            (Source::Ended(one), Source::Ended(other)) => Arc::ptr_eq(one, other),
+            (Source::Running(one), Source::Running(other)) => Arc::ptr_eq(one, other),
+            _ => false,
+        }
+    }
+}
+
+/// The operations of `listed` that list files, each with them.
+pub(super) fn sources(listed: &[Operation]) -> impl Iterator<Item = (&Operation, Source)> {
+    (listed.iter()).filter_map(|operation| Some((operation, Source::of(operation)?)))
+}
+
+/// What the person chose on the Failures tab.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Choice {
     pub(super) by_folder: bool,
@@ -130,9 +275,20 @@ pub(crate) struct Choice {
     find: String,
     /// The groups that were selected before Find, which come back after it.
     before: Option<Vec<Key>>,
+    /// The page opened with one file listed that no other can join, so it
+    /// shows no groups and no Find until it closes.
+    pub(super) is_lone: bool,
 }
 
 impl Choice {
+    /// The choice when the page opens again, which keeps the grouping.
+    pub(super) fn anew(&self) -> Choice {
+        Choice {
+            by_folder: self.by_folder,
+            ..Choice::default()
+        }
+    }
+
     /// What stands in Find.
     pub(super) fn text(&self) -> &str {
         &self.find
@@ -147,6 +303,22 @@ impl Choice {
         };
         self.find.clear();
         self.before = None;
+    }
+
+    /// Groups by folder, or by reason. The groups of one are not those of the
+    /// other, so their operations stay selected.
+    pub(super) fn regroup(&mut self, by_folder: bool) {
+        let operations = |keys: &[Key]| {
+            let mut ids: Vec<OperationId> = keys.iter().filter_map(Key::operation).collect();
+            ids.dedup();
+            match ids.is_empty() {
+                true => vec![Key::All],
+                false => ids.into_iter().map(Key::Operation).collect(),
+            }
+        };
+        self.by_folder = by_folder;
+        self.groups = operations(&self.groups);
+        self.before = self.before.as_deref().map(operations);
     }
 
     /// All files and a group beside it say two things, so the one that was
@@ -180,14 +352,9 @@ impl Choice {
         }
         self.find = text;
     }
-
-    /// The operations of the selected groups; empty for All files.
-    pub(super) fn operations(&self) -> Vec<OperationId> {
-        self.groups.iter().filter_map(Key::operation).collect()
-    }
 }
 
-/// An ended operation that lists files.
+/// An operation that lists files.
 #[derive(Debug)]
 struct Owner {
     id: OperationId,
@@ -198,7 +365,7 @@ struct Owner {
     from: String,
     to: Option<String>,
     request: Arc<Request>,
-    outcome: Arc<Outcome>,
+    source: Source,
 }
 
 /// One listed file: its operation, and its place in that operation's list.
@@ -224,18 +391,18 @@ struct Files {
 pub(crate) enum Column {
     Name,
     Reason,
-    Size,
     Folder,
     Operation,
+    Size,
 }
 
 impl Column {
     pub(crate) const ALL: [Column; 5] = [
         Column::Name,
         Column::Reason,
-        Column::Size,
         Column::Folder,
         Column::Operation,
+        Column::Size,
     ];
 
     pub(crate) fn header(self) -> &'static str {
@@ -255,8 +422,8 @@ fn folded(text: &str) -> Vec<u16> {
 
 impl Files {
     fn of(words: &Words, listed: &[Operation]) -> Files {
-        let owners: Vec<Owner> = ended(listed)
-            .map(|(operation, outcome)| {
+        let owners: Vec<Owner> = sources(listed)
+            .map(|(operation, source)| {
                 let ends = card_ends(words.strings, words.numbers, operation);
                 Owner {
                     id: operation.id,
@@ -268,14 +435,14 @@ impl Files {
                     },
                     to: ends.to,
                     request: Arc::clone(&operation.request),
-                    outcome: Arc::clone(outcome),
+                    source,
                 }
             })
             .collect();
         let count = |n: usize| u32::try_from(n).expect("a report's files fit in memory");
         let files: Vec<At> = (owners.iter().enumerate())
             .flat_map(|(owner, one)| {
-                (0..one.outcome.listed.len()).map(move |entry| At {
+                (0..one.source.len()).map(move |entry| At {
                     owner: count(owner),
                     entry: count(entry),
                 })
@@ -302,10 +469,10 @@ impl Files {
     /// Whether these are still the files of `listed` in the same language.
     fn are_of(&self, words: &Words, listed: &[Operation]) -> bool {
         self.strings == *words.strings
-            && ended(listed).count() == self.owners.len()
-            && ended(listed)
+            && sources(listed).count() == self.owners.len()
+            && sources(listed)
                 .zip(&self.owners)
-                .all(|((_, outcome), owner)| Arc::ptr_eq(outcome, &owner.outcome))
+                .all(|((_, source), owner)| source.is(&owner.source))
     }
 
     fn orders(&self) -> [Vec<u32>; Column::ALL.len()] {
@@ -344,7 +511,7 @@ impl Files {
         by_size.sort_by_key(|&at| self.entry(at).size);
         let by_cause = ranked(&|at| causes[&self.cause(at)]);
         let by_owner = ranked(&|at| owners[self.files[at as usize].owner as usize]);
-        [by_name, by_cause, by_size, by_folder, by_owner]
+        [by_name, by_cause, by_folder, by_owner, by_size]
     }
 
     fn owner(&self, at: u32) -> &Owner {
@@ -352,7 +519,7 @@ impl Files {
     }
 
     fn entry(&self, at: u32) -> &Listed {
-        &self.owner(at).outcome.listed[self.files[at as usize].entry as usize]
+        (self.owner(at).source).entry(self.files[at as usize].entry as usize)
     }
 
     fn cause(&self, at: u32) -> Cause {
@@ -383,15 +550,6 @@ impl Files {
     }
 }
 
-pub(super) fn ended(listed: &[Operation]) -> impl Iterator<Item = (&Operation, &Arc<Outcome>)> {
-    listed
-        .iter()
-        .filter_map(|operation| match &operation.state {
-            State::Ended(outcome) if !outcome.listed.is_empty() => Some((operation, outcome)),
-            _ => None,
-        })
-}
-
 /// A row of the list at the left.
 #[derive(Clone, Debug)]
 pub(crate) struct Group {
@@ -413,7 +571,7 @@ impl Group {
     }
 }
 
-/// Every group of one tab, each before the groups under it. The files stand
+/// Every group, each before the groups under it. The files stand
 /// in the order of the groups, so a group is a range of them.
 #[derive(Debug)]
 struct Tree {
@@ -441,7 +599,7 @@ impl Tree {
         };
         let mut at = 0;
         for owner in &files.owners {
-            let all = at..at + owner.outcome.listed.len() as u32;
+            let all = at..at + owner.source.len() as u32;
             at = all.end;
             let found: Vec<u32> = all
                 .filter(|&at| find.is_empty() || files.matches(at, &find))
@@ -469,18 +627,20 @@ impl Tree {
                 tree.add_causes(files, owner, found, level);
             }
         }
-        tree.groups.insert(
-            0,
-            Group {
-                key: Key::All,
-                label: words.text("operations_page.all_files"),
-                tip: String::new(),
-                glyph: Glyph::View,
-                level: 0,
-                open: None,
-                files: 0..tree.order.len(),
-            },
-        );
+        if tree.groups.iter().filter(|group| group.level == 0).count() > 1 {
+            tree.groups.insert(
+                0,
+                Group {
+                    key: Key::All,
+                    label: words.text("operations_page.all_items"),
+                    tip: String::new(),
+                    glyph: Glyph::View,
+                    level: 0,
+                    open: None,
+                    files: 0..tree.order.len(),
+                },
+            );
+        }
         for index in 0..tree.groups.len() {
             let level = tree.groups[index].level;
             let is_parent = (tree.groups.get(index + 1)).is_some_and(|next| next.level > level);
@@ -622,7 +782,7 @@ fn route(words: &Words, owner: &Owner) -> String {
     words.strings.format(key, &[&owner.name, place])
 }
 
-/// The two lists of the Failed tab that is in front.
+/// The two lists of the Failures tab.
 #[derive(Debug)]
 pub(crate) struct Lists {
     choice: Choice,
@@ -634,28 +794,35 @@ pub(crate) struct Lists {
     rows: Vec<u32>,
     /// For each of the owners of the files.
     busy: Vec<Arc<Busy>>,
-    has_reason: bool,
-    has_owners: bool,
+    /// Whether the groups leave the reason and the folder of a file open.
+    says_reason: bool,
+    says_folder: bool,
 }
 
 /// The line under the files.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Footer {
-    /// "All 204 files shown · 277 MB", or how many are selected, and what the
-    /// last retries came to.
-    pub(crate) summary: String,
-    /// The operation of the files, or how many each kind has.
-    pub(crate) operations: String,
+    /// "143 items shown · 252 MB · 87 are being retried", then the same with
+    /// less, for a window without the room: why the buttons wait is cut last.
+    pub(crate) forms: Vec<String>,
+    /// The last retry left files that failed again.
+    pub(crate) warns: bool,
     /// Each operation with how many files it has.
     pub(crate) tip: String,
     /// What Retry, Replace and Keep both can do with the files.
     pub(crate) tries: Tries,
+    /// Why the files are listed, with how many for each cause.
+    causes: Vec<(Cause, u64)>,
+    /// The operations that list them.
+    pub(super) owners: Vec<OperationId>,
+    /// The only one of them, when the window can say more of it.
+    pub(super) one: Option<LookAt>,
 }
 
 impl Lists {
     /// `None` when `prior` still shows the same. A step of a running copy
     /// changes no list, so it builds nothing. `busy` is that of each
-    /// operation that [`ended`] gives of `listed`.
+    /// operation that [`sources`] gives of `listed`.
     pub(super) fn of(
         words: &Words,
         (listed, busy): (&[Operation], Vec<Arc<Busy>>),
@@ -696,10 +863,14 @@ impl Lists {
             .iter()
             .map(|one| (&one.key, &one.files))
             .collect();
-        choice.groups.retain(|key| ranges.contains_key(key));
+        let all = 0..tree.order.len();
+        choice
+            .groups
+            .retain(|key| *key == Key::All || ranges.contains_key(key));
         let mut shows = vec![false; files.files.len()];
         for key in &choice.groups {
-            for &at in &tree.order[ranges[key].clone()] {
+            let range = ranges.get(key).copied().unwrap_or(&all);
+            for &at in &tree.order[range.clone()] {
                 shows[at as usize] = true;
             }
         }
@@ -724,32 +895,45 @@ impl Lists {
             closed = (group.open == Some(false)).then_some(group.level);
             groups.push(group.clone());
         }
-        let first = rows.first().copied();
-        let differs = |differs: &dyn Fn(u32, u32) -> bool| {
-            first.is_some_and(|first| rows.iter().any(|&at| differs(first, at)))
-        };
-        let has_causes = differs(&|a, b| files.cause(a) != files.cause(b));
-        let has_owners = differs(&|a, b| files.owner(a).id != files.owner(b).id);
-        // Its column stays while the same groups are selected, or it would
-        // come and go with a short retry.
-        let had_reason = prior.is_some_and(|prior| {
-            prior.has_reason
-                && prior.choice.by_folder == choice.by_folder
-                && prior.choice.groups == choice.groups
-        });
         let mut lists = Lists {
             choice: choice.clone(),
             groups,
             rows,
             busy,
-            has_reason: choice.by_folder || has_causes || had_reason,
-            has_owners,
             files,
             tree,
+            says_reason: true,
+            says_folder: true,
         };
-        let is_retried = lists.rows.iter().any(|&at| lists.busy(at).is_some());
-        lists.has_reason |= is_retried;
+        // A column that the person has seen stays until they choose other
+        // files, so a retry that ends moves no column.
+        let before = prior.filter(|prior| {
+            let prior = &prior.choice;
+            (prior.by_folder, &prior.find, &prior.groups)
+                == (choice.by_folder, &choice.find, &choice.groups)
+        });
+        if lists.is_grouped() && choice.by_folder {
+            lists.says_folder = before.is_some_and(|prior| prior.says_folder)
+                || lists.differ(|at| lists.files.entry(at).path.parent());
+        } else if lists.is_grouped() {
+            // The column also says which files a retry has.
+            lists.says_reason = before.is_some_and(|prior| prior.says_reason)
+                || lists.differ(|at| lists.files.cause(at))
+                || lists.rows.iter().any(|&at| lists.busy(at).is_some());
+        }
         Some(lists)
+    }
+
+    /// Whether `value` is not the same for every row.
+    fn differ<T: PartialEq>(&self, value: impl Fn(u32) -> T) -> bool {
+        let mut values = self.rows.iter().map(|&at| value(at));
+        let first = values.next();
+        values.any(|other| Some(other) != first)
+    }
+
+    /// Whether the groups and Find show beside the files.
+    pub(crate) fn is_grouped(&self) -> bool {
+        !self.choice.is_lone
     }
 
     /// Whether the rows show the same files as those of `other`. What a row
@@ -758,10 +942,25 @@ impl Lists {
         Arc::ptr_eq(&self.files, &other.files) && self.choice == other.choice
     }
 
+    /// Whether the person sees the files by the same choices, so that other
+    /// rows only arrived or left.
+    pub(crate) fn same_choice(&self, other: &Lists) -> bool {
+        self.choice == other.choice
+    }
+
     /// What the row of the file `at` says while a retry has it.
     fn busy(&self, at: u32) -> Option<&'static str> {
         let At { owner, entry } = self.files.files[at as usize];
         self.busy[owner as usize].says(entry as usize)
+    }
+
+    /// What keeps the file `at` from the buttons.
+    fn hold(&self, at: u32) -> Hold {
+        if self.files.owner(at).source.runs() {
+            return Hold::Running;
+        }
+        let At { owner, entry } = self.files.files[at as usize];
+        self.busy[owner as usize].hold(entry as usize)
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -777,23 +976,30 @@ impl Lists {
     }
 
     pub(crate) fn is_selected(&self, group: &Group) -> bool {
+        let has_all = (self.groups.first()).is_some_and(|first| first.key == Key::All);
         self.choice.groups.contains(&group.key)
+            || !has_all && group.level == 0 && self.choice.groups.contains(&Key::All)
     }
 
     pub(crate) fn sort(&self) -> Option<HeaderSort> {
         self.choice.sort
     }
 
-    /// The columns that say something. The group names the reason of files
-    /// that have one, but a folder does not, and neither says which files are
-    /// tried again now. In a `narrow` window, below 900 pixels, the operation
-    /// leaves its room to the names.
-    pub(crate) fn columns(&self, narrow: bool) -> Vec<Column> {
+    /// Whether the files are grouped by folder instead of by reason.
+    pub(crate) fn by_folder(&self) -> bool {
+        self.choice.by_folder
+    }
+
+    /// The columns that say something. In a small window the operation leaves
+    /// its room to the names.
+    pub(crate) fn columns(&self, is_small: bool) -> Vec<Column> {
+        let has_operation = self.files.owners.len() > 1 && !is_small;
         (Column::ALL.into_iter())
             .filter(|column| match column {
-                Column::Reason => self.has_reason,
-                Column::Operation => self.has_owners && !narrow,
-                Column::Name | Column::Size | Column::Folder => true,
+                Column::Reason => self.says_reason,
+                Column::Folder => self.says_folder,
+                Column::Operation => has_operation,
+                Column::Name | Column::Size => true,
             })
             .collect()
     }
@@ -865,16 +1071,20 @@ impl Lists {
         Some((self.files.owner(at).id, self.files.entry(at)))
     }
 
-    /// The operations of `rows`, for [`super::page::Change::Tab`].
-    pub(crate) fn operations(&self, rows: &[usize]) -> Vec<OperationId> {
-        let these: HashSet<OperationId> = (self.places(Some(rows)))
-            .map(|at| self.files.owner(at).id)
-            .collect();
-        these.into_iter().collect()
+    /// The paths of `rows`, for Copy path.
+    pub(crate) fn paths(&self, rows: &[usize]) -> Vec<PathBuf> {
+        (self.places(Some(rows)))
+            .map(|at| self.files.entry(at).path.clone())
+            .collect()
     }
 
-    /// Gives `take` each file of `rows`, or each that is shown, that no
-    /// unfinished retry has.
+    /// Whether a file that is shown belongs to work other than a delete.
+    pub(super) fn shows_others(&self) -> bool {
+        (self.rows.iter()).any(|&at| !is_delete(&self.files.owner(at).request))
+    }
+
+    /// Gives `take` each file of `rows`, or each that is shown, that the
+    /// buttons can take.
     pub(super) fn each(
         &self,
         rows: Option<&[usize]>,
@@ -886,9 +1096,9 @@ impl Lists {
         }
     }
 
-    /// The [`Lists::places`] that no unfinished retry has.
+    /// The [`Lists::places`] that nothing keeps from the buttons.
     fn free<'a>(&'a self, rows: Option<&'a [usize]>) -> impl Iterator<Item = u32> + 'a {
-        self.places(rows).filter(move |&at| self.busy(at).is_none())
+        (self.places(rows)).filter(move |&at| self.hold(at) == Hold::Free)
     }
 
     /// The files of `rows`, or all that are shown.
@@ -900,46 +1110,66 @@ impl Lists {
     }
 
     /// The footer for the selected `rows`; `None` when none is selected and
-    /// the commands act on every file that is shown.
-    pub(crate) fn footer(
+    /// the commands act on every file that is shown. `tried` says what the
+    /// last retries came to.
+    pub(super) fn footer(
         &self,
         words: &Words,
         rows: Option<&[usize]>,
         local: &LocalDrives,
+        tried: Option<Tried>,
     ) -> Footer {
         let (mut size, mut unknown) = (0u64, 0u64);
+        let mut causes = Vec::new();
         let mut owners: Vec<u64> = vec![0; self.files.owners.len()];
         let mut tries = Tries::default();
         for at in self.places(rows) {
             let entry = self.files.entry(at);
-            tries.add(
-                &self.files.owner(at).request,
-                entry,
-                self.busy(at).is_some(),
-                local,
-            );
+            tries.add(&self.files.owner(at).request, entry, self.hold(at), local);
             match entry.size {
                 Some(known) => size = size.saturating_add(known),
                 None => unknown += 1,
             }
             owners[self.files.files[at as usize].owner as usize] += 1;
+            self.files.cause(at).count_in(&mut causes);
         }
         let count: u64 = owners.iter().sum();
+        if count == 0 {
+            // The selected files left the list. The buttons then take none,
+            // and the facts are of all that show.
+            for at in self.places(None) {
+                owners[self.files.files[at as usize].owner as usize] += 1;
+            }
+        }
+        let mut places = self.places(rows);
+        let one = places.next().filter(|_| places.next().is_none());
         let key = match rows {
-            None => "operations_page.all_shown",
+            None if self.rows.len() == self.files.files.len() => "operations_page.all_shown",
+            None => "operations_page.files_shown",
             Some(_) => "operations_page.files_selected",
         };
-        let sizes = (unknown < count).then(|| bytes(words.strings, words.numbers, size));
+        // The only row says it all itself.
+        let is_told = count == 1 && self.rows.len() == 1;
+        let sizes =
+            (unknown < count && !is_told).then(|| bytes(words.strings, words.numbers, size));
         let unknown = (unknown > 0 && unknown < count)
             .then(|| words.count("operations_page.sizes_unknown", unknown, &[]));
-        let summary = joined_parts(
-            words.strings,
-            (count > 0)
-                .then(|| words.count(key, count, &[]))
-                .into_iter()
-                .chain(sizes)
-                .chain(unknown),
-        );
+        let shown = (count > 0 && !is_told).then(|| words.count(key, count, &[]));
+        let sizes: Vec<String> = sizes.into_iter().chain(unknown).collect();
+        // An empty list says itself what the retry came to.
+        let tried = tried.filter(|_| !self.rows.is_empty());
+        let says: Vec<String> = (tried.map(|tried| tried.text(words)).into_iter())
+            .chain(tries.says(words))
+            .collect();
+        let form = |parts: &[&[String]]| {
+            joined_parts(words.strings, parts.iter().copied().flatten().cloned())
+        };
+        let shown = shown.as_slice();
+        let mut forms = vec![form(&[shown, &sizes, &says]), form(&[shown, &says])];
+        if !says.is_empty() {
+            forms.push(form(&[&says]));
+        }
+        forms.dedup();
         let these: Vec<(&Owner, u64)> = (self.files.owners.iter().zip(owners))
             .filter(|(_, count)| *count > 0)
             .collect();
@@ -948,26 +1178,39 @@ impl Lists {
             (words.strings).format("file_operations.state_label", &[text, &count])
         };
         Footer {
-            summary,
-            operations: match these.as_slice() {
-                [(only, _)] => route(words, only),
-                several => joined_parts(
-                    words.strings,
-                    several
-                        .iter()
-                        .map(|(one, count)| labelled(&one.name, *count)),
-                ),
-            },
+            forms,
+            warns: tried.is_some_and(|tried| tried.failed > 0),
             tip: (these.iter())
                 .map(|(one, count)| labelled(&route(words, one), *count))
                 .collect::<Vec<_>>()
                 .join("\n"),
             tries,
+            causes,
+            owners: these.iter().map(|(one, _)| one.id).collect(),
+            one: one.and_then(|at| self.look_at(at)),
         }
     }
 
+    /// What the window can say more of the file `at`.
+    fn look_at(&self, at: u32) -> Option<LookAt> {
+        let entry = self.files.entry(at);
+        let other = match self.files.cause(at) {
+            Cause::Link => None,
+            Cause::Newer | Cause::Exists => {
+                let Place { folder, name, .. } = entry.to.as_ref()?;
+                let name = name.as_deref().or(entry.path.file_name())?;
+                Some(folder.join(name))
+            }
+            _ => return None,
+        };
+        Some(LookAt {
+            path: entry.path.clone(),
+            other,
+        })
+    }
+
     /// Clear's question for the selected `rows`, or for all that are shown,
-    /// without the files that Clear leaves to an unfinished retry.
+    /// without those that the buttons can't take.
     pub(crate) fn question(&self, words: &Words, rows: Option<&[usize]>) -> Option<Question> {
         let count = self.free(rows).count() as u64;
         (count > 0).then(|| clear_question(words, count, 0))

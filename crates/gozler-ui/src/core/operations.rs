@@ -83,8 +83,9 @@ pub(crate) struct OperationProgress {
     /// The operation the status bar shows changed, or its counts did.
     pub(crate) status_changed: bool,
     pub(crate) taskbar: Taskbar,
-    /// An operation runs, whose counts change without a wake, so the
-    /// window reads them twice a second.
+    /// An operation runs, whose counts change without a wake, or one is
+    /// still new to the page, which shows it by its age. So the window reads
+    /// them twice a second.
     pub(crate) polls: bool,
 }
 
@@ -124,6 +125,8 @@ impl Phase {
 #[derive(Debug, Default)]
 pub(crate) struct Operations {
     batch: file_operations::batch::Batch,
+    /// Counts the deletes, which the page shows beside a delete at work.
+    deletes: file_operations::batch::Batch,
     transfer: Option<StatusOperation>,
     phases: HashMap<OperationId, Phase>,
     sources: HashMap<OperationId, Source>,
@@ -154,13 +157,14 @@ impl Operations {
         let prior_bar = (self.batch.bar(), self.batch.gap());
         let prior_speed = self.transfer.as_ref().and_then(|op| self.speed(op.id()));
         self.batch.record(snapshot);
+        self.deletes.record_deletes(snapshot);
         self.page.clock(snapshot, now);
         let mut counts = Counts::default();
         let mut running = HashSet::new();
         for operation in snapshot {
             if let State::Running(progress) = &operation.state {
                 running.insert(operation.id);
-                counts.failed += progress.failed;
+                counts.failed += progress.failures.len() as u64;
             }
             match &operation.state {
                 State::Preparing
@@ -431,6 +435,7 @@ impl Operations {
             listed: self.page_operations(snapshot),
             meters: &self.meters,
             batch: &self.batch,
+            deletes: &self.deletes,
         };
         Some(self.page.sheet(words, now))
     }
@@ -491,25 +496,39 @@ impl Operations {
             .collect()
     }
 
-    /// The status bar's transfer summary and its warning (DESIGN.md: Status
+    /// The status bar's transfer summary and its warnings (DESIGN.md: Status
     /// bar): what moves, else what ended transfers left alone.
     pub(super) fn captions(
         &mut self,
         words: &Words,
         snapshot: &[Operation],
-    ) -> (Option<Caption>, Option<Warning>) {
+    ) -> (Option<Caption>, Vec<Warning>) {
         let listed = self.page_operations(snapshot);
         self.page.count(&listed);
         let moves = self.transfer.as_ref().and_then(|operation| {
             let speed = self.speed(operation.id());
             let mut caption =
                 file_operations::transfer_caption(words, operation, speed, &self.batch)?;
-            if matches!(operation, StatusOperation::Running { running, .. } if running.is_active())
-                && let Some(says) =
-                    file_operations::retries::caption(words, snapshot, operation.id())
-            {
-                caption.activity.clone_from(&says);
-                caption.status = says;
+            let active =
+                matches!(operation, StatusOperation::Running { running, .. } if running.is_active());
+            // "and 2 more" goes on from a name, which only active work shows.
+            if !active {
+                return Some(caption);
+            }
+            let retried = file_operations::retries::caption(words, snapshot, operation.id());
+            if let Some(says) = retried {
+                caption.activity = says;
+            }
+            let others = (listed.iter())
+                .filter(|one| {
+                    one.id != operation.id()
+                        && file_operations::is_transfer(&one.request)
+                        && !matches!(one.state, State::Ended(_) | State::Interrupted)
+                })
+                .count() as u64;
+            if others > 0 {
+                let and = "operations_page.and_more";
+                caption.activity = words.count(and, others, &[&caption.activity]);
             }
             Some(caption)
         });
@@ -517,7 +536,7 @@ impl Operations {
             let (newest, says) = self.page.kept(words, &listed)?;
             Some(file_operations::kept_caption(words, newest, says))
         });
-        (caption, self.page.warning(words, &listed))
+        (caption, self.page.warnings(words, &listed))
     }
 
     fn transfer_status(&self, snapshot: &[Operation]) -> Option<StatusOperation> {
@@ -572,6 +591,7 @@ mod tests {
             folder: SourcesFolder::Pending,
             state,
             restored: false,
+            asks: false,
             editable: false,
             devices: Vec::new(),
             retries: Vec::new(),
@@ -608,7 +628,7 @@ mod tests {
             items: 0,
             bytes: 0,
             passed: 0,
-            failed: 0,
+            failures: Default::default(),
             total: None,
             renames: false,
             paused: false,
@@ -652,18 +672,15 @@ mod tests {
     }
 
     /// What the status bar says after `snapshot`: the transfer summary and
-    /// the text of the warning.
-    fn bar(
-        operations: &mut Operations,
-        snapshot: &[Operation],
-    ) -> (Option<Caption>, Option<String>) {
+    /// the texts of the warnings.
+    fn bar(operations: &mut Operations, snapshot: &[Operation]) -> (Option<Caption>, Vec<String>) {
         let words = Words {
             strings: &english(),
             numbers: &English,
             windows: &|code| code.to_string(),
         };
-        let (caption, warning) = operations.captions(&words, snapshot);
-        (caption, warning.map(|warning| warning.text))
+        let (caption, warnings) = operations.captions(&words, snapshot);
+        (caption, warnings.into_iter().map(|one| one.text).collect())
     }
 
     /// A cancelled command replaces stale success even before its first item.
@@ -797,7 +814,7 @@ mod tests {
         assert!(operations.kept().any(|kept| kept == id(2)));
     }
 
-    /// The warning is the only sign of files that failed once the page is
+    /// A warning is the only sign of files that failed once the page is
     /// closed, so work that starts and a restart must not hide it, and what a
     /// rule left alone must not raise it.
     #[test]
@@ -822,7 +839,8 @@ mod tests {
         let State::Running(progress) = &mut failing else {
             unreachable!("running returns running work");
         };
-        progress.failed = 2;
+        let failed = |path: &str| Arc::new(Listed::new(PathBuf::from(path), Reason::Failed(5)));
+        progress.failures = Arc::new(vec![failed(r"C:\f\c"), failed(r"C:\f\d")]);
         let mut snapshot = vec![
             restored,
             op(2, delete(), ended(End::Complete, 3, true)),
@@ -833,20 +851,51 @@ mod tests {
         // The delete alone has just ended with failures.
         assert_eq!(operations.accept(&snapshot, now).failing.len(), 1);
         assert!(operations.record(&snapshot, now));
-        let (caption, warning) = bar(&mut operations, &snapshot);
+        let (caption, warnings) = bar(&mut operations, &snapshot);
         assert_eq!(caption.unwrap().id, id(5));
         assert_eq!(
-            warning.unwrap(),
-            "2 files failed, 2 more so far · 1 operation interrupted"
+            warnings,
+            ["2 items failed, 2 more so far", "1 operation interrupted"]
         );
         snapshot.truncate(4);
         operations.accept(&snapshot, now);
         operations.record(&snapshot, now);
         operations.reported(id(1));
         operations.reported(id(2));
-        let (caption, warning) = bar(&mut operations, &snapshot);
-        assert_eq!(caption.unwrap().status, "1 kept");
-        assert_eq!(warning.unwrap(), "1 operation interrupted");
+        let (caption, warnings) = bar(&mut operations, &snapshot);
+        assert_eq!(caption.unwrap().activity, "Copy: 1 newer at destination");
+        assert_eq!(warnings, ["1 operation interrupted"]);
+    }
+
+    /// A running operation's failures are not on a list yet, so Clear after
+    /// the warning must neither count them nor name their operation.
+    #[test]
+    fn clear_after_the_warning_takes_only_what_ended_operations_list() {
+        let now = Instant::now();
+        let mut operations = Operations::default();
+        let mut failing = running();
+        let State::Running(progress) = &mut failing else {
+            unreachable!("running returns running work");
+        };
+        let failed = |path: &str| Arc::new(Listed::new(PathBuf::from(path), Reason::Failed(5)));
+        progress.failures = Arc::new(vec![failed(r"C:\f\c"), failed(r"C:\f\d")]);
+        let snapshot = vec![
+            op(1, copy(), ended(End::Complete, 3, true)),
+            op(2, copy(), failing),
+        ];
+        operations.accept(&snapshot, now);
+        operations.record(&snapshot, now);
+        let words = Words {
+            strings: &english(),
+            numbers: &English,
+            windows: &|code| code.to_string(),
+        };
+        let (_, warnings) = operations.captions(&words, &snapshot);
+        let clear = warnings[0].clear.as_ref().expect("failed items have Clear");
+        assert_eq!(
+            (clear.operations.as_slice(), clear.items),
+            (&[id(1)][..], 1)
+        );
     }
 
     #[test]
@@ -949,7 +998,7 @@ mod tests {
             items: done,
             bytes: if renames { 0 } else { done },
             passed: 0,
-            failed: 0,
+            failures: Default::default(),
             total: Some(gozler_fileops::Total {
                 items: total,
                 bytes: total,

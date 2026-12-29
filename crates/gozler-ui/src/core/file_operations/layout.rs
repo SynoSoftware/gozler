@@ -1,58 +1,94 @@
 //! Places the controls of the File operations page in its window.
 
 use super::drive_row::{DriveMetrics, DriveRow};
-use super::page::Tab;
-use crate::core::layout::{
-    Dip, Dpi, GROUP, MARGIN, Px, RELATED, Rect, SCROLL_BAR, Size, box_height, button_height, icon,
-};
+use super::page::{Place, Tab};
+use crate::core::layout::{Dip, Dpi, Px, RELATED, Rect, Size, box_height, button_height, icon};
 
-/// A line of text is this much taller than its font.
-const LINE_PADDING: Dip = Dip(3);
-/// Between two lines of the progress.
-const LINE_GAP: Dip = Dip(5);
-const WHOLE_BAR: Dip = Dip(16);
-const BAR: Dip = Dip(9);
-const BACK: Dip = Dip(28);
+const HEAD: Dip = Dip(28);
+const BUTTON: Dip = Dip(96);
 const FIND: Dip = Dip(220);
-/// Every tab, so a count that changes moves none.
-const TAB: Dip = Dip(164);
-/// Below this height the facts take two lines.
-const LOW: Dip = Dip(600);
-/// Below this width the lists and the names give up room.
-const NARROW: Dip = Dip(900);
+/// The frame of the tab control around its page.
+const FRAME: Dip = Dip(2);
+/// A shorter list of operations shows less than four of them.
+const LIST: Dip = Dip(110);
+/// The rows of the facts under the lists of Failures, and how many a low
+/// window has room for.
+const FILE_FACTS: [i32; 3] = [3, 1, 0];
 
-/// The widths that the page's texts and fonts need.
+/// The room that the texts of the page need, in its language and its fonts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Metrics {
     pub(crate) dpi: Dpi,
-    /// The heights of the message font and of the title's.
+    /// The heights of the message font and of the outcome's.
     pub(crate) font: Px,
-    pub(crate) title_font: Px,
-    pub(crate) title: Px,
+    pub(crate) outcome_font: Px,
     /// "100%" in the semibold font.
     pub(crate) share: Px,
-    /// The widest size, share and "18.8 GB of 88.3 GB".
-    pub(crate) size: Px,
+    /// The widest amount, speed, and time or half of an item count, in the
+    /// rows of the progress.
     pub(crate) amount: Px,
-    /// The widest label of the facts at the left, and at the right.
-    pub(crate) labels: [Px; 2],
+    pub(crate) speed: Px,
+    pub(crate) time: Px,
+    /// "128,369 of 128,369 items", which takes the room of a speed and a time.
+    pub(crate) note: Px,
+    /// The widest size.
+    pub(crate) size: Px,
+    pub(crate) labels: Labels,
+    /// The widest rule for existing files.
+    pub(crate) rule: Px,
+    /// "Group by" and its two choices, each with its circle.
+    pub(crate) group_by: [Px; 3],
+    /// The widest reason, and the count beside it.
+    pub(crate) reason: Px,
+    pub(crate) count: Px,
+    /// The row of tabs above the page of the tab control, and one tab.
+    pub(crate) strip: Px,
+    pub(crate) tab: Px,
     /// The widest button, its icon and its caption.
     pub(crate) button: Px,
     pub(crate) drive: DriveMetrics,
 }
 
+/// The widest label in each column of the facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Labels {
+    pub(crate) left: Px,
+    pub(crate) right: Px,
+    /// Of the rule and what it replaces, and of Uses and Done, which stand
+    /// apart in a small window.
+    pub(crate) rule: Px,
+    pub(crate) sizes: Px,
+    /// In the right column under the lists of Failures.
+    pub(crate) files: Px,
+}
+
 /// What of the page shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Parts {
-    pub(crate) tab: Tab,
+    /// `None` when nothing runs and nothing is listed, which the head says.
+    pub(crate) tab: Option<Tab>,
+    /// Failures has the groups and Find.
+    pub(crate) is_grouped: bool,
     /// How many drives the cards are about.
     pub(crate) drives: usize,
-    pub(crate) progress: bool,
-    pub(crate) whole: bool,
-    /// The width of the link beside the drive that does not answer.
+    /// How many rows the progress has.
+    pub(crate) lines: usize,
+    /// The widths of the amounts in it, which can be wider than the usual
+    /// ones, of what the work came to, with its icon, and of the text after
+    /// that.
+    pub(crate) amount: Px,
+    pub(crate) outcome: Px,
+    pub(crate) counts: Px,
+    pub(crate) silent: Option<SilentParts>,
+}
+
+/// The widths of what the head says of a drive that does not answer, in full
+/// and in short, and of the link after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SilentParts {
+    pub(crate) warning: Px,
+    pub(crate) brief: Px,
     pub(crate) link: Px,
-    /// The width of the speed and the time left.
-    pub(crate) speed: Px,
 }
 
 /// A bar with its texts, all on one line.
@@ -62,10 +98,14 @@ pub(crate) struct LineRects {
     pub(crate) bar: Rect,
     pub(crate) share: Rect,
     pub(crate) amount: Rect,
+    pub(crate) speed: Rect,
+    pub(crate) time: Rect,
+    /// The room of the speed and the time together.
+    pub(crate) note: Rect,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Fact {
+pub(crate) struct FactRects {
     pub(crate) label: Rect,
     pub(crate) value: Rect,
     /// The size, its share and what it is a share of.
@@ -75,306 +115,451 @@ pub(crate) struct Fact {
 /// Where each control stands. One that has no place has no width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Layout {
+    is_small: bool,
     pub(crate) back: Rect,
-    pub(crate) title: Rect,
+    pub(crate) outcome: Rect,
     pub(crate) counts: Rect,
-    pub(crate) drives: DriveRow,
-    pub(crate) whole: LineRects,
-    pub(crate) warning: Rect,
+    pub(crate) silent: Rect,
+    /// The head has room only for the short warning.
+    pub(crate) is_brief: bool,
     pub(crate) link: Rect,
-    pub(crate) divider: Rect,
-    pub(crate) activity: Rect,
-    pub(crate) speed: Rect,
-    pub(crate) operation: LineRects,
-    pub(crate) file: LineRects,
+    pub(crate) drives: DriveRow,
+    pub(crate) progress: [LineRects; 3],
+    /// The tab control, with the frame around its page.
     pub(crate) tabs: Rect,
-    pub(crate) tab: Px,
-    pub(crate) find: Rect,
+    /// Inside that frame.
+    pub(crate) page: Rect,
+    /// The list of operations, of the queue or of the deletes.
     pub(crate) queue: Rect,
-    pub(crate) facts: [[Fact; 4]; 2],
+    /// The line above the facts.
+    pub(crate) rule: Rect,
+    /// In the order of [`Place::ALL`].
+    pub(crate) facts: [FactRects; Place::ALL.len()],
+    /// "Group by" and its two choices.
+    pub(crate) group_by: [Rect; 3],
+    pub(crate) find: Rect,
+    pub(crate) groups: Rect,
+    /// The line between the groups and the files.
+    pub(crate) split: Rect,
+    pub(crate) files: Rect,
+    /// What helps with the files, after the icon of their reason.
+    pub(crate) advice: Rect,
     /// Cancel all at the left, then the others against the right edge.
     pub(crate) buttons: [Rect; 7],
-    pub(crate) groups: Rect,
-    pub(crate) files: Rect,
-    /// What the files are, and of which operation.
-    pub(crate) footer: [Rect; 2],
-    /// Retry, Replace, Keep both and Clear, against the right edge.
+    /// What the buttons do with the files.
+    pub(crate) footer: Rect,
+    /// Replace, Keep both, Retry and Clear, against the right edge.
     pub(crate) actions: [Rect; 4],
+}
+
+/// The spacing of the page, which a small window gets less of.
+#[derive(Clone, Copy)]
+struct Space {
+    /// At the edges of the page.
+    margin: Px,
+    /// Between two groups.
+    group: Px,
+    /// Inside the tab control's page, and between two columns.
+    inside: Px,
+    line: Px,
+    line_gap: Px,
+}
+
+impl Space {
+    fn new(is_small: bool, metrics: &Metrics) -> Space {
+        let px =
+            |normal: i32, small: i32| Dip(if is_small { small } else { normal }).to_px(metrics.dpi);
+        Space {
+            margin: px(16, 12),
+            group: px(24, 16),
+            inside: px(12, 8),
+            line: metrics.font + px(5, 3),
+            line_gap: px(4, 2),
+        }
+    }
+
+    /// The height of `lines` rows of facts.
+    fn facts(&self, lines: i32) -> Px {
+        Px(self.line.0 * lines) + self.inside + self.inside
+    }
+}
+
+/// The rows of the facts, from `top` on.
+struct FactRows<'a> {
+    top: Px,
+    line: Px,
+    metrics: &'a Metrics,
+}
+
+impl FactRows<'_> {
+    /// The places of a fact whose label stands at `x` and whose value ends at
+    /// `end`.
+    fn place(&self, x: Px, end: Px, row: i32, label: Px) -> FactRects {
+        let y = self.top + Px(self.line.0 * row);
+        let gap = RELATED.to_px(self.metrics.dpi);
+        let part = |x: Px, width: Px| rect(x, y, width, self.line);
+        let value = x + label + gap;
+        let share = value + self.metrics.size + gap;
+        let of = share + self.metrics.share + gap;
+        FactRects {
+            label: part(x, label),
+            value: part(value, end - value),
+            parts: [
+                part(value, self.metrics.size),
+                part(share, self.metrics.share),
+                part(of, end - of),
+            ],
+        }
+    }
+}
+
+fn half(px: Px) -> Px {
+    Px(px.0 / 2)
+}
+
+fn percent(px: Px, of: i32) -> Px {
+    Px(px.max(Px(0)).0 * of / 100)
+}
+
+fn rect(x: Px, y: Px, width: Px, height: Px) -> Rect {
+    Rect {
+        x,
+        y,
+        width: width.max(Px(0)),
+        height: height.max(Px(0)),
+    }
 }
 
 impl Layout {
     pub(crate) fn compute(client: Size, metrics: &Metrics, parts: Parts) -> Layout {
         let px = |dip: Dip| dip.to_px(metrics.dpi);
-        let (margin, related, group) = (px(MARGIN), px(RELATED), px(GROUP));
-        let line = metrics.font + px(LINE_PADDING);
-        let low = Layout::is_low(client, metrics.dpi);
-        let narrow = Layout::is_narrow(client, metrics.dpi);
-        let right = client.width - margin;
-        let mut layout = Layout::default();
-
-        let head = px(BACK).max(metrics.title_font);
-        let centred = |y: Px, row: Px, height: Px| y + Px((row.0 - height.0) / 2);
-        layout.back = Rect {
-            x: related.min(margin),
-            y: margin,
-            width: px(BACK),
-            height: head,
+        let is_small = Layout::is_small(client, metrics.dpi);
+        let space = Space::new(is_small, metrics);
+        let (margin, right) = (space.margin, client.width - space.margin);
+        let mut layout = Layout {
+            is_small,
+            ..Layout::default()
         };
-        layout.title = Rect {
-            x: layout.back.right() + px(icon::GAP),
-            y: centred(margin, head, metrics.title_font),
-            width: metrics.title,
-            height: metrics.title_font,
-        };
-        let counts = layout.title.right() + group;
-        layout.counts = Rect {
-            x: counts,
-            y: centred(margin, head, line),
-            width: (right - counts).max(Px(0)),
-            height: line,
-        };
-        let mut y = margin + head;
+        layout.place_head(right, metrics, parts, space);
+        let mut y = space.inside + px(HEAD);
         if parts.drives > 0 {
-            let area = Rect {
-                x: margin,
-                y: y + px(if low { Dip(6) } else { Dip(10) }),
-                width: right - margin,
-                height: Px(0),
-            };
+            let area = rect(margin, y + space.inside, right - margin, Px(0));
             layout.drives = DriveRow::new(parts.drives, area, metrics, client);
             y = layout.drives.bottom();
         }
-        if parts.progress {
-            y = layout.place_progress(y + if low { related } else { group }, right, metrics, parts);
-        }
-
-        y = y + if low { related } else { margin };
-        let row = box_height(metrics.font, metrics.dpi);
-        layout.tab = px(TAB).min(Px((client.width - margin - margin).0 / 5));
-        layout.tabs = Rect {
-            x: margin,
-            y,
-            width: Px(layout.tab.0 * 3),
-            height: row,
-        };
-        let find = px(FIND).min(right - layout.tabs.right() - group);
-        layout.find = Rect {
-            x: right - find,
-            width: find,
-            ..layout.tabs
-        };
-        let top = y + row + px(icon::GAP);
-        let bottom = client.height - margin;
-        let button = button_height(metrics.font, metrics.dpi);
-        let button_at = |x: Px, bottom: Px| Rect {
-            x,
-            y: bottom - button,
-            width: metrics.button,
-            height: button,
-        };
-        if parts.tab == Tab::Queue {
-            let count = layout.buttons.len() as i32;
-            // Long captions leave no room for the padding in a small window.
-            let width = (metrics.button).min(Px((right - margin + related).0 / count) - related);
-            for (rect, from_right) in layout.buttons.iter_mut().zip((1..=count).rev()) {
-                let x = if from_right == count {
-                    margin
-                } else {
-                    right - Px(from_right * (width + related).0) + related
-                };
-                *rect = Rect {
-                    width,
-                    ..button_at(x, bottom)
-                };
-            }
-            let facts_bottom = bottom - button - if low { related } else { group };
-            let lines = if low { 2 } else { 4 };
-            let facts_top = facts_bottom - Px(line.0 * lines);
-            layout.place_facts(facts_top, right, metrics, low);
-            layout.queue = Rect {
-                x: margin,
-                y: top,
-                width: right - margin,
-                height: (facts_top - related - top).max(Px(0)),
+        if parts.lines > 0 {
+            let wide = Metrics {
+                amount: metrics.amount.max(parts.amount),
+                ..*metrics
             };
+            let rows = parts.lines.min(layout.progress.len());
+            let area = rect(margin, y + space.group, right - margin, Px(0));
+            y = layout.place_progress(area, rows, &wide, space);
+        }
+        let top = y + space.group;
+        let Some(tab) = parts.tab else {
             return layout;
-        }
-        let footer = Px(line.0 * 2);
-        let lists = Rect {
-            x: margin,
-            y: top,
-            width: if narrow {
-                px(Dip(264))
-            } else {
-                Px(client.width.0 * 26 / 100)
-                    .max(px(Dip(290)))
-                    .min(px(Dip(340)))
-            },
-            height: (bottom - footer.max(button) - related - top).max(Px(0)),
         };
-        layout.groups = lists;
-        layout.files = Rect {
-            x: lists.right() + related,
-            width: (right - lists.right() - related).max(Px(0)),
-            ..lists
+
+        let button = button_height(metrics.font, metrics.dpi);
+        let button_top = client.height - margin - button;
+        let count = Px(layout.buttons.len() as i32);
+        // Long captions leave no room for the padding in a small window.
+        let fit = Px((right - margin + px(RELATED)).0 / count.0) - px(RELATED);
+        let width = metrics.button.max(px(BUTTON)).min(fit);
+        let from_right = |at: usize| {
+            let places = Px((width + px(RELATED)).0 * (at as i32 + 1));
+            rect(right - places + px(RELATED), button_top, width, button)
         };
-        let count = layout.actions.len() as i32;
-        // In a small window the footer keeps a third of the row.
-        let room = Px((right - margin).0 * 2 / 3 + related.0);
-        let width = (metrics.button).min(Px(room.0 / count) - related);
-        for (rect, from_right) in layout.actions.iter_mut().zip((1..=count).rev()) {
-            *rect = Rect {
-                width,
-                ..button_at(
-                    right - Px(from_right * (width + related).0) + related,
-                    centred(bottom - footer, footer, button) + button,
-                )
-            };
-        }
-        for (at, rect) in layout.footer.iter_mut().enumerate() {
-            *rect = Rect {
-                x: margin,
-                y: bottom - footer + Px(line.0 * i32::try_from(at).unwrap_or(0)),
-                width: (layout.actions[0].x - group - margin).max(Px(0)),
-                height: line,
-            };
+
+        layout.tabs = rect(margin, top, right - margin, button_top - space.inside - top);
+        let frame = px(FRAME);
+        layout.page = rect(
+            margin + frame,
+            top + metrics.strip,
+            layout.tabs.width - frame - frame,
+            layout.tabs.height - metrics.strip - frame,
+        );
+        if tab == Tab::Failures {
+            let count = layout.actions.len();
+            for (at, place) in layout.actions.iter_mut().enumerate() {
+                *place = from_right(count - 1 - at);
+            }
+            let end = layout.actions[0].x - space.group;
+            layout.footer = rect(
+                margin,
+                button_top + half(button - space.line),
+                end - margin,
+                space.line,
+            );
+            layout.place_lists(parts.is_grouped, metrics, space);
+        } else {
+            let count = layout.buttons.len();
+            for (at, place) in layout.buttons.iter_mut().enumerate() {
+                *place = from_right(count - 1 - at);
+            }
+            layout.buttons[0].x = margin;
+            layout.place_operations(tab, metrics, space);
         }
         layout
     }
 
-    /// Whether a window of `client` has no room for the Operation column.
-    pub(crate) fn is_narrow(client: Size, dpi: Dpi) -> bool {
-        client.width < NARROW.to_px(dpi)
+    /// Whether a window of `client` gets less spacing, fewer lines and no
+    /// Operation column.
+    pub(crate) fn is_small(client: Size, dpi: Dpi) -> bool {
+        client.width < Dip(900).to_px(dpi) || client.height < Dip(600).to_px(dpi)
     }
 
-    /// Whether a window of `client` has room for fewer lines.
-    pub(super) fn is_low(client: Size, dpi: Dpi) -> bool {
-        client.height < LOW.to_px(dpi)
-    }
-
-    /// Places the progress from `top` on, and returns where it ends.
-    fn place_progress(&mut self, top: Px, right: Px, metrics: &Metrics, parts: Parts) -> Px {
+    /// The outcome and what stands beside it share one baseline.
+    fn place_head(&mut self, right: Px, metrics: &Metrics, parts: Parts, space: Space) {
         let px = |dip: Dip| dip.to_px(metrics.dpi);
-        let (margin, gap, group) = (px(MARGIN), px(RELATED), px(GROUP));
-        let line = metrics.font + px(LINE_PADDING);
-        let next = line + px(LINE_GAP);
-        let rows = [top, top + next, top + next + next];
-        let line_at = |x: Px, y: Px, width: Px| Rect {
-            x,
-            y,
-            width: width.max(Px(0)),
-            height: line,
+        let (top, head) = (space.inside, px(HEAD));
+        // The arrow has room around it, so the picture itself starts at the
+        // margin.
+        self.back = rect(space.margin - px(Dip(6)), top, head, head);
+        let outcome_top = top + half(head - metrics.outcome_font);
+        // Of a line of Segoe UI, 81 % stand above the baseline.
+        let y = outcome_top + percent(metrics.outcome_font - metrics.font, 81);
+        let line = |x: Px, width: Px| rect(x, y, width, space.line);
+        let outcome = self.back.right() + px(icon::GAP);
+        // The gap after what the work came to, when it came to something.
+        let gap = if parts.outcome > Px(0) {
+            px(Dip(12))
+        } else {
+            Px(0)
         };
-        let bar_at = |x: Px, y: Px, width: Px, height: Dip| Rect {
-            y: y + Px((line - px(height)).0 / 2),
-            height: px(height),
-            ..line_at(x, y, width)
-        };
-        let mut left = margin;
-        if parts.whole {
-            let end = margin + Px((right - margin).0 * 38 / 100);
-            let amount = line_at(end - metrics.amount, rows[0], metrics.amount);
-            let share = line_at(amount.x - gap - metrics.share, rows[0], metrics.share);
-            self.whole = LineRects {
-                name: line_at(margin, rows[0], share.x - gap - margin),
-                bar: bar_at(margin, rows[1], end - margin, WHOLE_BAR),
-                share,
-                amount,
+        let mut end = right;
+        if let Some(silent) = parts.silent {
+            self.link = line(right - silent.link, silent.link);
+            let end_of_text = self.link.x - px(RELATED);
+            let room = end_of_text - outcome;
+            let said = parts.outcome + gap + parts.counts;
+            self.is_brief = said + space.group + silent.warning > room;
+            let text = if self.is_brief {
+                // The counts keep a third of the room.
+                silent.brief.min(percent(room, 66))
+            } else {
+                silent.warning
             };
-            let link = parts.link.min(Px((end - margin).0 / 2));
-            self.link = line_at(end - link, rows[2], link);
-            self.warning = line_at(margin, rows[2], self.link.x - gap - margin);
-            self.divider = Rect {
-                x: end + group,
-                y: top,
-                width: Px(1),
-                height: rows[2] + line - top,
-            };
-            left = end + group + group;
+            self.silent = line(end_of_text - text, text);
+            end = self.silent.x - space.group;
         }
-        let speed = parts.speed.min(Px((right - left).0 / 2));
-        self.speed = line_at(right - speed, rows[0], speed);
-        self.activity = line_at(left, rows[0], self.speed.x - gap - left);
-        let measured = |y: Px| {
-            let amount = line_at(right - metrics.amount, y, metrics.amount);
-            let share = line_at(amount.x - gap - metrics.share, y, metrics.share);
-            let name = line_at(left, y, Px((right - left).0 * 27 / 100));
-            let bar = name.right() + gap;
-            LineRects {
-                name,
-                bar: bar_at(bar, y, share.x - gap - bar, BAR),
-                share,
-                amount,
-            }
-        };
-        self.operation = measured(rows[1]);
-        self.file = measured(rows[2]);
-        rows[2] + line
+        let width = parts.outcome.min(end - outcome);
+        self.outcome = rect(outcome, outcome_top, width, metrics.outcome_font);
+        let counts = self.outcome.right() + gap;
+        self.counts = line(counts, end - counts);
     }
 
-    /// Places the facts from `top` on: two columns of four, or in a low
-    /// window two lines, without the folders, which the queue's columns show.
-    fn place_facts(&mut self, top: Px, right: Px, metrics: &Metrics, low: bool) {
-        let px = |dip: Dip| dip.to_px(metrics.dpi);
-        let (margin, gap, group) = (px(MARGIN), px(RELATED), px(GROUP));
-        let line = metrics.font + px(LINE_PADDING);
-        let width = right - margin;
-        let fact = |x: Px, end: Px, at: i32, label: Px| {
-            let y = top + Px(line.0 * at);
-            let rect = |x: Px, width: Px| Rect {
-                x,
-                y,
-                width: width.max(Px(0)),
-                height: line,
-            };
-            let value = x + label + gap;
-            let share = value + metrics.size + gap;
-            let of = share + metrics.share + gap;
-            Fact {
-                label: rect(x, label),
-                value: rect(value, end - value),
-                parts: [
-                    rect(value, metrics.size),
-                    rect(share, metrics.share),
-                    rect(of, end - of),
-                ],
-            }
+    /// Places `rows` rows of progress from the top of `area` on, and returns
+    /// where they end. They keep their places also while one is empty.
+    fn place_progress(&mut self, area: Rect, rows: usize, metrics: &Metrics, space: Space) -> Px {
+        let (margin, right, gap) = (area.x, area.right(), space.inside);
+        let half_note = metrics.note - metrics.speed - gap;
+        let time = metrics.time.max(half_note);
+        // The bars start under the edge of a drive card.
+        let is_wide = right - margin > Dip(1400).to_px(metrics.dpi);
+        let name = if self.is_small || self.drives.cards == 0 {
+            Dip(212).to_px(metrics.dpi)
+        } else {
+            self.drives.place(if is_wide { 2 } else { 1 }).x - margin - gap
         };
-        let [left_label, right_label] = metrics.labels;
-        if low {
-            // A size, its share and what it is a share of need more room than
-            // the names, which are cut.
-            let names = Px((width.0 - 2 * group.0) * 28 / 100);
-            let sizes = Px((width.0 - 2 * group.0 - names.0) / 2);
-            let widths = [names, sizes, sizes];
-            let columns = [margin, margin + names + group, right - sizes];
-            for (at, column, line) in [(0, 0, 0), (3, 0, 1)] {
-                let x = columns[column];
-                self.facts[0][at] = fact(x, x + widths[column], line, left_label);
-            }
-            for (at, column, line) in [(0, 1, 0), (1, 1, 1), (2, 2, 0), (3, 2, 1)] {
-                let x = columns[column];
-                self.facts[1][at] = fact(x, x + widths[column], line, right_label);
-            }
+        let mut y = area.y;
+        for row in &mut self.progress[..rows] {
+            let line = |x: Px, width: Px| rect(x, y, width, space.line);
+            let time = line(right - time, time);
+            let speed = line(time.x - gap - metrics.speed, metrics.speed);
+            let amount = line(speed.x - gap - metrics.amount, metrics.amount);
+            let share = line(amount.x - gap - metrics.share, metrics.share);
+            let bar = margin + name + gap;
+            let height = Dip(12).to_px(metrics.dpi);
+            *row = LineRects {
+                name: line(margin, name),
+                bar: rect(
+                    bar,
+                    y + half(space.line - height),
+                    share.x - gap - bar,
+                    height,
+                ),
+                share,
+                amount,
+                speed,
+                time,
+                note: line(speed.x, right - speed.x),
+            };
+            y = y + space.line + space.line_gap;
+        }
+        y - space.line_gap
+    }
+
+    /// Places a list of operations and the facts under it.
+    fn place_operations(&mut self, tab: Tab, metrics: &Metrics, space: Space) {
+        let px = |dip: Dip| dip.to_px(metrics.dpi);
+        let page = self.page;
+        let list_at = |height: Px| {
+            let (side, top) = (px(Dip(6)), px(Dip(4)));
+            rect(
+                page.x + side,
+                page.y + top,
+                page.width - side - side,
+                height - top,
+            )
+        };
+        let mut lines = if tab == Tab::Deletes { 1 } else { 4 };
+        // The columns also show the two folders.
+        if lines == 4 && page.height - space.facts(lines) < px(LIST) {
+            lines = 2;
+        }
+        let height = space.facts(lines);
+        self.queue = list_at(page.height - height);
+        let top = self.place_rule(height);
+        self.place_facts(lines, top + space.inside, metrics, space);
+    }
+
+    /// Places the line above the facts, which take `height` at the bottom of
+    /// the tab's page, and returns where it stands.
+    fn place_rule(&mut self, height: Px) -> Px {
+        let top = self.page.bottom() - height;
+        self.rule = rect(self.page.x, top, self.page.width, Px(1));
+        top
+    }
+
+    fn place_facts(&mut self, lines: i32, top: Px, metrics: &Metrics, space: Space) {
+        let px = |dip: Dip| dip.to_px(metrics.dpi);
+        let gap = px(RELATED);
+        let left = self.page.x + px(Dip(12));
+        let right = self.page.right() - px(Dip(12));
+        let labels = metrics.labels;
+        let rows = FactRows {
+            top,
+            line: space.line,
+            metrics,
+        };
+        let fact = |x: Px, end: Px, row: i32, label: Px| rows.place(x, end, row, label);
+        // Not under a column of the list, whose widths follow its rows.
+        let middle = self.page.x + half(self.page.width);
+        let end = middle - space.group;
+        let mut place = |place: Place, rects: FactRects| self.facts[place as usize] = rects;
+        if lines == 1 {
+            place(Place::Last, fact(left, end, 0, labels.left));
+            place(Place::Done, fact(middle, right, 0, labels.right));
             return;
         }
-        let half = Px((width - group).0 / 2);
-        for at in 0..4 {
-            let line = i32::try_from(at).unwrap_or(0);
-            self.facts[0][at] = fact(margin, margin + half, line, left_label);
-            self.facts[1][at] = fact(right - half, right, line, right_label);
+        if !self.is_small {
+            place(Place::Operation, fact(left, end, 0, labels.left));
+            place(Place::From, fact(left, end, 1, labels.left));
+            place(Place::To, fact(left, end, 2, labels.left));
+            place(Place::Last, fact(left, end, 3, labels.left));
+            place(Place::Rule, fact(middle, right, 0, labels.right));
+            place(Place::Replaces, fact(middle, right, 1, labels.right));
+            place(Place::Uses, fact(middle, right, 2, labels.right));
+            place(Place::Done, fact(middle, right, 3, labels.right));
+            return;
         }
+        // "of 13.9 GB" is a little wider than a size.
+        let of = metrics.size + px(Dip(20));
+        let sizes = right - (labels.sizes + metrics.size + metrics.share + of) - Px(gap.0 * 3);
+        let rule = sizes - space.group - (labels.rule + gap + metrics.rule);
+        let end = rule - space.group;
+        place(Place::Operation, fact(left, end, 0, labels.left));
+        if lines == 2 {
+            place(Place::Last, fact(left, end, 1, labels.left));
+        } else {
+            place(Place::Items, fact(left, end, 1, labels.left));
+            place(Place::From, fact(left, end, 2, labels.left));
+            place(Place::To, fact(left, end, 3, labels.left));
+            place(Place::Last, fact(rule, right, 2, labels.rule));
+        }
+        place(Place::Rule, fact(rule, sizes - space.group, 0, labels.rule));
+        place(
+            Place::Replaces,
+            fact(rule, sizes - space.group, 1, labels.rule),
+        );
+        place(Place::Uses, fact(sizes, right, 0, labels.sizes));
+        place(Place::Done, fact(sizes, right, 1, labels.sizes));
     }
 
-    /// The widths of the queue's columns: the last three hold sizes and
-    /// times, and the names share the rest.
-    pub(crate) fn queue_columns(&self, metrics: &Metrics) -> [Px; 7] {
+    /// Places the choice of the groups and Find, and returns where the lists
+    /// under them start.
+    fn place_grouping(&mut self, metrics: &Metrics, space: Space) -> Px {
         let px = |dip: Dip| dip.to_px(metrics.dpi);
-        let number = metrics.size + px(Dip(16));
-        let drive = px(Dip(64));
-        let rest = (self.queue.width - px(SCROLL_BAR) - drive - Px(number.0 * 3)).max(Px(0));
-        let part = |percent: i32| Px(rest.0 * percent / 100);
-        [part(36), drive, part(28), part(36), number, number, number]
+        let page = self.page;
+        let (left, right) = (page.x + px(Dip(12)), page.right() - px(Dip(12)));
+        let row = box_height(metrics.font, metrics.dpi);
+        let top = page.y + space.inside;
+        let mut x = left;
+        for (place, width) in self.group_by.iter_mut().zip(metrics.group_by) {
+            *place = rect(x, top + half(row - space.line), width, space.line);
+            x = place.right() + px(Dip(16));
+        }
+        // A label's text stands at its top, an option's in its middle.
+        let [label, ..] = &mut self.group_by;
+        label.y = top + half(row - metrics.font);
+        label.height = metrics.font;
+        let find = px(FIND).min(right - x);
+        self.find = rect(right - find, top, find, row);
+        top + row + px(Dip(if self.is_small { 4 } else { 8 }))
+    }
+
+    /// Places the files, the groups beside them when `is_grouped`, what helps
+    /// and the facts.
+    fn place_lists(&mut self, is_grouped: bool, metrics: &Metrics, space: Space) {
+        let px = |dip: Dip| dip.to_px(metrics.dpi);
+        let page = self.page;
+        let top = if is_grouped {
+            self.place_grouping(metrics, space)
+        } else {
+            page.y + px(Dip(4))
+        };
+        // What helps stands over the facts, a little apart from them.
+        let below = |rows: i32| space.facts(rows + 1) + Px(space.line_gap.0 * rows.min(1));
+        let room = page.bottom() - top;
+        let rows = (FILE_FACTS.into_iter())
+            .find(|&rows| room - below(rows) >= px(LIST))
+            .unwrap_or_default();
+        let height = room - below(rows);
+        let side = px(Dip(6));
+        let mut files = page.x + side;
+        if is_grouped {
+            let groups = (metrics.reason + metrics.count + px(Dip(86)))
+                .max(px(Dip(if self.is_small { 216 } else { 280 })));
+            self.groups = rect(files, top, groups, height);
+            self.split = rect(self.groups.right(), top, Px(1), height);
+            files = self.split.right() + side;
+        }
+        self.files = rect(files, top, page.right() - side - files, height);
+        let inside = px(Dip(12));
+        let advice = self.place_rule(below(rows)) + space.inside;
+        self.advice = rect(
+            page.x + inside,
+            advice,
+            page.width - inside - inside,
+            space.line,
+        );
+        let facts = self.advice.bottom() + space.line_gap;
+        self.place_file_facts(rows, facts, metrics, space);
+    }
+
+    /// Places `rows` rows of facts under the lists of Failures: the operation
+    /// at the left, and its rule and result at the right.
+    fn place_file_facts(&mut self, rows: i32, top: Px, metrics: &Metrics, space: Space) {
+        let inside = Dip(12).to_px(metrics.dpi);
+        let (left, right) = (self.page.x + inside, self.page.right() - inside);
+        // The rule and the result need their room more than a folder, whose
+        // tip has all of it.
+        let share = if self.is_small { 40 } else { 50 };
+        let middle = left + percent(right - left, share);
+        let places = FactRows {
+            top,
+            line: space.line,
+            metrics,
+        };
+        let end = middle - space.group;
+        for (row, place) in (0..rows).zip([Place::Operation, Place::From, Place::To]) {
+            self.facts[place as usize] = places.place(left, end, row, metrics.labels.left);
+        }
+        for (row, place) in (0..rows).zip([Place::Rule, Place::Done]) {
+            self.facts[place as usize] = places.place(middle, right, row, metrics.labels.files);
+        }
     }
 }
 
@@ -388,19 +573,34 @@ pub(super) mod tests {
         Metrics {
             dpi,
             font: px(15),
-            title_font: px(20),
-            title: px(110),
+            outcome_font: px(27),
             share: px(32),
-            size: px(60),
-            amount: px(125),
-            labels: [px(70), px(80)],
-            // "Ejecutar primero", the widest caption of the languages.
+            amount: px(132),
+            speed: px(78),
+            time: px(66),
+            note: px(150),
+            size: px(52),
+            labels: Labels {
+                left: px(84),
+                right: px(110),
+                rule: px(110),
+                sizes: px(48),
+                files: px(96),
+            },
+            rule: px(130),
+            group_by: [px(70), px(70), px(60)],
+            reason: px(100),
+            count: px(56),
+            strip: px(30),
+            tab: px(140),
+            // "Alles stoppen", one of the widest captions of the languages.
             button: px(130),
             drive: DriveMetrics {
                 name: px(36),
                 number: px(44),
                 // "MB/sn", the widest unit of the languages.
                 unit: px(34),
+                peak: px(46),
                 badge: px(32),
             },
         }
@@ -413,49 +613,67 @@ pub(super) mod tests {
         for dpi in [96, 144, 192] {
             let metrics = metrics(dpi);
             let px = |n| Dip(n).to_px(metrics.dpi);
-            for (width, height) in [(760, 420), (760, 700), (1100, 590), (1600, 1000)] {
+            for (width, height) in [(760, 420), (760, 700), (1100, 640), (1600, 1000)] {
                 let client = Size {
                     width: px(width),
                     height: px(height),
                 };
-                for tab in [Tab::Queue, Tab::Reasons] {
+                let shown = (Tab::ALL.into_iter()).map(|tab| (tab, true));
+                for (tab, is_grouped) in shown.chain([(Tab::Failures, false)]) {
                     let parts = Parts {
-                        tab,
+                        tab: Some(tab),
+                        is_grouped,
                         drives: 9,
-                        progress: true,
-                        whole: true,
-                        link: px(90),
-                        speed: px(130),
+                        lines: 3,
+                        amount: px(180),
+                        // "Finished with 1 failure" and its icon.
+                        outcome: px(235),
+                        counts: px(210),
+                        silent: Some(SilentParts {
+                            warning: px(340),
+                            brief: px(130),
+                            link: px(90),
+                        }),
                     };
                     let l = Layout::compute(client, &metrics, parts);
-                    let mut placed = vec![l.back, l.title, l.counts, l.warning, l.link];
-                    placed.extend([l.divider, l.activity, l.speed, l.tabs]);
+                    let mut placed = vec![l.back, l.outcome, l.counts];
+                    placed.extend([l.silent, l.link]);
                     let last = l.drives.cards;
                     placed.extend((last < parts.drives).then(|| l.drives.place(last)));
                     // A server with a long name and many letters.
                     let title = [px(90), px(62)];
                     for at in 0..last {
                         let card = l.drives.card(at, &metrics, title);
-                        placed.extend(card.edges);
                         placed.extend([card.name, card.letters, card.arrow]);
-                        placed.extend(card.lines[0]);
-                        placed.extend(card.lines[1].iter().filter(|_| !l.drives.low));
+                        let shown = if l.drives.low { 1 } else { 2 };
+                        placed.extend(
+                            (card.lines[..shown].iter().flatten()).filter(|r| r.width > Px(0)),
+                        );
                         placed.extend((card.badge.width > Px(0)).then_some(card.badge));
                     }
-                    for line in [l.whole, l.operation, l.file] {
+                    for line in l.progress {
                         placed.extend([line.name, line.bar, line.share, line.amount]);
+                        placed.extend([line.speed, line.time]);
                     }
-                    if tab == Tab::Queue {
+                    placed.push(Rect {
+                        height: metrics.strip,
+                        ..l.tabs
+                    });
+                    let facts = || l.facts.iter().filter(|fact| fact.label.width > Px(0));
+                    placed.push(l.rule);
+                    placed.extend(facts().map(|fact| fact.label));
+                    if tab == Tab::Failures {
+                        if is_grouped {
+                            placed.extend(l.group_by);
+                            placed.extend([l.find, l.groups, l.split]);
+                        }
+                        placed.extend([l.files, l.advice, l.footer]);
+                        placed.extend(l.actions);
+                        placed.extend(facts().map(|fact| fact.value));
+                    } else {
                         placed.push(l.queue);
                         placed.extend(l.buttons);
-                        for fact in l.facts.iter().flatten().filter(|f| f.label.width > Px(0)) {
-                            placed.push(fact.label);
-                            placed.extend(fact.parts);
-                        }
-                    } else {
-                        placed.extend([l.find, l.groups, l.files]);
-                        placed.extend(l.actions);
-                        placed.extend(l.footer);
+                        placed.extend(facts().flat_map(|fact| fact.parts));
                     }
                     for (at, a) in placed.iter().enumerate() {
                         assert!(
@@ -474,8 +692,12 @@ pub(super) mod tests {
                             assert!(apart, "{at} {a:?} covers {b:?} in {client:?} at {dpi}");
                         }
                     }
-                    let list = if tab == Tab::Queue { l.queue } else { l.files };
-                    assert!(list.height >= px(110), "{list:?} in {client:?} at {dpi}");
+                    // Three rows under a header, also below Group by.
+                    let (list, least) = match tab {
+                        Tab::Failures => (l.files, px(90)),
+                        Tab::Queue | Tab::Deletes => (l.queue, px(100)),
+                    };
+                    assert!(list.height >= least, "{list:?} in {client:?} at {dpi}");
                 }
             }
         }

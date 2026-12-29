@@ -4,10 +4,10 @@ use crate::core::layout::{self, Px};
 use crate::win::dark::{StatusColours, brush, status_colours};
 use crate::win::gdi::{Font, TextMeter, draw_text, glyph_icon, icons_shown, paint_buffered};
 use crate::win::{Hwnd, wide};
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FillRect, HDC,
-    HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WindowFromDC,
+    HGDIOBJ, ScreenToClient, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WindowFromDC,
 };
 use windows::Win32::UI::Controls::{
     NMHDR, SB_GETICON, SB_GETPARTS, SB_GETRECT, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_GETTIPTEXTW,
@@ -16,10 +16,11 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DI_NORMAL, DrawIconEx, GWL_STYLE, GetParent, GetWindowLongPtrW, GetWindowRect, HICON, IsChild,
-    PRF_CLIENT, SendMessageW, SetWindowLongPtrW, WM_COMMAND, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
-    WM_ERASEBKGND, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WS_CLIPCHILDREN,
-    WS_EX_CONTROLPARENT, WS_THICKFRAME,
+    CWP_SKIPINVISIBLE, ChildWindowFromPointEx, DI_NORMAL, DrawIconEx, GWL_STYLE, GetCursorPos,
+    GetParent, GetWindowLongPtrW, GetWindowRect, HICON, IDC_HAND, IsChild, LoadCursorW, PRF_CLIENT,
+    SendMessageW, SetCursor, SetWindowLongPtrW, WM_COMMAND, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
+    WM_ERASEBKGND, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SETCURSOR, WM_SIZE,
+    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_THICKFRAME,
 };
 
 /// The status bar, which sizes itself to its font at the window's bottom.
@@ -315,11 +316,26 @@ impl StatusBar {
     }
 }
 
+/// Whether the pointer is over a link of `bar` that shows. The links let the
+/// mouse through, so the bar gets their clicks and shows their tooltips.
+fn link_at_pointer(bar: HWND) -> bool {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a local that the calls fill in, and the bar is a
+    // window of this thread.
+    let child = unsafe {
+        if GetCursorPos(&mut point).is_err() || !ScreenToClient(bar, &mut point).as_bool() {
+            return false;
+        }
+        ChildWindowFromPointEx(bar, point, CWP_SKIPINVISIBLE)
+    };
+    Hwnd(child).is_class("SysLink")
+}
+
 /// The procedure of the status bar, before its own: it passes the
 /// notifications of the controls in its parts to its parent, which handles
 /// them as its own controls', answers their colour requests while dark, has
-/// the bar draw the ground that a toolbar in a part asks for, and paints the
-/// bar where Windows has no dark one.
+/// the bar draw the ground that a toolbar in a part asks for, shows the hand
+/// over a link, and paints the bar where Windows has no dark one.
 unsafe extern "system" fn status_bar_procedure(
     hwnd: HWND,
     msg: u32,
@@ -374,6 +390,14 @@ unsafe extern "system" fn status_bar_procedure(
                 crate::win::dark::answer(msg, wparam, lparam, crate::win::dark::Ground::Status)
             {
                 return answer;
+            }
+        }
+        WM_SETCURSOR if link_at_pointer(hwnd) => {
+            // SAFETY: a predefined cursor, which is never destroyed.
+            if let Ok(hand) = unsafe { LoadCursorW(None, IDC_HAND) } {
+                // SAFETY: as above.
+                unsafe { SetCursor(Some(hand)) };
+                return LRESULT(1);
             }
         }
         _ if forwarded => {

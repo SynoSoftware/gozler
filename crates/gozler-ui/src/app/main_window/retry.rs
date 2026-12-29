@@ -5,7 +5,7 @@
 use super::{Hwnd, MainWindow, ModalStep, Words, win};
 use crate::app::work::unlock::{Asker, Search};
 use crate::core::captions::Question;
-use crate::core::file_operations::retries::{Chosen, Retrial};
+use crate::core::file_operations::retries::{Chosen, Press, Retrial};
 use crate::core::unlock::{Asked, Purpose};
 use crate::core::work::Retirement;
 use gozler_fileops::Retry;
@@ -29,46 +29,48 @@ impl MainWindow {
 
     /// Goes on with the press whose files are known now.
     pub(super) fn take_retrial(&self, hwnd: Hwnd) {
-        let retrial = self.created().work.borrow_mut().retry.take();
-        let Some(retrial) = retrial else {
+        let press = self.created().work.borrow_mut().retry.take();
+        let Some(press) = press else {
             return;
         };
         let question = {
             let (model, numbers) = (self.model.borrow(), self.numbers.borrow());
-            retrial.question(&Words {
+            press.question(&Words {
                 strings: model.strings(),
                 numbers: &*numbers,
                 windows: &|code| win::error_text(&std::io::Error::from_raw_os_error(code as i32)),
             })
         };
         match question {
-            Some(question) => self.defer(hwnd, ModalStep::Retry(retrial, question)),
-            None => self.start_retry(retrial),
+            Some(question) => self.defer(hwnd, ModalStep::Retry(press, question)),
+            None => self.start_retry(press),
         }
     }
 
-    pub(super) fn ask_retry(&self, hwnd: Hwnd, retrial: Arc<Retrial>, question: &Question) {
+    pub(super) fn ask_retry(&self, hwnd: Hwnd, press: Press, question: &Question) {
         if win::dialog::ask(hwnd, question) {
-            return self.start_retry(retrial);
+            return self.start_retry(press);
         }
-        let files = usize::try_from(retrial.count()).unwrap_or(usize::MAX);
+        let files = usize::try_from(press.count()).unwrap_or(usize::MAX);
         let mut retired = Retirement::default();
-        retired.push(retrial, files);
+        retired.push(press, files);
         self.created().work.borrow_mut().retire(retired);
     }
 
-    /// Runs `retrial` again. When a program can hold some of its files, the
-    /// search for those programs comes first, and [`MainWindow::unlock`] goes
-    /// on from its answer.
-    fn start_retry(&self, retrial: Arc<Retrial>) {
-        if retrial.held().len() == 0 {
-            return self.run_retry(retrial, HashSet::new());
+    /// Runs the files of `press` again. Those that a program can hold wait for
+    /// the search for that program, and [`MainWindow::unlock`] goes on with them
+    /// from its answer.
+    fn start_retry(&self, Press { free, held, .. }: Press) {
+        if free.count() > 0 {
+            self.run_retry(free, HashSet::new());
         }
-        self.created().work.borrow_mut().unlock.search(Search {
-            asker: Asker::Retry,
-            purpose: Purpose::Retry(Arc::clone(&retrial)),
-            asked: Asked::Retry(retrial),
-        });
+        if held.count() > 0 {
+            self.created().work.borrow_mut().unlock.search(Search {
+                asker: Asker::Retry,
+                purpose: Purpose::Retry(Arc::clone(&held)),
+                asked: Asked::Retry(held),
+            });
+        }
     }
 
     /// Hands the files of `retrial` to the queue, except those at `kept`.

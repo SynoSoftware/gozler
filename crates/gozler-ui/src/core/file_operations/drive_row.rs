@@ -23,6 +23,8 @@ pub(crate) struct DriveMetrics {
     pub(crate) number: Px,
     /// The wider unit.
     pub(crate) unit: Px,
+    /// "of peak", after a percentage.
+    pub(crate) peak: Px,
     /// The square badge; 0 while icons are hidden.
     pub(crate) badge: Px,
 }
@@ -30,15 +32,17 @@ pub(crate) struct DriveMetrics {
 /// Where a card shows what. One that has no place has no width.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CardRects {
-    pub(crate) edges: [Rect; 4],
+    /// The frame, and the card inside it.
+    pub(crate) frame: [Rect; 2],
     pub(crate) badge: Rect,
     pub(crate) name: Rect,
     pub(crate) letters: Rect,
     pub(crate) arrow: Rect,
     /// In place of the numbers.
     pub(crate) word: Rect,
-    /// The number, its unit and the percentage of both lines.
-    pub(crate) lines: [[Rect; 3]; 2],
+    /// The number, its unit, the percentage and "of peak" of both lines. The
+    /// last has no place in a narrow card.
+    pub(crate) lines: [[Rect; 4]; 2],
 }
 
 /// The row of the drive cards: places of one size, from the left.
@@ -59,12 +63,8 @@ impl DriveRow {
     /// at most as wide, in a window of `client`.
     pub(crate) fn new(drives: usize, area: Rect, metrics: &Metrics, client: Size) -> DriveRow {
         let px = |dip: Dip| dip.to_px(metrics.dpi);
-        let low = Layout::is_low(client, metrics.dpi);
-        let (gap, padding) = if Layout::is_narrow(client, metrics.dpi) {
-            (px(Dip(6)), px(Dip(6)))
-        } else {
-            (px(RELATED), px(Dip(9)))
-        };
+        let low = Layout::is_small(client, metrics.dpi);
+        let (gap, padding) = (px(RELATED), px(RELATED));
         let numbers = metrics.drive.number + metrics.drive.unit + metrics.share;
         let narrowest = px(NARROWEST).max(numbers + Px(2 * (padding.0 + px(icon::GAP).0)));
         let fit = usize::try_from((area.width + gap).0 / (narrowest + gap).0).unwrap_or(0);
@@ -74,7 +74,7 @@ impl DriveRow {
         let height = if low {
             head + line + px(Dip(8))
         } else {
-            head + line + line + px(Dip(10))
+            head + line + line + px(Dip(16))
         };
         let count = i32::try_from(places).unwrap_or(1).max(1);
         let width = Px((area.width + gap).0 / count) - gap;
@@ -103,31 +103,16 @@ impl DriveRow {
         }
     }
 
-    /// The lines around the card at `place`.
-    pub(crate) fn edges(place: Rect) -> [Rect; 4] {
+    /// The frame of the card at `place`, and the card inside it.
+    pub(crate) fn frame(place: Rect) -> [Rect; 2] {
         let one = Px(1);
-        let across = Rect {
-            height: one,
-            ..place
-        };
-        let down = Rect {
+        let inside = Rect {
+            x: place.x + one,
             y: place.y + one,
-            width: one,
+            width: place.width - one - one,
             height: place.height - one - one,
-            ..place
         };
-        [
-            across,
-            Rect {
-                y: place.bottom() - one,
-                ..across
-            },
-            down,
-            Rect {
-                x: place.right() - one,
-                ..down
-            },
-        ]
+        [place, inside]
     }
 
     /// The parts of the card at the place `at`. `title` holds the widths of
@@ -138,7 +123,7 @@ impl DriveRow {
         let [head, line] = heights(metrics);
         let right = place.right() - self.padding;
         let mut left = place.x + self.padding;
-        let top = place.y + px(Dip(if self.low { 4 } else { 5 }));
+        let top = place.y + px(Dip(if self.low { 4 } else { 8 }));
         let mut badge = Rect::default();
         let side = metrics.drive.badge;
         if side > Px(0) && right - left > px(BADGE_ROOM) {
@@ -172,7 +157,11 @@ impl DriveRow {
             (name.min(room), Px(0))
         };
 
-        let mut lines = [[Rect::default(); 3]; 2];
+        let texts = metrics.drive.number + px(icon::GAP) + metrics.drive.unit + metrics.share;
+        let peak = Some(metrics.drive.peak)
+            .filter(|peak| texts + px(RELATED) + *peak <= right - left)
+            .unwrap_or_default();
+        let mut lines = [[Rect::default(); 4]; 2];
         let shown = if self.low { 1 } else { 2 };
         let mut y = top + head;
         for rects in lines.iter_mut().take(shown) {
@@ -181,12 +170,13 @@ impl DriveRow {
             *rects = [
                 number,
                 unit,
-                part(right - metrics.share, y, metrics.share, line),
+                part(right - peak - metrics.share, y, metrics.share, line),
+                part(right - peak, y, peak, line),
             ];
             y = y + line;
         }
         CardRects {
-            edges: DriveRow::edges(place),
+            frame: DriveRow::frame(place),
             badge,
             name: part(left, top, name, head),
             letters: part(left + name + px(SPACE), top, letters, head),

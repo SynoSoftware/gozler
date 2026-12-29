@@ -10,12 +10,20 @@ prototype **Overview**, `process/version.html?idea=tabs&layout=overview` under
 `crates/gozler-ui/prototypes/transfers/`:
 
 - the page: `process/idea-tabs.js` and `idea-tabs.css`
-- the two Failed tabs: `process/astra.js` and `astra.css`
+- the lists of failed files: `process/astra.js` and `astra.css`
 - the Copy and Move dialog: `process/idea-know.js`
 - the status bar and the notification: `process/shell.js`
 - Unlock from Retry: `process/unlock.js`
 
-Its sizes, speeds and files are invented, and its code does not move to Rust.
+The owner approved a new layout of the page on 2026-12-27:
+`crates/gozler-ui/prototypes/file-operations-page.html`. It wins where the two
+differ. On the same day the owner approved
+`crates/gozler-ui/prototypes/file-operations-purpose.html`, with a tab for each
+list, which wins over both: a tab only for a list that has something, "Queue"
+named Copies and moves, and the facts under the failed files. "File operations"
+and the two sections after it in `docs/DESIGN.md` have the rules of both.
+
+Their sizes, speeds and files are invented, and their code does not move to Rust.
 `process/README.md` records what the owner rejected, with the owner's words.
 Read it before you change a text or a control.
 
@@ -27,7 +35,7 @@ asks for each commit.
 | Stage | What the person gets | Needs |
 |---|---|---|
 | 1 | "Replace older files" as the default, and the outline shield | nothing |
-| 2 | The full page: Queue, Failed by reason and Failed by folder | nothing |
+| 2 | The full page: Queue, Deletes and Failures | nothing |
 | 3 | The Copy and Move dialog that knows before | nothing; the page shows its facts once stage 2 is in |
 | 4 | Edit for a waiting copy | 2 and 3 |
 | 5 | Retry, Replace and Keep both | 2 |
@@ -61,20 +69,21 @@ Each stage is useful alone and is its own commit.
 - **A drive that does not answer** keeps its approved look: a yellow icon in
   the queue, the yellow part of the bar, and a tooltip that names the drive
   (`Batch::gap`, `Card::stuck`).
-- **Interrupted operations** keep Continue and Dismiss, now on the Queue tab.
+- **Interrupted operations** keep Continue and Dismiss, now on the Queue tab,
+  and for a delete on the Deletes tab.
 - **No dialog reports a failure** (owner, 2026-12-22: "just activate the tab").
   Delete's failure dialog goes in stage 6, because until then only it can
   delete as administrator. **Until stage 6 a failed delete shows that dialog
   and opens no page and no notification,** so it never reports twice; its files
-  are on the Failed tabs. New folder keeps its message: it is no operation of
+  are on Failures. New folder keeps its message: it is no operation of
   this page, and the person waits for it in the panel. Unlock no longer opens
   by itself after a delete or a move once stage 5 is in: Retry opens it. This
   replaces the earlier decision in `docs/DESIGN.md`, "Unlock", which changes
   with the code.
 - **The person learns of failures without looking.** Once nothing runs any
-  more, the window opens Failed by reason with the operations that failed:
-  once for the queue, not over a dialog, a menu or a rename, and after two
-  seconds without a key or a click. When the window is not in front, it shows
+  more, the window opens Failures with the operations that failed: once for
+  the queue, not over a dialog, a menu or a rename, and after two seconds
+  without a key, a click or a movement of the mouse. When the window is not in front, it shows
   a Windows notification and a red taskbar button instead, also when the page
   is open, and a click opens that tab. What fails later, while the window is
   still behind, replaces the notification with one that counts everything. The
@@ -104,11 +113,10 @@ Each stage is useful alone and is its own commit.
   malformed report loads as an operation without files. An `operations.json`
   from before still loads.
 - **A running operation says how many files failed so far,** in its row, the
-  head and the status bar, because a copy can run for hours. The engine's
-  `Running` gets one counter for it; the files themselves still come with the
-  report at the end.
+  head and the status bar, because a copy can run for hours, and Failures lists
+  them at once. The engine's `Running` has the list.
 - **Files that the dialog showed as unticked are left out, not failed.** They
-  are listed on the Failed tabs, count as "left out", and give no warning. Edit
+  are listed on Failures, count as "left out", and give no warning. Edit
   offers them again, because another folder may take them. Retry is off for one
   that is larger than the whole drive. **What the engine leaves out by itself is
   failed,** with the same reason, because nobody was told: after paste and drop,
@@ -135,7 +143,7 @@ Each stage is useful alone and is its own commit.
   newer at the destination.
 - **A move says what stays at its source** (`Reason::SourceKept`,
   `Reason::Skipped`): in the dialog before it starts, and as "not moved" in
-  the queue, the head and the status bar. The files are on the Failed tabs.
+  the queue, the head and the status bar. The files are on Failures.
 - **The dialog's facts are about the folder that the copy will use.** It
   resolves the typed path as Windows does, and knows a folder with another
   name, such as a junction, by its file ID. When that isn't known yet, the
@@ -180,34 +188,38 @@ out after the update.
 **What the person sees.** The page fills the window below the menu bar. From
 top to bottom:
 
-1. **The head.** A back arrow, the title File operations, and counts: "2
-   running · 18 waiting", or "Finished · 34 failed · 156 kept". The arrow and
+1. **The head.** A back arrow and, as the page's title, "2 running · 18
+   waiting", or "Finished" with "3 copies, 17.7 GB, none failed" after it. The
+   name File operations is only on the menu (**Owner decision**, 2026-12-28),
+   because the page also shows what failed when nothing runs. The arrow and
    Esc go back to the list that the person came from. There is no Close
    button.
 2. **The drive cards.** Stage 7 adds this row.
-3. **The progress of what works now,** never of what is selected. Right: the
-   operation with its speed and time left, its items and bar, and its file with
-   a bar. Left: the whole queue with its share, bytes and bar, only when more
-   than one operation counts or a drive does not answer. With several at work
-   it shows the selected one, otherwise the first.
-4. **Three tabs:** Queue, Failed by reason with the number that failed, and
-   Failed by folder. The head is the same on all three, so nothing moves when
-   the person changes the tab. Find stands beside them on the Failed tabs.
+3. **The progress of what works now,** in one table: the whole queue, only when
+   more than one operation counts or a drive does not answer, then the
+   operation, then its file. With several at work it shows the selected one,
+   otherwise the first. For a delete the first row is All deletes (see
+   "Deletes" below).
+4. **Three tabs:** Queue, Deletes, and Failures with the number that failed,
+   which shows only while files are listed. The head is the same on all three,
+   so nothing moves when the person changes the tab. Group by Reason or Folder
+   and Find stand in the page of Failures.
 
 View > File operations, `Ctrl+J` and a click on the status bar open and close
 it. While something runs or waits it opens on Queue, on the operation that was
-started last. When nothing does and files are listed, it opens on Failed by
-reason with their operations selected, and the progress is not shown.
+started last. When nothing does and files are listed, it opens on Failures, and
+the progress is not shown. No tab opens with a row selected.
 
 **When the last operation ends while the page is open, nothing jumps** (the
 owner called that a "dodgy render"). The progress stays as finished, with full
 bars and "Copied …", or after Cancel all with "Cancelled" and the bar where it
-was. The tab does not change. When nothing is selected, the operations that
-left files are selected. The progress goes when the page opens again.
+was. The bars stay below 100% when a file failed. The page then turns to
+Failures by the rule of "What stays". The progress goes when the page opens
+again, and the result in the head stays until the next queue starts.
 
-**A drive that does not answer** has a line under the bar of the whole queue:
-"\\nas isn't answering" with the link "32.9 GB blocked", which selects the
-operations that wait for it. The counts in the head say "1 blocked".
+**A drive that does not answer** is named at the right of the head: "\\nas isn't
+answering" with the link "32.9 GB blocked", which selects the operations that
+wait for it. The counts in the head say "1 blocked".
 
 **What goes.** The pane under the panels, its splitter and saved height, Flip,
 Maximize and Restore, and the double click on the summary. The queue's tiles
@@ -230,16 +242,16 @@ still load.
   speed (`Meter`). Before that the cell is empty: the engine keeps no speeds,
   so any number would be invented.
 - Under the list stand the facts of the selected operation, or of the one that
-  works when none is selected: two columns of four, without a bar. Left: its
-  name with its items, From, To, and Waits for or Not done. Right: Existing
+  matters most when none is selected: two columns of four, without a bar. Left:
+  its name with its items, From, To, and Waits for or Not done. Right: Existing
   files, Replaces, Uses and Done. Each fact has its own place for every
   operation, and one without a value leaves it empty.
 - The list takes several selected rows. When the selected operation ends while
   another works, nothing is selected any more. The selection never moves to
   another operation by itself, because Cancel would then stop one that the
   person did not pick.
-- With nothing selected only Pause acts on the operation that is shown. Cancel
-  all, and Cancel of several, ask first and name how many.
+- With nothing selected Pause, Continue, Retry and Clear act on the operation
+  that is shown. Cancel all, and Cancel of several, ask first and name how many.
 - Buttons: Cancel all at the left. At the right Pause, Run first, Edit, Cancel,
   Retry and Clear, all of one width. Edit comes with stage 4 and Retry with
   stage 5. Pause is Resume or Continue where that applies, and Cancel is
@@ -256,26 +268,24 @@ still load.
 - Delete cancels only what has not started, and clears what ended. It never
   stops what has started.
 
-**Failed by reason and Failed by folder.** Both have the same two lists: the
-groups at the left, the files of the selected groups at the right.
+**Failures.** It has two lists: the groups at the left, by reason or by folder,
+and the files of the selected groups at the right.
 
 - The groups are All files, then each operation with its reasons or its
   folders under it. With one operation its groups stand without it. They open
   and close with the list view's own indent and an arrow icon.
-- The files have the columns Name, Reason, Size, Folder and Operation. Reason
-  shows only when the files have several, otherwise the column is Details, such
-  as "Open in Excel". Operation shows only when they come from several, and not
-  in a window narrower than 900 px. Each file has the icon of its reason. The
+- The files have the columns Name, Reason, Folder, Operation and Size.
+  Operation shows only when they come from several, and not in a small window.
+  Each file has the icon of its reason. The
   list has no group headings, because a virtual list view has none
   (`LVS_OWNERDATA`).
 - Coming from Queue, they show the files of the operations selected there, or
-  all files when none of those has any. Going back changes the selection in the
-  queue only when the person selected something on the Failed tab.
+  all files when none of those has any.
 - With no file selected the commands act on all files that are shown, and the
-  footer says so: "All 204 files shown · 277.0 MB", the operation, and what can
-  be done with them.
-- An empty tab says "12 files failed so far. They are listed when the operation
-  ends." while a running operation has failures.
+  footer says so: "All 204 files shown · 277.0 MB", and what a button takes when
+  it does not take all.
+- The files of a running operation are listed too. The footer says when Retry
+  works.
 - A reason is a group of Windows error codes, decided in one function in
   `core/file_operations.rs`: in use by another program, access denied, could
   not be read, too large for the disk, no space, kept because the destination
@@ -296,23 +306,27 @@ groups at the left, the files of the selected groups at the right.
 - The groups are built off the window's thread with the report's orders, as
   `Report::sort_rows` is today. A step of a running copy does not build them
   again when the list of files did not change.
-- Clear is the only command on these tabs until stage 5.
+- Clear is the only command on this tab until stage 5.
 
 **Also in this stage,** from "What stays": how the person learns of failures,
 the notification and the taskbar button, the status bar, the counter of a
 running operation, Clear's question, and the reports that survive Exit.
 
-**Deletes** join the queue and both tabs. A delete still starts at once and
-waits for no disk.
+**Deletes** have a tab of their own, after Queue (owner, 2026-12-26, approved
+as drawn in `crates/gozler-ui/prototypes/deletes-tab.html`), because a delete
+starts at once and waits for no disk, so it is not in the queue's order. Their
+files that failed are on Failures too. `docs/DESIGN.md`, "File operations",
+has the rules of the tab: its columns, the number in a tab's name, All deletes,
+which tab opens, and the selection across the two lists.
 
 **Small windows.** Below 600 px of height the facts take two lines. Below 900
 px of width the captions and columns keep their words and the names are cut,
 with the whole name in the tooltip.
 
-**Native controls.** The back arrow is a toolbar button. The tabs are the
-toolbar row of the panels' folder tabs (`win/toolbar.rs`), because Windows' tab
-control has no dark look on older Windows. The lists are list views, and the
-bars are progress bars. This stage paints nothing.
+**Native controls.** The back arrow is a toolbar button. The tabs are Windows'
+tab control (`win/tabs.rs`), which stays light where Windows has no dark one.
+The groupings are option buttons, the lists are list views, and the bars are
+progress bars. This stage paints nothing.
 
 **Tests.** An unknown error code gets its own group. An operation that waits
 for two disks names every operation that holds them. Time left is empty without
@@ -320,7 +334,7 @@ a total or a speed. An operation that ended with failed files is loaded with
 them at the next start, one without is not, and a malformed report is an
 operation without files. A full disk lists the entries that are not complete,
 and a refused operation lists its entries, or itself when it has none. Failures
-watched: a file missing from Failed by reason, a status that names the wrong
+watched: a file missing from Failures, a status that names the wrong
 cause, and an Exit that loses the only record of what was not copied.
 
 ## Stage 3: the dialog that knows before
@@ -422,10 +436,10 @@ watched: a copy that starts to the old folder while the person corrects it.
 
 ## Stage 5: Retry, Replace and Keep both
 
-The buttons on the two Failed tabs act on the selected files, or on all files
+The buttons on Failures act on the selected files, or on all files
 shown when none is selected, so one press does all of it. The queue's Retry
 does the same for the selected operations. When a delete is among other
-operations there, it opens Failed by reason with those files and the focus on
+operations there, it opens Failures with those files and the focus on
 Retry, where the question names the files that would be deleted.
 
 - **Retry** runs the selected files again with the operation's rule. For the
@@ -443,11 +457,11 @@ Retry, where the question names the files that would be deleted.
 - Files that a program holds open go to the Unlock dialog, which frees them
   and then finishes the copy, as it does for a delete and a move. Its
   `Purpose` has no copy today, so this stage adds one. A copy never opens the
-  dialog by itself, only Retry does. The dialog opens before any file is
-  tried again, so no question comes in the middle. Its button frees the files
-  and then retries every selected file, also those that failed for another
-  reason. Files of a program that is not ticked stay in the list, and Cancel
-  tries nothing.
+  dialog by itself, only Retry does. The selected files that no program can
+  hold are tried again at the press, because they need no answer. The button
+  of the dialog frees the others and then retries them. Files of a program
+  that is not ticked stay in the list, and Cancel leaves the files of the
+  dialog there.
 - **The files go first on their drives,** as Run first does, and the copies
   they displace go on by themselves. The person asked for them now, they are
   few, and a program that Unlock closed can be open again when a long copy
@@ -625,7 +639,7 @@ They go into `ui-after-install.md` with the stage that adds them.
 | P6 | 5 | Copy a folder while Excel has a file in it open, then Retry | Unlock opens, and the file arrives in its own subfolder |
 | P7 | 6 | Copy files that only an administrator can read, while another copy runs, then Retry | One prompt from Windows, the files arrive, and the other copy never stops |
 | P8 | 2 | Open the page in dark mode, in high contrast and at 150% | Nothing is cut, and the arrows and icons are visible |
-| P9 | 2 | Let a copy with a locked file end while another program is in front, once with "Keep running in the notification area" on and once with it off | Windows shows a notification, and a click opens Failed by reason on that copy |
+| P9 | 2 | Let a copy with a locked file end while another program is in front, once with "Keep running in the notification area" on and once with it off | Windows shows a notification, and a click opens the Failures tab on that copy |
 | P10 | 2 | Exit with failed files listed, and start Gozler again | The status bar shows the warning, and the files are listed |
 | P11 | 5 | Retry a locked file while a large copy runs on the same drive | The copy waits, the file arrives, and the copy goes on right after it |
 | P12 | 7 | Copy one large film to a hard disk, then 10,000 small files | The card is green for the film and red for the small files |
@@ -634,7 +648,7 @@ They go into `ui-after-install.md` with the stage that adds them.
 
 - A question before a delete, or an undo. The delete question stays as it is.
 - A time before a copy runs. Gozler keeps no speeds.
-- Copying files that the person selects on a Failed tab to another folder.
+- Copying files that the person selects on Failures to another folder.
 - The 20 seconds that a copy of 100,000 selected files prepares
   (SynoSoftware/gozler#138).
 

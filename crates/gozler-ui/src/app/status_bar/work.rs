@@ -13,6 +13,10 @@ pub(super) struct Work {
     cancel: Button,
     tips: Tooltip,
     shown: Cell<JobProgress>,
+    /// Where its text stands while it shows, in the bar's client
+    /// coordinates. The text lets the mouse through, so the bar gets a click
+    /// on it.
+    text_place: Cell<Option<Rect>>,
 }
 
 impl Work {
@@ -27,6 +31,7 @@ impl Work {
             cancel,
             tips,
             shown: Cell::new(JobProgress::None),
+            text_place: Cell::new(None),
         };
         work.hide();
         Ok(work)
@@ -109,6 +114,7 @@ impl Work {
             }
         }
         let lost = !job.cancel && Hwnd::focused() == Some(self.cancel.hwnd());
+        self.text_place.set((text_width > Px(0)).then_some(text));
         self.text.hwnd().set_visible(text_width > Px(0));
         self.progress
             .hwnd()
@@ -119,6 +125,7 @@ impl Work {
 
     pub(super) fn hide(&self) -> bool {
         let lost = Hwnd::focused() == Some(self.cancel.hwnd());
+        self.text_place.set(None);
         self.text.hwnd().set_visible(false);
         self.progress.hwnd().set_visible(false);
         self.cancel.hwnd().set_visible(false);
@@ -126,6 +133,11 @@ impl Work {
             self.progress.set_moving(false);
         }
         lost
+    }
+
+    /// Whether `point` of the bar is on the text of the entry.
+    pub(super) fn is_at(&self, point: (i32, i32)) -> bool {
+        (self.text_place.get()).is_some_and(|place| place.contains(point))
     }
 
     pub(super) fn cancel_clicked(&self, event: ControlEvent) -> bool {

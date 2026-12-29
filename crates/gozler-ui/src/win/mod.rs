@@ -31,6 +31,7 @@ pub(crate) mod programs;
 pub(crate) mod shell;
 pub(crate) mod shortcut;
 pub(crate) mod status_transfer;
+pub(crate) mod tabs;
 pub(crate) mod toolbar;
 pub(crate) mod tray;
 pub(crate) mod update;

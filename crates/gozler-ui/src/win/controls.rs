@@ -37,18 +37,18 @@ use windows::Win32::UI::Controls::{
     EM_GETMARGINS, EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETMODIFY,
     EM_SETSEL, GetComboBoxInfo, HKM_GETHOTKEY, HKM_SETHOTKEY, HKM_SETRULES, HOTKEYF_ALT,
     HOTKEYF_CONTROL, HOTKEYF_EXT, HOTKEYF_SHIFT, ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LINK_CLASS,
-    ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS,
-    INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT,
-    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIR_BOUNDS,
-    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE,
-    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMTEXTW,
-    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
-    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP,
-    LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
-    LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,
-    PROGRESS_CLASSW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK,
-    TTM_ADDTOOLW, TTM_GETTEXTW, TTM_GETTOOLINFOW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH,
+    ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES,
+    ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
+    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT,
+    LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM,
+    LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMRECT,
+    LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
+    LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP,
+    LVS_EX_LABELTIP, LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
+    LVS_SINGLESEL, LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32,
+    PBS_MARQUEE, PROGRESS_CLASSW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS,
+    TTF_TRACK, TTM_ADDTOOLW, TTM_GETTEXTW, TTM_GETTOOLINFOW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH,
     TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX,
     TTTOOLINFOW, UDM_SETRANGE32, WC_LISTVIEWW,
 };
@@ -56,9 +56,9 @@ use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_ICON, BS_LEFT, BS_PUSHBUTTON,
-    CB_ADDSTRING, CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE, CB_GETLBTEXT,
-    CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CB_SETEXTENDEDUI,
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_ICON, BS_LEFT,
+    BS_PUSHBUTTON, CB_ADDSTRING, CB_DELETESTRING, CB_GETCOUNT, CB_GETCURSEL, CB_GETDROPPEDSTATE,
+    CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CB_SETEXTENDEDUI,
     CB_SHOWDROPDOWN, CBN_CLOSEUP, CBN_DROPDOWN, CBN_KILLFOCUS, CBN_SELCHANGE, CBN_SELENDCANCEL,
     CBN_SELENDOK, CBN_SETFOCUS, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CreateWindowExW,
     EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GWL_STYLE,
@@ -66,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, SM_CXVSCROLL, STM_GETIMAGE,
     STM_SETIMAGE, SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXTLENGTH,
     WM_KILLFOCUS, WM_NCDESTROY, WM_SETFONT, WM_SETTEXT, WM_SIZE, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -78,6 +78,7 @@ pub(crate) fn initialize() {
             | ICC_LISTVIEW_CLASSES
             | ICC_BAR_CLASSES
             | ICC_LINK_CLASS
+            | ICC_TAB_CLASSES
             | ICC_HOTKEY_CLASS
             | ICC_TREEVIEW_CLASSES
             | ICC_UPDOWN_CLASS,
@@ -202,6 +203,19 @@ impl Edit {
             parent,
             w!("EDIT"),
             WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
+            WS_EX_CLIENTEDGE,
+            id,
+        )
+        .map(Edit)
+    }
+
+    /// A box made right after option buttons, which starts a group of its
+    /// own, so the arrow keys stay between them.
+    pub(crate) fn create_after_options(parent: Hwnd, id: u16) -> windows::core::Result<Edit> {
+        child(
+            parent,
+            w!("EDIT"),
+            WS_GROUP.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32,
             WS_EX_CLIENTEDGE,
             id,
         )
@@ -709,6 +723,15 @@ impl Button {
     fn style(self) -> isize {
         // SAFETY: plain values; a stale handle gives 0.
         unsafe { GetWindowLongPtrW(self.0.0, GWL_STYLE) }
+    }
+
+    pub(crate) fn is_tab_stop(self) -> bool {
+        self.style() & WS_TABSTOP.0 as isize != 0
+    }
+
+    /// As [`set_tab_stop`], for a button of a row that is one stop.
+    pub(crate) fn set_tab_stop(self, on: bool) {
+        set_tab_stop(self.0, on);
     }
 
     /// Places the button's image and caption by `placement`: `BS_LEFT` for
@@ -1603,7 +1626,11 @@ impl Tooltip {
     /// tooltip's controls; an empty text shows no tip. The values of
     /// "label\tvalue" lines show in one column.
     pub(crate) fn set(&self, control: Hwnd, text: &str) {
-        let tool = self.tool(control, &mut []);
+        self.set_tool(self.tool(control, &mut []), text);
+    }
+
+    /// Gives `tool` its text, whose values after a tab stand in one column.
+    fn set_tool(&self, tool: TTTOOLINFOW, text: &str) {
         if text.contains('\t')
             && let Ok(font) = Font::of(self.tip)
         {
@@ -1654,11 +1681,7 @@ impl Tooltip {
     /// Shows `text` while the mouse rests on area `area`; an empty text
     /// shows no tip.
     pub(crate) fn set_area(&self, area: usize, text: &str) {
-        set_tool_text(
-            self.tip,
-            self.area_tool(area, RECT::default(), &mut []),
-            text,
-        );
+        self.set_tool(self.area_tool(area, RECT::default(), &mut []), text);
     }
 
     /// The tool of area `area`, which the tooltip knows by its number.
@@ -1683,6 +1706,20 @@ impl Tooltip {
             uId: control.0.0 as usize,
             lpszText: PWSTR(text.as_mut_ptr()),
             ..TTTOOLINFOW::default()
+        }
+    }
+}
+
+/// Lets the `Tab` key stop at `control`, or pass it by.
+pub(super) fn set_tab_stop(control: Hwnd, on: bool) {
+    // SAFETY: plain values on a window of this thread. The dialog manager
+    // reads the style at each key, and nothing draws it.
+    unsafe {
+        let style = GetWindowLongPtrW(control.0, GWL_STYLE);
+        let stop = WS_TABSTOP.0 as isize;
+        let changed = if on { style | stop } else { style & !stop };
+        if changed != style {
+            SetWindowLongPtrW(control.0, GWL_STYLE, changed);
         }
     }
 }
@@ -1774,6 +1811,50 @@ impl CheckBox {
     }
 
     /// Checks or clears the box, unless it already shows `checked`.
+    pub(crate) fn set_checked(self, checked: bool) {
+        if self.is_checked() != checked {
+            super::present::mark_after(self.0, || {
+                send(self.0, BM_SETCHECK, usize::from(checked), 0)
+            });
+        }
+    }
+
+    pub(crate) fn is_checked(self) -> bool {
+        send(self.0, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize
+    }
+}
+
+/// One of two option buttons, of which one is on.
+#[derive(Clone, Copy)]
+pub(crate) struct OptionButton(Hwnd);
+
+impl OptionButton {
+    /// Makes the two, between which the arrow keys move. A text box made
+    /// after them ends their group ([`Edit::create_after_options`]).
+    pub(crate) fn create_two(
+        parent: Hwnd,
+        ids: [u16; 2],
+    ) -> windows::core::Result<[OptionButton; 2]> {
+        let option = |id: u16, group: u32| {
+            let style = BS_AUTORADIOBUTTON as u32 | group;
+            child(parent, w!("BUTTON"), style, WINDOW_EX_STYLE(0), id).map(OptionButton)
+        };
+        Ok([
+            option(ids[0], WS_GROUP.0 | WS_TABSTOP.0)?,
+            option(ids[1], 0)?,
+        ])
+    }
+
+    pub(crate) fn hwnd(self) -> Hwnd {
+        self.0
+    }
+
+    pub(crate) fn clicked(self, event: ControlEvent) -> bool {
+        event.is(self.0, BN_CLICKED)
+    }
+
+    /// Turns the button on or off, unless it already is so. Windows lets the
+    /// `Tab` key reach only the one that is on.
     pub(crate) fn set_checked(self, checked: bool) {
         if self.is_checked() != checked {
             super::present::mark_after(self.0, || {

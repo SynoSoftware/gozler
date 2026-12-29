@@ -411,13 +411,15 @@ impl Model {
         self.following.presentation.as_ref()?.outcome(id)
     }
     /// Opens the File operations page, which shows once the follower has
-    /// prepared it.
-    pub(crate) fn open_page(&mut self) {
-        self.change_page(Change::Open);
+    /// prepared it. With `list`, an unfinished operation of that tab goes
+    /// before the others ([`Change::Open`]).
+    pub(crate) fn open_page(&mut self, list: Option<Tab>) {
+        self.change_page(Change::Open(list));
         self.following.page = Some(self.following.version);
     }
 
-    /// Opens the page, or turns the open one, to what `operations` left.
+    /// Opens the page, or turns the open one, to what `operations` left
+    /// ([`Change::Attend`]).
     pub(crate) fn attend_page(&mut self, operations: Vec<OperationId>) {
         self.change_page(Change::Attend(operations));
         // An open page keeps showing what it has until it turns.
@@ -428,10 +430,10 @@ impl Model {
     /// takes its last two facts from here.
     pub(crate) fn tell_failures(&mut self, moment: Moment) -> Tell {
         let runs = (self.following.presentation.as_ref()).is_some_and(|shown| shown.runs);
-        let page_open = self.page_is_open();
+        let in_sight = self.page_finds();
         self.following.unseen.tell(Moment {
             runs,
-            page_open,
+            in_sight,
             ..moment
         })
     }
@@ -503,29 +505,27 @@ impl Model {
         self.drives.cards(&self.settings.window.drive_peaks)
     }
 
-    /// Whether the page shows a Failed tab, which has the Find box.
+    /// Whether the page shows the Failures tab, which has the Find box.
     pub(crate) fn page_finds(&self) -> bool {
         self.page().is_some_and(|(shown, _)| {
-            (shown.page.as_ref()).is_some_and(|sheet| sheet.tab != Tab::Queue)
+            (shown.page.as_ref()).is_some_and(|sheet| sheet.tab == Tab::Failures)
         })
     }
 
     pub(crate) fn transfer_caption(&self) -> Option<super::super::status_transfer::Caption> {
         let mut caption = self.following.presentation.as_ref()?.caption.clone()?;
-        // A click only shows the page, so there is nothing to say once it shows.
-        if !self.page_shown() {
-            caption.summary_tip = format!(
-                "{}\r\n{}",
-                caption.activity,
-                self.strings.text("file_operations.show_tip")
-            );
-        }
+        let show = self.strings.text("file_operations.show_tip");
+        let lines = [caption.activity.as_str(), &caption.summary_tip, show];
+        caption.summary_tip = (lines.into_iter())
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<&str>>()
+            .join("\r\n");
         self.following.transfer.shown(caption)
     }
 
-    /// The status bar's warning, which starting work does not hide.
-    pub(crate) fn transfer_warning(&self) -> Option<crate::core::status_transfer::Warning> {
-        self.following.presentation.as_ref()?.warning.clone()
+    /// The status bar's warnings, which starting work does not hide.
+    pub(crate) fn transfer_warnings(&self) -> &[crate::core::status_transfer::Warning] {
+        (self.following.presentation.as_ref()).map_or(&[], |shown| &shown.warnings)
     }
 
     /// Follows the transfer summary as [`Model::refresh_job_notice`] follows

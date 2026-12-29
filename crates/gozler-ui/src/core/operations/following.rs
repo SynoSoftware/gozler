@@ -20,7 +20,7 @@ pub(crate) struct Presentation {
     pub(crate) speed: Option<Speed>,
     pub(crate) progress: OperationProgress,
     pub(crate) caption: Option<Caption>,
-    pub(crate) warning: Option<Warning>,
+    pub(crate) warnings: Vec<Warning>,
     /// Work goes on by itself, so more files can fail.
     pub(crate) runs: bool,
     pub(crate) backlog: String,
@@ -154,6 +154,7 @@ fn operation_items(operation: &Operation) -> usize {
     sources
         + match &operation.state {
             State::Ended(outcome) => outcome.listed.len(),
+            State::Running(running) => running.failures.len(),
             _ => 0,
         }
 }
@@ -258,7 +259,8 @@ impl Following {
             taskbar: file_operations::taskbar(&self.snapshot),
             polls: work
                 .iter()
-                .any(|operation| matches!(operation.state, State::Running(_))),
+                .any(|operation| matches!(operation.state, State::Running(_)))
+                || self.operations.page.has_new(&work),
         };
         let backlog = status.as_ref().map_or_else(String::new, |operation| {
             self.operations.backlog(&self.strings, numbers, operation)
@@ -268,14 +270,14 @@ impl Following {
             numbers,
             windows: windows_text,
         };
-        let (caption, warning) = self.operations.captions(&words, &self.snapshot);
+        let (caption, warnings) = self.operations.captions(&words, &self.snapshot);
         let page = self.operations.sheet(&words, &self.snapshot);
         let presentation = Arc::new(Presentation {
             status,
             speed,
             progress,
             caption,
-            warning,
+            warnings,
             runs: file_operations::unseen::runs(&self.snapshot),
             backlog,
             page,

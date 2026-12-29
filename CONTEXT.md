@@ -498,7 +498,7 @@ shows its older view of the disk.
 
 **File operations page**:
 The page over the whole window that shows the queue, its progress and the
-files that were not done.
+files that were not done. Its tab for the queue is named Copies and moves.
 _Avoid_: File operations window
 
 **Color token**:

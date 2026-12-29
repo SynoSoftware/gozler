@@ -9,8 +9,8 @@ use gozler_fileops::OperationId;
 const AGAIN_MS: u32 = 250;
 
 impl MainWindow {
-    /// Opens the page on the failed files, or notifies of them, when it is
-    /// time to.
+    /// Opens the Failures tab, or notifies of the failed files, when it is time
+    /// to.
     pub(super) fn tell_failures(&self, hwnd: Hwnd) {
         let in_front = win::window::is_in_front(hwnd);
         let busy = !hwnd.is_enabled()
@@ -19,13 +19,13 @@ impl MainWindow {
                 .into_iter()
                 .any(|side| self.controls().panels.edits_name(side));
         if busy {
-            win::window::note_press();
+            win::window::note_input();
         }
         let tell = self.model.borrow_mut().tell_failures(Moment {
             in_front,
             busy,
-            quiet: win::window::since_press(),
-            page_open: false,
+            quiet: win::window::since_input(),
+            in_sight: false,
             runs: false,
         });
         if in_front && let Some(tray) = &mut self.created().work.borrow_mut().tray {

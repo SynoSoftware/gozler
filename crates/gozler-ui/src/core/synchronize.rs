@@ -119,7 +119,7 @@ impl Preview {
     }
 
     pub(crate) fn can_commit(&self) -> bool {
-        matches!(self, Self::Ready { comparison, .. } if !comparison.has_conflicts())
+        matches!(self, Self::Ready { .. })
     }
 }
 

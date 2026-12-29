@@ -3,7 +3,7 @@
 //! a button runs again. `gozler_fileops::Request::can_retry` alone says which
 //! files a button takes.
 
-use super::page::{asked, subject};
+use super::page::{Tab, asked, entries, list};
 use super::*;
 use crate::core::captions::ButtonIcon;
 use crate::core::unlock::may_hold;
@@ -38,6 +38,21 @@ pub(super) fn work(operation: &Operation) -> Cow<'_, Operation> {
 /// The id by which the work of `operation` is measured.
 pub(super) fn id(operation: &Operation) -> OperationId {
     shown(operation).map_or(operation.id, |retry| retry.id)
+}
+
+/// How many failed files the retry that runs now did, which stay on the list
+/// of `operation` until it ends. None while its items are not the files that
+/// it was given, such as those of a folder.
+pub(super) fn recovered(operation: &Operation) -> u64 {
+    let done = |retry: &Retrying| {
+        let State::Running(running) = &retry.state else {
+            return None;
+        };
+        let is_exact = running.total?.items == retry.files.len() as u64;
+        (is_exact && retry.how == Retry::Again)
+            .then(|| running.items.saturating_sub(running.failures.len() as u64))
+    };
+    operation.retries.iter().filter_map(done).sum()
 }
 
 /// `operations` with each retry as an operation of its own, for what measures
@@ -142,7 +157,7 @@ pub(crate) struct Busy {
 
 impl Busy {
     /// Of an operation that lists `listed` and has the unfinished `retries`.
-    pub(super) fn of(retries: &[&Retrying], listed: &[Listed]) -> Busy {
+    pub(super) fn of<'a>(retries: &[&Retrying], listed: impl Iterator<Item = &'a Listed>) -> Busy {
         if retries.is_empty() {
             return Busy::default();
         }
@@ -159,7 +174,7 @@ impl Busy {
             .find_map(|path| given.get(path).copied())
         };
         Busy {
-            files: listed.iter().map(has).collect(),
+            files: listed.map(has).collect(),
             retries: (retries.iter())
                 .map(|retry| (retry.id, says(retry)))
                 .collect(),
@@ -175,11 +190,22 @@ impl Busy {
     pub(super) fn says(&self, index: usize) -> Option<&'static str> {
         self.files.get(index).copied().flatten()
     }
+
+    /// What keeps the file at `index` of the list from the buttons.
+    pub(super) fn hold(&self, index: usize) -> Hold {
+        match self.says(index) {
+            None => Hold::Free,
+            Some(INTERRUPTED) => Hold::Cut,
+            Some(_) => Hold::Retried,
+        }
+    }
 }
+
+const INTERRUPTED: &str = "file_operations.interrupted";
 
 fn says(retry: &Retrying) -> &'static str {
     match retry.state {
-        State::Interrupted => "file_operations.interrupted",
+        State::Interrupted => INTERRUPTED,
         _ => busy_text(retry.how),
     }
 }
@@ -221,7 +247,7 @@ pub(super) fn busy_text(how: Retry) -> &'static str {
     }
 }
 
-/// What a retry does, before the name of its operation.
+/// What a retry does, before what [`subject`] says.
 pub(super) fn doing(how: Retry) -> &'static str {
     match how {
         Retry::Again => "operations_page.retrying",
@@ -230,17 +256,21 @@ pub(super) fn doing(how: Retry) -> &'static str {
     }
 }
 
+/// The file or the number of items that `retry` was given.
+pub(super) fn subject(words: &Words, retry: &Retrying) -> String {
+    entries(
+        words,
+        retry.files.len(),
+        retry.files.first().map(|one| &*one.path),
+    )
+}
+
 /// "Retrying Music", of the retry `id`; `None` for an operation of its own.
 pub(crate) fn caption(words: &Words, operations: &[Operation], id: OperationId) -> Option<String> {
-    let (operation, retry) = (operations.iter())
-        .flat_map(|one| one.retries.iter().map(move |retry| (one, retry)))
-        .find(|(_, retry)| retry.id == id)?;
+    let retry = (operations.iter().flat_map(|one| &one.retries)).find(|retry| retry.id == id)?;
     Some(words.strings.format(
         "file_operations.running_label",
-        &[
-            words.strings.text(doing(retry.how)),
-            &subject(words, &operation.request),
-        ],
+        &[words.strings.text(doing(retry.how)), &subject(words, retry)],
     ))
 }
 
@@ -337,8 +367,22 @@ fn refusal(request: &Request, entry: &Listed) -> &'static str {
         _ if is_unknown(request, entry) => "operations_page.try_unknown",
         failed::Cause::Another => "operations_page.try_another",
         failed::Cause::TooLarge => "operations_page.try_too_large",
+        failed::Cause::Link => "operations_page.try_link",
         _ => NEVER,
     }
+}
+
+/// What keeps a listed file from the buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Hold {
+    Free,
+    /// A retry has it.
+    Retried,
+    /// A retry that was interrupted has it, until the person continues or
+    /// dismisses that.
+    Cut,
+    /// Its operation still runs.
+    Running,
 }
 
 /// How many of some listed files each button takes, and what the person hears
@@ -348,6 +392,14 @@ pub(crate) struct Tries {
     files: u64,
     /// An unfinished retry has them already, so no other count has them.
     busy: u64,
+    /// Of those: the retry was interrupted.
+    cut: u64,
+    /// Of those: a delete's, whose retry the Deletes tab shows.
+    busy_deletes: u64,
+    /// Their operation still runs, so no other count has them.
+    later: u64,
+    /// Of those: a copy's.
+    later_copies: u64,
     /// For each [`Retry`], in its order.
     can: [u64; 3],
     /// Of those that Retry takes: a program can hold them.
@@ -363,18 +415,27 @@ pub(crate) struct Tries {
 }
 
 impl Tries {
-    /// Counts `entry`, which an unfinished retry has when it `is_busy`.
     pub(super) fn add(
         &mut self,
         request: &Request,
         entry: &Listed,
-        is_busy: bool,
+        hold: Hold,
         local: &LocalDrives,
     ) {
         self.files += 1;
-        if is_busy {
-            self.busy += 1;
-            return;
+        match hold {
+            Hold::Free => {}
+            Hold::Retried | Hold::Cut => {
+                self.busy += 1;
+                self.cut += u64::from(hold == Hold::Cut);
+                self.busy_deletes += u64::from(is_delete(request));
+                return;
+            }
+            Hold::Running => {
+                self.later += 1;
+                self.later_copies += u64::from(matches!(request, Request::Copy { .. }));
+                return;
+            }
         }
         let hows = [Retry::Again, Retry::Replace, Retry::KeepBoth];
         for (how, count) in hows.into_iter().zip(&mut self.can) {
@@ -402,6 +463,10 @@ impl Tries {
         let mut all = Tries {
             files: self.files + other.files,
             busy: self.busy + other.busy,
+            cut: self.cut + other.cut,
+            busy_deletes: self.busy_deletes + other.busy_deletes,
+            later: self.later + other.later,
+            later_copies: self.later_copies + other.later_copies,
             can: [
                 again + other.can[0],
                 replace + other.can[1],
@@ -423,9 +488,115 @@ impl Tries {
         self.busy
     }
 
-    /// How many files no unfinished retry has, which Clear takes.
+    pub(super) fn has_files(&self) -> bool {
+        self.files > 0
+    }
+
+    /// How many files nothing keeps from the buttons, which Clear takes.
     pub(crate) fn free(&self) -> u64 {
-        self.files - self.busy
+        self.files - self.busy - self.later
+    }
+
+    /// Why the buttons wait, as the line under the files says it. What helps
+    /// says what each button does.
+    pub(super) fn says(&self, words: &Words) -> Vec<String> {
+        let busy =
+            (self.busy > 0).then(|| words.count("operations_page.being_retried", self.busy, &[]));
+        let waits = (self.free() == 0 && self.later > 0).then(|| {
+            words.text(match self.waits_for_copies() {
+                true => "operations_page.after_copy",
+                false => "operations_page.after_operation",
+            })
+        });
+        busy.into_iter().chain(waits).collect()
+    }
+
+    /// Whether the files of running work are all of copies.
+    fn waits_for_copies(&self) -> bool {
+        self.later_copies == self.later
+    }
+
+    /// The names of the tabs that show the unfinished retries.
+    fn busy_on(&self, words: &Words) -> String {
+        let tabs = [
+            (self.busy > self.busy_deletes, Tab::Queue),
+            (self.busy_deletes > 0, Tab::Deletes),
+        ];
+        let names: Vec<String> = (tabs.into_iter())
+            .filter(|(has, _)| *has)
+            .map(|(_, tab)| words.text(tab.name()))
+            .collect();
+        list(words, &names)
+    }
+
+    /// What the person does with files of several causes, or with files that
+    /// a retry has; `None` for others of one cause, which decides it.
+    pub(super) fn help(&self, words: &Words, is_one_cause: bool) -> Option<String> {
+        let format = |key, count| (words.strings).format(key, &[&words.numbers.integer(count)]);
+        if self.busy > 0 && self.free() == 0 {
+            return Some(match self.cut {
+                0 => (words.strings).format("operations_page.helps_busy", &[&self.busy_on(words)]),
+                _ => self.cut_text(words),
+            });
+        }
+        if is_one_cause && self.busy == 0 {
+            return None;
+        }
+        let [again, replace, _] = self.can;
+        let free = self.free();
+        let does = match (again, replace) {
+            (0, 0) => self.never().map(|why| words.text(why)),
+            (0, _) => Some(format("operations_page.helps_replace", replace)),
+            (_, 0) if self.later > 0 && self.deletes == again => {
+                Some(format("operations_page.helps_delete", again))
+            }
+            (_, 0) if self.busy > 0 => Some(format("operations_page.helps_others", again)),
+            (_, 0) if again == free && self.later == 0 => {
+                Some(words.text("operations_page.helps_all"))
+            }
+            (_, 0) => Some(format("operations_page.helps_retry", again)),
+            _ => {
+                let number = |count| words.numbers.integer(count);
+                let counts = [number(again), number(replace)];
+                Some(
+                    (words.strings).format("operations_page.helps_each", &[&counts[0], &counts[1]]),
+                )
+            }
+        };
+        let waits = (self.later > 0).then(|| {
+            let key = match self.waits_for_copies() {
+                true => "operations_page.helps_after_copy",
+                false => "operations_page.helps_after_operation",
+            };
+            words.count(key, self.later, &[])
+        });
+        let says: Vec<String> = does.into_iter().chain(waits).collect();
+        Some(says.join(" "))
+    }
+
+    /// Where the person goes on with an interrupted retry.
+    fn cut_text(&self, words: &Words) -> String {
+        (words.strings).format("operations_page.try_cut", &[&self.busy_on(words)])
+    }
+
+    /// Whether Retry can look for the program that holds a file. Of work that
+    /// still runs nobody knows yet.
+    pub(super) fn may_unlock(&self) -> bool {
+        self.held > 0 || self.later > 0
+    }
+
+    /// Whether Retry runs files as administrator.
+    pub(super) fn needs_administrator(&self) -> bool {
+        self.denied > 0
+    }
+
+    /// Why Retry takes none of the files, as the key of one line; `None` while
+    /// it takes some, or will.
+    pub(super) fn never(&self) -> Option<&'static str> {
+        (self.can(Retry::Again) == 0 && self.later == 0).then(|| match self.refusal {
+            Some("operations_page.try_unknown") => "operations_page.unknown_tip",
+            why => why.unwrap_or(NEVER),
+        })
     }
 
     /// How many files `how` takes.
@@ -451,11 +622,11 @@ impl Tries {
     pub(crate) fn tip(&self, words: &Words, how: Retry) -> String {
         let count = self.can(how);
         if count == 0 {
-            return words.text(match how {
-                _ if self.files == 0 => "operations_page.try_none",
-                _ if self.free() == 0 => "operations_page.try_busy",
-                Retry::Again => self.refusal.unwrap_or(NEVER),
-                Retry::Replace | Retry::KeepBoth => "operations_page.try_not_kept",
+            return (self.held_up(words)).unwrap_or_else(|| {
+                words.text(match how {
+                    Retry::Again => self.refusal.unwrap_or(NEVER),
+                    Retry::Replace | Retry::KeepBoth => "operations_page.try_not_kept",
+                })
             });
         }
         let key = match how {
@@ -465,14 +636,37 @@ impl Tries {
         };
         let mut tip = words.count(key, count, &[]);
         if how == Retry::Again && self.held > 0 {
-            tip.push(' ');
+            tip.push('\n');
             tip.push_str(&words.count("operations_page.try_unlocks", self.held, &[]));
         }
         if how == Retry::Again && self.denied > 0 {
-            tip.push(' ');
+            tip.push('\n');
             tip.push_str(&words.count("operations_page.try_asks", self.denied, &[]));
         }
         tip
+    }
+
+    /// What Clear does with the files, or why it does nothing.
+    pub(crate) fn clear_tip(&self, words: &Words) -> String {
+        (self.held_up(words)).unwrap_or_else(|| words.text("operations_page.clear_files_tip"))
+    }
+
+    /// What keeps every file from every button.
+    fn held_up(&self, words: &Words) -> Option<String> {
+        if self.free() > 0 {
+            return None;
+        }
+        Some(if self.files == 0 {
+            words.text("operations_page.try_none")
+        } else if self.cut > 0 {
+            self.cut_text(words)
+        } else if self.busy > 0 {
+            words.text("operations_page.try_now")
+        } else if self.waits_for_copies() {
+            words.text("operations_page.try_after_copy")
+        } else {
+            words.text("operations_page.try_after_operation")
+        })
     }
 }
 
@@ -518,6 +712,16 @@ impl Chosen {
         }
     }
 
+    /// Whether the person sees work other than deletes among the files.
+    fn shows_others(&self) -> bool {
+        match self {
+            Chosen::Files(lists, _) => lists.shows_others(),
+            Chosen::Operations(operations) => {
+                (operations.iter()).any(|(operation, _)| !is_delete(&operation.request))
+            }
+        }
+    }
+
     /// The entries of each operation, for `Queue::clear`.
     pub(crate) fn entries(&self) -> HashMap<OperationId, HashSet<Listed>> {
         let mut entries: HashMap<_, HashSet<Listed>> = HashMap::new();
@@ -529,6 +733,85 @@ impl Chosen {
 }
 
 /// What one press runs again.
+#[derive(Clone, Debug)]
+pub(crate) struct Press {
+    /// The files that run at once, because they need no answer.
+    pub(crate) free: Arc<Retrial>,
+    /// The files that a program can hold, which run once the person decided
+    /// about that program.
+    pub(crate) held: Arc<Retrial>,
+    /// The files that it deletes stand among others.
+    is_mixed: bool,
+}
+
+impl Press {
+    pub(crate) fn of(chosen: &Chosen, how: Retry, local: &LocalDrives) -> Press {
+        // A file waits for every operation that tries it again.
+        let mut paths = HashSet::new();
+        if how == Retry::Again {
+            chosen.each(|_, request, entry| {
+                if request.can_retry(entry, how) && may_hold(request, entry.reason) {
+                    paths.insert(entry.path.clone());
+                }
+            });
+        }
+        let (mut free, mut held) = (Retrial::new(how), Retrial::new(how));
+        chosen.each(|id, request, entry| {
+            if !request.can_retry(entry, how) {
+                return;
+            }
+            let is_held = paths.contains(&entry.path);
+            let retrial = if is_held { &mut held } else { &mut free };
+            if !(retrial.files.entry(id).or_default()).insert(entry.clone()) {
+                return;
+            }
+            retrial.tries.add(request, entry, Hold::Free, local);
+            if is_held {
+                *retrial.held.entry(entry.path.clone()).or_default() += 1;
+            }
+        });
+        Press {
+            free: Arc::new(free),
+            held: Arc::new(held),
+            is_mixed: chosen.shows_others(),
+        }
+    }
+
+    pub(crate) fn count(&self) -> u64 {
+        self.free.count() + self.held.count()
+    }
+
+    /// What is asked first. Replace names every file that it writes over.
+    /// Retry names those that it deletes when other files stand beside them,
+    /// but not where only deletes are in sight, which the person agreed to.
+    pub(crate) fn question(&self, words: &Words) -> Option<Question> {
+        let count = self.count();
+        let Tries { newer, deletes, .. } = self.free.tries.plus(self.held.tries);
+        match self.free.how {
+            Retry::Replace if count > 0 => Some(asked(
+                words,
+                words.text("operations_page.replace"),
+                words.count("operations_page.replace_files", count, &[]),
+                match newer {
+                    0 => words.text("operations_page.replace_body"),
+                    _ => words.count("operations_page.replace_newer", newer, &[]),
+                },
+            )),
+            Retry::Again if deletes > 0 && self.is_mixed => Some(asked(
+                words,
+                words.text("operations_page.retry"),
+                words.count("operations_page.retry_deletes", deletes, &[]),
+                match deletes == count {
+                    true => words.text("operations_page.retry_deletes_rest"),
+                    false => words.count("operations_page.retry_deletes_body", count, &[]),
+                },
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// The files of a [`Press`] that run together.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Retrial {
     how: Retry,
@@ -540,25 +823,13 @@ pub(crate) struct Retrial {
 }
 
 impl Retrial {
-    pub(crate) fn of(chosen: &Chosen, how: Retry, local: &LocalDrives) -> Retrial {
-        let mut retrial = Retrial {
+    fn new(how: Retry) -> Retrial {
+        Retrial {
             how,
             files: HashMap::new(),
             tries: Tries::default(),
             held: HashMap::new(),
-        };
-        chosen.each(|id, request, entry| {
-            if !request.can_retry(entry, how)
-                || !(retrial.files.entry(id).or_default()).insert(entry.clone())
-            {
-                return;
-            }
-            retrial.tries.add(request, entry, false, local);
-            if how == Retry::Again && may_hold(request, entry.reason) {
-                *retrial.held.entry(entry.path.clone()).or_default() += 1;
-            }
-        });
-        retrial
+        }
     }
 
     pub(crate) fn how(&self) -> Retry {
@@ -605,32 +876,6 @@ impl Retrial {
             (id, files)
         })
     }
-
-    /// What is asked first. Replace names every file that it writes over. A
-    /// delete that goes along with other files is named too, but not one alone,
-    /// which does what the person asked for before.
-    pub(crate) fn question(&self, words: &Words) -> Option<Question> {
-        let count = self.count();
-        let Tries { newer, deletes, .. } = self.tries;
-        match self.how {
-            Retry::Replace if count > 0 => Some(asked(
-                words,
-                words.text("operations_page.replace"),
-                words.count("operations_page.replace_files", count, &[]),
-                match newer {
-                    0 => words.text("operations_page.replace_body"),
-                    _ => words.count("operations_page.replace_newer", newer, &[]),
-                },
-            )),
-            Retry::Again if deletes > 0 && deletes < count => Some(asked(
-                words,
-                words.text("operations_page.retry"),
-                words.count("operations_page.retry_deletes", deletes, &[]),
-                words.count("operations_page.retry_deletes_body", count, &[]),
-            )),
-            _ => None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -639,13 +884,13 @@ pub(crate) mod tests {
     use gozler_fileops::Policy;
 
     /// The Retry of the files at `paths`, which were in use.
-    pub(crate) fn in_use(paths: &[PathBuf]) -> Retrial {
+    pub(crate) fn in_use(paths: &[PathBuf]) -> Arc<Retrial> {
         let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
         let listed: Vec<_> = (paths.iter())
             .map(|path| (&**path, Reason::Failed(32)))
             .collect();
         let chosen = Chosen::Operations(vec![(copy(1, &listed), Arc::default())]);
-        Retrial::of(&chosen, Retry::Again, &LocalDrives::default())
+        Press::of(&chosen, Retry::Again, &LocalDrives::default()).held
     }
 
     fn copy(n: u64, listed: &[(&str, Reason)]) -> Operation {
@@ -670,15 +915,17 @@ pub(crate) mod tests {
                 Shortfalls::default(),
             ))),
             restored: false,
+            asks: false,
             editable: false,
             devices: Vec::new(),
             retries: Vec::new(),
         }
     }
 
-    /// Unlock lists a file once, and a wrong count says that fewer files are
-    /// tried again than are. A file of a program that was not ticked would
-    /// fail again if it went along.
+    /// A file that needs no answer must not wait for the person who frees
+    /// another one. Unlock lists a file once, and a wrong count says that fewer
+    /// files are tried again than are. A file of a program that was not ticked
+    /// would fail again if it went along.
     #[test]
     fn a_file_of_two_operations_is_held_once_and_tried_twice() {
         let (book, other) = (r"C:\f\Book.xlsx", r"C:\f\other.txt");
@@ -691,18 +938,21 @@ pub(crate) mod tests {
             .map(|one| (one, Arc::default()))
             .collect();
         let chosen = Chosen::Operations(chosen);
-        let retrial = Retrial::of(&chosen, Retry::Again, &LocalDrives::default());
-        assert_eq!(retrial.count(), 3);
-        assert_eq!(retrial.held().collect::<Vec<_>>(), [Path::new(book)]);
-        assert_eq!(retrial.times(Path::new(book)), 2);
-
-        let kept = HashSet::from([PathBuf::from(book)]);
-        let mut left: Vec<_> = (retrial.without(&kept))
-            .flat_map(|(_, files)| files.into_owned())
-            .map(|entry| entry.path)
-            .collect();
-        left.sort_unstable();
-        assert_eq!(left, [Path::new(other)]);
+        let press = Press::of(&chosen, Retry::Again, &LocalDrives::default());
+        let paths = |retrial: &Retrial, kept: &HashSet<PathBuf>| -> Vec<PathBuf> {
+            (retrial.without(kept))
+                .flat_map(|(_, files)| files.into_owned())
+                .map(|entry| entry.path)
+                .collect()
+        };
+        assert_eq!(paths(&press.free, &HashSet::new()), [Path::new(other)]);
+        let held = &press.held;
+        assert_eq!(held.held().collect::<Vec<_>>(), [Path::new(book)]);
+        assert_eq!((held.count(), held.times(Path::new(book))), (2, 2));
+        assert_eq!(
+            paths(held, &HashSet::from([PathBuf::from(book)])),
+            [] as [&Path; 0]
+        );
     }
 
     /// While a retry runs, its row must say what the retry does and keep the
@@ -747,7 +997,7 @@ pub(crate) mod tests {
                 tries.add(
                     request,
                     &Listed::new(PathBuf::from(r"C:\f\a"), reason),
-                    false,
+                    Hold::Free,
                     &LocalDrives::default(),
                 );
             }

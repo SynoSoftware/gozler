@@ -9,13 +9,13 @@ use std::collections::HashMap;
 
 /// Every device of every operation of `listed` that is not done, a device once
 /// for each operation.
-pub(super) fn uses(
+pub(super) fn uses<'a>(
     words: &Words,
-    listed: &[Operation],
+    listed: impl IntoIterator<Item = &'a Operation>,
     meters: &HashMap<OperationId, Meter>,
 ) -> Vec<Use> {
     let mut uses: Vec<Use> = Vec::new();
-    for operation in listed.iter().filter(|one| is_live(one)) {
+    for operation in listed.into_iter().filter(|one| is_live(one)) {
         let first = uses.len();
         for used in &operation.devices {
             let shown = used.name.to_string_lossy();
@@ -119,7 +119,7 @@ mod tests {
                 items: 0,
                 bytes: 0,
                 passed: 0,
-                failed: 0,
+                failures: Default::default(),
                 total: None,
                 renames: false,
                 paused: false,
@@ -128,6 +128,7 @@ mod tests {
                 current: None,
             }),
             restored: false,
+            asks: false,
             editable: false,
             devices,
             retries: Vec::new(),

@@ -4,6 +4,7 @@
 //! on the taskbar button.
 
 use super::controls::{ProgressBar, child, send};
+use super::gdi::TextMeter;
 use super::notify::Notification;
 use super::{Hwnd, place_children};
 use crate::core::file_operations::{Gap, Taskbar};
@@ -35,13 +36,24 @@ pub(crate) struct PathLabel(Hwnd);
 
 impl PathLabel {
     pub(crate) fn create(parent: Hwnd, id: u16) -> windows::core::Result<PathLabel> {
+        const SS_PATHELLIPSIS: u32 = 0x8000;
+        PathLabel::with(parent, id, SS_PATHELLIPSIS)
+    }
+
+    /// A name or a sentence, which loses its end instead: without a folder in the text,
+    /// Windows would cut it with no ellipsis.
+    pub(crate) fn create_name(parent: Hwnd, id: u16) -> windows::core::Result<PathLabel> {
+        const SS_ENDELLIPSIS: u32 = 0x4000;
+        PathLabel::with(parent, id, SS_ENDELLIPSIS)
+    }
+
+    fn with(parent: Hwnd, id: u16, ellipsis: u32) -> windows::core::Result<PathLabel> {
         const SS_NOTIFY: u32 = 0x100;
         const SS_NOPREFIX: u32 = 0x80;
-        const SS_PATHELLIPSIS: u32 = 0x8000;
         child(
             parent,
             w!("STATIC"),
-            SS_NOTIFY | SS_NOPREFIX | SS_PATHELLIPSIS,
+            SS_NOTIFY | SS_NOPREFIX | ellipsis,
             WINDOW_EX_STYLE(0),
             id,
         )
@@ -118,22 +130,56 @@ pub(crate) fn show_drag_cursor(refused: bool) {
     }
 }
 
-/// A line that is one link, such as the amount that waits for a drive.
+/// A line that is a link, such as the amount that waits for a drive, or a
+/// sentence with one.
 #[derive(Clone, Copy)]
 pub(crate) struct LinkLabel(Hwnd);
 
+/// Shows `&` as itself.
+const LWS_NOPREFIX: u32 = 0x4;
+
 impl LinkLabel {
     pub(crate) fn create(parent: Hwnd, id: u16) -> windows::core::Result<LinkLabel> {
-        child(parent, w!("SysLink"), WS_TABSTOP.0, WINDOW_EX_STYLE(0), id).map(LinkLabel)
+        let style = WS_TABSTOP.0 | LWS_NOPREFIX;
+        child(parent, w!("SysLink"), style, WINDOW_EX_STYLE(0), id).map(LinkLabel)
+    }
+
+    /// A link that `Tab` does not reach, as nothing in the status bar.
+    pub(super) fn create_untabbed(parent: Hwnd, id: u16) -> windows::core::Result<LinkLabel> {
+        child(parent, w!("SysLink"), LWS_NOPREFIX, WINDOW_EX_STYLE(0), id).map(LinkLabel)
     }
 
     pub(crate) fn hwnd(self) -> Hwnd {
         self.0
     }
 
+    /// The room that `text` needs as a link. A link one pixel short of it
+    /// wraps to a second line, which nobody sees.
+    pub(crate) fn width(text: &str, meter: &TextMeter) -> Px {
+        meter.plain_width(text) + Px(2)
+    }
+
+    /// `text` as a link of `width` has room for it: its end gives way to "...".
+    pub(super) fn fit(text: &str, width: Px, meter: &TextMeter) -> String {
+        if Self::width(text, meter) <= width {
+            return text.to_owned();
+        }
+        meter.compact_path(text, width - Self::width("", meter))
+    }
+
     /// Shows `text`, which holds no markup, as the link.
     pub(crate) fn set_text(self, text: &str) {
-        self.0.set_text(&format!("<a>{text}</a>"));
+        self.set_sentence(text, text);
+    }
+
+    /// Shows `sentence`, in which `part` is the link. Neither holds markup.
+    pub(crate) fn set_sentence(self, sentence: &str, part: &str) {
+        let text = sentence.replacen(part, &format!("<a>{part}</a>"), 1);
+        if self.0.text() != text {
+            self.0.set_text(&text);
+            // The new link has none of the colours that dark mode gave.
+            super::dark::link_colours(self.0);
+        }
     }
 
     /// Whether `notification` is a click on the link or `Enter` on it.

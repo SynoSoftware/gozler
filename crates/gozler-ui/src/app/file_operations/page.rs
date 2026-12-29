@@ -3,41 +3,50 @@
 //! controls in place, and hands what the person does to the main window. It
 //! decides nothing itself: `core::file_operations::page` does.
 
-use super::DRAG_SCROLL_MS;
 use super::drives::DriveCards;
+use super::{DRAG_SCROLL_MS, compact_cell};
 use crate::app::work::{CheckPurpose, QueueClient};
 use crate::core::captions::ButtonIcon;
 use crate::core::commands::{Key, Keystroke, Mark, MenuNode};
 use crate::core::drives::{Card, FilesChoice, FilesMenu, Measure};
 use crate::core::file_operations::failed::{Column, Lists};
-use crate::core::file_operations::page::{COLUMNS, Change, Command, Line, Sheet, Tab, Value};
+use crate::core::file_operations::page::{
+    Change, Command, Fact, Line, NUMBERS, Place, Sheet, Tab, Value, columns,
+};
 use crate::core::file_operations::retries::{Chosen, Tries};
 use crate::core::file_operations::{
-    self, Bar, DriveMetrics, Layout, LineRects, Metrics, Parts, ROW_GLYPHS, icon_index,
+    self, Bar, DriveMetrics, FactRects, Labels, Layout, LineRects, Metrics, Parts, ROW_GLYPHS,
+    SilentParts, icon_index,
 };
 use crate::core::glyph::Glyph;
 use crate::core::ids::ControlId;
-use crate::core::layout::{Dip, Px, Rect, SCROLL_BAR, icon, image_button_width};
+use crate::core::layout::{
+    CHECK_BOX_CHROME, Dip, Px, Rect, button_height, icon, image_button_width,
+};
 use crate::core::operations::Presentation;
 use crate::core::text::{Numbers, Strings};
 use crate::core::unlock::Words;
 use crate::core::work::{INLINE_ITEMS, Retirement};
 use crate::win::controls::{
-    Button, Divider, Edit, GlyphLabel, Label, ListColumn, ListView, ProgressBar, Tooltip,
+    Button, Divider, Edit, GlyphLabel, Label, ListColumn, ListView, OptionButton, ProgressBar,
+    Tooltip,
 };
 use crate::win::file_operations::{
     GapBar, LinkLabel, PathLabel, QUEUE_CHANGED, show_drag_cursor, show_paused,
 };
-use crate::win::gdi::{Font, TextMeter};
+use crate::win::gdi::{Font, TextMeter, severity_color};
 use crate::win::locale::WindowsNumbers;
 use crate::win::menu::Menu;
 use crate::win::notify::{self, ControlEvent, ListNotify, Notification};
+use crate::win::tabs::Tabs;
 use crate::win::toolbar::{Tool, Toolbar};
 use crate::win::window::{self, Message, WindowProc};
 use crate::win::{self, Hwnd};
+use gozler_core::alarm::Severity;
 use gozler_fileops::{Disk, OperationId, OrderRefused, Retry};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use windows::Win32::Foundation::LRESULT;
@@ -45,28 +54,48 @@ use windows::Win32::Foundation::LRESULT;
 const WINDOW_CLASS: &str = "gozler.ui.file_operations";
 const BACK: u16 = 1;
 
+/// The warning before what the work came to, as tall as its text.
+const OUTCOME_ICON: Dip = Dip(20);
+
 /// The timer that scrolls the queue while a dragged row is held above or
 /// below it.
 const DRAG_SCROLL: usize = 1;
 
 const MOVE_UP: u16 = 1;
 const MOVE_DOWN: u16 = 2;
+const SHOW: u16 = 3;
+const COPY_PATHS: u16 = 4;
 /// The menu item of the first button; the others follow it.
-const FIRST_BUTTON: u16 = 3;
+const FIRST_BUTTON: u16 = 5;
 
-/// The buttons that run files again, which stand before Clear.
+/// The buttons that run files again, which stand before Clear. Retry stands
+/// where the queue has it.
 const RETRIES: [(Retry, &str, Glyph); 3] = [
-    (Retry::Again, "operations_page.retry", Glyph::Refresh),
-    (Retry::Replace, "operations_page.replace", Glyph::CopyTo),
+    (Retry::Replace, "operations_page.replace", Glyph::Switch),
     (Retry::KeepBoth, "operations_page.keep_both", Glyph::TwoPage),
+    (Retry::Again, "operations_page.retry", Glyph::Refresh),
 ];
+/// The place of Retry in [`RETRIES`].
+const RETRY: usize = 2;
+
+/// The order of Left and Right in the row of [`Sheet::buttons`]. Cancel all,
+/// which stands apart, comes last, so `Tab` never stops at it first.
+const ROW: [usize; 7] = [1, 2, 3, 4, 5, 6, 0];
+
+/// The IDs in the menu of a row that belong to one drive.
+const DRIVE_ITEMS: u16 = 0x1000;
 
 /// What the buttons of [`RETRIES`] can do with the files that `sheet` shows.
 fn tries(sheet: &Sheet) -> Tries {
     (sheet.footer.as_ref()).map_or_else(Tries::default, |footer| footer.tries)
 }
 
-/// The icons of both Failed lists: a group's arrow, then what
+/// Whether the groups and Find show beside the files of `sheet`.
+fn is_grouped(sheet: &Sheet) -> bool {
+    (sheet.lists.as_ref()).is_some_and(|lists| lists.is_grouped())
+}
+
+/// The icons of both lists of files: a group's arrow, then what
 /// [`Lists::glyph`] and a group's own glyph can be.
 const FAILED_GLYPHS: [Glyph; 14] = [
     Glyph::ChevronDown,
@@ -85,6 +114,10 @@ const FAILED_GLYPHS: [Glyph; 14] = [
     Glyph::Rename,
 ];
 
+/// The captions of the two ways to group the files. Alone in its window, each
+/// has a key.
+const GROUPINGS: [&str; 2] = ["operations_page.by_reason", "operations_page.by_folder"];
+
 /// What the person did, for the main window to carry out.
 pub(crate) enum PageAction {
     Change(Change),
@@ -96,6 +129,9 @@ pub(crate) enum PageAction {
     Move(OperationId, Option<OperationId>),
     /// How many files a drive copies at once.
     FilesAtOnce(Disk, FilesChoice),
+    /// Shows this file in its folder in Commander.
+    Show(PathBuf),
+    CopyPaths(Vec<PathBuf>),
     Log(String),
 }
 
@@ -106,48 +142,93 @@ enum Press {
     Clear,
 }
 
-/// A bar's controls.
-struct Bars {
+/// A row of the progress.
+struct ProgressRow {
     name: PathLabel,
+    /// Where the operation writes, right after its name.
+    target: PathLabel,
     /// Lies over the bar, while its drive does not answer.
     gap: GapBar,
     bar: ProgressBar,
     moving: Cell<bool>,
     share: Label,
     amount: Label,
+    speed: Label,
+    time: Label,
+    note: Label,
+    /// The current file steps back.
+    is_muted: Cell<bool>,
 }
 
-impl Bars {
-    fn create(page: Hwnd) -> windows::core::Result<Bars> {
-        Ok(Bars {
-            name: PathLabel::create(page, 0)?,
+impl ProgressRow {
+    fn create(page: Hwnd) -> windows::core::Result<ProgressRow> {
+        let right = || Label::create_right_line(page, 0);
+        Ok(ProgressRow {
+            name: PathLabel::create_name(page, 0)?,
+            target: PathLabel::create(page, 0)?,
             gap: GapBar::create(page)?,
             bar: ProgressBar::create(page, 0)?,
             moving: Cell::new(false),
-            share: Label::create_right_line(page, 0)?,
-            amount: Label::create_right_line(page, 0)?,
+            share: right()?,
+            amount: right()?,
+            speed: right()?,
+            time: right()?,
+            note: right()?,
+            is_muted: Cell::new(false),
         })
     }
 
-    fn hwnds(&self) -> [Hwnd; 4] {
+    fn texts(&self) -> [Hwnd; 7] {
         [
             self.name.hwnd(),
-            self.bar.hwnd(),
+            self.target.hwnd(),
             self.share.hwnd(),
             self.amount.hwnd(),
+            self.speed.hwnd(),
+            self.time.hwnd(),
+            self.note.hwnd(),
         ]
     }
 
-    fn show(&self, line: &Line) {
-        self.name.hwnd().set_text(&line.name);
-        self.share.hwnd().set_text(&line.share);
-        self.amount.hwnd().set_text(&line.amount);
+    /// Shows `line` at `rects`, or an empty row. The answer, which is the
+    /// first row, stands out.
+    fn show(&self, line: Option<&Line>, rects: LineRects, is_answer: bool, fonts: &Fonts) {
+        let Some(line) = line else {
+            let controls = self.texts().into_iter().chain([self.bar.hwnd()]);
+            let hidden: Vec<_> = controls.map(|control| (control, false)).collect();
+            win::place_children(&[], &hidden);
+            return self.gap.show(None, None);
+        };
+        for (control, text) in self.texts().into_iter().zip([
+            &line.name,
+            &line.target,
+            &line.share,
+            &line.amount,
+            &line.speed,
+            &line.time,
+            &line.note,
+        ]) {
+            control.set_text(text);
+        }
+        let name_font = if line.is_file {
+            &fonts.ui
+        } else {
+            &fonts.strong
+        };
+        let answer_font = if is_answer { &fonts.strong } else { &fonts.ui };
+        self.name.hwnd().set_font(name_font);
+        for label in [self.share, self.time, self.note] {
+            label.hwnd().set_font(answer_font);
+        }
+        if self.is_muted.replace(line.is_file) != line.is_file {
+            self.texts().into_iter().for_each(Hwnd::invalidate);
+        }
         match line.bar {
-            Bar::Measured(measure) => {
+            Some(Bar::Measured(measure)) => {
                 self.moving.set(false);
                 self.bar.set_measured(measure.done, measure.total);
             }
-            Bar::Moving => {
+            Some(Bar::Moving) => {
                 // The yellow piece covers a bar without a total, so nothing
                 // moves under it.
                 let runs = !line.paused && line.gap.is_none();
@@ -155,25 +236,96 @@ impl Bars {
                     self.bar.set_moving(runs);
                 }
             }
+            None => {}
         }
         show_paused(self.bar, line.paused);
-    }
 
-    fn place(&self, rects: LineRects) -> [(Hwnd, Rect); 4] {
-        let [name, bar, share, amount] = self.hwnds();
-        [
-            (name, rects.name),
-            (bar, rects.bar),
-            (share, rects.share),
-            (amount, rects.amount),
-        ]
+        let room = Rect {
+            width: match line.bar {
+                Some(_) => rects.name.width,
+                None => rects.bar.right() - rects.name.x,
+            },
+            ..rects.name
+        };
+        let (name, target) = after(room, &line.name, name_font, fonts);
+        let has_note = !line.note.is_empty();
+        let places = [
+            (self.name.hwnd(), name, true),
+            (self.target.hwnd(), target, !line.target.is_empty()),
+            (self.bar.hwnd(), rects.bar, line.bar.is_some()),
+            (self.share.hwnd(), rects.share, true),
+            (self.amount.hwnd(), rects.amount, true),
+            (self.speed.hwnd(), rects.speed, !has_note),
+            (self.time.hwnd(), rects.time, !has_note),
+            (self.note.hwnd(), rects.note, has_note),
+        ];
+        win::place_children(
+            &places.map(|(control, rect, _)| (control, rect)),
+            &places.map(|(control, _, visible)| (control, visible)),
+        );
+        self.gap.show(line.bar.map(|_| rects.bar), line.gap);
     }
+}
+
+/// Where in `room` the text `first` stands in `font`, and what follows it.
+fn after(room: Rect, first: &str, font: &Font, fonts: &Fonts) -> (Rect, Rect) {
+    let space = TextMeter::new(&fonts.ui).plain_width(" ");
+    let width = TextMeter::new(font).plain_width(first).min(room.width);
+    let start = (width + space).min(room.width);
+    let rest = Rect {
+        x: room.x + start,
+        width: room.width - start,
+        ..room
+    };
+    (Rect { width, ..room }, rest)
 }
 
 struct FactRow {
     label: Label,
     value: PathLabel,
+    /// The last also follows the name of an operation.
     parts: [Label; 3],
+}
+
+impl FactRow {
+    /// `is_short` leaves out what follows an operation's name.
+    fn show(&self, fact: Option<&Fact>, rects: &FactRects, is_short: bool, fonts: &Fonts) {
+        let fact = fact.filter(|_| rects.label.width > Px(0));
+        let [size, share, of] = self.parts.map(Label::hwnd);
+        let mut places = vec![(self.label.hwnd(), rects.label, fact.is_some())];
+        match fact.map(|fact| &fact.value) {
+            Some(Value::Parts(_)) => {
+                places.push((self.value.hwnd(), rects.value, false));
+                let parts = [size, share, of].into_iter().zip(rects.parts);
+                places.extend(parts.map(|(part, rect)| (part, rect, true)));
+            }
+            Some(Value::Named([name, rest])) => {
+                let (name, after) = after(rects.value, name, &fonts.strong, fonts);
+                // The rest starts with its own comma.
+                let gap = after.x - name.right();
+                let after = Rect {
+                    x: name.right(),
+                    width: after.width + gap,
+                    ..after
+                };
+                places.push((self.value.hwnd(), name, true));
+                places.extend([size, share].map(|part| (part, rects.value, false)));
+                places.push((of, after, !rest.is_empty() && !is_short));
+            }
+            value => {
+                places.push((self.value.hwnd(), rects.value, value.is_some()));
+                places.extend([size, share, of].map(|part| (part, rects.value, false)));
+            }
+        }
+        let moves: Vec<_> = (places.iter())
+            .filter(|(.., visible)| *visible)
+            .map(|&(control, rect, _)| (control, rect))
+            .collect();
+        let shows: Vec<_> = (places.iter())
+            .map(|&(control, _, visible)| (control, visible))
+            .collect();
+        win::place_children(&moves, &shows);
+    }
 }
 
 struct Controls {
@@ -181,36 +333,82 @@ struct Controls {
     drop_line: Divider,
     nothing: Label,
     back: Toolbar,
-    title: Label,
+    outcome_icon: GlyphLabel,
+    /// What the work came to or does, which is the page's title.
+    outcome: Label,
+    /// The rest of the head.
     counts: Label,
-    drives: DriveCards,
-    whole: Bars,
     warning_icon: GlyphLabel,
     warning: Label,
     link: LinkLabel,
-    divider: Divider,
-    activity: PathLabel,
-    speed: Label,
-    operation: Bars,
-    file: Bars,
-    tabs: Toolbar,
+    drives: DriveCards,
+    progress: [ProgressRow; 3],
+    group_by: Label,
+    /// By reason, then by folder.
+    groupings: [OptionButton; 2],
     find: Edit,
     queue: ListView,
     groups: ListView,
+    /// The line between the groups and the files.
+    split: Divider,
     files: ListView,
-    facts: [Vec<FactRow>; 2],
+    /// What helps with the files: a text, or a sentence with a link.
+    advice_icon: GlyphLabel,
+    advice: PathLabel,
+    advice_link: LinkLabel,
+    /// The line above what helps and the facts.
+    rule: Divider,
+    /// In the order of [`Place::ALL`].
+    facts: Vec<FactRow>,
     /// In the order of [`Sheet::buttons`].
     buttons: [Button; 7],
-    footer: [PathLabel; 2],
+    footer_icon: GlyphLabel,
+    footer: PathLabel,
     /// In the order of [`RETRIES`], then Clear.
     actions: [Button; 4],
+    /// The white ground of the lists and the facts, over the page of `tabs`.
+    ground: Divider,
+    tabs: Tabs,
     tips: Tooltip,
+    /// A place of the page behind each of `buttons` and `actions`. Windows
+    /// gives the mouse over a button that is off to the page, so this says
+    /// why it is off.
+    offs: Tooltip,
+}
+
+impl Controls {
+    /// The row of buttons that has `control`, in the order of Left and Right.
+    fn row(&self, control: Hwnd) -> Option<Vec<Button>> {
+        self.rows()
+            .into_iter()
+            .find(|row| row.iter().any(|button| button.hwnd() == control))
+    }
+
+    fn rows(&self) -> [Vec<Button>; 2] {
+        [
+            ROW.map(|at| self.buttons[at]).to_vec(),
+            self.actions.to_vec(),
+        ]
+    }
+}
+
+/// Lets the `Tab` key stop at one button of `row`: `wanted`, or the one of now
+/// while it is on, or the first that is on.
+fn rest(row: &[Button], wanted: Option<Hwnd>) {
+    let on = || row.iter().filter(|button| button.hwnd().is_enabled());
+    let stop = (on().find(|button| Some(button.hwnd()) == wanted))
+        .or_else(|| on().find(|button| button.is_tab_stop()))
+        .or_else(|| on().next())
+        .map(|button| button.hwnd());
+    for button in row {
+        button.set_tab_stop(Some(button.hwnd()) == stop);
+    }
 }
 
 pub(super) struct Fonts {
     pub(super) ui: Font,
     pub(super) strong: Font,
-    title: Font,
+    outcome: Font,
 }
 
 /// A row being dragged to another place in the queue.
@@ -230,7 +428,7 @@ struct Selected {
 }
 
 impl Selected {
-    fn on_failed(self) -> bool {
+    fn on_files(self) -> bool {
         self.groups || self.files
     }
 }
@@ -253,6 +451,8 @@ pub(super) struct Page {
     listed: RefCell<Option<Arc<Lists>>>,
     /// The tab that the person turned to, while the sheet still lacks it.
     turned: Cell<Option<Tab>>,
+    /// The tab whose columns the list of operations has now.
+    listing: Cell<Tab>,
     /// The columns of the files now.
     columns: RefCell<Vec<Column>>,
     /// The window sets a selection, so the lists' notifications are not the
@@ -269,7 +469,7 @@ pub(super) struct Page {
     drag: Cell<Option<Drag>>,
     /// Retry of the queue turned to the files, and Retry there gets the focus.
     attends: Cell<bool>,
-    /// Stands in place of the counts while a press takes long, because the
+    /// Stands in place of the head while a press takes long, because the
     /// page covers the status bar.
     waiting: RefCell<Option<String>>,
     /// The row that the person moved, which the next sheet keeps in sight.
@@ -290,7 +490,7 @@ impl Page {
         strings: Strings,
         actions: Rc<RefCell<Vec<PageAction>>>,
     ) -> windows::core::Result<Rc<Page>> {
-        window::register_class::<Page>(WINDOW_CLASS, crate::core::ids::IconId::Gozler.id())?;
+        window::register_page_class::<Page>(WINDOW_CLASS, crate::core::ids::IconId::Gozler.id())?;
         let page = Rc::new(Page {
             actions,
             hwnd: Cell::new(None),
@@ -305,6 +505,7 @@ impl Page {
             shown: RefCell::new(None),
             listed: RefCell::default(),
             turned: Cell::default(),
+            listing: Cell::default(),
             columns: RefCell::default(),
             applying: Cell::new(false),
             unsent: Cell::default(),
@@ -335,19 +536,9 @@ impl Page {
         let right = || Label::create_right_line(hwnd, 0);
         let path = || PathLabel::create(hwnd, 0);
         let button = |id: ControlId| Button::create(hwnd, id.id());
-        let fact = || -> windows::core::Result<FactRow> {
-            Ok(FactRow {
-                label: line()?,
-                value: path()?,
-                parts: [right()?, right()?, line()?],
-            })
-        };
-        let facts = || {
-            (0..4)
-                .map(|_| fact())
-                .collect::<windows::core::Result<Vec<_>>>()
-        };
-        // The order of creation is the order of Tab.
+        let list = |id: ControlId| ListView::create(hwnd, id.id());
+        // The order of creation is the order of Tab, and of what lies over
+        // what.
         let drop_line = Divider::create(hwnd)?;
         let nothing = Label::create_centred(hwnd, 0)?;
         let back = [Tool::Icon {
@@ -355,17 +546,34 @@ impl Page {
             glyph: Glyph::Back,
         }];
         let back = Toolbar::create(hwnd, ControlId::OperationsPageBack.id(), &back)?;
-        let whole = Bars::create(hwnd)?;
+        let glyph = || GlyphLabel::create(hwnd, 0);
+        let (outcome_icon, outcome, counts) = (glyph()?, line()?, line()?);
         let link = LinkLabel::create(hwnd, ControlId::OperationsPageBlocked.id())?;
-        let activity = path()?;
-        let operation = Bars::create(hwnd)?;
-        let file = Bars::create(hwnd)?;
-        let tabs = Toolbar::create_tabs(hwnd, ControlId::OperationsPageTabs.id())?;
-        let find = Edit::create(hwnd, ControlId::OperationsPageFind.id())?;
-        let queue = ListView::create(hwnd, ControlId::OperationsPageQueue.id())?;
-        let groups = ListView::create(hwnd, ControlId::OperationsPageGroups.id())?;
-        let files = ListView::create(hwnd, ControlId::OperationsPageFiles.id())?;
-        let facts = [facts()?, facts()?];
+        let row = || ProgressRow::create(hwnd);
+        let progress = [row()?, row()?, row()?];
+        let by = [
+            ControlId::OperationsPageByReason,
+            ControlId::OperationsPageByFolder,
+        ];
+        let groupings = OptionButton::create_two(hwnd, by.map(ControlId::id))?;
+        let find = Edit::create_after_options(hwnd, ControlId::OperationsPageFind.id())?;
+        let queue = list(ControlId::OperationsPageQueue)?;
+        let groups = list(ControlId::OperationsPageGroups)?;
+        let files = list(ControlId::OperationsPageFiles)?;
+        let advice = PathLabel::create_name(hwnd, 0)?;
+        let advice_link = LinkLabel::create(hwnd, ControlId::OperationsPageAdvice.id())?;
+        let facts = (Place::ALL.iter())
+            .map(|place| {
+                Ok(FactRow {
+                    label: line()?,
+                    value: match place {
+                        Place::From | Place::To => path()?,
+                        _ => PathLabel::create_name(hwnd, 0)?,
+                    },
+                    parts: [right()?, right()?, line()?],
+                })
+            })
+            .collect::<windows::core::Result<Vec<_>>>()?;
         let buttons = [
             button(ControlId::OperationsPageCancelAll)?,
             button(ControlId::OperationsPagePause)?,
@@ -375,55 +583,66 @@ impl Page {
             button(ControlId::OperationsPageRetry)?,
             button(ControlId::OperationsPageClear)?,
         ];
-        let footer = [path()?, path()?];
+        let footer = path()?;
         let actions = [
-            button(ControlId::OperationsPageRetryFiles)?,
             button(ControlId::OperationsPageReplace)?,
             button(ControlId::OperationsPageKeepBoth)?,
+            button(ControlId::OperationsPageRetryFiles)?,
             button(ControlId::OperationsPageClearFiles)?,
         ];
-        let mut tipped = vec![activity.hwnd(), file.name.hwnd(), whole.name.hwnd()];
-        tipped.extend(facts.iter().flatten().map(|fact| fact.value.hwnd()));
+        let mut tipped: Vec<Hwnd> = (progress.iter()).map(|row| row.name.hwnd()).collect();
+        tipped.extend(facts.iter().map(|fact| fact.value.hwnd()));
         tipped.extend(buttons.map(Button::hwnd));
         tipped.extend(actions.map(Button::hwnd));
-        tipped.push(footer[1].hwnd());
+        tipped.extend([footer.hwnd(), advice.hwnd(), advice_link.hwnd()]);
         let tips = Tooltip::create(hwnd, &tipped)?;
+        let offs = Tooltip::create_areas(hwnd, buttons.len() + actions.len())?;
         let controls = Controls {
             drop_line,
             nothing,
             back,
-            title: line()?,
-            counts: line()?,
-            drives: DriveCards::create(hwnd, self.queue.engine())?,
-            whole,
-            warning_icon: GlyphLabel::create(hwnd, 0)?,
+            outcome_icon,
+            outcome,
+            counts,
+            warning_icon: glyph()?,
             warning: line()?,
             link,
-            divider: Divider::create(hwnd)?,
-            activity,
-            speed: right()?,
-            operation,
-            file,
-            tabs,
+            drives: DriveCards::create(hwnd, self.queue.engine())?,
+            progress,
+            group_by: line()?,
+            groupings,
             find,
             queue,
             groups,
+            split: Divider::create(hwnd)?,
             files,
+            advice_icon: glyph()?,
+            advice,
+            advice_link,
+            rule: Divider::create(hwnd)?,
             facts,
             buttons,
+            footer_icon: glyph()?,
             footer,
             actions,
+            ground: Divider::create(hwnd)?,
+            tabs: Tabs::create(hwnd, ControlId::OperationsPageTabs.id())?,
             tips,
+            offs,
         };
         controls.drop_line.hwnd().set_visible(false);
         for list in [controls.queue, controls.groups, controls.files] {
             list.show_info_tips();
         }
-        for index in 0..COLUMNS.len() {
-            controls.queue.insert_column(index, &column(index > 3));
+        let count = columns(Tab::default()).len();
+        for index in 0..count {
+            (controls.queue).insert_column(index, &column(index + NUMBERS >= count));
         }
         for index in 0..2 {
             controls.groups.insert_column(index, &column(index > 0));
+        }
+        for list in [controls.queue, controls.groups, controls.files] {
+            list.auto_fit();
         }
         let _ = self.controls.set(controls);
         Ok(())
@@ -439,45 +658,56 @@ impl Page {
         let (Ok(strong), Ok(title)) = (ui.semibold(), ui.instruction()) else {
             return;
         };
+        let Ok(outcome) = title.semibold() else {
+            return;
+        };
         let c = self.controls();
-        let mut plain = vec![c.nothing.hwnd(), c.back.hwnd(), c.counts.hwnd()];
-        plain.extend([c.warning.hwnd(), c.link.hwnd(), c.speed.hwnd()]);
-        plain.extend([c.tabs.hwnd(), c.find.hwnd(), c.queue.hwnd()]);
-        plain.extend([c.groups.hwnd(), c.files.hwnd()]);
+        let mut plain = vec![c.nothing.hwnd(), c.back.hwnd(), c.warning.hwnd()];
+        plain.extend([
+            c.counts.hwnd(),
+            c.link.hwnd(),
+            c.group_by.hwnd(),
+            c.find.hwnd(),
+        ]);
+        plain.extend(c.groupings.map(OptionButton::hwnd));
+        plain.extend([c.queue.hwnd(), c.groups.hwnd(), c.files.hwnd()]);
+        plain.extend([c.footer.hwnd(), c.advice.hwnd(), c.advice_link.hwnd()]);
         plain.extend(c.actions.map(Button::hwnd));
-        plain.extend(c.footer.map(PathLabel::hwnd));
         plain.extend(c.buttons.map(Button::hwnd));
-        for bars in [&c.whole, &c.operation, &c.file] {
-            plain.extend(bars.hwnds());
-        }
-        for fact in c.facts.iter().flatten() {
+        plain.extend(c.progress.iter().flat_map(ProgressRow::texts));
+        for fact in &c.facts {
             plain.extend([fact.label.hwnd(), fact.value.hwnd()]);
             plain.extend(fact.parts.map(Label::hwnd));
         }
         for control in plain {
             control.set_font(&ui);
         }
-        let first = c.facts[0][0].value.hwnd();
-        for control in [
-            c.activity.hwnd(),
-            c.whole.name.hwnd(),
-            c.whole.share.hwnd(),
-            first,
-        ] {
-            control.set_font(&strong);
-        }
-        c.title.hwnd().set_font(&title);
+        c.facts[Place::Operation as usize]
+            .value
+            .hwnd()
+            .set_font(&strong);
+        c.outcome.hwnd().set_font(&outcome);
         c.drives.clear_arrows();
         // The controls hold the old fonts until they get the new ones.
-        self.fonts.replace(Some(Fonts { ui, strong, title }));
-        let metrics = self.metrics(hwnd);
+        self.fonts.replace(Some(Fonts {
+            ui,
+            strong,
+            outcome,
+        }));
+        self.size_tabs(hwnd);
         c.back.show_images(Dip(28).to_px(hwnd.dpi()));
-        c.tabs
-            .show_images(crate::core::layout::box_height(metrics.font, metrics.dpi));
         c.queue.set_glyphs(&ROW_GLYPHS);
         c.groups.set_glyphs(&FAILED_GLYPHS);
         c.files.set_glyphs(&FAILED_GLYPHS);
-        (c.warning_icon).show_glyph(Glyph::Warning, icon::TEXT_HEIGHT.to_px(hwnd.dpi()));
+        for (control, side) in [
+            (c.warning_icon, icon::TEXT_HEIGHT),
+            (c.footer_icon, icon::TEXT_HEIGHT),
+            (c.outcome_icon, OUTCOME_ICON),
+        ] {
+            let color = severity_color(Severity::Elevated);
+            control.show_colored(Glyph::Warning, side.to_px(hwnd.dpi()), color);
+        }
+        self.with_sheet(|sheet| self.show_advice_icon(sheet));
         if let Some(clear) = c.actions.last() {
             clear.set_icon(Some(ButtonIcon::Glyph(Glyph::EraseTool)));
         }
@@ -492,6 +722,15 @@ impl Page {
         });
     }
 
+    /// Gives the tabs their font, and the width of the widest in the language
+    /// of now.
+    fn size_tabs(&self, hwnd: Hwnd) {
+        if let (Some(metrics), Some(fonts)) = (self.metrics(hwnd), self.fonts.borrow().as_ref()) {
+            let height = button_height(metrics.font, metrics.dpi);
+            (self.controls().tabs).set_look(&fonts.ui, metrics.tab, height);
+        }
+    }
+
     /// After the DPI, the colours or Show icons changed.
     pub(super) fn restyle(&self, hwnd: Hwnd) {
         self.apply_fonts(hwnd);
@@ -501,29 +740,27 @@ impl Page {
     fn apply_strings(&self) {
         let strings = self.strings.borrow();
         let c = self.controls();
-        c.title
-            .hwnd()
-            .set_text(strings.text("file_operations.title"));
         c.back.set_text(BACK, strings.text("operations_page.back"));
         c.find.set_cue(strings.text("operations_page.find"));
         let captions = RETRIES.map(|(_, caption, _)| caption);
         for (button, caption) in
-            (c.actions.iter()).zip(captions.into_iter().chain(["button.clear"]))
+            (c.actions.iter()).zip(captions.into_iter().chain(["operations_page.clear_list"]))
         {
             button.hwnd().set_text(strings.text(caption));
         }
-        let [.., clear] = c.actions;
-        (c.tips).set(
-            clear.hwnd(),
-            strings.text("operations_page.clear_files_tip"),
-        );
-        for (index, key) in COLUMNS.into_iter().enumerate() {
+        for (button, caption) in c.groupings.iter().zip(GROUPINGS) {
+            button.hwnd().set_text(strings.text(caption));
+        }
+        let group_by = strings.text("operations_page.group_by");
+        c.group_by.hwnd().set_text(group_by);
+        for (index, key) in columns(self.listing.get()).iter().enumerate() {
             c.queue.set_header(index, strings.text(key));
         }
-        c.groups
-            .set_header(1, strings.text("operations_page.files"));
         for (index, column) in self.columns.borrow().iter().enumerate() {
             c.files.set_header(index, strings.text(column.header()));
+        }
+        for list in [c.queue, c.groups, c.files] {
+            list.fit_columns();
         }
     }
 
@@ -534,6 +771,7 @@ impl Page {
         self.metrics.set(None);
         self.apply_strings();
         if let Some(hwnd) = self.hwnd.get() {
+            self.size_tabs(hwnd);
             self.layout(hwnd);
         }
     }
@@ -568,52 +806,24 @@ impl Page {
         self.listed.borrow().clone()
     }
 
-    fn metrics(&self, hwnd: Hwnd) -> Metrics {
+    /// The room that the page's texts need; `None` until it has its fonts.
+    fn metrics(&self, hwnd: Hwnd) -> Option<Metrics> {
         if let Some(metrics) = self.metrics.get() {
-            return metrics;
+            return Some(metrics);
         }
         let dpi = hwnd.dpi();
         let px = |dip| Dip(dip).to_px(dpi);
         let fonts = self.fonts.borrow();
-        let Some(fonts) = fonts.as_ref() else {
-            return Metrics {
-                dpi,
-                font: px(15),
-                title_font: px(20),
-                title: px(110),
-                share: px(32),
-                size: px(60),
-                amount: px(125),
-                labels: [px(70), px(80)],
-                button: px(100),
-                drive: DriveMetrics {
-                    name: px(36),
-                    number: px(44),
-                    unit: px(28),
-                    badge: px(32),
-                },
-            };
-        };
+        let fonts = fonts.as_ref()?;
         let strings = self.strings.borrow();
         let ui = TextMeter::new(&fonts.ui);
         let strong = TextMeter::new(&fonts.strong);
-        let title = TextMeter::new(&fonts.title);
         let widest = |keys: &[&str]| {
             (keys.iter().map(|key| ui.width(strings.text(key))))
                 .max()
                 .unwrap_or_default()
         };
-        let labels = [
-            widest(&[
-                "operations_page.selected",
-                "operations_page.is_running",
-                "file_operations.from",
-                "file_operations.to",
-                "operations_page.waits",
-                "operations_page.not_done",
-            ]),
-            widest(&["operations_page.existing", "operations_page.done"]),
-        ];
+        let number = |count: u64| self.numbers.borrow().integer(count);
         let captions = widest(&[
             "file_operations.cancel_all",
             "file_operations.pause",
@@ -626,186 +836,296 @@ impl Page {
             "operations_page.retry",
             "operations_page.replace",
             "operations_page.keep_both",
-            "button.clear",
+            "operations_page.clear_list",
         ]);
-        let size = ui.width("888.8 MB");
         let units = Measure::ALL.map(|measure| ui.width(measure.unit(&strings)));
         let drive = DriveMetrics {
             name: strong.width("SSD 8").max(strong.width("HDD 8")),
-            number: ui.width(&self.numbers.borrow().integer(888_888)),
+            number: ui.width(&number(888_888)),
             unit: units[0].max(units[1]),
+            peak: widest(&["drives.share_of_peak"]) + icon::GAP.to_px(dpi),
             badge: if win::gdi::icons_shown() {
                 px(icon::LARGE.0)
             } else {
                 Px(0)
             },
         };
+        let hundred = strings.format("file_operations.percent", &["100"]);
+        let of = |done: &str, all: &str| strings.format("file_operations.bytes_of", &[done, all]);
+        let items = |count: u64| {
+            let number = number(count);
+            strings.count(
+                "file_operations.items_of",
+                count,
+                &*self.numbers.borrow(),
+                &[&number],
+            )
+        };
+        let time = strings.format("operations_page.minutes", &["59"]);
+        let tab = [
+            (Tab::Queue.name(), "tab_share", hundred.as_str()),
+            (Tab::Deletes.name(), "tab_share", hundred.as_str()),
+            (Tab::Failures.name(), "tab_count", "88,888"),
+            ("operations_page.not_done", "tab_count", "88,888"),
+        ]
+        .map(|(name, form, number)| {
+            let form = format!("operations_page.{form}");
+            ui.width(&strings.format(&form, &[strings.text(name), number]))
+        });
+
+        let rules = file_operations::policy_names(&strings);
+        let circle = CHECK_BOX_CHROME.to_px(dpi);
         let metrics = Metrics {
             dpi,
             font: ui.height(),
-            title_font: title.height(),
-            title: title.width(strings.text("file_operations.title")),
-            share: strong.width(&strings.format("file_operations.percent", &["100"])),
-            size,
-            amount: ui
-                .width(&strings.format("file_operations.bytes_of", &["888.8 MB", "888.8 MB"])),
-            labels,
+            outcome_font: TextMeter::new(&fonts.outcome).height(),
+            share: strong.width(&hundred),
+            amount: (ui.width(&of("888.8 GB", "888.8 GB")))
+                .max(ui.width(&items(88_888)))
+                .max(px(130)),
+            speed: ui.width("888 MB/s").max(px(78)),
+            time: strong
+                .width(&strings.format("operations_page.time", &[&time]))
+                .max(strong.width(strings.text("file_operations.total_unknown")))
+                + px(4),
+            note: ui.width(&items(888_888)),
+            size: ui.width("888.8 GB"),
+            labels: Labels {
+                left: widest(&[
+                    "operations_page.selected",
+                    "operations_page.is_running",
+                    "operations_page.is_blocked",
+                    "operations_page.finished",
+                    "file_operations.interrupted",
+                    "file_operations.cancelled",
+                    "file_operations.waiting",
+                    "file_operations.from",
+                    "file_operations.to",
+                    "operations_page.folder",
+                    "operations_page.items",
+                    "operations_page.waits",
+                    "operations_page.not_done",
+                ]),
+                right: widest(&["operations_page.existing", "operations_page.replaces"]),
+                rule: widest(&[
+                    "operations_page.existing",
+                    "operations_page.replaces",
+                    "operations_page.waits",
+                    "operations_page.not_done",
+                ]),
+                sizes: widest(&["operations_page.uses", "operations_page.done"]),
+                files: widest(&[
+                    "operations_page.existing",
+                    "operations_page.this_file",
+                    "operations_page.at_destination",
+                    "operations_page.done",
+                ]),
+            },
+            rule: (rules.iter().map(|rule| ui.width(rule)))
+                .max()
+                .unwrap_or_default(),
+
+            group_by: [
+                widest(&["operations_page.group_by"]),
+                widest(&GROUPINGS[..1]) + circle,
+                widest(&GROUPINGS[1..]) + circle,
+            ],
+            reason: widest(&[
+                "operations_page.in_use",
+                "operations_page.denied",
+                "operations_page.unreadable",
+                "operations_page.newer",
+                "operations_page.exists",
+                "operations_page.link",
+            ]),
+            count: ui.width(&number(8_888)),
+            // Windows draws the tab in front 2 pixels higher and joins it to
+            // the page under it.
+            strip: button_height(ui.height(), dpi) + px(4),
+            // The warning icon stands before the text.
+            tab: (tab.into_iter().max().unwrap_or_default() + px(36)).max(px(140)),
             button: image_button_width(captions, dpi),
             drive,
         };
         self.metrics.set(Some(metrics));
-        metrics
+        Some(metrics)
     }
 
     fn layout(&self, hwnd: Hwnd) {
         let Some(shown) = self.shown.borrow().clone() else {
             return;
         };
-        let Some(sheet) = &shown.page else {
+        let (Some(sheet), Some(metrics)) = (&shown.page, self.metrics(hwnd)) else {
+            return;
+        };
+        let fonts = self.fonts.borrow();
+        let Some(fonts) = fonts.as_ref() else {
             return;
         };
         let c = self.controls();
-        let metrics = self.metrics(hwnd);
-        let progress = sheet.progress.as_ref();
-        let silent = progress.and_then(|progress| progress.silent.as_ref());
-        let width = |text: &str| {
-            let fonts = self.fonts.borrow();
-            fonts
-                .as_ref()
-                .map_or(Px(0), |fonts| TextMeter::new(&fonts.ui).width(text))
-        };
-        // In steps, so a speed that changes moves nothing at each update.
+        let ui = TextMeter::new(&fonts.ui);
+        let tab = (!sheet.tabs.is_empty()).then_some(sheet.tab);
+        let on_files = tab == Some(Tab::Failures);
+        let on_list = tab.is_some() && !on_files;
+        let is_grouped = on_files && is_grouped(sheet);
+        // In steps, so an amount that changes moves nothing at each update.
         let step = Dip(24).to_px(metrics.dpi).0.max(1);
-        let speed = width(progress.map_or("", |progress| progress.speed.as_str()));
-        let on_queue = sheet.tab == Tab::Queue;
+        let stepped = |width: Px| Px((width.0 + step - 1) / step * step);
+        let amount = (sheet.progress.iter())
+            .map(|line| stepped(ui.plain_width(&line.amount)))
+            .max();
+        let has_icons = win::gdi::icons_shown();
+        let before = |side: Dip| match has_icons {
+            true => side.to_px(metrics.dpi) + icon::GAP.to_px(metrics.dpi),
+            false => Px(0),
+        };
+        let warning = before(icon::TEXT_HEIGHT);
+        let has_outcome = !c.outcome.hwnd().text().is_empty();
+        let warns = has_outcome && sheet.head.warns && self.waiting.borrow().is_none();
+        let outcome = if warns { before(OUTCOME_ICON) } else { Px(0) };
         let l = Layout::compute(
             hwnd.client_size(),
             &metrics,
             Parts {
-                tab: sheet.tab,
+                tab,
+                is_grouped,
                 drives: c.drives.count(),
-                progress: progress.is_some(),
-                whole: progress.is_some_and(|progress| progress.whole.is_some()),
-                link: silent.map_or(Px(0), |silent| width(&silent.amount)),
-                speed: Px((speed.0 + step - 1) / step * step),
+                lines: sheet.lines,
+                amount: amount.unwrap_or_default(),
+                outcome: outcome
+                    + TextMeter::new(&fonts.outcome).plain_width(&c.outcome.hwnd().text()),
+                counts: ui.plain_width(&c.counts.hwnd().text()),
+                silent: (sheet.silent.as_ref()).map(|silent| SilentParts {
+                    warning: warning + ui.plain_width(&silent.warning),
+                    brief: warning + ui.plain_width(&silent.brief),
+                    link: LinkLabel::width(&silent.amount, &ui),
+                }),
             },
         );
-        let glyph = icon::TEXT_HEIGHT.to_px(metrics.dpi);
-        let after = if silent.is_some() && win::gdi::icons_shown() {
-            glyph + icon::GAP.to_px(metrics.dpi)
-        } else {
-            Px(0)
+        // The places of a warning icon and of the text after it.
+        let split = |room: Rect, side: Dip, before: Px| {
+            let side = side.to_px(metrics.dpi);
+            let picture = Rect {
+                y: room.y + Px((room.height - side).0 / 2),
+                width: side,
+                height: side,
+                ..room
+            };
+            let text = Rect {
+                x: room.x + before,
+                width: (room.width - before).max(Px(0)),
+                ..room
+            };
+            [picture, text]
         };
-        let warning_icon = Rect {
-            width: glyph,
-            ..l.warning
-        };
-        let warning = Rect {
-            x: l.warning.x + after,
-            width: (l.warning.width - after).max(Px(0)),
-            ..l.warning
-        };
-        let list = if on_queue { l.queue } else { l.files };
+        let [outcome_icon, outcome_text] = split(l.outcome, OUTCOME_ICON, outcome);
+        let mut places = vec![
+            (c.back.hwnd(), l.back, true),
+            (c.outcome_icon.hwnd(), outcome_icon, outcome > Px(0)),
+            (c.outcome.hwnd(), outcome_text, has_outcome),
+            (c.counts.hwnd(), l.counts, true),
+            (c.tabs.hwnd(), l.tabs, tab.is_some()),
+            (c.ground.hwnd(), l.page, tab.is_some()),
+        ];
+        let is_silent = sheet.silent.is_some();
+        if let Some(silent) = &sheet.silent {
+            let says = if l.is_brief {
+                &silent.brief
+            } else {
+                &silent.warning
+            };
+            c.warning.hwnd().set_text(says);
+            c.link.set_text(&silent.amount);
+        }
+        let [silent_icon, silent] = split(l.silent, icon::TEXT_HEIGHT, warning);
+        places.extend([
+            (c.warning_icon.hwnd(), silent_icon, is_silent && has_icons),
+            (c.warning.hwnd(), silent, is_silent),
+            (c.link.hwnd(), l.link, is_silent),
+        ]);
+        let list = if on_files { l.files } else { l.queue };
         let header = c.files.header().client_size().height;
         let nothing = Rect {
             y: list.y + header + header,
             height: (list.height - header - header).max(Px(0)),
             ..list
         };
-        let mut moves = vec![
-            (c.back.hwnd(), l.back),
-            (c.title.hwnd(), l.title),
-            (c.counts.hwnd(), l.counts),
-            (c.warning_icon.hwnd(), warning_icon),
-            (c.warning.hwnd(), warning),
-            (c.link.hwnd(), l.link),
-            (c.divider.hwnd(), l.divider),
-            (c.activity.hwnd(), l.activity),
-            (c.speed.hwnd(), l.speed),
-            (c.tabs.hwnd(), l.tabs),
-            (c.nothing.hwnd(), nothing),
-        ];
-        moves.extend(c.whole.place(l.whole));
-        moves.extend(c.operation.place(l.operation));
-        moves.extend(c.file.place(l.file));
-        if on_queue {
-            moves.push((c.queue.hwnd(), l.queue));
-            moves.extend(c.buttons.map(Button::hwnd).into_iter().zip(l.buttons));
-        } else {
-            moves.extend([
-                (c.find.hwnd(), l.find),
-                (c.groups.hwnd(), l.groups),
-                (c.files.hwnd(), l.files),
-            ]);
-            moves.extend(c.actions.map(Button::hwnd).into_iter().zip(l.actions));
-            moves.extend(c.footer.map(PathLabel::hwnd).into_iter().zip(l.footer));
+        let [advice_icon, advice] = split(l.advice, icon::TEXT_HEIGHT, warning);
+        let advised = sheet.advice.is_some();
+        let target = (sheet.advice.as_ref())
+            .and_then(|says| Some((says, file_operations::text_of(says.target.as_deref()?))));
+        if let Some((says, target)) = &target {
+            // The sentence keeps its words, and the path loses its middle.
+            let missing = LinkLabel::width(&says.text, &ui) - advice.width;
+            let part = if missing > Px(0) {
+                ui.compact_path(target, ui.plain_width(target) - missing)
+            } else {
+                target.clone()
+            };
+            let sentence = says.text.replacen(target, &part, 1);
+            c.advice_link.set_sentence(&sentence, &part);
         }
-        let has_whole = progress.is_some_and(|progress| progress.whole.is_some());
-        let has_file = progress.is_some_and(|progress| progress.file.is_some());
-        let mut shows = vec![
-            (c.divider.hwnd(), has_whole),
-            (c.warning_icon.hwnd(), silent.is_some() && after > Px(0)),
-            (c.warning.hwnd(), silent.is_some()),
-            (c.link.hwnd(), silent.is_some()),
-            (c.activity.hwnd(), progress.is_some()),
-            (c.speed.hwnd(), progress.is_some()),
-            (c.queue.hwnd(), on_queue),
-            (c.nothing.hwnd(), !self.nothing(sheet).is_empty()),
-        ];
-        shows.extend(c.whole.hwnds().map(|hwnd| (hwnd, has_whole)));
-        shows.extend((c.operation.hwnds()).map(|hwnd| (hwnd, progress.is_some())));
-        shows.extend(c.file.hwnds().map(|hwnd| (hwnd, has_file)));
-        shows.extend(c.buttons.map(|button| (button.hwnd(), on_queue)));
-        for hwnd in [c.find.hwnd(), c.groups.hwnd(), c.files.hwnd()] {
-            shows.push((hwnd, !on_queue));
+        let has_facts = sheet.facts.iter().any(Option::is_some);
+        let fails = on_files && has_icons && sheet.footer.as_ref().is_some_and(|one| one.warns);
+        let footer_before = if fails { warning } else { Px(0) };
+        let [footer_icon, footer] = split(l.footer, icon::TEXT_HEIGHT, footer_before);
+        places.extend([
+            (c.nothing.hwnd(), nothing, !sheet.nothing.is_empty()),
+            (c.queue.hwnd(), l.queue, on_list),
+            (c.rule.hwnd(), l.rule, has_facts),
+            (c.group_by.hwnd(), l.group_by[0], is_grouped),
+            (c.groupings[0].hwnd(), l.group_by[1], is_grouped),
+            (c.groupings[1].hwnd(), l.group_by[2], is_grouped),
+            (c.find.hwnd(), l.find, is_grouped),
+            (c.groups.hwnd(), l.groups, is_grouped),
+            (c.split.hwnd(), l.split, is_grouped),
+            (c.files.hwnd(), l.files, on_files),
+            (c.advice_icon.hwnd(), advice_icon, advised && has_icons),
+            (c.advice.hwnd(), advice, advised && target.is_none()),
+            (c.advice_link.hwnd(), advice, target.is_some()),
+            (c.footer_icon.hwnd(), footer_icon, fails),
+            (c.footer.hwnd(), footer, on_files),
+        ]);
+        let of = |buttons: &[Button], rects: &[Rect], visible: bool| {
+            (buttons.iter().zip(rects))
+                .map(|(button, rect)| (button.hwnd(), *rect, visible))
+                .collect::<Vec<_>>()
+        };
+        places.extend(of(&c.buttons, &l.buttons, on_list));
+        places.extend(of(&c.actions, &l.actions, on_files));
+        let behind = (l.buttons.iter().map(|rect| (rect, on_list)))
+            .chain(l.actions.iter().map(|rect| (rect, on_files)));
+        for (at, (rect, shows)) in behind.enumerate() {
+            let rect = if shows { *rect } else { Rect::default() };
+            c.offs.place_area(at, rect);
         }
-        shows.extend(c.actions.map(|button| (button.hwnd(), !on_queue)));
-        shows.extend(c.footer.map(|line| (line.hwnd(), !on_queue)));
-        for (controls, (rects, facts)) in c.facts.iter().zip(l.facts.iter().zip(&sheet.facts)) {
-            for (row, (rect, fact)) in controls.iter().zip(rects.iter().zip(facts)) {
-                let fact = fact
-                    .as_ref()
-                    .filter(|_| on_queue && rect.label.width > Px(0));
-                let parts = matches!(fact.map(|fact| &fact.value), Some(Value::Parts(_)));
-                moves.extend([
-                    (row.label.hwnd(), rect.label),
-                    (row.value.hwnd(), rect.value),
-                ]);
-                moves.extend(row.parts.map(Label::hwnd).into_iter().zip(rect.parts));
-                shows.push((row.label.hwnd(), fact.is_some()));
-                shows.push((row.value.hwnd(), fact.is_some() && !parts));
-                shows.extend(row.parts.map(|part| (part.hwnd(), parts)));
-            }
-        }
-        let old = self.layout.replace(l);
-        if old == l {
-            moves.clear();
-        }
+
+        self.layout.set(l);
         // Windows takes the focus from a control that it hides.
-        let focused = Hwnd::focused().filter(|focused| {
-            shows
-                .iter()
-                .any(|(control, visible)| control == focused && !visible)
-        });
+        let focused = Hwnd::focused()
+            .filter(|focused| (places.iter()).any(|(one, _, visible)| one == focused && !visible));
+        let moves: Vec<_> = (places.iter())
+            .filter(|(.., visible)| *visible)
+            .map(|&(control, rect, _)| (control, rect))
+            .collect();
+        let shows: Vec<_> = (places.iter())
+            .map(|&(control, _, visible)| (control, visible))
+            .collect();
         win::place_children(&moves, &shows);
+        for (at, (row, rects)) in c.progress.iter().zip(l.progress).enumerate() {
+            row.show(sheet.progress.get(at), rects, at == 0, fonts);
+        }
+        // The items then have a line of their own.
+        let is_short = l.facts[Place::Items as usize].label.width > Px(0);
+        for (row, (fact, rects)) in c.facts.iter().zip(sheet.facts.iter().zip(&l.facts)) {
+            row.show(fact.as_ref(), rects, is_short, fonts);
+        }
+        if let Some(says) = sheet.footer.as_ref().filter(|_| on_files) {
+            let fits = |form: &&String| ui.plain_width(form) <= footer.width;
+            let form = says.forms.iter().find(fits).or(says.forms.last());
+            (c.footer.hwnd()).set_text(form.map_or("", String::as_str));
+        }
         self.show_cards();
-        for (bars, line, rect) in [
-            (&c.whole, progress.and_then(|p| p.whole.as_ref()), l.whole),
-            (&c.operation, progress.map(|p| &p.operation), l.operation),
-            (&c.file, progress.and_then(|p| p.file.as_ref()), l.file),
-        ] {
-            bars.gap
-                .show(line.map(|_| rect.bar), line.and_then(|line| line.gap));
-        }
-        let texts: Vec<String> = sheet.tabs.to_vec();
-        c.tabs.set_tabs(&texts, tab_index(self.tab()), l.tab);
-        if old.queue.width != l.queue.width && on_queue {
-            c.queue
-                .set_column_widths(l.queue_columns(&metrics).into_iter().enumerate());
-        }
-        if !on_queue && (old.files.width != l.files.width || old.groups.width != l.groups.width) {
-            self.size_files();
-        }
         if focused.is_some() {
             self.home().focus();
         }
@@ -826,50 +1146,30 @@ impl Page {
     /// Writes the drive cards at their places of now.
     fn show_cards(&self) {
         let fonts = self.fonts.borrow();
-        if let (Some(hwnd), Some(fonts)) = (self.hwnd.get(), fonts.as_ref()) {
-            let (row, metrics) = (self.layout.get().drives, self.metrics(hwnd));
+        let metrics = self.hwnd.get().and_then(|hwnd| self.metrics(hwnd));
+        if let (Some(metrics), Some(fonts)) = (metrics, fonts.as_ref()) {
+            let row = self.layout.get().drives;
             self.with_words(|words| self.controls().drives.show(row, &metrics, fonts, words));
         }
     }
 
-    fn nothing(&self, sheet: &Sheet) -> String {
-        if sheet.tab == Tab::Queue && sheet.rows.is_empty() {
-            return self
-                .strings
-                .borrow()
-                .text("file_operations.queue_empty")
-                .to_owned();
-        }
-        sheet.nothing.clone()
-    }
-
-    /// Gives the columns of both Failed lists their widths.
-    fn size_files(&self) {
+    /// Gives the list of operations the columns of the list on `tab`, and
+    /// answers whether they changed, so that the caller fits them to the rows
+    /// that follow.
+    fn list_columns(&self, tab: Tab) -> bool {
         let c = self.controls();
-        let (Some(hwnd), l) = (self.hwnd.get(), self.layout.get()) else {
-            return;
-        };
-        let bar = SCROLL_BAR.to_px(hwnd.dpi());
-        let count = Dip(56).to_px(hwnd.dpi());
-        let label = (l.groups.width - count - bar).max(Px(0));
-        c.groups.set_column_widths([(0, label), (1, count)]);
-        let size = Dip(76).to_px(hwnd.dpi());
-        let part = |column: &Column| match column {
-            Column::Name | Column::Folder => 12,
-            Column::Reason => 9,
-            Column::Operation => 13,
-            Column::Size => 0,
-        };
-        let columns = self.columns.borrow();
-        let all: i32 = columns.iter().map(part).sum();
-        let rest = (l.files.width - size - bar).max(Px(0));
-        let widths: Vec<_> = (columns.iter())
-            .map(|column| match column {
-                Column::Size => size,
-                _ => Px(rest.0 * part(column) / all.max(1)),
-            })
-            .collect();
-        c.files.set_column_widths(widths.into_iter().enumerate());
+        let (old, new) = (columns(self.listing.replace(tab)), columns(tab));
+        if old == new {
+            return false;
+        }
+        for index in (0..old.len()).rev() {
+            c.queue.delete_column(index);
+        }
+        for (index, key) in new.iter().enumerate() {
+            (c.queue).insert_column(index, &column(index + NUMBERS >= new.len()));
+            c.queue.set_header(index, self.strings.borrow().text(key));
+        }
+        true
     }
 
     /// Shows the sheet of `next`. `current` says that it follows everything
@@ -893,35 +1193,24 @@ impl Page {
         let replaced = self.shown.replace(Some(Arc::clone(&next)));
         let was_applying = self.applying.replace(true);
 
-        self.show_counts();
-        if let Some(progress) = &sheet.progress {
-            c.activity.hwnd().set_text(&progress.activity);
-            c.speed.hwnd().set_text(&progress.speed);
-            c.operation.show(&progress.operation);
-            for (bars, line) in [(&c.whole, &progress.whole), (&c.file, &progress.file)] {
-                if let Some(line) = line {
-                    bars.show(line);
-                }
+        self.show_head();
+        for (at, row) in c.progress.iter().enumerate() {
+            let tip = |sheet: &Sheet| sheet.progress.get(at).map(|line| line.tip.clone());
+            let tips = [before.and_then(tip), tip(sheet)];
+            if before.is_none() || tips[0] != tips[1] {
+                let [_, tip] = tips;
+                c.tips.set(row.name.hwnd(), &tip.unwrap_or_default());
             }
-            let prior = before.and_then(|before| before.progress.as_ref());
-            let tip = |line: &Option<Line>| line.as_ref().map(|line| line.tip.clone());
-            if prior.is_none_or(|prior| prior.activity != progress.activity) {
-                c.tips.set(c.activity.hwnd(), &progress.activity);
-            }
-            if prior.is_none_or(|prior| tip(&prior.file) != tip(&progress.file)) {
-                (c.tips).set(c.file.name.hwnd(), &tip(&progress.file).unwrap_or_default());
-            }
-            if let Some(silent) = &progress.silent {
-                c.warning.hwnd().set_text(&silent.warning);
-                c.link.set_text(&silent.amount);
-            }
+        }
+        if before.is_none_or(|before| before.tabs != sheet.tabs) {
+            c.tabs.set_labels(&sheet.tabs);
         }
         // The sheet lacks what the person did since it was asked for.
         let unsent = self.unsent.get();
         let is_change = |action: &PageAction| matches!(action, PageAction::Change(_));
         let is_behind = !current
             || unsent.queue
-            || unsent.on_failed()
+            || unsent.on_files()
             || self.actions.borrow().iter().any(is_change);
         let chosen = self.ahead.get();
         let ahead = if is_behind {
@@ -935,10 +1224,21 @@ impl Page {
             if c.find.text() != sheet.find {
                 c.find.hwnd().set_text(&sheet.find);
             }
+            if let Some(lists) = &sheet.lists {
+                let by_folder = lists.by_folder();
+                c.groupings[0].set_checked(!by_folder);
+                c.groupings[1].set_checked(by_folder);
+            }
+        }
+        let front = self.tab();
+        if let Some(at) = sheet.tabs.iter().position(|label| label.tab == front) {
+            c.tabs.select(at);
         }
         self.show_facts(sheet, before);
+        self.show_advice(sheet, before);
         self.show_buttons(sheet, before);
-        c.nothing.hwnd().set_text(&self.nothing(sheet));
+        c.nothing.hwnd().set_text(&sheet.nothing);
+        let has_new_columns = self.list_columns(sheet.tab);
 
         let before_rows = (before.map(|before| &before.rows))
             .filter(|before_rows| before_rows.same_order(&sheet.rows));
@@ -956,6 +1256,9 @@ impl Page {
         } else {
             c.queue.set_count(sheet.rows.len() as u64);
         }
+        if has_new_columns {
+            c.queue.fit_columns();
+        }
         let wanted = if ahead.queue { &mine } else { sheet.selected() };
         if !same_order || mine != *wanted {
             for (row, says) in sheet.rows.iter().enumerate() {
@@ -966,9 +1269,9 @@ impl Page {
             }
         }
         if !same_order {
-            let place = focused_row
-                .or_else(|| wanted.iter().next().copied())
-                .and_then(|id| sheet.rows.position(id));
+            // The selection can also hold rows of the other list.
+            let place = (focused_row.and_then(|id| sheet.rows.position(id)))
+                .or_else(|| sheet.rows.iter().position(|row| wanted.contains(&row.id)));
             c.queue.focus_in_place(place.map(|row| row as u64));
         }
         if let Some(row) = self.moved.take().and_then(|id| sheet.rows.position(id)) {
@@ -976,7 +1279,7 @@ impl Page {
         }
         // The person's rows name files of the lists that show. A turned tab
         // has other lists, and their own selection.
-        let keeps = ahead.on_failed()
+        let keeps = ahead.on_files()
             && before.is_some_and(|before| before.tab == sheet.tab && before.lists.is_some());
         if !keeps {
             self.ahead.set(Selected {
@@ -987,15 +1290,15 @@ impl Page {
         }
         self.applying.set(was_applying);
         self.layout(hwnd);
-        if !is_behind && self.attends.take() && sheet.tab == Tab::Reasons {
-            let retry = c.actions[0].hwnd();
+        if !is_behind && self.attends.take() && sheet.tab == Tab::Failures {
+            let retry = c.actions[RETRY].hwnd();
             if retry.is_enabled() {
                 retry.focus();
             }
         }
         if !is_behind
             && let Some(press) = self.pressed.take()
-            && sheet.tab != Tab::Queue
+            && sheet.tab == Tab::Failures
         {
             self.press(press);
         }
@@ -1013,42 +1316,84 @@ impl Page {
     /// Says that a press still waits, as `text` words it, or no more.
     pub(super) fn show_waiting(&self, text: Option<String>) {
         if self.waiting.replace(text.clone()) != text {
-            self.show_counts();
+            self.show_head();
+            if let Some(hwnd) = self.hwnd.get() {
+                self.layout(hwnd);
+            }
         }
     }
 
-    fn show_counts(&self) {
-        let waiting = self.waiting.borrow().clone();
-        if let Some(text) = waiting.or_else(|| self.with_sheet(|sheet| sheet.counts.clone())) {
-            self.controls().counts.hwnd().set_text(&text);
+    /// Writes what the work came to, or what it does; the caller places it.
+    fn show_head(&self) {
+        let c = self.controls();
+        if let Some(text) = &*self.waiting.borrow() {
+            c.outcome.hwnd().set_text(text);
+            return c.counts.hwnd().set_text("");
+        }
+        self.with_sheet(|sheet| {
+            c.outcome.hwnd().set_text(&sheet.head.outcome);
+            c.counts.hwnd().set_text(&sheet.head.rest);
+        });
+    }
+
+    /// Says what helps. A sentence with a link gets its text once its room is
+    /// known.
+    fn show_advice(&self, sheet: &Sheet, before: Option<&Sheet>) {
+        if before.is_some_and(|before| before.advice == sheet.advice) {
+            return;
+        }
+        let c = self.controls();
+        let text = (sheet.advice.as_ref()).map_or("", |advice| &advice.text);
+        c.advice.hwnd().set_text(text);
+        for control in [c.advice.hwnd(), c.advice_link.hwnd()] {
+            c.tips.set(control, text);
+        }
+        self.show_advice_icon(sheet);
+    }
+
+    fn show_advice_icon(&self, sheet: &Sheet) {
+        let control = self.controls().advice_icon;
+        let side = icon::TEXT_HEIGHT.to_px(control.hwnd().dpi());
+        match sheet.advice.as_ref().map(|advice| advice.glyph) {
+            Some(Glyph::Warning) => {
+                let color = severity_color(Severity::Elevated);
+                control.show_colored(Glyph::Warning, side, color);
+            }
+            Some(glyph) => control.show_glyph(glyph, side),
+            None => {}
         }
     }
 
     fn show_facts(&self, sheet: &Sheet, before: Option<&Sheet>) {
         let c = self.controls();
-        for side in 0..2 {
-            for (at, row) in c.facts[side].iter().enumerate() {
-                let fact = sheet.facts[side][at].as_ref();
-                if before.is_some_and(|before| before.facts[side][at].as_ref() == fact) {
-                    continue;
-                }
-                let Some(fact) = fact else {
-                    c.tips.set(row.value.hwnd(), "");
-                    continue;
-                };
-                row.label.hwnd().set_text(&fact.label);
-                match &fact.value {
-                    Value::Text(text) => {
-                        row.value.hwnd().set_text(text);
-                        c.tips.set(row.value.hwnd(), text);
-                    }
-                    Value::Parts(parts) => {
-                        for (label, text) in row.parts.iter().zip(parts) {
-                            label.hwnd().set_text(text);
-                        }
-                    }
-                }
+        for (at, (row, fact)) in c.facts.iter().zip(&sheet.facts).enumerate() {
+            if before.is_some_and(|before| before.facts[at] == *fact) {
+                continue;
             }
+            let Some(fact) = fact else {
+                c.tips.set(row.value.hwnd(), "");
+                continue;
+            };
+            row.label.hwnd().set_text(&fact.label);
+            let [_, _, last] = row.parts;
+            let tip = match &fact.value {
+                Value::Text(text) => {
+                    row.value.hwnd().set_text(text);
+                    text.clone()
+                }
+                Value::Named([name, rest]) => {
+                    row.value.hwnd().set_text(name);
+                    last.hwnd().set_text(rest);
+                    format!("{name}{rest}")
+                }
+                Value::Parts(parts) => {
+                    for (label, text) in row.parts.iter().zip(parts) {
+                        label.hwnd().set_text(text);
+                    }
+                    String::new()
+                }
+            };
+            c.tips.set(row.value.hwnd(), &tip);
         }
     }
 
@@ -1060,7 +1405,7 @@ impl Page {
                 continue;
             }
             button.hwnd().set_text(&says.caption);
-            c.tips.set(button.hwnd(), &says.tip);
+            self.set_tip(at, *button, &says.tip);
             if old.is_none_or(|old| old.icon != says.icon) {
                 button.set_icon(Some(says.icon));
             }
@@ -1070,12 +1415,10 @@ impl Page {
             button.hwnd().set_enabled(says.enabled);
         }
         if let Some(footer) = &sheet.footer {
-            c.footer[0].hwnd().set_text(&footer.summary);
-            c.footer[1].hwnd().set_text(&footer.operations);
             let old = before.and_then(|before| before.footer.as_ref());
             if old.is_none_or(|old| old.tip != footer.tip) {
                 c.tips
-                    .set(c.footer[1].hwnd(), &footer.tip.replace('\n', "\r\n"));
+                    .set(c.footer.hwnd(), &footer.tip.replace('\n', "\r\n"));
             }
         }
         let tries = tries(sheet);
@@ -1087,9 +1430,12 @@ impl Page {
             }
         }
         if before.and_then(|before| before.footer.as_ref()) != sheet.footer.as_ref() {
-            for (button, (how, ..)) in c.actions.iter().zip(RETRIES) {
-                let tip = self.with_words(|words| tries.tip(words, how));
-                c.tips.set(button.hwnd(), &tip);
+            let tips = self.with_words(|words| {
+                let [replace, both, again] = RETRIES.map(|(how, ..)| tries.tip(words, how));
+                [replace, both, again, tries.clear_tip(words)]
+            });
+            for (at, (button, tip)) in c.actions.iter().zip(&tips).enumerate() {
+                self.set_tip(c.buttons.len() + at, *button, tip);
             }
         }
         let retries = RETRIES.map(|(how, ..)| tries.can(how) > 0);
@@ -1097,10 +1443,20 @@ impl Page {
             (c.actions.iter()).zip(retries.into_iter().chain([tries.free() > 0]))
         {
             if !enabled && Hwnd::focused() == Some(button.hwnd()) {
-                c.groups.hwnd().focus();
+                self.home().focus();
             }
             button.hwnd().set_enabled(enabled);
         }
+        c.rows().iter().for_each(|row| rest(row, None));
+    }
+
+    /// Shows `tip` over `button`, also while it is off, in the place `at`
+    /// behind it.
+    fn set_tip(&self, at: usize, button: Button, tip: &str) {
+        let c = self.controls();
+        let tip = tip.replace('\n', "\r\n");
+        c.tips.set(button.hwnd(), &tip);
+        c.offs.set_area(at, &tip);
     }
 
     /// Shows the groups and the files of `sheet`. With `chosen` the person
@@ -1116,6 +1472,14 @@ impl Page {
         let both = shown.as_ref().zip(sheet.lists.as_ref());
         let same = both.is_some_and(|(shown, lists)| lists.same_rows(shown));
         let says_more = both.is_some_and(|(shown, lists)| !Arc::ptr_eq(shown, lists));
+        let same_choice = both.is_some_and(|(shown, lists)| lists.same_choice(shown));
+        let show_rows = |list: ListView, count: usize| {
+            if same_choice {
+                list.set_count(count as u64);
+            } else {
+                list.replace_rows(count as u64);
+            }
+        };
         (self.retired.borrow_mut()).push(shown, INLINE_ITEMS + 1);
         let Some(lists) = &sheet.lists else {
             return;
@@ -1134,12 +1498,13 @@ impl Page {
             }
             return;
         }
-        let header = match sheet.tab {
-            Tab::Folders => "operations_page.folder",
-            _ => "file_operations.column_reason",
+        let header = if lists.by_folder() {
+            "operations_page.folder"
+        } else {
+            "file_operations.column_reason"
         };
         c.groups.set_header(0, self.strings.borrow().text(header));
-        c.groups.set_count(lists.groups.len() as u64);
+        show_rows(c.groups, lists.groups.len());
         self.select_groups(lists);
         // Rows that left the list take no focus with them.
         if let Some((row, key)) = group
@@ -1156,9 +1521,9 @@ impl Page {
                 .position(|group| lists.is_selected(group));
             c.groups.focus_in_place(first.map(|row| row as u64));
         }
-        self.show_columns(lists);
         c.files.deselect_all();
-        c.files.set_count(lists.count() as u64);
+        show_rows(c.files, lists.count());
+        self.show_columns(lists);
         match sheet.marked.as_deref() {
             Some(rows) if !rows.is_empty() && rows.len() == lists.count() => c.files.select_all(),
             Some(rows) => {
@@ -1186,7 +1551,7 @@ impl Page {
     /// Gives the files the columns that say something, and the sort's arrow.
     fn show_columns(&self, lists: &Lists) {
         let c = self.controls();
-        let columns = lists.columns(self.is_narrow());
+        let columns = lists.columns(self.is_small());
         if *self.columns.borrow() != columns {
             let old = self.columns.replace(columns.clone());
             for index in (0..old.len()).rev() {
@@ -1197,7 +1562,7 @@ impl Page {
                 c.files
                     .set_header(index, self.strings.borrow().text(shown.header()));
             }
-            self.size_files();
+            c.files.fit_columns();
         }
         let sorted = lists.sort().and_then(|sort| {
             let at = columns
@@ -1208,22 +1573,22 @@ impl Page {
         c.files.show_sort(columns.len(), sorted);
     }
 
-    fn is_narrow(&self) -> bool {
+    fn is_small(&self) -> bool {
         self.hwnd
             .get()
-            .is_some_and(|hwnd| Layout::is_narrow(hwnd.client_size(), hwnd.dpi()))
+            .is_some_and(|hwnd| Layout::is_small(hwnd.client_size(), hwnd.dpi()))
     }
 
     /// The list that the tab is about, which takes the keyboard first.
     pub(super) fn home(&self) -> Hwnd {
         let c = self.controls();
-        let on_queue = self.with_sheet(|sheet| sheet.tab == Tab::Queue);
-        let list = if on_queue == Some(false) {
-            c.groups
-        } else {
-            c.queue
-        };
-        list.hwnd()
+        let home = self.with_sheet(|sheet| match sheet.tab {
+            _ if sheet.tabs.is_empty() => c.back.hwnd(),
+            Tab::Failures if is_grouped(sheet) => c.groups.hwnd(),
+            Tab::Failures => c.files.hwnd(),
+            Tab::Queue | Tab::Deletes => c.queue.hwnd(),
+        });
+        home.unwrap_or(c.queue.hwnd())
     }
 
     /// The Find box, while it shows.
@@ -1300,12 +1665,23 @@ impl Page {
         Some((lists, (!rows.is_empty()).then_some(rows)))
     }
 
+    /// The paths of the selected files; `None` when none is selected.
+    fn chosen_paths(&self) -> Option<Vec<PathBuf>> {
+        let rows = selected_rows(self.controls().files);
+        let paths = self.lists()?.paths(&rows);
+        (!paths.is_empty()).then_some(paths)
+    }
+
     /// Whether the person chose other files than the list shows: another
-    /// group, another tab or another text to find.
+    /// group or grouping, another tab or another text to find.
     fn is_turning(&self) -> bool {
         let find = self.controls().find.text();
+        let by_folder = self.controls().groupings[1].is_checked();
         self.ahead.get().groups
             || self.turned.get().is_some()
+            || self
+                .lists()
+                .is_some_and(|lists| lists.by_folder() != by_folder)
             || self.with_sheet(|sheet| sheet.find != find) == Some(true)
     }
 
@@ -1327,11 +1703,8 @@ impl Page {
         }
         self.turned.set(Some(tab));
         self.pressed.set(None);
-        let files = self.lists().map_or_else(Vec::new, |lists| {
-            lists.operations(&selected_rows(self.controls().files))
-        });
         self.controls().find.hwnd().set_text("");
-        self.change(Change::Tab { tab, files });
+        self.change(Change::Turn(tab));
     }
 
     /// Opens or closes the group at `row`, or with `None` changes it to the
@@ -1355,6 +1728,23 @@ impl Page {
         let on_queue = target == c.queue.hwnd();
         let on_files = target == c.files.hwnd();
         let on_groups = target == c.groups.hwnd();
+        let step = match key.key {
+            Key::Left | Key::Up if plain => Some(-1),
+            Key::Right | Key::Down if plain => Some(1),
+            _ => None,
+        };
+        if let Some((step, row)) = step.zip(c.row(target)) {
+            let on: Vec<Button> = (row.iter().copied())
+                .filter(|button| button.hwnd().is_enabled())
+                .collect();
+            if let Some(at) = on.iter().position(|button| button.hwnd() == target) {
+                let next = (at as isize + step).rem_euclid(on.len() as isize);
+                let next = on[next as usize].hwnd();
+                rest(&row, Some(next));
+                next.focus();
+            }
+            return true;
+        }
         match key.key {
             Key::Escape if plain => {
                 if self.drag.get().is_some() {
@@ -1367,9 +1757,16 @@ impl Page {
                 }
             }
             Key::Tab if key.ctrl && !key.alt => {
-                let tabs = [Tab::Queue, Tab::Reasons, Tab::Folders];
-                let shown = tab_index(self.tab());
-                self.turn(tabs[(shown + if key.shift { 2 } else { 1 }) % 3]);
+                let front = self.tab();
+                let next = self.with_sheet(|sheet| {
+                    let count = sheet.tabs.len();
+                    let shown = sheet.tabs.iter().position(|label| label.tab == front)?;
+                    let step = if key.shift { count - 1 } else { 1 };
+                    Some(sheet.tabs[(shown + step) % count].tab)
+                });
+                if let Some(next) = next.flatten() {
+                    self.turn(next);
+                }
             }
             Key::Up | Key::Down if on_queue && only(false, true) => {
                 self.step(self.only(), key.key == Key::Up);
@@ -1475,6 +1872,24 @@ impl Page {
         };
         if from != c.queue.hwnd() {
             let mut items = Vec::new();
+            let mut states = Vec::new();
+            let paths = self.chosen_paths().filter(|_| from == c.files.hwnd());
+            if let Some(paths) = &paths {
+                let show = self
+                    .strings
+                    .borrow()
+                    .text("command.show_in_commander")
+                    .to_owned();
+                let copy = self
+                    .strings
+                    .borrow()
+                    .text("command.copy_as_path")
+                    .to_owned();
+                items.push(item(SHOW, &show, None));
+                items.push(item(COPY_PATHS, &copy, Some(Glyph::Copy)));
+                items.push(MenuNode::Separator);
+                states.extend([(SHOW, paths.len() == 1, false), (COPY_PATHS, true, false)]);
+            }
             let tries = self.with_sheet(tries).unwrap_or_default();
             for (id, (how, caption, glyph)) in (FIRST_BUTTON..).zip(RETRIES) {
                 let glyph = tries.icon(how, glyph).glyph();
@@ -1482,17 +1897,29 @@ impl Page {
             }
             items.push(MenuNode::Separator);
             let clear = FIRST_BUTTON + RETRIES.len() as u16;
-            let caption = self.strings.borrow().text("button.clear").to_owned();
+            let caption = self
+                .strings
+                .borrow()
+                .text("operations_page.clear_list")
+                .to_owned();
             items.push(item(clear, &caption, Some(Glyph::EraseTool)));
-            let states: Vec<_> = (FIRST_BUTTON..)
-                .zip(&c.actions)
-                .map(|(id, button)| (id, button.hwnd().is_enabled(), false))
-                .collect();
-            if let Some(id) = Menu::track_popup(hwnd, &items, point, &states, None) {
-                match RETRIES.get(usize::from(id.saturating_sub(FIRST_BUTTON))) {
+            states.extend(
+                (FIRST_BUTTON..)
+                    .zip(&c.actions)
+                    .map(|(id, button)| (id, button.hwnd().is_enabled(), false)),
+            );
+            match Menu::track_popup(hwnd, &items, point, &states, None) {
+                Some(SHOW) => {
+                    if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
+                        self.post(PageAction::Show(path));
+                    }
+                }
+                Some(COPY_PATHS) => self.post(PageAction::CopyPaths(paths.unwrap_or_default())),
+                Some(id) => match RETRIES.get(usize::from(id.saturating_sub(FIRST_BUTTON))) {
                     Some((how, ..)) => self.press(Press::Retry(*how)),
                     None => self.press(Press::Clear),
-                }
+                },
+                None => {}
             }
             return;
         }
@@ -1519,6 +1946,7 @@ impl Page {
             let can = only.is_some_and(|id| matches!(self.can_step(id, up), Ok(true)));
             states.push((id, can, false));
         }
+        let drives = self.add_drives(only, &mut items, &mut states);
         // The menu runs its own message loop, so nothing is borrowed here.
         let chosen = Menu::track_popup_live(hwnd, &items, point, &states, None, |menu| {
             self.order_menu.set(only.zip(menu));
@@ -1528,6 +1956,13 @@ impl Page {
         match chosen {
             Some(MOVE_UP) => self.step(only, true),
             Some(MOVE_DOWN) => self.step(only, false),
+            Some(id) if id >= DRIVE_ITEMS => {
+                let disk = drives.get(usize::from(id / DRIVE_ITEMS) - 1).cloned();
+                let choice = FilesMenu::choice(id % DRIVE_ITEMS);
+                if let Some((disk, choice)) = disk.zip(choice) {
+                    self.post(PageAction::FilesAtOnce(disk, choice));
+                }
+            }
             Some(id) => {
                 let at = usize::from(id - FIRST_BUTTON) + 1;
                 if let Some(button) = buttons.get(at) {
@@ -1536,6 +1971,43 @@ impl Page {
             }
             None => {}
         }
+    }
+
+    /// Adds the menu of each drive card that the operation uses to the menu
+    /// of its row, because only the mouse reaches the cards. Returns the
+    /// drives, whose items have the IDs from [`DRIVE_ITEMS`] times their place
+    /// on, counted from 1.
+    fn add_drives(
+        &self,
+        only: Option<OperationId>,
+        items: &mut Vec<MenuNode>,
+        states: &mut Vec<(u16, bool, bool)>,
+    ) -> Vec<Disk> {
+        let engine = self.queue.engine();
+        let used = only.and_then(|id| self.with_sheet(|sheet| sheet.drives(id)));
+        let mut drives = Vec::new();
+        for disk in used.unwrap_or_default() {
+            let name = self.with_words(|words| self.controls().drives.name(&disk, words.strings));
+            // A drive that only a delete uses has no number.
+            let Some((name, at_once)) = name.zip(engine.at_once(&disk)) else {
+                continue;
+            };
+            if drives.is_empty() {
+                items.push(MenuNode::Separator);
+            }
+            drives.push(disk);
+            let first = DRIVE_ITEMS * drives.len() as u16;
+            let menu = self.with_words(|words| {
+                FilesMenu::new(at_once, words.strings, words.numbers).within(first)
+            });
+            items.push(MenuNode::Submenu {
+                text: (self.strings.borrow()).format("operations_page.menu_files", &[&name]),
+                children: menu.items,
+                aligned_right: false,
+            });
+            states.extend(menu.states);
+        }
+        drives
     }
 
     /// The queue answered whether a row may move, which the open menu and a
@@ -1646,12 +2118,19 @@ impl Page {
         let c = self.controls();
         if c.back.clicked(event) == Some(BACK) {
             self.post(PageAction::Close);
-        } else if let Some(tab) = c.tabs.clicked(event) {
-            self.turn(match tab {
-                1 => Tab::Queue,
-                2 => Tab::Reasons,
-                _ => Tab::Folders,
-            });
+        } else if let Some(at) = (c.groupings.iter()).position(|button| button.clicked(event)) {
+            let by_folder = at == 1;
+            if self
+                .lists()
+                .is_some_and(|lists| lists.by_folder() != by_folder)
+            {
+                self.pressed.set(None);
+                self.change(Change::Regroup { by_folder });
+            }
+            // Its access key asks for the groups, not for the button.
+            if window::only_alt_held() {
+                c.groups.hwnd().focus();
+            }
         } else if c.find.changed(event) {
             if !self.applying.get() {
                 self.pressed.set(None);
@@ -1694,24 +2173,48 @@ impl Page {
         }
     }
 
+    /// Has the follower take what is selected in `list` once the message ends.
+    fn follow_selected(&self, hwnd: Hwnd, list: ListView) {
+        let c = self.controls();
+        for cell in [&self.unsent, &self.ahead] {
+            let mut selected = cell.get();
+            selected.queue |= list.hwnd() == c.queue.hwnd();
+            selected.groups |= list.hwnd() == c.groups.hwnd();
+            selected.files |= list.hwnd() == c.files.hwnd();
+            cell.set(selected);
+        }
+        // The press was for the files that were chosen then.
+        self.pressed.set(None);
+        hwnd.post_deferred();
+    }
+
     fn on_notify(&self, hwnd: Hwnd, mut notification: Notification) -> Option<LRESULT> {
         let c = self.controls.get()?;
         if c.link.clicked(&notification) {
-            let silent = self.with_sheet(|sheet| {
-                Some(sheet.progress.as_ref()?.silent.as_ref()?.operations.clone())
-            });
+            let silent = self.with_sheet(|sheet| Some(sheet.silent.as_ref()?.operations.clone()));
             if let Some(blocked) = silent.flatten() {
                 self.turned.set(Some(Tab::Queue));
-                self.change(Change::Tab {
-                    tab: Tab::Queue,
-                    files: Vec::new(),
-                });
+                self.change(Change::Turn(Tab::Queue));
                 self.change(Change::Select(blocked));
+            }
+            return Some(LRESULT(0));
+        }
+        if c.advice_link.clicked(&notification) {
+            let target = self.with_sheet(|sheet| sheet.advice.as_ref()?.target.clone());
+            if let Some(target) = target.flatten() {
+                self.post(PageAction::Show(target));
             }
             return Some(LRESULT(0));
         }
         if let Some(request) = c.back.tip_request(&notification) {
             request.set(self.strings.borrow().text("operations_page.back"));
+            return Some(LRESULT(0));
+        }
+        if let Some(at) = c.tabs.turned(&notification) {
+            let tab = self.with_sheet(|sheet| sheet.tabs.get(at).map(|label| label.tab));
+            if let Some(tab) = tab.flatten() {
+                self.turn(tab);
+            }
             return Some(LRESULT(0));
         }
         for list in [c.queue, c.groups, c.files] {
@@ -1729,17 +2232,12 @@ impl Page {
                 self.fill_cell(list, &mut info);
                 Some(LRESULT(0))
             }
+            ListNotify::CacheHint(_) => {
+                list.rows_drawn();
+                Some(LRESULT(0))
+            }
             ListNotify::SelectionChanged(_) if !self.applying.get() => {
-                for cell in [&self.unsent, &self.ahead] {
-                    let mut selected = cell.get();
-                    selected.queue |= list.hwnd() == c.queue.hwnd();
-                    selected.groups |= list.hwnd() == c.groups.hwnd();
-                    selected.files |= list.hwnd() == c.files.hwnd();
-                    cell.set(selected);
-                }
-                // The press was for the files that were chosen then.
-                self.pressed.set(None);
-                hwnd.post_deferred();
+                self.follow_selected(hwnd, list);
                 None
             }
             ListNotify::BeginDrag if list.hwnd() == c.queue.hwnd() => {
@@ -1762,6 +2260,9 @@ impl Page {
                 None
             }
             ListNotify::Clicked if list.hwnd() == c.groups.hwnd() => {
+                // A click on the selected group changes no selection, but it
+                // goes back from single files to all of the group.
+                self.follow_selected(hwnd, list);
                 self.fold(
                     window::cursor_screen().and_then(|at| c.groups.icon_at(at)),
                     None,
@@ -1787,6 +2288,13 @@ impl Page {
                 image = shown.map(icon_index);
                 text = shown.and_then(|row| row.cells.get(info.column()).cloned());
             });
+            let is_folder = matches!(
+                columns(self.listing.get()).get(info.column()),
+                Some(&("file_operations.from" | "file_operations.to" | "operations_page.folder"))
+            );
+            if is_folder && info.wants_text() {
+                text = text.map(|text| compact_cell(list, info.column(), &text));
+            }
         } else if let Some(lists) = self.lists() {
             if list.hwnd() == c.files.hwnd() {
                 image = lists.glyph(row).and_then(glyph_at);
@@ -1794,6 +2302,9 @@ impl Page {
                 if info.wants_text() {
                     text = column
                         .map(|column| self.with_words(|words| lists.cell(words, row, column)));
+                    if column == Some(Column::Folder) {
+                        text = text.map(|text| compact_cell(list, info.column(), &text));
+                    }
                 }
             } else if let Some(group) = lists.groups.get(row) {
                 image = glyph_at(match group.open {
@@ -1823,8 +2334,9 @@ impl Page {
         if list.hwnd() == c.queue.hwnd() {
             let tip = self.with_sheet(|sheet| {
                 let row = sheet.rows.get(row)?;
-                let [name, from, to, status, ..] = &row.cells;
-                let says = [name, from, to, status].into_iter().chain(&row.stuck);
+                // The names, which a narrow column cuts, and not the numbers.
+                let names = row.cells.len().saturating_sub(NUMBERS);
+                let says = row.cells[..names].iter().chain(&row.stuck);
                 let lines: Vec<&str> = says
                     .map(String::as_str)
                     .filter(|line| !line.is_empty())
@@ -1857,19 +2369,11 @@ impl Page {
     }
 }
 
-fn tab_index(tab: Tab) -> usize {
-    match tab {
-        Tab::Queue => 0,
-        Tab::Reasons => 1,
-        Tab::Folders => 2,
-    }
-}
-
-/// A column whose header and width come later.
+/// A column whose header comes later, and which the list fits.
 fn column(right_aligned: bool) -> ListColumn<'static> {
     ListColumn {
         header: "",
-        width: Px(80),
+        width: Px(0),
         right_aligned,
     }
 }
@@ -1895,7 +2399,7 @@ impl WindowProc for Page {
             Message::Size => {
                 if self.controls.get().is_some() {
                     self.layout(hwnd);
-                    // A wider window has room for the Operation column.
+                    // A larger window has room for the Operation column.
                     if let Some(lists) = self.lists() {
                         self.show_columns(&lists);
                     }
@@ -1959,16 +2463,32 @@ impl WindowProc for Page {
                 if let Some(ink) = c.drives.ink(control) {
                     return Some(ink.answer(colors));
                 }
-                let muted = control == c.file.name.hwnd()
-                    || control == c.footer[1].hwnd()
-                    || c.facts
-                        .iter()
-                        .flatten()
-                        .any(|fact| fact.label.hwnd() == control);
+                if let Some(row) = (c.progress.iter()).find(|row| row.texts().contains(&control)) {
+                    return Some(if row.is_muted.get() {
+                        colors.note()
+                    } else {
+                        colors.on_ground()
+                    });
+                }
+                let on_page = [
+                    c.outcome_icon.hwnd(),
+                    c.outcome.hwnd(),
+                    c.counts.hwnd(),
+                    c.warning_icon.hwnd(),
+                    c.warning.hwnd(),
+                    c.link.hwnd(),
+                    c.footer_icon.hwnd(),
+                    c.footer.hwnd(),
+                ];
+                let muted = control == c.group_by.hwnd()
+                    || control == c.nothing.hwnd()
+                    || c.facts.iter().any(|fact| fact.label.hwnd() == control);
                 Some(if control == c.drop_line.hwnd() {
                     colors.drop_line()
-                } else if control == c.divider.hwnd() {
+                } else if control == c.split.hwnd() || control == c.rule.hwnd() {
                     colors.divider()
+                } else if on_page.contains(&control) {
+                    colors.on_ground()
                 } else if muted {
                     colors.muted_text()
                 } else {

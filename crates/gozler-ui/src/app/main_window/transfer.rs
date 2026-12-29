@@ -231,20 +231,35 @@ impl MainWindow {
         (self.model.borrow_mut()).change_page(Change::Cost(id, cost));
     }
 
-    /// Hands the cost that a waiting operation lacked to the page.
-    pub(super) fn take_priced(&self) {
-        let priced = self.created().work.borrow_mut().transfer.take_priced();
-        if let Some((id, cost)) = priced {
-            (self.model.borrow_mut()).change_page(Change::Cost(id, cost.map(Box::new)));
+    /// Hands to the page what it lacked: the cost of a waiting operation, or
+    /// more about a listed file.
+    pub(super) fn take_page_facts(&self) {
+        let (priced, looked) = {
+            let work = &mut self.created().work.borrow_mut().transfer;
+            (work.take_priced(), work.take_looked())
+        };
+        let changes = [
+            priced.map(|(id, cost)| Change::Cost(id, cost.map(Box::new))),
+            looked.map(|(file, look)| Change::Read(file, look)),
+        ];
+        for change in changes.into_iter().flatten() {
+            self.model.borrow_mut().change_page(change);
             self.start_list_passes();
         }
     }
 
-    /// Finds out what the waiting operation costs that the page shows.
-    pub(super) fn price_shown(&self) {
+    /// Finds out what the page lacks of what it shows: the cost of a waiting
+    /// operation, or more about a listed file.
+    pub(super) fn find_page_facts(&self) {
         let Some(operations) = self.file_operations.get() else {
             return;
         };
+        let unread = operations
+            .with_sheet(|sheet| sheet.unread.clone())
+            .flatten();
+        if let Some(file) = unread {
+            self.created().work.borrow_mut().transfer.look(file);
+        }
         let unpriced = operations
             .with_sheet(|sheet| {
                 sheet

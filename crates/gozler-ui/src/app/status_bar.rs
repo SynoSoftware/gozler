@@ -25,7 +25,7 @@ use crate::core::status_transfer::{Caption, Click, Warning};
 use crate::win::controls::{self, Label, Tooltip};
 use crate::win::gdi::{Font, TextMeter, severity_color};
 use crate::win::notify::{ControlEvent, Notification, PartPress};
-use crate::win::status_transfer::{Transfer, WarningEntry};
+use crate::win::status_transfer::{Transfer, WARNINGS, WarningEntry};
 use crate::win::toolbar::{Tool, Toolbar};
 use crate::win::{self, Hwnd};
 use gozler_core::alarm::Severity;
@@ -45,8 +45,9 @@ const FILES_TOTAL: usize = MEMORY + MEMORY_FIGURES;
 const ACTIVITY_TEXT: usize = FILES_TOTAL + 1;
 const VIEW_TEXT: usize = ACTIVITY_TEXT + 1;
 const TRANSFER: usize = VIEW_TEXT + 1;
+/// The first of the warnings.
 const WARNING: usize = TRANSFER + 1;
-const TIP_AREAS: usize = WARNING + 1;
+const TIP_AREAS: usize = WARNING + WARNINGS;
 
 #[derive(Clone, Copy)]
 pub(super) enum Slot {
@@ -76,12 +77,12 @@ pub(super) enum Entry<'a> {
 #[derive(Clone, Copy, Default)]
 pub(super) struct QueueCaptions<'a> {
     pub(super) transfer: Option<&'a Caption>,
-    pub(super) warning: Option<&'a Warning>,
+    pub(super) warnings: &'a [Warning],
 }
 
 impl QueueCaptions<'_> {
     fn entries(self) -> usize {
-        usize::from(self.transfer.is_some()) + usize::from(self.warning.is_some())
+        usize::from(self.transfer.is_some()) + usize::from(!self.warnings.is_empty())
     }
 }
 
@@ -99,9 +100,9 @@ pub(super) struct StatusBar {
     /// The width that the left group holds, so "Searching…" between two
     /// counts moves nothing after it.
     view_held: Cell<Held>,
-    /// The width that the warning holds, and where it stands while it shows.
+    /// The width that the warnings hold, and where each stands while it shows.
     warning_held: Cell<Held>,
-    warning_place: Cell<Option<Rect>>,
+    warning_places: RefCell<Vec<Rect>>,
     split: Cell<Option<Px>>,
     work_width: Cell<Px>,
 }
@@ -153,7 +154,7 @@ impl StatusBar {
             warning: None,
             view_held: Cell::new(Held::default()),
             warning_held: Cell::new(Held::default()),
-            warning_place: Cell::new(None),
+            warning_places: RefCell::default(),
             split: Cell::new(None),
             work_width: Cell::new(Px(0)),
         };
@@ -163,6 +164,12 @@ impl StatusBar {
     /// Show inspector, whose tooltip the main window gives.
     pub(super) fn show_details(&self) -> Option<Toolbar> {
         self.show_details
+    }
+
+    /// Clear after the warning of failed items, a toolbar as Show inspector
+    /// is.
+    pub(super) fn clear(&self) -> Option<Toolbar> {
+        self.warning.map(WarningEntry::clear)
     }
 
     /// Gives Show inspector the name that screen readers say.
@@ -184,7 +191,7 @@ impl StatusBar {
                     .flat_map(Indexing::text_controls),
             )
             .chain(self.transfer.into_iter().flat_map(Transfer::text_controls))
-            .chain(self.warning.map(WarningEntry::text_control))
+            .chain((self.warning.into_iter()).flat_map(WarningEntry::text_controls))
             .collect()
     }
 
@@ -360,9 +367,12 @@ impl StatusBar {
                     TRANSFER,
                     (queue.transfer).map_or("", |caption| caption.summary_tip.as_str()),
                 );
-                tips.place_area(WARNING, self.warning_place.get().unwrap_or_default());
-                let tip = queue.warning.map_or("", |warning| warning.tip.as_str());
-                tips.set_area(WARNING, tip);
+                let places = self.warning_places.borrow();
+                for at in 0..WARNINGS {
+                    let tip = queue.warnings.get(at).map_or("", |one| one.tip.as_str());
+                    tips.place_area(WARNING + at, places.get(at).copied().unwrap_or_default());
+                    tips.set_area(WARNING + at, tip);
+                }
             }
         }
         lost
@@ -434,16 +444,7 @@ impl StatusBar {
         }
         if let Some((caption, control)) = queue.transfer.zip(self.transfer) {
             wanted.push(control.width(caption, layout.middle));
-            minimum.push(TRANSFER_MIN_WIDTH.to_px(dpi));
-        }
-        // After the transfer, so a count that changes moves nothing beside it.
-        let warning = queue.warning.zip(self.warning);
-        if let Some((warning, control)) = warning {
-            let mut held = self.warning_held.get();
-            let width = held.fit(control.width(warning, &meter), Instant::now());
-            self.warning_held.set(held);
-            wanted.push(width + padding);
-            minimum.push((width + padding).min(TRANSFER_MIN_WIDTH.to_px(dpi)));
+            minimum.push(control.least(caption));
         }
         let room = (layout.middle.width
             - activity_reserved
@@ -453,6 +454,27 @@ impl StatusBar {
                 Px(0)
             })
         .max(Px(0));
+        // After the transfer, so a count that changes moves nothing beside it.
+        // The entries before it give their room first, then it says less.
+        let warning = self.warning.filter(|_| !queue.warnings.is_empty());
+        let clear = queue.warnings.first().and_then(|one| one.clear.as_ref());
+        let mut says: Vec<&str> = Vec::new();
+        if let Some(control) = warning {
+            let others = (minimum.iter()).fold(Px(0), |sum, width| sum + *width + gap);
+            says.extend(queue.warnings.iter().map(|one| one.text.as_str()));
+            if others + control.width(&says, clear, &meter) + padding > room {
+                says = queue
+                    .warnings
+                    .iter()
+                    .map(|one| one.brief.as_str())
+                    .collect();
+            }
+            let mut held = self.warning_held.get();
+            let width = held.fit(control.width(&says, clear, &meter), Instant::now());
+            self.warning_held.set(held);
+            wanted.push(width + padding);
+            minimum.push(width + padding);
+        }
         let widths = crate::core::status_bar::work_widths(room, &wanted, &minimum, gap);
         let used = widths.iter().fold(Px(0), |sum, width| sum + *width)
             + Px(gap.0 * widths.len().saturating_sub(1) as i32);
@@ -480,16 +502,16 @@ impl StatusBar {
         let transfer_rect = (queue.transfer).and_then(|_| placed.get(jobs.len()).copied());
         let warning_rect =
             warning.and_then(|_| placed.get(jobs.len() + queue.entries() - 1).copied());
-        self.warning_place.set(warning_rect);
-        match (warning, warning_rect) {
-            (Some((warning, control)), Some(rect)) => control.show(warning, rect, &meter),
+        *self.warning_places.borrow_mut() = match (warning, warning_rect) {
+            (Some(control), Some(rect)) => control.show(&says, clear, rect, &meter),
             _ => {
                 self.warning_held.set(Held::default());
                 if let Some(control) = self.warning {
                     control.hide();
                 }
+                Vec::new()
             }
-        }
+        };
         let activity_rect = if activity_width > Px(0) {
             *placed.last().expect("visible indexing has an entry width")
         } else {
@@ -717,14 +739,28 @@ impl StatusBar {
             .find_map(|(id, work)| work.cancel_clicked(event).then_some(*id))
     }
 
+    /// The work entry whose text the person clicked, when `notification` is
+    /// that click on the bar.
+    pub(super) fn work_click(&self, notification: &Notification) -> Option<WorkId> {
+        let (press, point) = self.bar.pressed_at(notification)?;
+        if press == PartPress::RightClick {
+            return None;
+        }
+        let mut entries = self.work.iter();
+        entries.find_map(|(id, work)| work.is_at(point).then_some(*id))
+    }
+
     /// What `notification` does to the transfer entry, when the person
     /// pressed the bar on it. The entry's controls let the mouse through, so
     /// a press on any of them reaches the bar.
     pub(super) fn transfer_click(&self, notification: &Notification) -> Option<Click> {
         let (press, point) = self.bar.pressed_at(notification)?;
-        let warns = (self.warning_place.get()).is_some_and(|place| place.contains(point));
-        if warns && press != PartPress::RightClick {
-            return Some(Click::Warning);
+        let warned = (self.warning_places.borrow().iter()).position(|place| place.contains(point));
+        if let Some(at) = warned {
+            return Some(match press {
+                PartPress::Click | PartPress::DoubleClick => Click::Warning(at),
+                PartPress::RightClick => Click::WarningMenu(at),
+            });
         }
         self.transfer?
             .entry()?
@@ -735,11 +771,11 @@ impl StatusBar {
             })
     }
 
-    /// How long until the left group, the transfer entry or the warning needs
-    /// another render to give back room that its texts no longer need.
+    /// How long until the left group, the transfer entry or the warnings need
+    /// another render to give back room that their texts no longer need.
     pub(super) fn held_remaining(&self, now: Instant) -> Option<Duration> {
-        let warning =
-            (self.warning_place.get()).and_then(|_| self.warning_held.get().remaining(now));
+        let shows = !self.warning_places.borrow().is_empty();
+        let warning = (self.warning_held.get().remaining(now)).filter(|_| shows);
         let transfer = self.transfer.and_then(|transfer| transfer.remaining(now));
         let view = self.view_held.get().remaining(now);
         transfer.into_iter().chain(warning).chain(view).min()

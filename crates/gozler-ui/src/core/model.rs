@@ -5272,7 +5272,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn commander_status_shows_the_active_selection_size_and_free_space() {
+    fn commander_status_shows_the_active_drive_and_its_free_space() {
         let mut model = model();
         model.show_mode(Mode::Commander);
         let folder = panel::Entry::new("Photos".encode_utf16().collect(), 0x10, 0, 0);
@@ -5285,7 +5285,7 @@ pub(crate) mod tests {
         model.panels.set_free(Side::Left, r"C:\d", Some(2 << 30));
         assert_eq!(
             captions::StatusCaptions::new(&model, &English).view,
-            "2 of 2 selected · (1 KB, 1 unknown) · 2.00 GB free"
+            "C: 2.00 GB free"
         );
     }
 
@@ -5778,6 +5778,7 @@ pub(crate) mod tests {
                 folder: gozler_fileops::SourcesFolder::Pending,
                 state: State::Preparing,
                 restored: false,
+                asks: false,
                 editable: false,
                 devices: Vec::new(),
                 retries: Vec::new(),
@@ -5820,6 +5821,7 @@ pub(crate) mod tests {
                 folder: gozler_fileops::SourcesFolder::Pending,
                 state,
                 restored: false,
+                asks: false,
                 editable: false,
                 devices: Vec::new(),
                 retries: Vec::new(),
@@ -5874,6 +5876,7 @@ pub(crate) mod tests {
                 gozler_fileops::Shortfalls::default(),
             ))),
             restored: false,
+            asks: false,
             editable: false,
             devices: Vec::new(),
             retries: Vec::new(),
@@ -6808,7 +6811,7 @@ pub(crate) mod tests {
                     items: 0,
                     bytes: 0,
                     passed: 0,
-                    failed: 0,
+                    failures: Default::default(),
                     total: None,
                     renames: false,
                     paused: false,
