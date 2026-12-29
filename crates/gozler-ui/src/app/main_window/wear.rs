@@ -27,15 +27,10 @@ use std::time::Instant;
 /// How long a failed wear request waits before it is sent again.
 const RETRY_MS: u32 = 5 * 60 * 1_000;
 
-/// The list's columns: Name, Kind, Amount and Limit, each with its share of
-/// the list's width, and the numbers right-aligned. The headers come from
-/// the caller, in the language of the moment.
-const COLUMNS: [(&str, i32, bool); 4] = [
-    ("", 46, false),
-    ("", 16, false),
-    ("", 19, true),
-    ("", 19, true),
-];
+/// The list's columns: Name, Kind, Amount and Limit, with the numbers
+/// right-aligned. The headers come from the caller, in the language of the
+/// moment.
+const COLUMNS: [(&str, bool); 4] = [("", false), ("", false), ("", true), ("", true)];
 
 pub(in crate::app) struct Wear {
     shared: Rc<Shared>,
@@ -250,10 +245,10 @@ impl MainWindow {
                 .and_then(|selected| warnings.lines().position(|line| line.key() == selected));
             (cells.collect(), selected)
         };
-        let (dialog, opened) = match open {
-            Some(dialog) => (dialog, false),
+        let dialog = match open {
+            Some(dialog) => dialog,
             None => match self.wear.open(&strings, hwnd) {
-                Ok(dialog) => (dialog, true),
+                Ok(dialog) => dialog,
                 Err(error) => {
                     // Its folders warn again only when the service updates
                     // their event.
@@ -268,11 +263,6 @@ impl MainWindow {
             let shown = shared.shown.replace(cells.clone());
             list.move_rows(&shown, &cells, selected);
             shared.enable_show(dialog);
-            // Again on the list's final size, which the dialog's layout
-            // after `init` can change, before the window shows.
-            if opened {
-                list.fit_columns(COLUMNS.map(|(_, share, _)| share));
-            }
         }
         dialog.show_and_flash();
     }

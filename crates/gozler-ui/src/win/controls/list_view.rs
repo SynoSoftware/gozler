@@ -2,7 +2,11 @@ use super::check_list::free_boxes;
 use super::{Edit, child, scroll_bar_width, send, send_pointer};
 use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
-use crate::core::layout::{Px, Rect, column_sizing::cell_width, icon};
+use crate::core::layout::{
+    Px, Rect,
+    column_sizing::{NewRows, cell_width},
+    icon,
+};
 use crate::core::text::Text;
 use crate::win::gdi::{ImageList, colored_glyph_list, icons_shown, severity_color, system_color};
 use crate::win::present::{self, Repaint};
@@ -46,11 +50,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PWSTR;
 
 mod accessibility;
+mod auto_fit;
 
 /// The results list: a list view in report and virtual mode, drawn as File
 /// Explorer draws its virtual list (DESIGN.md: Look).
 #[derive(Clone, Copy)]
-pub(crate) struct ListView(pub(super) Hwnd);
+pub(crate) struct ListView(pub(in crate::win) Hwnd);
 
 /// The edge of the results list that it scrolls toward during a drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,6 +418,7 @@ impl ListView {
     /// entry that had the focus, which keeps it and is selected alone.
     pub(crate) fn show_sorted(self, columns: usize, sort: HeaderSort, focused: Option<usize>) {
         self.show_sort(columns, Some((sort.column, !sort.descending)));
+        self.announce(NewRows::Order);
         self.redraw_visible();
         if let Some(row) = focused {
             self.select_only(Some(row as u64));
@@ -446,6 +452,7 @@ impl ListView {
                 LVSICF_NOSCROLL as isize,
             )
         });
+        self.rows_changed();
     }
 
     pub(crate) fn count(self) -> u64 {
@@ -683,6 +690,8 @@ impl ListView {
             present::mark_after(self.0, || {
                 send(self.0, LVM_SETIMAGELIST, LVSIL_SMALL as usize, images.0)
             });
+            // The rows' texts start past the icons.
+            self.fit_columns();
         }
     }
 
@@ -880,6 +889,7 @@ impl ListView {
             rows.start as usize,
             (rows.end - 1) as isize,
         );
+        self.rows_changed();
     }
 
     /// Redraws the rows the list shows now.

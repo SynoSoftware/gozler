@@ -30,9 +30,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     BCN_DROPDOWN, BS_SPLITBUTTON, EMF_CENTERED, LVIF_STATE, LVIS_STATEIMAGEMASK, LVN_BEGINDRAG,
     LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_GETEMPTYMARKUP, LVN_GETINFOTIPW,
-    LVN_ITEMCHANGED, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMLISTVIEW, NMLVDISPINFOW,
-    NMLVEMPTYMARKUP, NMLVGETINFOTIPW, NMTREEVIEWW, NMTVITEMCHANGE, TVE_EXPAND, TVIS_STATEIMAGEMASK,
-    TVN_ITEMCHANGEDW, TVN_ITEMEXPANDINGW,
+    LVN_ITEMCHANGED, LVN_ODCACHEHINT, NM_CLICK, NM_DBLCLK, NM_RETURN, NMHDR, NMLISTVIEW,
+    NMLVDISPINFOW, NMLVEMPTYMARKUP, NMLVGETINFOTIPW, NMTREEVIEWW, NMTVITEMCHANGE, TVE_EXPAND,
+    TVIS_STATEIMAGEMASK, TVN_ITEMCHANGEDW, TVN_ITEMEXPANDINGW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BS_TYPEMASK, CBN_EDITCHANGE, CBN_SELCHANGE,
@@ -500,6 +500,10 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                     if cell.wants_box() {
                         cell.set_box(running.state.row_box(id, row));
                     }
+                    return 0;
+                }
+                LVN_ODCACHEHINT => {
+                    ListView(Hwnd(header.hwndFrom)).rows_drawn();
                     return 0;
                 }
                 LVN_GETEMPTYMARKUP => {

@@ -515,14 +515,14 @@ struct Layout {
     controls: Vec<(u16, Hwnd, Rect)>,
 }
 
-/// The list's columns, in their order, with each one's share of the width.
-const COLUMNS: [(Column, i32); 6] = [
-    (Column::OldName, 22),
-    (Column::Extension, 7),
-    (Column::NewName, 25),
-    (Column::Size, 10),
-    (Column::Modified, 16),
-    (Column::Location, 20),
+/// The list's columns, in their order.
+const COLUMNS: [Column; 6] = [
+    Column::OldName,
+    Column::Extension,
+    Column::NewName,
+    Column::Size,
+    Column::Modified,
+    Column::Location,
 ];
 
 /// The boxes with a history, which Rename remembers.
@@ -1786,7 +1786,7 @@ impl MultiRename<'_> {
 
     /// Sorts the list by the column at `index`; again reverses the order.
     fn sort(&self, index: usize) {
-        let Some(&(column, _)) = COLUMNS.get(index) else {
+        let Some(&column) = COLUMNS.get(index) else {
             return;
         };
         let descending = {
@@ -2002,19 +2002,6 @@ impl MultiRename<'_> {
             _ => false,
         }
     }
-
-    /// Gives the list's columns their share of its width.
-    fn fit_columns(&self) {
-        let Some(list) = self.list.get() else {
-            return;
-        };
-        let width = list.hwnd().client_size().width.0;
-        let shares: i32 = COLUMNS.iter().map(|(_, share)| share).sum();
-        list.set_column_widths(
-            (COLUMNS.iter().enumerate())
-                .map(|(index, (_, share))| (index, Px(width * share / shares))),
-        );
-    }
 }
 
 /// `items` with the item at `order[0]` first, then `order[1]`.
@@ -2130,7 +2117,7 @@ impl DialogProc for MultiRename<'_> {
         }
         if let Some(list) = ListView::of_dialog(dialog, C::MultiRenameList.id()) {
             list.show_info_tips();
-            for (index, (column, _)) in COLUMNS.iter().enumerate() {
+            for (index, column) in COLUMNS.iter().enumerate() {
                 let (header, right_aligned) = match column {
                     Column::OldName => ("multi_rename.old_name", false),
                     Column::Extension => ("multi_rename.extension_header", false),
@@ -2148,8 +2135,8 @@ impl DialogProc for MultiRename<'_> {
                     },
                 );
             }
+            list.auto_fit();
             let _ = self.list.set(list);
-            self.fit_columns();
         }
         self.update(dialog);
         Opened {
@@ -2304,7 +2291,7 @@ impl DialogProc for MultiRename<'_> {
         let entry = state.rows.get(index)?;
         // While new names are computed, the list shows the earlier ones.
         let outcome = state.outcomes.get(index);
-        Some(match COLUMNS.get(column)?.0 {
+        Some(match COLUMNS.get(column)? {
             Column::OldName => entry.name.clone(),
             Column::Extension => entry.extension().to_owned(),
             Column::NewName => match outcome? {
@@ -2448,7 +2435,6 @@ impl DialogProc for MultiRename<'_> {
             })
             .collect();
         win::move_children(&moves);
-        self.fit_columns();
     }
 
     fn closed(&self, dialog: Hwnd) {

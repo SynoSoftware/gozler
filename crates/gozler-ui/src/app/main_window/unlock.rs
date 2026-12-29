@@ -572,22 +572,20 @@ impl DialogProc for Unlock<'_> {
         let programs = CheckList::of_dialog(
             dialog,
             ControlId::UnlockPrograms.id(),
-            &[
-                (text("unlock.used_by"), 30, false),
-                (text("unlock.items"), 23, false),
-                (text("unlock.happens"), 47, false),
+            [
+                (text("unlock.used_by"), false, ICONS),
+                (text("unlock.items"), false, &[]),
+                (text("unlock.happens"), false, ICONS),
             ],
-            [ICONS, &[], ICONS],
         );
         let items = CheckList::of_dialog(
             dialog,
             ControlId::UnlockItems.id(),
-            &[
-                (text("header.name"), 36, false),
-                (text("header.folder"), 44, false),
-                (text("unlock.used_as"), 20, false),
+            [
+                (text("header.name"), false, ICONS),
+                (text("header.folder"), false, &[]),
+                (text("unlock.used_as"), false, &[]),
             ],
-            [ICONS, &[], &[]],
         );
         if let Some(lists) = programs.zip(items) {
             let _ = self.lists.set(lists.into());

@@ -573,11 +573,7 @@ impl Transfer<'_> {
         if let Some(height) = view.height(rows.min(LIST_ROWS)) {
             dialog::heighten(dialog, list.bottom(), height - list.height);
         }
-        // The width depends on whether these rows need a scroll bar.
-        let width = view.fill_width();
-        let share = |percent: i32| Px(width.0 * percent / 100);
-        let (name, size) = (share(35), share(16));
-        view.set_column_widths([name, size, width - name - size].into_iter().enumerate());
+        view.auto_fit();
         let _ = self.list.set(view);
     }
 

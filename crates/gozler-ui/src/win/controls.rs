@@ -1950,11 +1950,15 @@ impl ReportList {
         );
     }
 
-    /// Gives the list File Explorer's look and `columns`, each a header,
-    /// its share of the list's width in percent, and whether its cells are
-    /// right-aligned, as numbers are. The widths are set as
-    /// [`ReportList::fit_columns`] sets them.
-    pub(crate) fn set_columns(self, columns: &[(&str, i32, bool)]) {
+    /// Gives the list File Explorer's look and `columns`, each a header and
+    /// whether its cells are right-aligned, as numbers are. The columns fit
+    /// by themselves.
+    pub(crate) fn set_columns(self, columns: &[(&str, bool)]) {
+        self.insert_columns(columns);
+        ListView(self.0).auto_fit();
+    }
+
+    fn insert_columns(self, columns: &[(&str, bool)]) {
         let extended = LVS_EX_DOUBLEBUFFER | LVS_EX_FULLROWSELECT | LVS_EX_LABELTIP;
         send(
             self.0,
@@ -1963,7 +1967,7 @@ impl ReportList {
             extended as isize,
         );
         super::dark::explorer(self.0);
-        for (index, (header, _, right_aligned)) in columns.iter().enumerate() {
+        for (index, (header, right_aligned)) in columns.iter().enumerate() {
             let mut header = wide(header);
             let column = LVCOLUMNW {
                 mask: LVCF_TEXT | LVCF_FMT,
@@ -1979,30 +1983,9 @@ impl ReportList {
             // them.
             unsafe { send_pointer(self.0, LVM_INSERTCOLUMNW, index, &raw const column) };
         }
-        self.fit_columns(columns.iter().map(|&(_, share, _)| share));
     }
 
-    /// Gives each column after the first its share of the list's width now,
-    /// in percent, and the first what the others leave, so the columns fill
-    /// the list without a horizontal scroll bar.
-    pub(crate) fn fit_columns(self, shares: impl IntoIterator<Item = i32>) {
-        let width = self.columns_width().0;
-        let mut left = width;
-        for (index, share) in shares.into_iter().enumerate().skip(1) {
-            let column = width * share / 100;
-            left -= column;
-            send(self.0, LVM_SETCOLUMNWIDTH, index, column as isize);
-        }
-        send(self.0, LVM_SETCOLUMNWIDTH, 0, left.max(0) as isize);
-    }
-
-    /// The width that the columns share: the vertical scroll bar takes its
-    /// own when the rows fill the list.
-    fn columns_width(self) -> Px {
-        self.0.client_size().width - scroll_bar_width(self.0.dpi())
-    }
-
-    /// Sets the header of the column `index` and keeps its width.
+    /// Sets the header of the column `index` and fits the columns to it.
     pub(crate) fn set_header(self, index: usize, header: &str) {
         let mut header = wide(header);
         let column = LVCOLUMNW {
@@ -2013,6 +1996,7 @@ impl ReportList {
         // SAFETY: `column` and its header outlive the call, which copies
         // them.
         unsafe { send_pointer(self.0, LVM_SETCOLUMNW, index, &raw const column) };
+        ListView(self.0).fit_columns();
     }
 
     /// Lets the person edit a row's first cell in place, which
@@ -2054,6 +2038,7 @@ impl ReportList {
     pub(crate) fn set_rows<R: AsRef<[String]>>(self, rows: &[R], selected: Option<usize>) {
         send(self.0, LVM_DELETEALLITEMS, 0, 0);
         self.add_rows(rows, 0);
+        ListView(self.0).rows_changed();
         if let Some(index) = selected.filter(|i| *i < rows.len()) {
             let both = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
             let item = LVITEMW {
@@ -2115,6 +2100,7 @@ impl ReportList {
             }
         }
         self.add_rows(rows, shown.len());
+        ListView(self.0).rows_changed();
     }
 
     /// Adds `rows` from the row `from` on, after the rows the list holds.

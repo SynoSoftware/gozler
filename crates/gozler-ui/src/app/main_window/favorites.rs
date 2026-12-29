@@ -213,8 +213,8 @@ impl DialogProc for EditFavorites {
     fn init(&self, dialog: Hwnd) -> Opened {
         if let Some(list) = Self::list(dialog) {
             list.set_columns(&[
-                (self.strings.text("favorites.name"), 35, false),
-                (self.strings.text("favorites.folder"), 65, false),
+                (self.strings.text("favorites.name"), false),
+                (self.strings.text("favorites.folder"), false),
             ]);
             list.allow_name_edits();
         }

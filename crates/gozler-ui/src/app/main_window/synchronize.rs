@@ -336,7 +336,7 @@ impl Synchronize<'_> {
                 self.release(shown);
                 dialog.kill_timer(POLL);
                 if let Some(list) = self.list.get() {
-                    list.set_count(count);
+                    list.replace_rows(count);
                 }
                 Self::set_text(dialog, C::SyncSummary, &summary);
                 Self::set_text(dialog, C::SyncHint, self.strings.text(hint));
@@ -394,12 +394,11 @@ impl DialogProc for Synchronize<'_> {
             mirror.set_checked(self.mirror);
         }
         if let Some(list) = ListView::of_dialog(dialog, C::SyncList.id()) {
-            let action = dialog.client_size().width.0 / 5;
             list.insert_column(
                 0,
                 &ListColumn {
                     header: self.strings.text("sync.action"),
-                    width: Px(action),
+                    width: Px(0),
                     right_aligned: false,
                 },
             );
@@ -407,10 +406,11 @@ impl DialogProc for Synchronize<'_> {
                 1,
                 &ListColumn {
                     header: self.strings.text("header.path"),
-                    width: Px(action * 4),
+                    width: Px(0),
                     right_aligned: false,
                 },
             );
+            list.auto_fit();
             list.show_sorted(COLUMNS, self.listing.get().sort, None);
             let _ = self.list.set(list);
         }
@@ -652,12 +652,6 @@ impl DialogProc for Synchronize<'_> {
             })
             .collect::<Vec<_>>();
         win::move_children(&moves);
-        if let Some(list) = self.list.get() {
-            let width = Px((list.hwnd().client_size().width.0 - list.column_width(0).0).max(0));
-            if list.column_width(1) != width {
-                list.set_column_width(1, width);
-            }
-        }
     }
 }
 

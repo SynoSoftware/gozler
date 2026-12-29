@@ -511,17 +511,9 @@ impl DialogProc for IndexedFolders<'_> {
         }
         if let Some(list) = Self::summary(dialog) {
             list.set_columns(&[
-                (self.strings.text("settings_index.folder_column"), 30, false),
-                (
-                    self.strings.text("settings_index.left_out_column"),
-                    18,
-                    true,
-                ),
-                (
-                    self.strings.text("indexed_folders.folders_column"),
-                    52,
-                    false,
-                ),
+                (self.strings.text("settings_index.folder_column"), false),
+                (self.strings.text("settings_index.left_out_column"), true),
+                (self.strings.text("indexed_folders.folders_column"), false),
             ]);
             list.show_info_tips();
         }

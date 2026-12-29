@@ -519,9 +519,20 @@ thread_local! {
 /// open.
 pub(crate) fn input_held() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE, GUITHREADINFO,
-        GetGUIThreadInfo,
+        GUI_INMENUMODE, GUI_INMOVESIZE, GUI_POPUPMENUMODE, GUI_SYSTEMMENUMODE,
     };
+    let held = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
+    input_state().is_some_and(|info| !info.hwndCapture.is_invalid() || info.flags.0 & held.0 != 0)
+}
+
+/// Whether the person moves or sizes a window of this thread by its frame.
+pub(super) fn is_sizing() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GUI_INMOVESIZE;
+    input_state().is_some_and(|info| info.flags.0 & GUI_INMOVESIZE.0 != 0)
+}
+
+fn input_state() -> Option<windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO> {
+    use windows::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
     let mut info = GUITHREADINFO {
         cbSize: size_of::<GUITHREADINFO>() as u32,
         ..Default::default()
@@ -530,11 +541,8 @@ pub(crate) fn input_held() -> bool {
     // SAFETY: plain values.
     let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
     // SAFETY: `info` is a local the call fills in.
-    if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_err() {
-        return false;
-    }
-    let held = GUI_INMENUMODE | GUI_POPUPMENUMODE | GUI_SYSTEMMENUMODE | GUI_INMOVESIZE;
-    !info.hwndCapture.is_invalid() || info.flags.0 & held.0 != 0
+    unsafe { GetGUIThreadInfo(thread, &mut info) }.ok()?;
+    Some(info)
 }
 
 /// Names `window`, a top-level window besides the main one, as one that

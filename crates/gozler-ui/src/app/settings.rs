@@ -2050,15 +2050,15 @@ impl<'a> SettingsDialog<'a> {
             SettingsPage::SsdWear => {
                 if let Some(list) = self.disk_list() {
                     list.set_columns(&[
-                        (text("settings_ssd_wear.disk_column"), 53, false),
-                        (text("settings_ssd_wear.used_column"), 12, true),
-                        (text("settings_ssd_wear.written_column"), 16, true),
-                        (text("settings_ssd_wear.usual_column"), 19, true),
+                        (text("settings_ssd_wear.disk_column"), false),
+                        (text("settings_ssd_wear.used_column"), true),
+                        (text("settings_ssd_wear.written_column"), true),
+                        (text("settings_ssd_wear.usual_column"), true),
                     ]);
                 }
             }
             SettingsPage::ContextMenu => {
-                if let Some(list) = CellList::fitted(
+                if let Some(list) = CellList::of_dialog(
                     hwnd,
                     ControlId::ContextMenuItems.id(),
                     [
@@ -2069,7 +2069,6 @@ impl<'a> SettingsDialog<'a> {
                             VISIBILITY_ICONS,
                         ),
                     ],
-                    0,
                 ) {
                     let _ = self.items.set(Table::new(list));
                 }
@@ -2085,13 +2084,13 @@ impl<'a> SettingsDialog<'a> {
                 }
                 if let Some(list) = self.command_list() {
                     list.set_columns(&[
-                        (text("settings_keyboard.command_column"), 62, false),
-                        (text("settings_keyboard.keys_column"), 38, false),
+                        (text("settings_keyboard.command_column"), false),
+                        (text("settings_keyboard.keys_column"), false),
                     ]);
                 }
             }
             SettingsPage::Index => {
-                if let Some(list) = CellList::fitted(
+                if let Some(list) = CellList::of_dialog(
                     hwnd,
                     ControlId::IndexFolders.id(),
                     [
@@ -2100,13 +2099,12 @@ impl<'a> SettingsDialog<'a> {
                         (text("settings_index.entries_column"), true, &[]),
                         (text("settings_index.left_out_column"), false, &[]),
                     ],
-                    3,
                 ) {
                     let _ = self.folders.set(Table::new(list));
                 }
             }
             SettingsPage::Service => {
-                if let Some(list) = CellList::fitted(
+                if let Some(list) = CellList::of_dialog(
                     hwnd,
                     ControlId::ServicePrograms.id(),
                     [
@@ -2116,13 +2114,12 @@ impl<'a> SettingsDialog<'a> {
                         (text("settings_service.modified_column"), false, &[]),
                         (text("settings_service.folder_column"), false, &[]),
                     ],
-                    4,
                 ) {
                     let _ = self.programs.set(Table::new(list));
                 }
             }
             SettingsPage::Visibility => {
-                if let Some(list) = CellList::fitted(
+                if let Some(list) = CellList::of_dialog(
                     hwnd,
                     ControlId::VisibilityList.id(),
                     [
@@ -2133,7 +2130,6 @@ impl<'a> SettingsDialog<'a> {
                             CONDITION_ICONS,
                         ),
                     ],
-                    0,
                 ) {
                     let _ = self.accounts.set(Table::new(list));
                 }

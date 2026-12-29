@@ -20,11 +20,29 @@ const KEPT_WIDTH: Dip = Dip(150);
 /// a burst of updates, fill once.
 pub(crate) const FILL_DELAY_MS: u32 = 300;
 
+/// A column as its list names it, with the limits that a fill keeps.
+pub(crate) trait FillColumn: Copy + PartialEq {
+    /// Whether a fill may make it narrower than its widest cell.
+    fn can_shrink(self) -> bool;
+    /// Whether a fill may make it wider than its widest cell.
+    fn can_grow(self) -> bool;
+}
+
+impl FillColumn for Column {
+    fn can_shrink(self) -> bool {
+        self.row().can_shrink
+    }
+
+    fn can_grow(self) -> bool {
+        self.row().can_grow
+    }
+}
+
 /// What a column's header and the cells a fit measured ask of a fill
 /// (DESIGN.md: Results list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ColumnFit {
-    pub(crate) column: Column,
+pub(crate) struct ColumnFit<C = Column> {
+    pub(crate) column: C,
     /// The width that shows the header and every measured cell whole.
     pub(crate) widest: Px,
     /// No measured cell shows anything, so `widest` is the header's.
@@ -37,19 +55,19 @@ pub(crate) struct ColumnFit {
     pub(crate) grows: bool,
 }
 
-impl ColumnFit {
+impl<C: FillColumn> ColumnFit<C> {
     /// The fit of `column`, whose header text is `header` wide and whose
     /// measured cells that show anything have texts `texts` wide, in the
     /// list's first column when `first`, with each text starting `label`
     /// after the column's left edge.
     pub(crate) fn of(
-        column: Column,
+        column: C,
         header: Px,
         texts: impl IntoIterator<Item = Px>,
         label: Px,
         first: bool,
         dpi: Dpi,
-    ) -> ColumnFit {
+    ) -> ColumnFit<C> {
         let margin = HEADER_TEXT_MARGIN.to_px(dpi);
         let mut widest = header + margin + margin;
         let mut empty = true;
@@ -57,8 +75,7 @@ impl ColumnFit {
             widest = widest.max(cell_width(text, label, first, dpi));
             empty = false;
         }
-        let row = column.row();
-        let least = if !row.can_shrink {
+        let least = if !column.can_shrink() {
             widest
         } else if empty {
             Px(0)
@@ -70,7 +87,7 @@ impl ColumnFit {
             widest,
             empty,
             least,
-            grows: row.can_grow,
+            grows: column.can_grow(),
         }
     }
 }
@@ -93,7 +110,7 @@ pub(crate) fn cell_width(text: Px, label: Px, first: bool, dpi: Dpi) -> Px {
 /// its fit, so when no column that takes part can grow, the columns end
 /// before the edge; when even their least widths do not fit, they run
 /// past it.
-pub(crate) fn fill_widths(fits: &[ColumnFit], width: Px) -> Vec<Px> {
+pub(crate) fn fill_widths<C>(fits: &[ColumnFit<C>], width: Px) -> Vec<Px> {
     let mut widths: Vec<f64> = fits.iter().map(|fit| f64::from(fit.widest.0)).collect();
     let mut change = f64::from(width.0) - widths.iter().sum::<f64>();
     let all: Vec<usize> = (0..fits.len()).collect();
@@ -118,7 +135,7 @@ pub(crate) fn fill_widths(fits: &[ColumnFit], width: Px) -> Vec<Px> {
 /// or past its fit when it cannot grow, stays at that bound, and the
 /// others share what is left. Answers the part of `change` that the
 /// columns could not take.
-fn scale(widths: &mut [f64], fits: &[ColumnFit], step: &[usize], change: f64) -> f64 {
+fn scale<C>(widths: &mut [f64], fits: &[ColumnFit<C>], step: &[usize], change: f64) -> f64 {
     let bounds = |i: usize| {
         let fit = f64::from(fits[i].widest.0);
         let least = f64::from(fits[i].least.0);
@@ -215,7 +232,7 @@ enum AfterWait {
 /// columns measures their fits with the `measure` it is given and answers
 /// with the widths.
 #[derive(Debug)]
-pub(crate) struct ColumnSizing {
+pub(crate) struct ColumnSizing<C = Column> {
     /// Whether the columns fill by themselves: Auto fit in the header's
     /// menu. While it is off, only the person and Fit column change a
     /// width.
@@ -228,10 +245,10 @@ pub(crate) struct ColumnSizing {
     drag: Option<Drag>,
     /// The width each column had when the person hid it, at the DPI then,
     /// which it gets again when shown, for the window's life.
-    hidden: Vec<(Column, Px, Dpi)>,
+    hidden: Vec<(C, Px, Dpi)>,
     /// Each column's fit at the last fill or Fit column, which a cut value
     /// compares the column's width with.
-    fits: Vec<ColumnFit>,
+    fits: Vec<ColumnFit<C>>,
     /// Whether a fill has measured rows. Until one has, the columns fit
     /// the headers alone, so the list's first rows fill as they show.
     rows_fitted: bool,
@@ -253,9 +270,9 @@ struct Drag {
     measured: bool,
 }
 
-impl ColumnSizing {
+impl<C: FillColumn> ColumnSizing<C> {
     /// With Auto fit `automatic`.
-    pub(crate) fn new(automatic: bool) -> ColumnSizing {
+    pub(crate) fn new(automatic: bool) -> ColumnSizing<C> {
         ColumnSizing {
             automatic,
             filled_width: None,
@@ -277,7 +294,7 @@ impl ColumnSizing {
     pub(crate) fn resized(
         &mut self,
         width: Px,
-        measure: impl FnOnce() -> Vec<ColumnFit>,
+        measure: impl FnOnce() -> Vec<ColumnFit<C>>,
     ) -> Option<Vec<Px>> {
         if !self.automatic || self.filled_width == Some(width) {
             return None;
@@ -300,7 +317,7 @@ impl ColumnSizing {
     /// measure nothing, because the rows that brought the bar may not have
     /// arrived yet, and a wait that runs still fills after it. `None` when
     /// the columns filled `width` last, or a column has no fit yet.
-    pub(crate) fn scroll_bar_changed(&mut self, columns: &[Column], width: Px) -> Option<Vec<Px>> {
+    pub(crate) fn scroll_bar_changed(&mut self, columns: &[C], width: Px) -> Option<Vec<Px>> {
         if !self.automatic || self.filled_width.is_none() || self.filled_width == Some(width) {
             return None;
         }
@@ -321,7 +338,7 @@ impl ColumnSizing {
     pub(crate) fn drag_ended(
         &mut self,
         width: Px,
-        measure: impl FnOnce() -> Vec<ColumnFit>,
+        measure: impl FnOnce() -> Vec<ColumnFit<C>>,
     ) -> Option<Vec<Px>> {
         if !self.drag.take()?.measured {
             return None;
@@ -359,7 +376,7 @@ impl ColumnSizing {
     pub(crate) fn rows_shown(
         &mut self,
         width: Px,
-        measure: impl FnOnce() -> Vec<ColumnFit>,
+        measure: impl FnOnce() -> Vec<ColumnFit<C>>,
     ) -> Fill {
         let new_rows = self.new_rows.take();
         if !self.automatic {
@@ -419,7 +436,7 @@ impl ColumnSizing {
         &mut self,
         current: &[Px],
         width: Px,
-        measure: impl FnOnce() -> Vec<ColumnFit>,
+        measure: impl FnOnce() -> Vec<ColumnFit<C>>,
     ) -> Option<Vec<Px>> {
         let after = self.waiting.take()?;
         if !self.automatic {
@@ -447,7 +464,7 @@ impl ColumnSizing {
     pub(crate) fn fill(
         &mut self,
         width: Px,
-        measure: impl FnOnce() -> Vec<ColumnFit>,
+        measure: impl FnOnce() -> Vec<ColumnFit<C>>,
     ) -> Option<Vec<Px>> {
         if !self.automatic {
             return None;
@@ -462,7 +479,7 @@ impl ColumnSizing {
         &mut self,
         automatic: bool,
         width: Px,
-        measure: impl FnOnce() -> Vec<ColumnFit>,
+        measure: impl FnOnce() -> Vec<ColumnFit<C>>,
     ) -> Option<Vec<Px>> {
         self.automatic = automatic;
         self.fill(width, measure)
@@ -470,7 +487,7 @@ impl ColumnSizing {
 
     /// Fit column gave `fit`'s column its width, which a cut value
     /// compares the column's width with from now on.
-    pub(crate) fn column_fitted(&mut self, fit: ColumnFit) {
+    pub(crate) fn column_fitted(&mut self, fit: ColumnFit<C>) {
         // In place, because a drag scales the fits in the columns' order.
         match self.fits.iter_mut().find(|last| last.column == fit.column) {
             Some(last) => *last = fit,
@@ -480,7 +497,7 @@ impl ColumnSizing {
 
     /// The person hid `column`, which was `width` wide on a monitor of
     /// `dpi`.
-    pub(crate) fn column_hidden(&mut self, column: Column, width: Px, dpi: Dpi) {
+    pub(crate) fn column_hidden(&mut self, column: C, width: Px, dpi: Dpi) {
         self.forget_drag_fits();
         self.hidden.retain(|(hidden, ..)| *hidden != column);
         self.hidden.push((column, width, dpi));
@@ -489,7 +506,7 @@ impl ColumnSizing {
     /// The width of `column`, shown on a monitor of `dpi`: the width it
     /// had when hidden, as TableView's columns do, or `None` for a column
     /// not hidden before, which then fits its header and rows.
-    pub(crate) fn column_shown(&mut self, column: Column, dpi: Dpi) -> Option<Px> {
+    pub(crate) fn column_shown(&mut self, column: C, dpi: Dpi) -> Option<Px> {
         self.forget_drag_fits();
         (self.hidden.iter())
             .find(|(hidden, ..)| *hidden == column)
@@ -498,7 +515,7 @@ impl ColumnSizing {
 
     /// Fills `width` from `fits`, which a drag that follows scales,
     /// because they are the fits of the rows on screen.
-    fn fill_with(&mut self, width: Px, fits: Vec<ColumnFit>) -> Vec<Px> {
+    fn fill_with(&mut self, width: Px, fits: Vec<ColumnFit<C>>) -> Vec<Px> {
         if let Some(drag) = &mut self.drag {
             drag.measured = true;
         }
@@ -681,7 +698,7 @@ mod tests {
         assert_eq!(sizing.dpi_changed(&[Px(90)], dpi(96), dpi(144)), None);
         assert!(sizing.resized(Px(800), measure(&calls)).is_some());
 
-        let mut kept = ColumnSizing::new(false);
+        let mut kept: ColumnSizing = ColumnSizing::new(false);
         assert_eq!(
             kept.dpi_changed(&[Px(90)], dpi(96), dpi(144)),
             Some(vec![Px(135)])

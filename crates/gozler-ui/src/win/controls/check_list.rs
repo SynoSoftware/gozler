@@ -24,10 +24,9 @@ impl CheckList {
     pub(crate) fn of_dialog(
         dialog: Hwnd,
         id: u16,
-        columns: &[(&str, i32, bool); 3],
-        icons: [&'static [Icon]; 3],
+        columns: [(&str, bool, &'static [Icon]); 3],
     ) -> Option<CheckList> {
-        let cells = CellList::of_dialog(dialog, id, columns, icons)?;
+        let cells = CellList::of_dialog(dialog, id, columns)?;
         // After the visual style, which the check boxes' images are made of.
         send(
             cells.hwnd(),
