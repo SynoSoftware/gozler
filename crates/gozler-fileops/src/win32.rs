@@ -25,6 +25,7 @@ pub(crate) const ERROR_FILE_TOO_LARGE: u32 = 223;
 pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
 pub(crate) const ERROR_PROCESS_ABORTED: u32 = 1067;
 pub(crate) const ERROR_CANCELLED: u32 = 1223;
+pub(crate) const ERROR_USER_MAPPED_FILE: u32 = 1224;
 pub(crate) const ERROR_REQUEST_ABORTED: u32 = 1235;
 pub(crate) const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
 pub(crate) const ERROR_REPARSE_POINT_ENCOUNTERED: u32 = 4395;
@@ -74,6 +75,7 @@ pub(crate) const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 pub(crate) const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 pub(crate) const FILE_ATTRIBUTE_SPARSE_FILE: u32 = 0x200;
 pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+pub(crate) const FILE_ATTRIBUTE_NOT_CONTENT_INDEXED: u32 = 0x2000;
 pub(crate) const FILE_ATTRIBUTE_ENCRYPTED: u32 = 0x4000;
 
 pub(crate) const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
@@ -89,6 +91,10 @@ pub(crate) const FILE_SUPPORTS_BLOCK_REFCOUNTING: u32 = 0x0800_0000;
 /// that carry `ioDesiredSize`. Microsoft does not document what an older
 /// Windows does with either, so neither is passed there.
 pub(crate) const COPY_FILE_22H2_BUILD: u32 = 22621;
+
+/// The first Windows build whose `CopyFile2` takes
+/// `COPY_FILE_DISABLE_PRE_ALLOCATION`.
+pub(crate) const COPY_FILE_2004_BUILD: u32 = 19041;
 
 /// `IsReparseTagNameSurrogate`: the tag of a junction, a symbolic link or a
 /// mount point, which name another entry. A cloud placeholder's tag is not

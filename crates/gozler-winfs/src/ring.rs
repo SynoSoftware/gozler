@@ -15,7 +15,7 @@ use core::ptr;
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA, GetLastError, HANDLE,
+    ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_WRITE_FAULT, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -24,8 +24,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
     FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STORAGE_INFO,
     FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileEndOfFileInfo, FileStorageInfo,
-    GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, OPEN_EXISTING,
-    ReOpenFile, ReadFile, SYNCHRONIZE, WriteFile,
+    FileStreamInfo, GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    OPEN_EXISTING, ReOpenFile, ReadFile, SYNCHRONIZE, WriteFile,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo};
 use windows_sys::Win32::System::IO::{
@@ -402,6 +402,64 @@ impl Entry {
             }
             Ok(read as usize)
         }
+    }
+
+    /// Writes `bytes` at the start of a file that was just created without
+    /// `overlapped`, and waits for them.
+    pub fn write(&self, bytes: &[u8]) -> Result<(), WinError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let len = u32::try_from(bytes.len()).expect("one write is below 4 GB");
+        let mut written = 0u32;
+        // SAFETY: `bytes` is readable for the length passed, and `written` is
+        // a live local; the call returns only when it is done.
+        let ok = unsafe {
+            WriteFile(
+                self.0.as_handle(),
+                bytes.as_ptr(),
+                len,
+                &mut written,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("WriteFile"));
+        }
+        if written != len {
+            return Err(WinError {
+                code: ERROR_WRITE_FAULT,
+                context: "WriteFile",
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the file has a data stream besides its bytes.
+    pub fn has_other_streams(&self) -> Result<bool, WinError> {
+        // Holds the entry of the file's own bytes and a short one more. The
+        // entries are `FILE_STREAM_INFO`, which begins with the offset of the
+        // next one.
+        let mut entries = [0u64; 32];
+        // SAFETY: `entries` is a live buffer of the size passed.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                self.0.as_handle(),
+                FileStreamInfo,
+                entries.as_mut_ptr().cast(),
+                size_of_val(&entries) as u32,
+            )
+        };
+        if ok == 0 {
+            let error = last_error("GetFileInformationByHandleEx (FileStreamInfo)");
+            return match error.code {
+                ERROR_MORE_DATA => Ok(true),
+                // It lists no stream at all.
+                ERROR_HANDLE_EOF => Ok(false),
+                _ => Err(error),
+            };
+        }
+        Ok(entries[0] as u32 != 0)
     }
 
     pub fn set_end_of_file(&self, size: u64) -> Result<(), WinError> {

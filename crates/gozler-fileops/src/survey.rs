@@ -1,6 +1,10 @@
 //! Preparation obtains each entry's total from gozlerd's index and the bytes
 //! it takes of the destination's drive. Prepare reads one folder, the
-//! destination, and walks none (D5).
+//! destination, and walks none (D5). It waits for gozlerd at most
+//! [`PATIENCE`]; the run then counts beside its work ([`Counting`]).
+//!
+//! [`Counting`]: crate::totals::Counting
+//!
 //! Measure, which counts a folder outside the queue, is the one walk that
 //! counts.
 //!
@@ -13,6 +17,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use gozler_winfs::{Access, Entry, Reparse, open_entry};
 
@@ -24,13 +29,12 @@ use crate::listing::{LISTING_WORDS, is_folder, join, kind, list};
 use crate::names::{Holder, Names};
 use crate::operation::{Pause, Total};
 use crate::receive::{Destination, Selected, verbatim};
-use crate::totals::{Index, totals};
+use crate::totals::{Index, PATIENCE, totals};
 use crate::tree::same_entry;
 
-/// How long the comparison of merging folders may count, in milliseconds.
-/// gozlerd's totals, which the same prepare waits for, may take a search's
-/// whole time.
-const COMPARE_MS: u32 = 500;
+/// How long the comparison of merging folders may count, in milliseconds: less
+/// than [`PATIENCE`], so that the answer arrives within it.
+const COMPARE_MS: u32 = 30;
 
 /// The most merging folders that prepare compares, because it opens each for
 /// its file ID, which takes about 0.2 ms.
@@ -76,7 +80,8 @@ pub(crate) fn survey(
         .filter(|(_, arrival)| *arrival != Arrival::Renamed)
         .map(|(source, _)| &source.selected)
         .collect();
-    let mut copied_totals = totals(&copied, surveying.index, surveying.cancel).into_iter();
+    let until = Instant::now() + PATIENCE;
+    let mut copied_totals = totals(&copied, surveying.index, surveying.cancel, until).into_iter();
     let mut surveyed: Vec<Surveyed> = Vec::with_capacity(sources.len());
     let mut merging = Vec::new();
     for &(source, arrival) in sources {
@@ -95,8 +100,9 @@ pub(crate) fn survey(
             Some(Total { items: 1, bytes: 0 })
         };
         // Its bytes are not known without the names of its folder, and to list
-        // the folders of 5,000 files takes minutes on a share.
-        if !source.below.names.is_empty() {
+        // the folders of 5,000 files takes minutes on a share. Nor are those of
+        // a folder without a name, which meets no name of the destination.
+        if !source.below.names.is_empty() || source.is_unnamed() {
             let need = Need::new(arrival.uses(Amount::default(), 0), file);
             surveyed.push(Surveyed { total, need });
             continue;
@@ -194,6 +200,7 @@ pub(crate) fn survey(
             index: surveying.index,
             cancel: surveying.cancel,
             limit_ms: COMPARE_MS,
+            until: Some(until),
         };
         let compared = compare(&folders, Some(destination), &asking);
         for (at, compared) in merging.into_iter().zip(compared) {

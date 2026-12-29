@@ -2,8 +2,8 @@
 //! are raw UTF-16, as Windows gives them, because they may hold unpaired
 //! surrogates.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 
 use gozler_core::fold::upper;
 
@@ -69,6 +69,24 @@ impl Names {
 
     pub(crate) fn get(&self, name: &[u16]) -> Option<Holder> {
         self.0.get(&fold(name)).copied()
+    }
+
+    /// Takes in what the folder holds now, which `read` lists. The names of this
+    /// operation stay its own.
+    pub(crate) fn renew(&mut self, read: Names) {
+        for (name, holder) in read.0 {
+            let known = self.0.entry(name).or_insert(holder);
+            if *known != Holder::Ours {
+                *known = holder;
+            }
+        }
+    }
+
+    /// Whether a name that this operation gave to none of its entries stands
+    /// here beside the folded names `known`.
+    pub(crate) fn has_found_beside(&self, known: &HashSet<Vec<u16>>) -> bool {
+        (self.0.iter())
+            .any(|(name, holder)| matches!(holder, Holder::Found(_)) && !known.contains(name))
     }
 
     /// Keep both's name for `name`: the first free numbered name from 2,

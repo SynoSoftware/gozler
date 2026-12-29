@@ -79,6 +79,7 @@ impl Request {
             | Reason::RecoveryFailed(_)
             | Reason::SynchronizationChanged
             | Reason::ExtrasKept
+            | Reason::LinkUnsupported
             | Reason::LeftOut(NoFit::FileTooLarge)
             | Reason::Failed(ERROR_FILE_TOO_LARGE) => false,
             Reason::Skipped(_) | Reason::SourceKept => how != Retry::Again,
@@ -625,6 +626,7 @@ mod tests {
             Reason::RecoveryFailed(5),
             Reason::Failed(ERROR_FILE_TOO_LARGE),
             Reason::LeftOut(NoFit::FileTooLarge),
+            Reason::LinkUnsupported,
         ] {
             assert!(!can(reason, Retry::Again), "{reason:?}");
         }

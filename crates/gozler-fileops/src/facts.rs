@@ -13,6 +13,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use gozler_core::proto::{self, ClassTotals, CompareEntry, CompareRequest, Compared, Standing};
 use gozler_core::types::Frn;
@@ -127,18 +128,20 @@ pub(crate) struct Asking<'a> {
     pub(crate) cancel: &'a Arc<AtomicBool>,
     /// How long gozlerd may count for the folders of one volume.
     pub(crate) limit_ms: u32,
+    /// When to stop waiting for its answer.
+    pub(crate) until: Option<Instant>,
 }
 
 /// How each of `folders`, with the name it is to get, compares with `into`,
-/// or with nothing when that is `None`. It opens each folder for its file ID.
-/// `None` for a folder that gozlerd does not answer for.
+/// or with nothing when that is `None`. It opens each local folder for its
+/// file ID. `None` for a folder that gozlerd does not answer for.
 pub(crate) fn compare(
     folders: &[(&Selected, &[u16])],
     into: Option<&Destination>,
     asking: &Asking<'_>,
 ) -> Vec<Option<Compared>> {
     let mut compared = vec![None; folders.len()];
-    if folders.is_empty() {
+    if !(folders.iter()).any(|(selected, _)| selected.identity.is_local()) {
         return compared;
     }
     let into = match into.map(meets).transpose() {
@@ -149,6 +152,9 @@ pub(crate) fn compare(
     for (at, &(selected, name)) in folders.iter().enumerate() {
         if asking.cancel.load(Ordering::Relaxed) {
             return compared;
+        }
+        if !selected.identity.is_local() {
+            continue;
         }
         let identity = open_entry(&selected.verbatim, Access::Inspect, Reparse::Open)
             .and_then(|entry| entry.identity());
@@ -169,7 +175,7 @@ pub(crate) fn compare(
             into: into.clone(),
             limit_ms: asking.limit_ms,
         };
-        let answers = asking.index.compare(request, asking.cancel);
+        let answers = asking.index.compare(request, asking.cancel, asking.until);
         for (at, answer) in places.into_iter().zip(answers.into_iter().flatten()) {
             compared[at] = answer;
         }
@@ -469,6 +475,7 @@ pub(crate) fn facts(
         index,
         cancel,
         limit_ms: COMPARE_MS,
+        until: None,
     };
     let folders: Vec<usize> = (0..entries.len())
         .filter(|&at| entered(&received.entries[at]))
@@ -714,7 +721,7 @@ impl EntryFacts {
 /// does not compare. `None` where it has none.
 fn below(folders: &[&Selected], asking: &Asking<'_>) -> Vec<Option<Compared>> {
     let identities: Vec<&Identity> = folders.iter().map(|folder| &folder.identity).collect();
-    let totals = asking.index.below(&identities, asking.cancel);
+    let totals = asking.index.below(&identities, asking.cancel, asking.until);
     (totals.into_iter())
         .map(|total| {
             total.map(|total| Compared {
@@ -760,7 +767,12 @@ mod tests {
     struct Partly;
 
     impl Index for Partly {
-        fn below(&self, folders: &[&Identity], _: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+        fn below(
+            &self,
+            folders: &[&Identity],
+            _: &Arc<AtomicBool>,
+            _: Option<Instant>,
+        ) -> Vec<Option<Total>> {
             let known: Vec<u16> = "known".encode_utf16().collect();
             let total = Total {
                 items: 1,
@@ -829,14 +841,15 @@ mod tests {
             cancel: &Arc::default(),
             pause: None,
             retry: None,
+            lost: &[],
         };
         let ready = prepare(&request, &preparation).expect("prepared");
         assert_eq!(ready.prepared.total, None);
         let [(_, Work::Transfer(transfer))] = &ready.work[..] else {
             panic!("one copy")
         };
-        let fits = transfer.destination.admit(None, &|_| u64::MAX);
-        let entries = fits.map(|fits| fits.entries);
-        assert_eq!(entries, Ok(only_unknown.to_vec()));
+        let destination = &transfer.destination.received;
+        let fits = transfer.room.admit(destination, None, &|_| u64::MAX);
+        assert_eq!((fits.entries, fits.refusal), (only_unknown.to_vec(), None));
     }
 }

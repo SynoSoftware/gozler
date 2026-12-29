@@ -1,5 +1,6 @@
-//! The system time, when this program was linked, and clocks that ignore
-//! what a wall clock counts: sleep, and other threads.
+//! The system time, when this program was linked, how busy the processors
+//! were, and clocks that ignore what a wall clock counts: sleep, and other
+//! threads.
 
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -7,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows_sys::Win32::System::SystemServices::IMAGE_DOS_HEADER;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread};
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, GetSystemTimes};
 use windows_sys::Win32::System::WindowsProgramming::{
     QueryProcessCycleTime, QueryThreadCycleTime, QueryUnbiasedInterruptTime,
 };
@@ -73,6 +74,31 @@ pub fn own_process_cycles() -> u64 {
     // is never closed.
     let process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
     process_cycles(process).expect("this process can always be queried")
+}
+
+/// What the processors, all together, have done since Windows started, in
+/// 100 ns units. The differences of two readings give the share of the time
+/// between them that was busy.
+pub struct ProcessorTime {
+    /// The time that was not idle.
+    pub busy: u64,
+    pub total: u64,
+}
+
+/// The processor time of every program together (`GetSystemTimes`).
+pub fn processor_time() -> ProcessorTime {
+    let [mut idle, mut kernel, mut user] = [FILETIME::default(); 3];
+    // SAFETY: plain FFI writing three FILETIMEs through valid pointers.
+    let read = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+    assert_ne!(read, 0, "Windows always tells its processor times");
+    let ticks =
+        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+    // The kernel time includes the idle time.
+    let total = ticks(kernel) + ticks(user);
+    ProcessorTime {
+        busy: total.saturating_sub(ticks(idle)),
+        total,
+    }
 }
 
 unsafe extern "C" {

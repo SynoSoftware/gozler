@@ -121,7 +121,7 @@ impl CopyWorkers {
             VolumeClass::Ssd => self.ssd,
             VolumeClass::Usb => self.usb,
             VolumeClass::HardDisk => self.hard_disk,
-            VolumeClass::Unknown | VolumeClass::Share => self.share,
+            VolumeClass::Unknown | VolumeClass::UnknownUsb | VolumeClass::Share => self.share,
         }
     }
 }

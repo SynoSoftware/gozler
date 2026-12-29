@@ -2,13 +2,16 @@
 //! Ordinary copy keeps its existing executor; Mirror separately verifies its
 //! required output before it removes any preview-approved entry.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gozler_core::layout::FolderEntry;
+use gozler_core::proto::{TreeFolder, TreeRequest};
+use gozler_core::types::Frn;
 use gozler_winfs::{Access, AttributeTag, Entry, FileIdentity, Reparse, WinError, open_entry};
 
 use super::{Comparison, ComparisonEntry, SyncAction};
@@ -17,7 +20,7 @@ use crate::delete::{Disposition, remove};
 use crate::fit::{Claim, signed};
 use crate::identity::{Identity, PathTrie};
 use crate::io_threads::IoThreads;
-use crate::listing::{self, BACKSLASH, LISTING_WORDS, folder_of, join, name_of};
+use crate::listing::{self, BACKSLASH, LISTING_WORDS, Listings, folder_of, join, name_of};
 use crate::location::Location;
 use crate::names::fold;
 use crate::operation::{self, Destination, End, Listed, Pause, Reason, Refusal, Request, Total};
@@ -26,9 +29,9 @@ use crate::prepare::copy_end;
 use crate::receive::{can_be_one, plain, upward, verbatim};
 use crate::ring_plan::Layout;
 use crate::settings::SpeedSettings;
-use crate::totals::Index;
+use crate::totals::{Index, PATIENCE};
 use crate::tree::same_entry;
-use crate::volumes::read_volume;
+use crate::volumes::{VolumeClass, read_volume};
 use crate::waits::{Paths, Plan};
 use crate::win32::{
     ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_OPERATION_ABORTED,
@@ -48,6 +51,18 @@ pub(crate) struct Roots {
     /// so the comparison calls unchanged what the run leaves.
     hour_apart: bool,
     mirror: bool,
+    /// For the comparison that follows at once.
+    given: Option<Given>,
+}
+
+/// Folders that a comparison need not list.
+#[derive(Default)]
+struct Given {
+    source: Known,
+    destination: Known,
+    /// They are both trees, from the index ([`Roots::ask`]), and not only the
+    /// folders that a copy listed ([`Roots::give`]).
+    is_whole: bool,
 }
 
 struct Root {
@@ -74,7 +89,7 @@ impl Threads<'_> {
         if count <= 1 {
             return work();
         }
-        std::thread::scope(|scope| {
+        gozler_winfs::threads::scope(|scope| {
             let helpers: Vec<_> = (1..count)
                 .map(|_| {
                     scope.spawn(|| {
@@ -143,8 +158,9 @@ enum Contents {
     HidesFiles,
 }
 
-/// By folded path.
-type Tree = BTreeMap<Vec<u16>, Node>;
+/// Each entry after its folded path, in the order of those paths once
+/// [`enumerate`] has read them all. No path is there twice.
+type Tree = Vec<(Vec<u16>, Node)>;
 
 /// What stands below a root.
 #[derive(Default)]
@@ -177,6 +193,14 @@ impl Review {
 
     pub(crate) fn deletes(&self) -> bool {
         !self.extras.is_empty()
+    }
+
+    /// Whether Mirror leaves the extras there because a file and a folder have
+    /// one name.
+    pub(crate) fn keeps_for_conflicts(&self) -> bool {
+        self.roots.mirror
+            && self.comparison.has_conflicts()
+            && !self.comparison.with_action(SyncAction::Keep).is_empty()
     }
 
     /// Whether Mirror would delete everything there because the source is
@@ -317,10 +341,21 @@ impl Review {
             // expected is looked up.
             let threads = Threads { cancel, pause, io };
             let proceed = || stopped(cancel, pause);
-            let there = enumerate(destination, None, Some(&folders), &proceed, &threads)?.tree;
+            // The index would show what it held some moments ago, and the
+            // delete that follows needs what the disk holds.
+            let wanted = Wanted {
+                root: destination,
+                destination: None,
+                folders: Some(&folders),
+                index: None,
+            };
+            let there = enumerate(wanted, Known::default(), &proceed, &threads)?.tree;
             for node in written {
                 stopped(cancel, pause)?;
-                let is_listed = there.get(&fold(&node.path)).is_some_and(|found| {
+                let wanted = fold(&node.path);
+                let found = there.binary_search_by(|(path, _)| path.cmp(&wanted));
+                let is_listed = found.is_ok_and(|at| {
+                    let found = &there[at].1;
                     (&found.path, found.folder, found.link) == (&node.path, node.folder, node.link)
                 });
                 if is_listed {
@@ -536,6 +571,30 @@ impl Root {
         }
         Ok(entry)
     }
+
+    /// The path below this root of the folder at the full path `path`. `None`
+    /// for the root itself and for a folder that is not below it.
+    fn below<'p>(&self, path: &'p [u16]) -> Option<&'p [u16]> {
+        let rest = path.strip_prefix(self.path.as_slice())?;
+        // The root of a drive ends with the separator.
+        let rest = match self.path.last() {
+            Some(&BACKSLASH) => rest,
+            _ => rest.strip_prefix(&[BACKSLASH])?,
+        };
+        (!rest.is_empty()).then_some(rest)
+    }
+
+    /// What asks gozlerd for the tree of this root. `None` on a share, which
+    /// gozlerd does not index.
+    fn tree_request(&self) -> Option<TreeRequest> {
+        if !self.resolved.is_local() {
+            return None;
+        }
+        Some(TreeRequest {
+            volume: String::from_utf16(self.resolved.volume()).ok()?,
+            file_id: Frn(self.identity.file_id),
+        })
+    }
 }
 
 impl Roots {
@@ -571,16 +630,16 @@ impl Roots {
             from.layout(&to) == Layout::OneDisk && from.class.max(to.class).may_seek();
         let hour_apart = from.local_time != to.local_time;
         // A drive that seeks reads one folder at a time. On the others each
-        // open is a wait that several threads share, as in a delete.
-        let threads = |seeks| {
-            if seeks {
-                1
-            } else {
-                settings.delete_workers.get()
-            }
+        // open is a wait that several threads share, as in a delete. On a
+        // share that wait is a round trip, which needs no processor, so the
+        // number is the share's files at once and not the processors.
+        let threads = |class: VolumeClass| match class {
+            VolumeClass::Share => settings.workers.share.get(),
+            class if class.may_seek() => 1,
+            _ => settings.delete_workers.get(),
         };
-        source.threads = threads(from.class.may_seek());
-        destination.threads = threads(to.class.may_seek());
+        source.threads = threads(from.class);
+        destination.threads = threads(to.class);
         let end = |path: &Path, root: &Root, storage, access| {
             let path: Vec<u16> = path.as_os_str().encode_wide().collect();
             copy_end(&path, root.resolved.volume(), storage, access)
@@ -595,6 +654,7 @@ impl Roots {
                 on_one_hard_disk,
                 hour_apart,
                 mirror,
+                given: None,
             },
         ))
     }
@@ -608,40 +668,113 @@ impl Roots {
         paths
     }
 
+    pub(crate) fn mirrors(&self) -> bool {
+        self.mirror
+    }
+
+    /// Asks the index for both trees, and returns whether it gives them whole
+    /// and begins each within [`PATIENCE`]. The comparison then lists no
+    /// folder on the disk but those that the index does not vouch for, and
+    /// starts no other thread for the rest.
+    pub(crate) fn ask(&mut self, index: &dyn Index) -> bool {
+        let ask = |tree: TreeRequest| {
+            let until = Some(Instant::now() + PATIENCE);
+            let mut known = Known::default();
+            let is_whole = index.tree(tree, &Arc::default(), until, &mut |folder| {
+                keep(&mut known, folder);
+            });
+            (is_whole && !known.is_empty()).then_some(known)
+        };
+        // One tree alone is of no use here, and a large one takes seconds to
+        // arrive.
+        let trees = (self.source.tree_request()).zip(self.destination.tree_request());
+        self.given = trees.and_then(|(source, destination)| {
+            Some(Given {
+                source: ask(source)?,
+                destination: ask(destination)?,
+                is_whole: true,
+            })
+        });
+        self.given.is_some()
+    }
+
+    /// Takes the folders that the copy of this synchronization listed
+    /// ([`Synchronizing::listings`](crate::copy::Synchronizing::listings)), for
+    /// the comparison that follows it, which then lists only the others. An
+    /// entry can have changed since the copy listed it, and the delete looks
+    /// for each extra at the source and at the destination again.
+    pub(crate) fn give(&mut self, listings: Listings) {
+        let mut given = Given::default();
+        for (path, entries) in listings {
+            if let Some(below) = self.source.below(&path) {
+                given.source.insert(below.to_vec(), entries);
+            } else if let Some(below) = self.destination.below(&path) {
+                given.destination.insert(below.to_vec(), entries);
+            }
+        }
+        if !given.source.is_empty() || !given.destination.is_empty() {
+            self.given = Some(given);
+        }
+    }
+
+    /// Whether the source holds nothing, as the folder where a drive was
+    /// mounted. `true` also when it cannot be read.
+    pub(crate) fn has_empty_source(&self, cancel: &AtomicBool) -> bool {
+        let proceed = || stopped(cancel, &Pause::default());
+        let entries = (self.source.listing())
+            .and_then(|top| children(&top, &proceed, &mut vec![0u64; LISTING_WORDS]));
+        !matches!(entries, Ok(entries) if !entries.is_empty())
+    }
+
     fn current(&self) -> Result<(), u32> {
         self.source.current()?;
         self.destination.current()
     }
 
-    /// Reads the source's tree and the destination's. An error of one also
-    /// ends the reading of the other.
+    /// Reads the source's tree and the destination's, of which the index or
+    /// the copy gave `given`. An error of one also ends the reading of the
+    /// other.
     fn trees(
         &self,
-        cancel: &AtomicBool,
-        pause: &Pause,
-        io: &IoThreads,
+        given: Given,
+        index: &dyn Index,
+        threads: &Threads<'_>,
     ) -> Result<(Listing, Listing), u32> {
+        let Threads { cancel, pause, io } = *threads;
         let failure = OnceLock::<u32>::new();
         let proceed = || {
             stopped(cancel, pause)?;
             failure.get().map_or(Ok(()), |&code| Err(code))
         };
-        let threads = Threads { cancel, pause, io };
-        let read = |root: &Root, destination| {
-            enumerate(root, destination, None, &proceed, &threads).inspect_err(|&code| {
+        let Given {
+            source: known_source,
+            destination: known_destination,
+            is_whole,
+        } = given;
+        let read = |root: &Root, destination, known: Known| {
+            let wanted = Wanted {
+                root,
+                destination,
+                folders: None,
+                // The folders that the index did not give before are read
+                // from the disk, and the index is asked for them meanwhile.
+                index: (!is_whole).then_some(index),
+            };
+            enumerate(wanted, known, &proceed, threads).inspect_err(|&code| {
                 // The first error is the cause of the other's.
                 let _ = failure.set(code);
             })
         };
-        let read_source = || read(&self.source, Some(&self.destination));
-        if self.on_one_hard_disk {
-            return Ok((read_source()?, read(&self.destination, None)?));
+        let read_source = || read(&self.source, Some(&self.destination), known_source);
+        if self.on_one_hard_disk || is_whole {
+            let source = read_source()?;
+            return Ok((source, read(&self.destination, None, known_destination)?));
         }
-        std::thread::scope(|scope| {
+        gozler_winfs::threads::scope(|scope| {
             let destination = scope.spawn(|| {
                 let _entered = io.enter();
                 let _active = pause.enter(cancel);
-                read(&self.destination, None)
+                read(&self.destination, None, known_destination)
             });
             let source = read_source();
             // A thread that waits here must not count as one that uses a
@@ -653,17 +786,24 @@ impl Roots {
         })
     }
 
-    /// The calling thread has entered `pause` and `io`.
+    /// The calling thread has entered `pause` and `io`. `index` spares each
+    /// root the listings of the folders that it vouches for.
     pub(crate) fn compare(
-        self,
+        mut self,
+        index: &dyn Index,
         cancel: &AtomicBool,
         pause: &Pause,
         io: &IoThreads,
     ) -> Result<Review, End> {
         let proceed = || stopped(cancel, pause);
+        if self.given.is_none() {
+            self.ask(index);
+        }
+        let given = self.given.take().unwrap_or_default();
         let compare = || {
             self.current()?;
-            let (source, destination) = self.trees(cancel, pause, io)?;
+            let threads = Threads { cancel, pause, io };
+            let (source, destination) = self.trees(given, index, &threads)?;
             let unplaced: BTreeSet<_> = (source.unplaced.iter())
                 .map(|path| join(&self.source.path, path))
                 .collect();
@@ -715,7 +855,7 @@ impl Roots {
     ) -> Result<Differences, u32> {
         // An extra can be what such an entry now holds, under its old name,
         // and is then the only copy that can be read.
-        let keeps_extras = (source.values()).any(|node| node.contents == Contents::HidesFiles);
+        let keeps_extras = (source.iter()).any(|(_, node)| node.contents == Contents::HidesFiles);
         let mut entries = Vec::with_capacity(source.len() + destination.len());
         let mut required = Vec::with_capacity(source.len());
         // Whether the copy writes or lists each entry of `required`.
@@ -769,6 +909,19 @@ impl Roots {
             };
             entries.push(ComparisonEntry { path, action });
         }
+        // An extra can be the only copy there of what a conflict keeps from
+        // being copied, and it can stand in the folder that conflicts.
+        if entries
+            .iter()
+            .any(|entry| entry.action == SyncAction::Conflict)
+        {
+            extras.clear();
+            for entry in &mut entries {
+                if entry.action == SyncAction::Delete {
+                    entry.action = SyncAction::Keep;
+                }
+            }
+        }
         extras.sort_unstable_by(|one, other| deepest_first(&one.path, &other.path));
         let (omitted, passed) = idle(&required, &works);
         Ok(Differences {
@@ -811,7 +964,12 @@ struct ComparedTotals<'a> {
 }
 
 impl Index for ComparedTotals<'_> {
-    fn below(&self, folders: &[&Identity], cancel: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+    fn below(
+        &self,
+        folders: &[&Identity],
+        cancel: &Arc<AtomicBool>,
+        _until: Option<Instant>,
+    ) -> Vec<Option<Total>> {
         folders
             .iter()
             .map(|folder| {
@@ -1037,34 +1195,89 @@ fn open_folder(parent: &Entry, name: &[u16]) -> Result<Option<Entry>, u32> {
     Ok(Some(view))
 }
 
+/// What [`enumerate`] reads.
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    root: &'a Root,
+    /// Of names that differ only in case, as a folder that Linux programs made
+    /// can hold them, one gets the place in the tree: the one that this root
+    /// already has, whose file there another one must not write over, and
+    /// otherwise the first.
+    destination: Option<&'a Root>,
+    /// The folded paths of the folders to enter; `None` enters all.
+    folders: Option<&'a HashSet<Vec<u16>>>,
+    /// Asked for folders that then need no listing on the disk.
+    index: Option<&'a dyn Index>,
+}
+
 /// A folder that waits for a thread to list it.
 struct Unlisted {
-    /// The folder it stands in.
-    parent: Arc<Entry>,
+    /// The folder it stands in, when that one was opened to list it.
+    parent: Option<Arc<Entry>>,
     /// Its folded path.
     key: Vec<u16>,
     node: Node,
 }
 
+/// The entries of folders that the index or the copy gave, by the exact path
+/// of the folder below its root.
+type Known = HashMap<Vec<u16>, Vec<FolderEntry>>;
+
+/// Puts a folder that the index gave into `known`.
+fn keep(known: &mut Known, folder: TreeFolder) {
+    let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    let path = units(&folder.path);
+    let entries = (folder.entries.iter())
+        .map(|entry| FolderEntry {
+            name: units(&entry.name),
+            attributes: entry.attributes,
+            size: entry.size,
+            last_write: entry.mtime,
+            // The comparison reads neither of these dates.
+            created: 0,
+            changed: 0,
+            reparse_tag: None,
+            ea_size: None,
+        })
+        .collect();
+    known.insert(path, entries);
+}
+
 /// One reading of what stands below a root, which several threads share.
 struct Reading<'a> {
-    root: &'a Root,
-    /// [`enumerate`].
-    destination: Option<&'a Root>,
-    /// [`enumerate`].
-    folders: Option<&'a HashSet<Vec<u16>>>,
+    wanted: Wanted<'a>,
     proceed: &'a (dyn Fn() -> Result<(), u32> + Sync),
     unlisted: Pool<'a, Unlisted>,
+    /// The folders that the index gave and no thread took yet.
+    known: Mutex<Known>,
 }
 
 impl Reading<'_> {
-    /// Puts the entries `children` of `folder`, which stands at `path`, into
-    /// `found`, and queues those that are folders. Of names that differ only
-    /// in case, the first of the listing gets the place in the tree, unless
-    /// the destination has another one of them.
+    /// Keeps a folder that the index gave until a thread comes to it. One that
+    /// was listed on the disk before it came stays here unused.
+    fn know(&self, folder: TreeFolder) {
+        keep(&mut self.known.lock().expect("no reader panics"), folder);
+    }
+
+    /// The entries of the folder at `path`, when the index gave them. `None`
+    /// also when two of its names differ only in case, because the first of
+    /// them in the listing of the disk gets the place in the tree, and the
+    /// index gives them in no order.
+    fn take_known(&self, path: &[u16]) -> Option<Vec<FolderEntry>> {
+        let entries = (self.known.lock().expect("no reader panics")).remove(path)?;
+        let mut names = HashSet::with_capacity(entries.len());
+        let are_distinct = entries.iter().all(|entry| names.insert(fold(&entry.name)));
+        are_distinct.then_some(entries)
+    }
+
+    /// Puts the entries `children` of the folder at `path` into `found`, and
+    /// queues those that are folders. `folder` is that folder when it was
+    /// opened. Of names that differ only in case, the first of the listing
+    /// gets the place in the tree, unless the destination has another one of
+    /// them.
     fn place(
         &self,
-        folder: &Arc<Entry>,
+        folder: Option<&Arc<Entry>>,
         path: &[u16],
         children: Vec<FolderEntry>,
         found: &mut Listing,
@@ -1085,8 +1298,9 @@ impl Reading<'_> {
             };
             // The question to the destination is a round trip.
             (self.proceed)()?;
+            let destination = self.wanted.destination;
             let is_there =
-                |at: usize| (self.destination).is_some_and(|folder| folder.has_name(&paths[at]));
+                |at: usize| destination.is_some_and(|folder| folder.has_name(&paths[at]));
             let (kept, left_out) = if is_there(holder) || !is_there(at) {
                 (holder, at)
             } else {
@@ -1119,15 +1333,15 @@ impl Reading<'_> {
                 size: child.size,
                 last_write: child.last_write,
             };
-            let is_wanted = (self.folders).is_none_or(|folders| folders.contains(&key));
+            let is_wanted = (self.wanted.folders).is_none_or(|folders| folders.contains(&key));
             if node.is_tree() && is_wanted {
                 folders.push(Unlisted {
-                    parent: Arc::clone(folder),
+                    parent: folder.cloned(),
                     key,
                     node,
                 });
             } else {
-                found.tree.insert(key, node);
+                found.tree.push((key, node));
             }
         }
         // The queue gives the latest first, and a drive that seeks reads the
@@ -1138,25 +1352,37 @@ impl Reading<'_> {
         Ok(())
     }
 
-    /// Lists the folder `unlisted` and puts it, and what stands in it, into
-    /// `found`.
-    fn list(&self, unlisted: Unlisted, page: &mut [u64], found: &mut Listing) -> Result<(), u32> {
+    /// Lists the folder `unlisted`, from the index when that gave it, and puts
+    /// it, and what stands in it, into `found`. Returns whether it read the
+    /// disk.
+    fn list(&self, unlisted: Unlisted, page: &mut [u64], found: &mut Listing) -> Result<bool, u32> {
         (self.proceed)()?;
         let Unlisted {
             parent,
             key,
             mut node,
         } = unlisted;
-        let listed = open_folder(&parent, name_of(&node.path))
+        if let Some(children) = self.take_known(&node.path) {
+            self.place(None, &node.path, children, found)?;
+            found.tree.push((key, node));
+            return Ok(false);
+        }
+        let opened = match parent {
+            Some(parent) => open_folder(&parent, name_of(&node.path)),
+            None => self.wanted.root.folder(&node.path),
+        };
+        let listed = opened
             .and_then(|entry| entry.ok_or(ERROR_FILE_NOT_FOUND))
             .and_then(|entry| Ok((children(&entry, self.proceed, page)?, entry)));
         match listed {
-            Ok((children, entry)) => self.place(&Arc::new(entry), &node.path, children, found)?,
+            Ok((children, entry)) => {
+                self.place(Some(&Arc::new(entry)), &node.path, children, found)?;
+            }
             // One such folder must not keep all others from being
             // synchronized, unless the drive is what went away.
             Err(_) => {
                 (self.proceed)()?;
-                self.root.current()?;
+                self.wanted.root.current()?;
                 const OF_WINDOWS: u32 = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
                 if node.contents == Contents::Compared {
                     node.contents = if node.attributes & OF_WINDOWS == OF_WINDOWS {
@@ -1167,62 +1393,121 @@ impl Reading<'_> {
                 }
             }
         }
-        found.tree.insert(key, node);
-        Ok(())
+        found.tree.push((key, node));
+        Ok(true)
     }
 }
 
-/// Reads what stands below `root`, the folders on as many threads as the
-/// root takes. Of names that differ only in case, as a folder that Linux
-/// programs made can hold them, one gets the place in the tree: the one that
-/// `destination` already has, whose file there another one must not write
-/// over, and otherwise the first. It enters only the folders whose folded path
-/// is in `folders`, and without `folders` all of them. `proceed` waits while
-/// the operation is paused, and its error ends the reading.
+/// How long a reading leaves the disk to one thread for the index. gozlerd
+/// gives 50,000 entries in less, also on a busy PC.
+const INDEX_LIMIT: Duration = Duration::from_millis(500);
+
+/// Reads what stands below the root of `wanted`, on the calling thread and on
+/// as many more as the root takes. `proceed` waits while the operation is
+/// paused, and its error ends the reading. `known` holds the folders that the
+/// index gave before.
+///
+/// The index is asked for the same folders meanwhile, and a thread that comes
+/// to a folder lists it on the disk unless the index gave it by then. The other
+/// threads start only for folders that the disk has to give once the index has
+/// answered: on a busy PC a new thread waits for the processor longer than a
+/// small tree takes, and the reading then waits for that thread to end.
 fn enumerate(
-    root: &Root,
-    destination: Option<&Root>,
-    folders: Option<&HashSet<Vec<u16>>>,
+    wanted: Wanted<'_>,
+    known: Known,
     proceed: &(impl Fn() -> Result<(), u32> + Sync),
     threads: &Threads<'_>,
 ) -> Result<Listing, u32> {
+    let root = wanted.root;
     let failure = OnceLock::<u32>::new();
     let ended = || failure.get().is_some() || threads.cancel.load(Ordering::Relaxed);
+    let is_given = !known.is_empty();
     let reading = Reading {
-        root,
-        destination,
-        folders,
+        wanted,
         proceed,
         unlisted: Pool::new(Vec::new(), root.threads, &ended),
+        known: Mutex::new(known),
     };
     let mut listing = Listing::default();
     let top = Arc::new(root.listing()?);
     let below = children(&top, proceed, &mut vec![0u64; LISTING_WORDS])?;
-    reading.place(&top, &[], below, &mut listing)?;
+    let has_folders = below
+        .iter()
+        .any(|child| child.attributes & FILE_ATTRIBUTE_DIRECTORY != 0);
+    reading.place(Some(&top), &[], below, &mut listing)?;
     drop(top);
     let listing = Mutex::new(listing);
-    threads.share(root.threads, || {
+    // Calls `listed` after each folder with whether the disk gave it.
+    let read_folders = |listed: &mut dyn FnMut(bool)| {
         let mut page = vec![0u64; LISTING_WORDS];
         let mut found = Listing::default();
         // A thread that waits for a folder uses no drive.
         let next = || (threads.pause).idle(threads.cancel, || reading.unlisted.next(Lane::Workers));
         while let Some(unlisted) = next() {
-            if let Err(code) = reading.list(unlisted, &mut page, &mut found) {
+            match reading.list(unlisted, &mut page, &mut found) {
+                Ok(from_disk) => listed(from_disk),
                 // The first error is the cause of the others.
-                let _ = failure.set(code);
+                Err(code) => _ = failure.set(code),
             }
             reading.unlisted.finish(Lane::Workers);
         }
         let mut listing = listing.lock().expect("no helper panics");
         listing.tree.append(&mut found.tree);
         listing.unplaced.append(&mut found.unplaced);
+    };
+    let help = || {
+        let _entered = threads.io.enter();
+        let _active = threads.pause.enter(threads.cancel);
+        read_folders(&mut |_| ());
+    };
+    let began = Instant::now();
+    let has_answered = AtomicBool::new(true);
+    let is_read = Arc::new(AtomicBool::new(false));
+    gozler_winfs::threads::scope(|scope| {
+        if has_folders
+            && let Some(index) = wanted.index
+            && let Some(request) = root.tree_request()
+        {
+            has_answered.store(false, Ordering::Relaxed);
+            let (reading, has_answered, is_read) = (&reading, &has_answered, &is_read);
+            scope.spawn(move || {
+                index.tree(request, is_read, None, &mut |folder| reading.know(folder));
+                has_answered.store(true, Ordering::Relaxed);
+            });
+        }
+        let mut helpers = Vec::new();
+        let mut start_helpers = |from_disk: bool| {
+            if from_disk && (has_answered.load(Ordering::Relaxed) || began.elapsed() > INDEX_LIMIT)
+            {
+                // This thread takes one of them itself.
+                let others = reading.unlisted.waiting().saturating_sub(1);
+                let wanted = others.min(root.threads - 1);
+                while helpers.len() < wanted {
+                    helpers.push(scope.spawn(help));
+                }
+            }
+        };
+        start_helpers(!is_given);
+        read_folders(&mut start_helpers);
+        is_read.store(true, Ordering::Relaxed);
+        // A thread that waits here must not count as one that uses a drive, or
+        // the operation could never give its drives up.
+        threads.pause.idle(threads.cancel, || {
+            for helper in helpers {
+                helper.join().expect("no helper panics");
+            }
+        });
     });
     if let Some(&code) = failure.get() {
         return Err(code);
     }
     // A cancel ended the reading before its last folder.
     proceed()?;
-    Ok(listing.into_inner().expect("no helper panics"))
+    let mut listing = listing.into_inner().expect("no helper panics");
+    // Once for all threads, because they wait for each other to add what they
+    // found.
+    (listing.tree).sort_by(|(one, _), (other, _)| one.cmp(other));
+    Ok(listing)
 }
 
 fn stopped(cancel: &AtomicBool, pause: &Pause) -> Result<(), u32> {
@@ -1237,7 +1522,72 @@ fn stopped(cancel: &AtomicBool, pause: &Pause) -> Result<(), u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Scratch, junction};
+    use crate::tests::{NoIndex, Scratch, junction};
+    use gozler_core::proto::TreeEntry;
+
+    /// The index gives some folders of a tree. A folder that it left out, here
+    /// below one that it gave, must still be read, or Mirror would take its
+    /// files for extras. And of two names that differ only in case, the
+    /// listing of the disk says which one is first.
+    #[test]
+    fn a_folder_that_the_index_does_not_settle_is_listed_on_the_disk() {
+        let scratch = Scratch::new("sync-index");
+        scratch.write(r"given\left out\on-disk.txt", b"1");
+        scratch.write(r"twice\on-disk.txt", b"1");
+        let given = |path: &str, entries: &[(&str, u32)]| TreeFolder {
+            path: path.into(),
+            entries: (entries.iter())
+                .map(|&(name, attributes)| TreeEntry {
+                    name: name.into(),
+                    attributes,
+                    size: 1,
+                    mtime: 1,
+                })
+                .collect(),
+        };
+        let root = Root::open(&scratch.path("")).expect("the root opens");
+        let never = || false;
+        let reading = Reading {
+            wanted: Wanted {
+                root: &root,
+                destination: None,
+                folders: None,
+                index: None,
+            },
+            proceed: &|| Ok(()),
+            unlisted: Pool::new(Vec::new(), 1, &never),
+            known: Mutex::default(),
+        };
+        let below = [("left out", FILE_ATTRIBUTE_DIRECTORY), ("in-index.txt", 0)];
+        reading.know(given("given", &below));
+        reading.know(given("twice", &[("a.txt", 0), ("A.txt", 0)]));
+
+        let mut page = vec![0u64; LISTING_WORDS];
+        let mut found = Listing::default();
+        let top = Arc::new(root.listing().expect("the root opens"));
+        let entries = children(&top, reading.proceed, &mut page).expect("the root lists");
+        (reading.place(Some(&top), &[], entries, &mut found)).expect("the root has its place");
+        while let Some(unlisted) = reading.unlisted.next(Lane::Workers) {
+            (reading.list(unlisted, &mut page, &mut found)).expect("the folder lists");
+            reading.unlisted.finish(Lane::Workers);
+        }
+
+        let mut paths: Vec<String> = (found.tree.iter())
+            .map(|(_, node)| String::from_utf16_lossy(&node.path))
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            [
+                "given",
+                r"given\in-index.txt",
+                r"given\left out",
+                r"given\left out\on-disk.txt",
+                "twice",
+                r"twice\on-disk.txt",
+            ]
+        );
+    }
 
     #[test]
     fn synchronization_rejects_redirected_output_even_when_both_roots_are_unchanged() {
@@ -1256,7 +1606,7 @@ mod tests {
         let (_, roots) =
             Roots::open(&source, &destination, true, &settings).expect("disjoint roots");
         let io = IoThreads::default();
-        let review = (roots.compare(&cancel, &pause, &io)).expect("complete comparison");
+        let review = (roots.compare(&NoIndex, &cancel, &pause, &io)).expect("complete comparison");
         std::fs::remove_dir(scratch.path(r"destination\a"))
             .expect("replace an intermediate directory");
         junction(&scratch.path(r"destination\a"), &scratch.path("outside"));

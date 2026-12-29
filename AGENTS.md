@@ -157,10 +157,24 @@ that is held across a drive call, or for a thread to end. A drive or a server
 that does not answer holds up only the calls that use it; the queue, the
 window and the other operations go on, and the person sees the new state at
 the press. A loop that can run long reads cancel and pause on each turn. Work
-starts without a pass that counts first. Any wait that is found, measured or
+starts without a pass that counts, lists or compares first: the engine does each
+item as it finds it, and leaves for the end only what needs the whole picture,
+such as Mirror's delete. Any wait that is found, measured or
 only suspected while reading code, is investigated and removed as soon as
 possible, before other work. When it cannot be removed in the change at hand,
 file it at once as "The window" says for a wait in the window.
+
+**Owner ruling: nothing stops the rest.** An item that fails, conflicts or
+waits holds up only itself: the engine takes the next one from the list and
+comes back to this one, or lists it with its reason, when the others are done.
+That holds at every level: a file that a program has open, a folder that cannot
+be read, a file where a folder should be, a drive that is full or gone, an
+operation in the queue. So an operation refuses to start, or ends early, only
+when none of its work can be done, and a question to the person never holds up
+work that does not need the answer. Only what the failed item makes unsafe
+stays undone: Mirror keeps the extra files when a file could not be copied,
+because one of them can be its only copy. A check that refuses the whole for
+one item is a defect to fix.
 
 ## Code style
 

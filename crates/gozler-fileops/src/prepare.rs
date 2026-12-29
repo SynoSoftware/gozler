@@ -18,25 +18,26 @@ use gozler_winfs::{
 
 use crate::again::{Branch, Rerun};
 use crate::at_once::Drives;
-use crate::conflicts::{Before, Rule};
+use crate::conflicts::{Before, Policy, Rule};
 use crate::copy::{Source, TargetVolume};
 use crate::fit::{Arrival, Claim, NoFit, Space, fit};
 use crate::identity::Identity;
+use crate::io_threads::IoThreads;
 use crate::listing::{BACKSLASH, join, name_of};
 use crate::location::Location;
 use crate::names::fold;
 use crate::operation::{
-    self, Destination as Asked, End, Initialization, Left, Listed, Pause, Place, Prepared, Reason,
-    Refusal, Request, Total,
+    self, Destination as Asked, End, Initialization, Left, Listed, OperationId, Pause, Place,
+    Prepared, Reason, Refusal, Request, Total,
 };
 use crate::place::{Below, Target};
 use crate::queue::Session;
 use crate::receive::{
-    Destination, Selected, can_be_one, file_identity, left, plain, receive, upward, verbatim,
+    Destination, Selected, can_be_one, file_identity, left, plain, receive, verbatim,
 };
 use crate::settings::SpeedSettings;
 use crate::survey::{Surveyed, Surveying, survey};
-use crate::totals::Index;
+use crate::totals::{Counting, Index};
 use crate::volumes::{CopyPlan, Local, Volume, drives, max_file_size, read_volume};
 use crate::waits::{CopyEnd, Paths, Plan};
 use crate::win32::{
@@ -55,22 +56,57 @@ pub(crate) struct Ready {
     /// What it takes of the destination's drive; `None` when it writes to
     /// none, or when that is not known.
     pub(crate) claim: Option<Claim>,
-    /// The files that a copy, a move or a synchronization uses.
-    pub(crate) paths: Option<Paths>,
+    /// For the total that `prepared` lacks, which the run asks for.
+    pub(crate) counting: Option<Counting>,
+    /// The files that a synchronization uses. A [`Transfer`] has its own.
+    pub(crate) paths: Option<Arc<Paths>>,
     /// The request with prepare's decisions, which the queue keeps and saves
     /// instead of the asked one, so Continue after a crash writes where the
     /// run wrote: the destination of a [`Asked::Typed`] one, or a batch
     /// rename's names, identities and temporary names.
     pub(crate) resolved: Option<Request>,
+    pub(crate) aside: Aside,
+}
+
+/// The entries of a copy or a move whose drive does not answer now, and those
+/// drives. The operation does the others first, and then waits for these as it
+/// does for a drive that goes away while it runs.
+#[derive(Default)]
+pub(crate) struct Aside {
+    pub(crate) entries: Vec<Left>,
+    pub(crate) locations: Vec<Location>,
+}
+
+impl Ready {
+    /// Puts the entries of a copy or a move that use files of the operations
+    /// `others` in parts of their own ([`Transfer::split`]).
+    pub(crate) fn apart(self, others: &[(OperationId, Arc<Paths>)]) -> Ready {
+        let mut work = Vec::with_capacity(self.work.len());
+        for (plan, part) in self.work {
+            match part {
+                Work::Transfer(transfer) => {
+                    let parts = transfer.split(others).into_iter();
+                    work.extend(parts.map(|part| (plan.clone(), Work::Transfer(Box::new(part)))));
+                }
+                part => work.push((plan, part)),
+            }
+        }
+        Ready { work, ..self }
+    }
 }
 
 pub(crate) enum Work {
     Compare(Box<crate::sync::windows::Roots>),
     Synchronize(Box<crate::sync::windows::Review>),
+    /// A synchronization that nobody reviews.
+    Update(Box<Update>),
     Delete {
         entries: Vec<Selected>,
         /// Selected entries that no longer exist, which count as deleted.
         missing: u64,
+        /// The selected entries of a drive that did not answer yet, which the
+        /// walk reads itself.
+        late: Vec<PathBuf>,
     },
     /// A retry of what a delete left, below the selected entries of
     /// `branches`.
@@ -95,16 +131,37 @@ pub(crate) enum Work {
     },
 }
 
-/// A copy or a move.
+/// A synchronization that nobody reviews. When the index gives both trees at
+/// once, it compares them. Otherwise it copies, and compares each folder as it
+/// comes to it, so it lists every folder once.
+pub(crate) struct Update {
+    pub(crate) transfer: Transfer,
+    /// Both folders, which Mirror also compares after a copy that met an
+    /// extra.
+    pub(crate) roots: Option<Box<crate::sync::windows::Roots>>,
+    /// Whether the person looks at what Mirror would delete, because they
+    /// approved that for the folders as they were before a drive went away or
+    /// a crash.
+    pub(crate) asks: bool,
+}
+
+/// A copy or a move, or the part of one that starts and waits by itself.
 pub(crate) struct Transfer {
     pub(crate) destination: Arc<TransferDestination>,
+    /// Of `copied`; empty for renames.
+    pub(crate) room: Arc<Room>,
+    /// No other part of the operation has work that needs no room, so without
+    /// room for any entry the operation is refused.
+    pub(crate) is_alone: bool,
+    /// The files that it uses.
+    pub(crate) paths: Arc<Paths>,
     /// Its entries that no longer exist.
     pub(crate) missing: Vec<Gone>,
     /// A move's entries on the destination's volume, which are renamed.
     pub(crate) renamed: Vec<Source>,
     /// The entries copied; for a move, each is deleted after its copy.
     pub(crate) copied: Vec<Source>,
-    /// The index of each of `copied` in [`TransferDestination::entries`].
+    /// The index of each of `copied` in [`Room::entries`].
     pub(crate) places: Vec<usize>,
     pub(crate) moving: bool,
     pub(crate) plan: CopyPlan,
@@ -119,6 +176,70 @@ impl Transfer {
         (self.renamed.iter().chain(&self.copied))
             .map(Source::left)
             .chain(self.missing.iter().map(Gone::left))
+            .collect()
+    }
+
+    /// The entries that use files of `others`, in one transfer for each set of
+    /// operations that they meet, and before them one of all the rest. An entry
+    /// then waits only for the operations that it meets itself, and the rest
+    /// for none. The transfers that wait decide their room when they start,
+    /// because those operations change it.
+    fn split(mut self, others: &[(OperationId, Arc<Paths>)]) -> Vec<Transfer> {
+        let met: Vec<_> = (others.iter())
+            .filter(|(_, paths)| paths.meet(&self.paths))
+            .collect();
+        if met.is_empty() {
+            return vec![self];
+        }
+        let into = self.destination.received.identity.clone();
+        let mut groups: BTreeMap<Vec<OperationId>, Pair> = BTreeMap::new();
+        let group = |source: &Source| {
+            let mut paths = Paths::default();
+            source.uses(self.moving, &into, &mut paths);
+            let mut waits: Vec<OperationId> = (met.iter())
+                .filter(|(_, theirs)| theirs.meet(&paths))
+                .map(|(id, _)| *id)
+                .collect();
+            waits.dedup();
+            waits
+        };
+        for source in std::mem::take(&mut self.renamed) {
+            let pair = groups.entry(group(&source)).or_default();
+            source.uses(self.moving, &into, &mut pair.paths);
+            pair.renamed.push(source);
+        }
+        let places = std::mem::take(&mut self.places);
+        for (source, place) in std::mem::take(&mut self.copied).into_iter().zip(places) {
+            let pair = groups.entry(group(&source)).or_default();
+            source.uses(self.moving, &into, &mut pair.paths);
+            pair.copied.push(source);
+            pair.places.push(place);
+        }
+        // Every entry waits for the same operations.
+        let is_whole = groups.len() < 2;
+        let mut missing = std::mem::take(&mut self.missing);
+        (groups.into_iter())
+            .map(|(waits, pair)| {
+                let (room, places) = if waits.is_empty() || is_whole {
+                    (Arc::clone(&self.room), pair.places)
+                } else {
+                    let entries = pair.places.iter().map(|&place| self.room.entries[place]);
+                    let places = (0..pair.places.len()).collect();
+                    (Arc::new(Room::new(entries.collect())), places)
+                };
+                Transfer {
+                    destination: Arc::clone(&self.destination),
+                    room,
+                    is_alone: self.is_alone && is_whole,
+                    paths: Arc::new(pair.paths),
+                    missing: std::mem::take(&mut missing),
+                    renamed: pair.renamed,
+                    copied: pair.copied,
+                    places,
+                    drives: self.drives.clone(),
+                    ..self
+                }
+            })
             .collect()
     }
 }
@@ -139,66 +260,77 @@ impl Gone {
     }
 }
 
-/// The destination as the run writes to it, and which of
-/// [`TransferDestination::entries`] go there.
-type Fitted = (Arc<Target>, Arc<Fits>);
-
-/// What [`TransferDestination::admit`] decided.
+/// What [`Room::admit`] decided.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Fits {
     /// What keeps each entry from going.
     pub(crate) entries: Vec<Option<NoFit>>,
+    /// Set when none can go for want of room.
+    pub(crate) refusal: Option<Refusal>,
     /// [`crate::copy::Copying::roomy`].
     pub(crate) roomy: bool,
 }
 
 pub(crate) struct TransferDestination {
     pub(crate) received: Destination,
-    /// The entries of every transfer to it, those of one drive first renamed
-    /// and then copied, in the order in which they get their room.
-    pub(crate) entries: Vec<Surveyed>,
-    /// The destination, and which of `entries` go, decided once for every
-    /// transfer before the first write.
-    pub(crate) ready: Initialization<Result<Fitted, End>>,
+    /// The destination as the run writes to it, made once for every transfer
+    /// before the first write.
+    pub(crate) target: Initialization<Result<Arc<Target>, End>>,
 }
 
-impl TransferDestination {
-    /// Decides which of its entries go, by [`fit`], as the drive is now.
-    /// `ahead` gives the bytes that the operations before this one will still
-    /// write to a volume. Refuses only when none can go for want of room; a
-    /// disk that fills all the same stops the copy.
+/// The room of copies that can start together. One of them decides it for all,
+/// so that no two get the same room.
+pub(crate) struct Room {
+    /// Their entries, in the order in which they get their room.
+    pub(crate) entries: Vec<Surveyed>,
+    /// Which of `entries` go, decided before the first write.
+    pub(crate) fits: Initialization<Arc<Fits>>,
+}
+
+impl Room {
+    fn new(entries: Vec<Surveyed>) -> Room {
+        Room {
+            entries,
+            fits: Initialization::default(),
+        }
+    }
+
+    /// Decides which of its entries go to `destination`, by [`fit`], as the
+    /// drive is now. `ahead` gives the bytes that the operations before this
+    /// one will still write to a volume. A disk that fills all the same stops
+    /// only what no longer fits.
     pub(crate) fn admit(
         &self,
+        destination: &Destination,
         max_file: Option<u64>,
         ahead: &dyn Fn(&[u16]) -> u64,
-    ) -> Result<Fits, Refusal> {
-        let free = free_space(&self.received.verbatim).ok();
-        let room = free.map(|free| free.saturating_sub(ahead(self.received.identity.volume())));
+    ) -> Fits {
+        let free = free_space(&destination.verbatim).ok();
+        let room = free.map(|free| free.saturating_sub(ahead(destination.identity.volume())));
         let needs = self.entries.iter().map(|entry| entry.need);
         let fits = fit(needs, Space { room, max_file });
-        if let Some(free) = room
-            && !fits.is_empty()
-            && fits.iter().all(|fit| *fit == Some(NoFit::NoSpace))
-        {
+        let is_full = !fits.is_empty() && fits.iter().all(|fit| *fit == Some(NoFit::NoSpace));
+        let refusal = room.filter(|_| is_full).map(|free| {
             let needed = (self.entries.iter())
                 .filter_map(|entry| u64::try_from(entry.need.known()).ok())
                 .fold(0, u64::saturating_add);
             let at_least = (self.entries.iter()).any(|entry| entry.need.bytes.exact().is_none());
-            return Err(Refusal::TooLittleSpace {
+            Refusal::TooLittleSpace {
                 needed,
                 free,
                 at_least,
-            });
-        }
+            }
+        });
         let whole = (self.entries.iter()).try_fold(0u64, |sum, entry| {
             Some(sum.saturating_add(entry.total?.bytes))
         });
-        Ok(Fits {
+        Fits {
             entries: fits,
+            refusal,
             // Without a total it tries: a disk that fills makes that copy start
             // again without the old file.
             roomy: room.is_some_and(|room| whole.is_none_or(|whole| whole <= room)),
-        })
+        }
     }
 }
 
@@ -246,49 +378,6 @@ impl OneFolder<'_> {
     }
 }
 
-/// Whether the destination is a selected folder, or in one, although the paths
-/// do not show it ([`can_be_one`]). A copy into such a folder would copy what
-/// it wrote, without an end. It asks the drives once for each folder above the
-/// destination, and once for each folder that holds a selected folder.
-fn is_inside(destination: &Destination, selected: &[Selected]) -> bool {
-    let to = &destination.identity;
-    let mut shares = Vec::new();
-    let mut holders: HashMap<Identity, Vec<Vec<u16>>> = HashMap::new();
-    for folder in selected.iter().filter(|selected| selected.folder()) {
-        let from = &folder.identity;
-        if !can_be_one(from, to) {
-            continue;
-        }
-        match from.parent() {
-            Some(holder) => holders.entry(holder).or_default().push(fold(from.name())),
-            None => shares.push(from),
-        }
-    }
-    if shares.is_empty() && holders.is_empty() {
-        return false;
-    }
-    let shares: Vec<_> = shares.into_iter().filter_map(file_identity).collect();
-    let holders: Vec<_> = (holders.into_iter())
-        .filter_map(|(holder, names)| Some((file_identity(&holder)?, names)))
-        .collect();
-    // A folder that does not exist yet has no identity.
-    let exists = (destination.missing.iter()).try_fold(to.clone(), |folder, _| folder.parent());
-    let mut below: Option<Vec<u16>> = None;
-    for (folder, identity) in exists.iter().flat_map(upward) {
-        let holds = |below: &Vec<u16>| {
-            (holders.iter())
-                .any(|(holder, names)| Some(*holder) == identity && names.contains(below))
-        };
-        if identity.is_some_and(|identity| shares.contains(&identity))
-            || below.as_ref().is_some_and(holds)
-        {
-            return true;
-        }
-        below = Some(fold(folder.name()));
-    }
-    false
-}
-
 /// Whether `selected` is on another volume than the one with the serial number
 /// `destination`. Not when Windows does not say.
 fn is_elsewhere(selected: &Selected, destination: Option<u64>) -> bool {
@@ -313,6 +402,9 @@ pub(crate) struct Preparation<'a> {
     pub(crate) pause: Option<&'a Pause>,
     /// Set for a retry, whose files stand for the sources of its request.
     pub(crate) retry: Option<&'a Rerun>,
+    /// The drives that went away in an earlier run, of which one can be back
+    /// before the others.
+    pub(crate) lost: &'a [Location],
 }
 
 /// What `request` is for, which a refusal lists: the files of `retry`, or
@@ -455,7 +547,7 @@ pub(crate) fn prepare(request: &Request, preparing: &Preparation<'_>) -> Result<
                 preparing.settings,
             )?;
             Ok(Ready {
-                paths: Some(roots.paths()),
+                paths: Some(Arc::new(roots.paths())),
                 ..one(plan, Work::Compare(Box::new(roots)))
             })
         }
@@ -466,28 +558,41 @@ pub(crate) fn prepare(request: &Request, preparing: &Preparation<'_>) -> Result<
             let (received, _) = receive(sources, None, cancel, pause)?;
             let entries = (received.entries.iter())
                 .map(|entry| (entry.path.as_slice(), entry.identity.volume()));
-            let plan = Plan::beside(locations(entries, operation::Access::None));
+            let mut drives = locations(entries, operation::Access::None);
+            let missing = received.missing.len() as u64;
+            let mut late = Vec::new();
+            for &index in &received.silent {
+                let location = Location::unread(&sources[index]);
+                if drives.iter().all(|known| known.name != location.name) {
+                    drives.push(location);
+                }
+                late.push(sources[index].clone());
+            }
             Ok(Ready {
                 prepared: Prepared {
                     entries: received.entries.len(),
-                    // The queue asks gozlerd once the delete runs (`Counting`).
                     total: None,
                 },
                 failures: (received.failures.iter())
+                    .filter(|(index, _)| !received.silent.contains(index))
                     .map(|&(index, error)| {
                         Listed::new(sources[index].clone(), Reason::Failed(error))
                     })
                     .collect(),
+                claim: None,
+                counting: (late.is_empty())
+                    .then(|| Counting::of_delete(&received.entries, missing)),
                 work: vec![(
-                    plan,
+                    Plan::beside(drives),
                     Work::Delete {
                         entries: received.entries,
-                        missing: received.missing.len() as u64,
+                        missing,
+                        late,
                     },
                 )],
-                claim: None,
                 paths: None,
                 resolved: None,
+                aside: Aside::default(),
             })
         }
         Request::Copy {
@@ -585,8 +690,10 @@ fn delete_again(retry: &Rerun) -> Ready {
         )],
         failures: Vec::new(),
         claim: None,
+        counting: None,
         paths: None,
         resolved: None,
+        aside: Aside::default(),
     }
 }
 
@@ -594,41 +701,133 @@ fn prefix(component: Component<'_>) -> OsString {
     component.as_os_str().to_ascii_uppercase()
 }
 
+/// The synchronization `request`, which the person started: with the
+/// destination `chosen`, or again, after a drive went away or a crash, with the
+/// one that was decided then. The calling thread has entered `io`.
 pub(crate) fn synchronize(
     request: &Request,
-    destination: &Asked,
+    chosen: Option<&Asked>,
     preparing: &Preparation<'_>,
+    io: &IoThreads,
 ) -> Result<Ready, Refusal> {
-    let Request::Synchronize { source, mirror, .. } = request else {
-        unreachable!("only explicit synchronization carries a destination choice");
+    let Request::Synchronize {
+        source,
+        destination,
+        mirror,
+    } = request
+    else {
+        unreachable!("only a synchronization is started so");
     };
     let sources = std::slice::from_ref(source);
-    let decided = match destination {
+    let decided = chosen.map(|chosen| match chosen {
         Asked::Typed(path) => decide_typed(sources, path),
-        destination => destination.clone(),
-    };
+        chosen => chosen.clone(),
+    });
     let target = match decided {
-        Asked::Folder(folder) => folder.join(source.file_name().ok_or(Refusal::SourceUnavailable)?),
-        Asked::Named { folder, name } => folder.join(name),
-        Asked::Typed(_) => unreachable!("typed destinations were decided above"),
+        None => destination.clone(),
+        Some(Asked::Folder(folder)) => {
+            folder.join(source.file_name().ok_or(Refusal::SourceUnavailable)?)
+        }
+        Some(Asked::Named { folder, name }) => folder.join(name),
+        Some(Asked::Typed(_)) => unreachable!("typed destinations were decided above"),
     };
-    // Validate identities before creating a missing destination, so an
-    // overlapping root cannot create folders inside its source.
-    let (received, _) = receive(sources, Some(&target), preparing.cancel, preparing.pause)?;
-    if received.entries.len() != 1 || !received.entries[0].folder() {
-        return Err(Refusal::SourceUnavailable);
+    let check = || {
+        let (received, _) = receive(sources, Some(&target), preparing.cancel, preparing.pause)?;
+        if received.entries.len() != 1 || !received.entries[0].folder() {
+            return Err(Refusal::SourceUnavailable);
+        }
+        Ok(())
+    };
+    // Checked before a missing destination is created, so an overlapping root
+    // cannot create folders inside its source. For one that is there, what
+    // follows reads the same and refuses the same, and on a share each read is
+    // a round trip.
+    let is_there = target.is_dir();
+    if !is_there {
+        check()?;
+        std::fs::create_dir_all(&target).map_err(|error| {
+            Refusal::DestinationUnreadable(error.raw_os_error().unwrap_or(5) as u32)
+        })?;
     }
-    std::fs::create_dir_all(&target).map_err(|error| {
-        Refusal::DestinationUnreadable(error.raw_os_error().unwrap_or(5) as u32)
-    })?;
     let resolved = Request::Synchronize {
         source: source.clone(),
-        destination: target,
+        destination: target.clone(),
         mirror: *mirror,
     };
-    let mut ready = prepare(&resolved, preparing)?;
-    ready.resolved = Some(resolved);
-    Ok(ready)
+    let copy = copy_into(source, &target);
+    // Both only read, so on a share neither waits for the other's round trips.
+    let (compared, copy) = gozler_winfs::threads::scope(|scope| {
+        let copy = scope.spawn(|| {
+            let _entered = io.enter();
+            prepare(&copy, preparing)
+        });
+        let compared = prepare(&resolved, preparing);
+        (compared, copy.join().expect("no preparation panics"))
+    });
+    let compares = |(_, work): &(Plan, Work)| match work {
+        // A person looks first before Mirror empties the destination.
+        Work::Compare(roots) => *mirror && roots.has_empty_source(preparing.cancel),
+        _ => true,
+    };
+    let ready = compared.and_then(|compared| {
+        if compared.work.iter().all(compares) {
+            Ok(compared)
+        } else {
+            Ok(update(compared, copy?, chosen.is_none()))
+        }
+    });
+    if is_there && ready.is_err() {
+        // It tells the person more exactly what is wrong.
+        check()?;
+    }
+    Ok(Ready {
+        resolved: Some(resolved),
+        ..ready?
+    })
+}
+
+/// The copy that synchronizes `source` with `destination`, which is there. A
+/// destination that is the root of a drive or a share stands in no folder
+/// under a name, so the source folder gets no name there
+/// ([`Source::is_unnamed`]).
+fn copy_into(source: &Path, destination: &Path) -> Request {
+    let (folder, name) = match (destination.parent(), destination.file_name()) {
+        (Some(folder), Some(name)) => (folder.to_owned(), name.to_owned()),
+        _ => (destination.to_owned(), OsString::new()),
+    };
+    Request::Copy {
+        sources: vec![source.to_owned()],
+        destination: Asked::Named { folder, name },
+        policy: Policy::UpdateChanged,
+        left_out: Vec::new(),
+    }
+}
+
+/// The synchronization that `compared` would begin with a comparison, as an
+/// [`Update`] by its `copy` ([`copy_into`]). `asks` as in [`Update`].
+fn update(compared: Ready, copy: Ready, asks: bool) -> Ready {
+    let mut roots = (compared.work.into_iter()).filter_map(|(_, work)| match work {
+        Work::Compare(roots) => Some(roots),
+        _ => None,
+    });
+    let work = (copy.work.into_iter())
+        .map(|(plan, work)| match work {
+            Work::Transfer(transfer) => {
+                let update = Update {
+                    transfer: *transfer,
+                    roots: roots.next(),
+                    asks,
+                };
+                (plan, Work::Update(Box::new(update)))
+            }
+            work => (plan, work),
+        })
+        .collect();
+    Ready {
+        work,
+        paths: compared.paths,
+        ..copy
+    }
 }
 
 /// The volumes that hold `entries`, each once. An entry is its path as the
@@ -667,8 +866,10 @@ fn one(plan: Plan, work: Work) -> Ready {
         work: vec![(plan, work)],
         failures: Vec::new(),
         claim: None,
+        counting: None,
         paths: None,
         resolved: None,
+        aside: Aside::default(),
     }
 }
 
@@ -843,17 +1044,44 @@ fn transfer(
         cancel,
         pause,
         retry,
+        lost,
     } = *preparing;
     let paths: Vec<&Path> = asked.iter().map(|entry| entry.path.as_path()).collect();
-    let (received, destination) = receive(&paths, Some(root), cancel, pause)?;
+    let (mut received, destination) = receive(&paths, Some(root), cancel, pause)?;
     let destination = destination.expect("a destination was given");
-    if is_inside(&destination, &received.entries) {
-        return Err(Refusal::DestinationInsideSource);
-    }
     let mut aiming = Aiming::new(&destination);
+    let mut aside = Aside::default();
+    let mut closed: HashMap<&Path, bool> = HashMap::new();
+    let mut is_aside = |index: usize| {
+        let path = &asked[index].path;
+        let location = if received.silent.contains(&index) {
+            Some(Location::unread(path))
+        } else {
+            (lost.iter())
+                .filter(|location| path.starts_with(&location.name))
+                .find(|location| {
+                    *(closed.entry(&location.name)).or_insert_with(|| !location.opens())
+                })
+                .cloned()
+        };
+        let Some(location) = location else {
+            return false;
+        };
+        if (aside.locations.iter()).all(|known| known.name != location.name) {
+            aside.locations.push(location);
+        }
+        aside.entries.push(asked[index].clone());
+        true
+    };
+    received.missing.retain(|&index| !is_aside(index));
+    received.failures.retain(|&(index, _)| !is_aside(index));
     let mut failures: Vec<Listed> = (received.failures.iter())
         .map(|&(index, error)| asked[index].clone().listed(Reason::Failed(error)))
         .collect();
+    failures.extend((received.holders.iter()).map(|&index| {
+        let refused = Reason::Refused(Refusal::DestinationInsideSource);
+        asked[index].clone().listed(refused)
+    }));
     let mut missing = Vec::with_capacity(received.missing.len());
     for index in received.missing {
         let entry = &asked[index];
@@ -892,8 +1120,16 @@ fn transfer(
     let moved: Vec<Vec<u16>> = (missing.iter())
         .map(|gone| folded_path(&gone.name, &gone.below))
         .collect();
+    // Those whose drive does not answer yet get a name of their own as well.
+    let later: Vec<Vec<u16>> = (aside.entries.iter())
+        .filter_map(|entry| {
+            let below = aiming.below(entry.to.as_ref())?;
+            let path: Vec<u16> = entry.path.as_os_str().encode_wide().collect();
+            Some(folded_path(&name_at(entry, name_of(&path)), &below))
+        })
+        .collect();
     let mut named: HashMap<&[u16], usize> = HashMap::new();
-    for path in folded.iter().chain(&moved) {
+    for path in folded.iter().chain(&moved).chain(&later) {
         *named.entry(path.as_slice()).or_default() += 1;
     }
     // On a share the read is a round trip, so only a retried move makes it, once.
@@ -910,7 +1146,10 @@ fn transfer(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let own_folder = if below.names.is_empty() {
+        // A folder without a name is the destination, not an entry in it.
+        let own_folder = if name.is_empty() {
+            false
+        } else if below.names.is_empty() {
             selected.stays_in(&destination.identity, folded)
                 || one_folder.holds(&selected, &name, folded)
         } else {
@@ -991,48 +1230,38 @@ fn transfer(
         (source, target.arrival(false, same_volume))
     });
     let sources: Vec<(&Source, Arrival)> = renames.chain(copies).collect();
-    let surveyed =
+    let entries =
         survey(&sources, &destination, &surveying).map_err(Refusal::DestinationUnreadable)?;
 
-    let mut paths = Paths::default();
-    for source in renamed.iter().chain(&copied) {
-        let into = (source.below.names.iter())
-            .fold(destination.identity.clone(), |into, name| into.child(name));
-        let numbered = source.shared || (source.own_folder && !moving);
-        let name = (!numbered).then_some(&source.name[..]);
-        paths.transfer(&source.selected.identity, moving, &into, name);
-    }
+    let others = (renamed.len() + missing.len()) as u64;
+    let selected = copied.iter().map(|source| &source.selected);
+    let counting = Counting::of_transfer(selected, others);
 
-    // What a move only renames goes with a part that copies: the first part
-    // to start decides which entries have room, and must not do so while the
-    // copy still waits for its turn.
-    let copies_from = copied
-        .first()
-        .map(|source| source.selected.identity.clone());
-    let mut entries = Vec::with_capacity(surveyed.len());
-    let mut pairs: BTreeMap<Vec<u16>, Pair> = BTreeMap::new();
-    for ((source, copies), entry) in (renamed.into_iter().map(|source| (source, false)))
-        .chain(copied.into_iter().map(|source| (source, true)))
-        .zip(surveyed)
-    {
-        let own = &source.selected.identity;
-        let from = (copies_from.as_ref()).filter(|_| !copies).unwrap_or(own);
-        let volume = from.volume();
-        if !pairs.contains_key(volume) {
-            pairs.insert(volume.to_vec(), Pair::default());
+    // What a move only renames needs no room and no turn on a drive, so it does
+    // not wait for the copies.
+    let is_alone = renamed.is_empty();
+    let copies_from = renamed.len();
+    let mut pairs: Vec<(Vec<u16>, Pair)> = Vec::new();
+    if !renamed.is_empty() || copied.is_empty() {
+        let mut pair = Pair::default();
+        for source in &renamed {
+            source.uses(moving, &destination.identity, &mut pair.paths);
         }
-        let pair = pairs.get_mut(volume).expect("the volume was added");
-        if copies {
-            pair.copied.push(source);
-            pair.places.push(entries.len());
-        } else {
-            pair.renamed.push(source);
+        pair.renamed = renamed;
+        pairs.push((target_volume.to_vec(), pair));
+    }
+    let mut copies: BTreeMap<Vec<u16>, Pair> = BTreeMap::new();
+    for (place, source) in copied.into_iter().enumerate() {
+        let volume = source.selected.identity.volume();
+        if !copies.contains_key(volume) {
+            copies.insert(volume.to_vec(), Pair::default());
         }
-        entries.push(entry);
+        let pair = copies.get_mut(volume).expect("the volume was added");
+        source.uses(moving, &destination.identity, &mut pair.paths);
+        pair.copied.push(source);
+        pair.places.push(place);
     }
-    if pairs.is_empty() {
-        pairs.insert(target_volume.to_vec(), Pair::default());
-    }
+    pairs.extend(copies);
     let missing_count = missing.len() as u64;
     let given: Vec<u16> = root.as_os_str().encode_wide().collect();
     let target_location = Location::new(
@@ -1058,10 +1287,12 @@ fn transfer(
                 ..total
             }),
     };
+    // The renames start before the copies, so they must not decide their room.
+    let no_room = Arc::new(Room::new(Vec::new()));
+    let room = Arc::new(Room::new(entries[copies_from..].to_vec()));
     let destination = Arc::new(TransferDestination {
         received: destination,
-        entries,
-        ready: Initialization::default(),
+        target: Initialization::default(),
     });
     let target_volume = destination.received.identity.volume();
     let work = pairs
@@ -1086,6 +1317,13 @@ fn transfer(
             target.hour_apart = source_storage.local_time != target_storage.local_time;
             let transfer = Transfer {
                 destination: Arc::clone(&destination),
+                room: Arc::clone(if pair.copied.is_empty() {
+                    &no_room
+                } else {
+                    &room
+                }),
+                is_alone,
+                paths: Arc::new(pair.paths),
                 // The first pair lists them for the whole transfer.
                 missing: std::mem::take(&mut missing),
                 renamed: pair.renamed,
@@ -1111,22 +1349,25 @@ fn transfer(
         })
         .collect();
     Ok(Ready {
+        counting: prepared.total.is_none().then_some(counting),
         prepared,
         failures,
         claim,
-        paths: Some(paths),
+        paths: None,
         resolved: None,
+        aside,
         work,
     })
 }
 
-/// The entries of a transfer that come from one volume.
+/// The entries of one [`Transfer`].
 #[derive(Default)]
 struct Pair {
     renamed: Vec<Source>,
     copied: Vec<Source>,
     /// [`Transfer::places`].
     places: Vec<usize>,
+    paths: Paths,
 }
 
 /// Whether `file_system` is FAT, FAT32 or exFAT.
@@ -1204,6 +1445,54 @@ fn claim(entries: &[Surveyed], destination: &Destination, location: &Location) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::conflicts::Run;
+    use crate::tests::{NoIndex, Scratch};
+
+    /// One file in use must not hold the others. A part that took the room of
+    /// another entry would list a file that fits as one without room.
+    #[test]
+    fn only_an_entry_in_use_waits() {
+        let scratch = Scratch::new("in-use");
+        let sources = vec![scratch.write("a.bin", b"a"), scratch.write("b.bin", b"b")];
+        let request = Request::Copy {
+            policy: Policy::default(),
+            sources,
+            destination: Asked::Folder(scratch.path("out")),
+            left_out: Vec::new(),
+        };
+        let preparing = Preparation {
+            settings: &SpeedSettings::automatic(),
+            rule: Rule {
+                choice: Some(Policy::default()),
+                run: Run::First { started: None },
+            },
+            index: &NoIndex,
+            cancel: &Arc::default(),
+            pause: None,
+            retry: None,
+            lost: &[],
+        };
+        let ready = prepare(&request, &preparing).expect("prepared");
+        let [(_, Work::Transfer(whole))] = &ready.work[..] else {
+            panic!("one copy")
+        };
+        let mut used = Paths::default();
+        used.change(&whole.copied[0].selected.identity);
+        let parts: Vec<_> = (ready.apart(&[(OperationId(7), Arc::new(used))]).work.iter())
+            .map(|(_, work)| {
+                let Work::Transfer(part) = work else {
+                    panic!("a copy")
+                };
+                let name = String::from_utf16_lossy(&part.copied[0].name);
+                (name, part.places.clone(), part.room.entries.len())
+            })
+            .collect();
+        let expected = [("b.bin", vec![1], 2), ("a.bin", vec![0], 1)];
+        assert_eq!(
+            parts,
+            expected.map(|(name, places, room)| (name.to_owned(), places, room))
+        );
+    }
 
     /// The place of a listed entry comes from a report file, so a damaged one
     /// must not lead a copy out of the destination.

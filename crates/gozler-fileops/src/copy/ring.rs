@@ -24,13 +24,13 @@ use gozler_winfs::{
 };
 
 use super::streams::{finish_streams, has_other_streams};
-use super::{Handed, Made, Original, Snapshot, Walk, Write};
+use super::{Ended, Handed, Made, Original, Snapshot, Walk, Write};
 use crate::conflicts::UNFINISHED;
 use crate::io_threads::IoThreads;
 use crate::listing::join;
 use crate::operation::{CurrentFile, Listed, Reason};
 use crate::place::{Placed, place, remove_replaced};
-use crate::pool::Lane;
+use crate::pool::{Lane, Later, wait_until};
 use crate::receive::plain;
 use crate::retry::{retry, retry_also};
 use crate::ring_plan::{
@@ -64,6 +64,8 @@ pub(super) struct Ring {
 struct Shared {
     /// From the walk, not yet opened.
     handed: VecDeque<Handed>,
+    /// Those that another program refused at their open.
+    later: Later<Handed>,
     /// Handed files not yet in `opened` or done: queued or being opened.
     opening: usize,
     /// Opened, for the loop.
@@ -197,21 +199,27 @@ impl Ring {
                     if let Some((handed, error)) = shared.to_windows.pop_front() {
                         break Task::Windows(handed, error);
                     }
-                    if walk.stopped() && !shared.handed.is_empty() {
-                        let dropped: Vec<_> = shared.handed.drain(..).collect();
+                    if walk.stopped() && !(shared.handed.is_empty() && shared.later.is_empty()) {
+                        let mut dropped: Vec<_> = shared.handed.drain(..).collect();
+                        dropped.extend(shared.later.drain());
                         shared.opening -= dropped.len();
                         break Task::Discard(dropped);
                     }
-                    if shared.open < self.plan.open_files
-                        && let Some(handed) = shared.handed.pop_front()
-                    {
+                    let has_room = shared.open < self.plan.open_files;
+                    let handed = if has_room {
+                        (shared.handed.pop_front()).or_else(|| shared.later.take())
+                    } else {
+                        None
+                    };
+                    if let Some(handed) = handed {
                         shared.open += 1;
                         break Task::Open(handed);
                     }
                     if shared.loop_ended {
                         return;
                     }
-                    shared = self.changed.wait(shared).expect("no worker panics");
+                    let due = if has_room { shared.later.due() } else { None };
+                    shared = wait_until(&self.changed, shared, due);
                 }
             };
             let _active = walk.copying.pause.enter(walk.copying.cancel);
@@ -255,35 +263,35 @@ impl Ring {
             release(walk, handed);
             return None;
         }
-        if let Err(error) = walk.original(file, folder) {
-            walk.list_entry(file.failed(error), folder);
+        if walk.has_no_room(file) {
+            walk.leave(file, folder);
             release(walk, handed);
             return None;
         }
+        if let Err(error) = walk.original(file, folder) {
+            let ended = walk.refused(file, folder, handed.held, error);
+            return self.end_open(walk, handed, &ended);
+        }
         let cancel = walk.copying.cancel;
         let overlapped = file.size >= OVERLAPPED_FROM;
-        let open = || {
-            let open = RingOpen {
-                unbuffered: true,
-                overlapped,
-            };
-            open_ring_source(&file.from, open).map_err(|error| error.code)
+        let open = RingOpen {
+            unbuffered: true,
+            overlapped,
         };
-        // To a share the Windows engine copies a file that a program writes,
-        // so the ring does not wait for it.
-        let opened = if self.plan.to_share {
-            open()
-        } else {
-            retry(cancel, open)
-        };
-        let source = match opened {
+        let source = match open_ring_source(&file.from, open).map_err(|error| error.code) {
             Ok(source) => source,
-            Err(error @ (ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION))
-                if !self.plan.to_share =>
-            {
-                walk.list_entry(file.failed(error), folder);
-                release(walk, handed);
-                return None;
+            Err(error @ (ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)) => {
+                // To a share the Windows engine copies a file that a program
+                // writes.
+                let ended = if self.plan.to_share && !file.target.is_held() {
+                    walk.copy_file(file, handed.folder.as_ref(), handed.held)
+                } else {
+                    walk.refused(file, folder, handed.held, error)
+                };
+                if self.plan.to_share && !matches!(ended, Ended::Held(_)) {
+                    walk.to_windows.fetch_add(1, Ordering::Relaxed);
+                }
+                return self.end_open(walk, handed, &ended);
             }
             // A file the walk listed that is gone since.
             Err(error) if folder.is_some() && walk.is_gone(error) => {
@@ -369,7 +377,6 @@ impl Ring {
                 let made = Made {
                     path,
                     replaced: true,
-                    copy: None,
                 };
                 Placed::Named {
                     written: (destination, true, made),
@@ -377,11 +384,10 @@ impl Ring {
                 }
             }
             None => {
-                let create = |to: &[u16], existing| {
+                let create = |to: &[u16], existing, _| {
                     let made = Made {
                         path: to.to_vec(),
                         replaced: existing == Existing::Replace,
-                        copy: None,
                     };
                     if existing == Existing::Replace {
                         // As the Windows engine does: a source whose start
@@ -424,10 +430,7 @@ impl Ring {
                 return None;
             }
             Placed::Failed(ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL) => {
-                walk.disk_full(file);
-                if let Some(folder) = folder {
-                    folder.keep();
-                }
+                walk.disk_full(file, folder);
                 release(walk, handed);
                 return None;
             }
@@ -578,7 +581,7 @@ impl Ring {
             }
             buffers.push((free, taken));
         }
-        std::thread::scope(|scope| {
+        gozler_winfs::threads::scope(|scope| {
             let mut readers = Vec::new();
             for ((free, taken), file) in buffers.into_iter().zip([source, destination]) {
                 let (sender, filled) = mpsc::channel();
@@ -656,6 +659,24 @@ impl Ring {
         Ok(true)
     }
 
+    /// Puts back a file whose source another program refused at the open, or
+    /// lets it go when it `ended` there.
+    fn end_open(&self, walk: &Walk, handed: Handed, ended: &Ended) -> Option<Job> {
+        if let Ended::Held(held) = *ended {
+            let mut shared = self.shared();
+            // The caller gives up the count of this open.
+            shared.opening += 1;
+            let handed = Handed {
+                held: Some(held),
+                ..handed
+            };
+            shared.later.push(handed, held);
+        } else {
+            release(walk, handed);
+        }
+        None
+    }
+
     /// Copies a handed file with the Windows engine now, and counts it, because
     /// the ring failed with `error`. In a process with administrator rights the
     /// file failed, because `CopyFile2` follows a link that takes its name.
@@ -666,7 +687,7 @@ impl Ring {
             return None;
         }
         walk.to_windows.fetch_add(1, Ordering::Relaxed);
-        walk.copy_file(&handed.file, handed.folder.as_ref());
+        walk.copy_now(&handed.file, handed.folder.as_ref());
         release(walk, handed);
         None
     }
@@ -718,9 +739,12 @@ impl Ring {
         // The Windows engine deletes the old file first when only that makes
         // room for the new one.
         if matches!(error, ERROR_DISK_FULL | ERROR_HANDLE_DISK_FULL)
+            && !walk.stopped()
             && !(handed.file.beside().is_some() && walk.fits_alone(&handed.file))
         {
-            walk.disk_full(&handed.file);
+            walk.disk_full(&handed.file, handed.folder.as_deref());
+            release(walk, handed);
+            return None;
         }
         if walk.stopped() {
             if intact.is_none()

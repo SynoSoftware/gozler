@@ -80,6 +80,8 @@ mod service;
 #[cfg(windows)]
 mod storage;
 #[cfg(windows)]
+pub mod threads;
+#[cfg(windows)]
 mod time_zone;
 #[cfg(windows)]
 mod volume;
@@ -105,7 +107,8 @@ pub use cancel_io::{ThreadIoHandle, cancel_synchronous_io, current_thread_io_han
 pub use client_pipe::{ClientPipe, Listener, wait_for_pipe};
 #[cfg(windows)]
 pub use clock::{
-    awake_time, own_process_cycles, process_cycles, program_linked, system_time, thread_cycles,
+    ProcessorTime, awake_time, own_process_cycles, process_cycles, processor_time, program_linked,
+    system_time, thread_cycles,
 };
 #[cfg(windows)]
 pub use console::{console_width, enable_console_color};

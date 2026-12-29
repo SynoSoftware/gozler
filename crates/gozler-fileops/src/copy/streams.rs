@@ -20,7 +20,7 @@ use crate::win32::{
 /// archive, temporary and not content indexed. The sparse attribute comes
 /// from `FSCTL_SET_SPARSE`; compression, encryption and reparse points are
 /// not the ring's.
-const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;
+pub(super) const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;
 
 /// Cuts the destination to `size` when the ring wrote it in whole sectors,
 /// copies the other streams of `source` to `destination`, and sets `basic`'s

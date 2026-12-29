@@ -3,7 +3,7 @@
 //! briefly.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::win32::{ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
 
@@ -11,26 +11,75 @@ use crate::win32::{ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOL
 /// delete already deletes read-only files, so what remains is a permission,
 /// and retrying it would cost 125 s on 10,000 files the person may not
 /// delete. rimraf and Rust's standard library do not retry it either.
-fn is_brief(code: u32) -> bool {
+pub(crate) fn is_brief(code: u32) -> bool {
     matches!(
         code,
         ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION | ERROR_DIR_NOT_EMPTY
     )
 }
 
-/// The waits between tries: the first 1 ms, each 1.2 times longer than the
-/// one before, until they add up to 200 ms.
+/// The first wait between two tries.
+const SHORTEST: Duration = Duration::from_millis(1);
+
+/// How much longer each wait is than the one before.
+const GROWTH: f64 = 1.2;
+
+/// The waits end once they add up to this.
+const LONGEST: Duration = Duration::from_millis(200);
+
+/// The waits between tries.
 fn waits() -> impl Iterator<Item = Duration> {
-    let mut wait = 1.0_f64;
-    let mut total = 0.0;
+    let mut wait = SHORTEST;
+    let mut total = Duration::ZERO;
     std::iter::from_fn(move || {
-        (total < 200.0).then(|| {
+        (total < LONGEST).then(|| {
             let this = wait;
             total += wait;
-            wait *= 1.2;
-            Duration::from_secs_f64(this / 1000.0)
+            wait = wait.mul_f64(GROWTH);
+            this
         })
     })
+}
+
+/// The next try of an entry that another program refused. A walk puts the
+/// entry back in its queue until then, because a worker that waits for each
+/// of many held files copies or deletes nothing else meanwhile.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Held {
+    first: Instant,
+    wait: Duration,
+    due: Instant,
+}
+
+impl Held {
+    /// The try after the one that `error` refused, which was `held` unless it
+    /// was the first. `None` when the refusal does not pass, or has lasted as
+    /// long as [`retry`] waits.
+    pub(crate) fn next(held: Option<Held>, error: u32) -> Option<Held> {
+        let now = Instant::now();
+        let (first, wait) = match held {
+            _ if !is_brief(error) => return None,
+            None => (now, SHORTEST),
+            Some(held) if now.duration_since(held.first) < LONGEST => {
+                (held.first, held.wait.mul_f64(GROWTH))
+            }
+            Some(_) => return None,
+        };
+        Some(Held {
+            first,
+            wait,
+            due: now + wait,
+        })
+    }
+
+    pub(crate) fn due(self) -> Instant {
+        self.due
+    }
+
+    /// Waits here for the next try, for an entry that cannot go back.
+    pub(crate) fn wait(self) {
+        std::thread::sleep(self.due.saturating_duration_since(Instant::now()));
+    }
 }
 
 /// Runs `attempt` until it succeeds, fails with a refusal that does not

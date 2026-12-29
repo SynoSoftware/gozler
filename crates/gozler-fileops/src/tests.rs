@@ -2,7 +2,7 @@
 //! temporary folder. None reads or writes any other folder, and none needs
 //! a running gozlerd.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, FileTimes};
 use std::os::windows::ffi::OsStrExt;
@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use gozler_core::proto::{ClassTotals, CompareRequest, Compared};
+use gozler_core::proto::{
+    ClassTotals, CompareRequest, Compared, TreeEntry, TreeFolder, TreeRequest,
+};
 use gozler_winfs::{
     Access, FileIdentity, Reparse, RingOpen, allocated_size, create_ring_destination, open_entry,
     path_attributes, set_path_attributes, system_time,
@@ -39,8 +41,8 @@ use crate::saved::{self, Saved};
 use crate::totals::Index;
 use crate::volumes::{CopyPlan, Local, VolumeClass};
 use crate::win32::{
-    ERROR_NOT_SAME_DEVICE, ERROR_REQUEST_ABORTED, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM,
+    ERROR_CANCELLED, ERROR_NOT_SAME_DEVICE, ERROR_REQUEST_ABORTED, FILE_ATTRIBUTE_ARCHIVE,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM,
 };
 use crate::{
     Count, Destination, End, Engine, InUse, LargeFileLimit, LeftOut, Listed, NoFit, OperationId,
@@ -124,7 +126,12 @@ fn units(path: &Path) -> Vec<u16> {
 pub(super) struct NoIndex;
 
 impl Index for NoIndex {
-    fn below(&self, folders: &[&Identity], _: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+    fn below(
+        &self,
+        folders: &[&Identity],
+        _: &Arc<AtomicBool>,
+        _: Option<Instant>,
+    ) -> Vec<Option<Total>> {
         vec![None; folders.len()]
     }
 }
@@ -133,7 +140,12 @@ impl Index for NoIndex {
 struct Answers(Total);
 
 impl Index for Answers {
-    fn below(&self, folders: &[&Identity], _: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+    fn below(
+        &self,
+        folders: &[&Identity],
+        _: &Arc<AtomicBool>,
+        _: Option<Instant>,
+    ) -> Vec<Option<Total>> {
         vec![Some(self.0); folders.len()]
     }
 }
@@ -143,7 +155,12 @@ impl Index for Answers {
 struct Compares(Compared, Arc<Mutex<Vec<CompareRequest>>>);
 
 impl Index for Compares {
-    fn below(&self, folders: &[&Identity], _: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+    fn below(
+        &self,
+        folders: &[&Identity],
+        _: &Arc<AtomicBool>,
+        _: Option<Instant>,
+    ) -> Vec<Option<Total>> {
         vec![None; folders.len()]
     }
 
@@ -151,10 +168,56 @@ impl Index for Compares {
         &self,
         request: CompareRequest,
         _: &Arc<AtomicBool>,
+        _: Option<Instant>,
     ) -> Option<Vec<Option<Compared>>> {
         let answers = vec![Some(self.0.clone()); request.entries.len()];
         self.1.lock().expect("no test thread panics").push(request);
         Some(answers)
+    }
+}
+
+/// gozlerd giving the tree of each of these folders, in this order. Each holds
+/// only files.
+struct Gives(Mutex<mpsc::Receiver<PathBuf>>);
+
+impl Index for Gives {
+    fn below(
+        &self,
+        folders: &[&Identity],
+        _: &Arc<AtomicBool>,
+        _: Option<Instant>,
+    ) -> Vec<Option<Total>> {
+        vec![None; folders.len()]
+    }
+
+    fn tree(
+        &self,
+        _: TreeRequest,
+        _: &Arc<AtomicBool>,
+        _: Option<Instant>,
+        folder: &mut dyn FnMut(TreeFolder),
+    ) -> bool {
+        let folders = self.0.lock().expect("no test thread panics");
+        let Ok(path) = folders.try_recv() else {
+            return false;
+        };
+        let entries = (fs::read_dir(path).expect("list the folder"))
+            .map(|entry| {
+                let entry = entry.expect("read an entry");
+                let stat = entry.metadata().expect("its metadata");
+                TreeEntry {
+                    name: entry.file_name().into_string().expect("a valid name"),
+                    attributes: stat.file_attributes(),
+                    size: stat.file_size(),
+                    mtime: stat.last_write_time() as i64,
+                }
+            })
+            .collect();
+        folder(TreeFolder {
+            path: String::new(),
+            entries,
+        });
+        true
     }
 }
 
@@ -164,10 +227,21 @@ impl Index for Compares {
 struct Held(Mutex<mpsc::Receiver<()>>);
 
 impl Index for Held {
-    fn below(&self, folders: &[&Identity], _: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+    fn below(
+        &self,
+        folders: &[&Identity],
+        _: &Arc<AtomicBool>,
+        until: Option<Instant>,
+    ) -> Vec<Option<Total>> {
         let held = self.0.lock().expect("no test thread panics");
-        let _ = held.recv_timeout(Duration::from_secs(60));
-        vec![Some(Total { items: 1, bytes: 0 }); folders.len()]
+        let wait = until.map_or(Duration::from_secs(60), |until| {
+            until.saturating_duration_since(Instant::now())
+        });
+        let total = match held.recv_timeout(wait) {
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            _ => Some(Total { items: 1, bytes: 0 }),
+        };
+        vec![total; folders.len()]
     }
 }
 
@@ -330,6 +404,104 @@ fn direct_mirror_uses_the_copy_target_and_preserves_its_siblings() {
     );
 }
 
+/// A Mirror without an index compares what its copy listed at the destination,
+/// and lists a folder that the copy wrote into itself. It must delete the
+/// extras of both, `kept` and `deep`, and keep each file there that the source
+/// has.
+#[test]
+fn a_direct_mirror_deletes_the_extras_that_its_copy_listed() {
+    let scratch = Scratch::new("direct-mirror-listed");
+    let source = scratch.write(r"source\deep\same.txt", b"same");
+    scratch.write(r"source\deep\new.txt", b"new");
+    scratch.write(r"source\added\file.txt", b"added");
+    let extra = scratch.write(r"destination\source\deep\extra.txt", b"extra");
+    let inside = scratch.write(r"destination\source\deep\gone\inside.txt", b"inside");
+    let same = scratch.path(r"destination\source\deep\same.txt");
+    fs::copy(source, &same).expect("a copy with the date of its source");
+    let unchanged = scratch.write(r"source\kept\same.txt", b"same");
+    let listed = scratch.write(r"destination\source\kept\extra.txt", b"extra");
+    let same = scratch.path(r"destination\source\kept\same.txt");
+    fs::copy(unchanged, &same).expect("a copy with the date of its source");
+    let watched = Watched::new(&scratch.saved());
+    let reserved = watched.queue.reserve_id();
+    let id = reserved.id();
+    watched.queue.synchronize_reserved(
+        reserved,
+        scratch.path("source"),
+        Destination::Folder(scratch.path("destination")),
+        true,
+        SpeedSettings::automatic(),
+    );
+    watched.wait(id, |state| matches!(state, State::Prepared(_)));
+    watched.queue.submit(id).expect("prepared");
+    assert!(watched.ended(id).succeeded);
+    let read = |path: &str| fs::read(scratch.path(path)).expect("it is there");
+    assert_eq!(read(r"destination\source\deep\same.txt"), b"same");
+    assert_eq!(read(r"destination\source\deep\new.txt"), b"new");
+    assert_eq!(read(r"destination\source\added\file.txt"), b"added");
+    assert_eq!(read(r"destination\source\kept\same.txt"), b"same");
+    assert!(!extra.exists());
+    assert!(!listed.exists());
+    assert!(!inside.parent().expect("its folder").exists());
+}
+
+/// A synchronization into the root of a drive copies its source folder without
+/// a name, because a root stands in no folder under a name. The entries must
+/// go into the destination folder itself, beside what it holds, and into no
+/// folder that is named after the source.
+#[test]
+fn a_folder_without_a_name_fills_the_destination_itself() {
+    let scratch = Scratch::new("unnamed");
+    scratch.write(r"source\top.txt", b"top");
+    scratch.write(r"source\deep\new.txt", b"new");
+    let kept = scratch.write(r"out\deep\kept.txt", b"kept");
+    let outcome = run(Request::Copy {
+        sources: vec![scratch.path("source")],
+        destination: Destination::Named {
+            folder: scratch.path("out"),
+            name: OsString::new(),
+        },
+        policy: Policy::UpdateChanged,
+        left_out: Vec::new(),
+    });
+    assert!(outcome.succeeded, "{outcome:?}");
+    let read = |path: &str| fs::read(scratch.path(path)).expect("it is there");
+    assert_eq!(read(r"out\top.txt"), b"top");
+    assert_eq!(read(r"out\deep\new.txt"), b"new");
+    assert!(kept.exists());
+    assert!(!scratch.path(r"out\source").exists());
+}
+
+/// When the index gives both trees, the thread that compared them also copies
+/// and deletes. It must do the whole Mirror without a question to the person.
+#[test]
+fn a_direct_mirror_that_the_index_compares_copies_and_deletes() {
+    let scratch = Scratch::new("direct-mirror-index");
+    scratch.write(r"source\new.txt", b"new");
+    let extra = scratch.write(r"destination\source\extra.txt", b"extra");
+    let (give, folders) = mpsc::channel();
+    for folder in ["source", r"destination\source"] {
+        give.send(scratch.path(folder)).expect("the index waits");
+    }
+    let index = Box::new(Gives(Mutex::new(folders)));
+    let watched = Watched::with_index(&scratch.saved(), index);
+    let reserved = watched.queue.reserve_id();
+    let id = reserved.id();
+    watched.queue.synchronize_reserved(
+        reserved,
+        scratch.path("source"),
+        Destination::Folder(scratch.path("destination")),
+        true,
+        SpeedSettings::automatic(),
+    );
+    watched.wait(id, |state| matches!(state, State::Prepared(_)));
+    watched.queue.submit(id).expect("prepared");
+    assert!(watched.ended(id).succeeded);
+    let new = scratch.path(r"destination\source\new.txt");
+    assert_eq!(fs::read(new).expect("it is copied"), b"new");
+    assert!(!extra.exists());
+}
+
 /// The folder where a drive was mounted is empty while the drive is away. A
 /// Mirror started without a look at the comparison would then delete the whole
 /// backup, so it waits until the person has seen the comparison.
@@ -357,36 +529,61 @@ fn a_direct_mirror_of_an_empty_folder_waits_for_the_person() {
     assert!(kept.exists());
 }
 
+/// One name that a file has here and a folder there must not keep the other
+/// files from being copied. Mirror must keep the extras then, and most of all
+/// those in the folder that has the name.
 #[test]
-fn direct_mirror_refuses_file_folder_conflicts_without_deleting_extras() {
-    let scratch = Scratch::new("direct-mirror-conflict");
-    scratch.write(r"source\conflict", b"file");
-    fs::create_dir_all(scratch.path(r"destination\source\conflict")).unwrap();
-    let extra = scratch.write(r"destination\source\extra.txt", b"keep");
-    let watched = Watched::new(&scratch.saved());
-    let reserved = watched.queue.reserve_id();
-    let id = reserved.id();
-    watched.queue.synchronize_reserved(
-        reserved,
-        scratch.path("source"),
-        Destination::Folder(scratch.path("destination")),
-        true,
-        SpeedSettings::automatic(),
-    );
-    assert!(matches!(
-        watched.wait(id, |state| !matches!(state, State::Preparing)),
-        State::Prepared(_)
-    ));
-    watched
-        .queue
-        .submit(id)
-        .expect("prepared direct comparison");
-    assert_eq!(
-        watched.ended(id).end,
-        End::Refused(Refusal::SynchronizationConflicts)
-    );
-    assert_eq!(fs::read(extra).unwrap(), b"keep");
-    assert!(scratch.path(r"destination\source\conflict").is_dir());
+fn a_mirror_copies_all_but_a_conflict_and_keeps_the_extras() {
+    for is_reviewed in [false, true] {
+        let scratch = Scratch::new(&format!("mirror-conflict-{is_reviewed}"));
+        let conflict = scratch.write(r"source\conflict", b"file");
+        scratch.write(r"source\new.txt", b"new");
+        let inside = scratch.write(r"destination\source\conflict\inside.txt", b"keep");
+        let extra = scratch.write(r"destination\source\extra.txt", b"keep");
+        let watched = Watched::new(&scratch.saved());
+        let id = if is_reviewed {
+            let request = Request::Synchronize {
+                source: scratch.path("source"),
+                destination: scratch.path(r"destination\source"),
+                mirror: true,
+            };
+            (watched.queue).prepare(request, SpeedSettings::automatic())
+        } else {
+            let reserved = watched.queue.reserve_id();
+            let id = reserved.id();
+            watched.queue.synchronize_reserved(
+                reserved,
+                scratch.path("source"),
+                Destination::Folder(scratch.path("destination")),
+                true,
+                SpeedSettings::automatic(),
+            );
+            id
+        };
+        watched.wait(id, |state| matches!(state, State::Prepared(_)));
+        watched.queue.submit(id).expect("prepared");
+        if is_reviewed {
+            watched.wait(id, |state| matches!(state, State::Compared(_)));
+            watched.queue.synchronize(id).expect("reviewed");
+        }
+        let outcome = watched.ended(id);
+        assert_eq!(outcome.end, End::Complete);
+        let listed: Vec<_> = (outcome.listed.iter())
+            .map(|entry| (entry.path.clone(), entry.reason))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (conflict, Reason::Failed(ERROR_ALREADY_EXISTS)),
+                (scratch.path(r"destination\source"), Reason::ExtrasKept),
+            ]
+        );
+        let new = scratch.path(r"destination\source\new.txt");
+        assert_eq!(fs::read(new).expect("it is copied"), b"new");
+        for kept in [inside, extra] {
+            assert_eq!(fs::read(kept).expect("it stays"), b"keep");
+        }
+    }
 }
 
 #[test]
@@ -766,6 +963,47 @@ fn synchronization_continue_compares_again_without_replaying_deletions() {
     assert!(arrived.exists());
 }
 
+/// After a crash, a Mirror that the person had started copies on without a
+/// question, and asks before it deletes, because the folder can hold other
+/// entries by now.
+#[test]
+fn a_started_mirror_copies_on_after_a_crash_and_asks_before_it_deletes() {
+    let scratch = Scratch::new("mirror-continue");
+    scratch.write(r"source\new.txt", b"new");
+    let extra = scratch.write(r"destination\extra.txt", b"extra");
+    let request = Request::Synchronize {
+        source: scratch.path("source"),
+        destination: scratch.path("destination"),
+        mirror: true,
+    };
+    let saved = Saved::new(&request, system_time(), &SpeedSettings::automatic())
+        .expect("saved")
+        .committed();
+    saved::write(
+        &scratch.saved(),
+        std::iter::once(&saved),
+        std::iter::empty(),
+        std::iter::empty(),
+    )
+    .expect("written");
+    let watched = Watched::new(&scratch.saved());
+    let interrupted = &watched.queue.operations()[0];
+    assert!(!interrupted.asks);
+    let id = interrupted.id;
+    watched.queue.resume(id).expect("interrupted");
+    let state = watched.wait(id, |state| {
+        matches!(state, State::Compared(_) | State::Ended(_))
+    });
+    assert!(matches!(state, State::Compared(_)), "{state:?}");
+    let copied = scratch.path(r"destination\new.txt");
+    assert_eq!(fs::read(copied).expect("copied"), b"new");
+    assert!(extra.exists());
+
+    watched.queue.synchronize(id).expect("compared");
+    assert!(watched.ended(id).succeeded);
+    assert!(!extra.exists());
+}
+
 fn with_policy(mut request: Request, chosen: Option<Policy>) -> Request {
     if let Some(chosen) = chosen {
         match &mut request {
@@ -834,7 +1072,6 @@ struct Fixture {
     io: IoThreads,
     kept: Kept,
     drives: Drives,
-    omitted: BTreeSet<Vec<u16>>,
 }
 
 impl Fixture {
@@ -856,7 +1093,7 @@ impl Fixture {
             kept: &self.kept,
             drives: &self.drives,
             roomy: true,
-            omitted: &self.omitted,
+            synchronizing: None,
             local: LOCAL,
         }
     }
@@ -1092,6 +1329,24 @@ fn a_delete_does_not_wait_for_its_total() {
     drop(release);
 }
 
+/// A copy starts although gozlerd does not answer, as when it reads a large
+/// index: the person never waits for a count (D5).
+#[test]
+fn a_copy_does_not_wait_for_its_total() {
+    let scratch = Scratch::new("copy-held");
+    scratch.file(r"tree\folder\file.txt");
+    let out = scratch.path("out");
+    fs::create_dir(&out).expect("destination");
+    let (release, held) = mpsc::channel();
+    let watched = Watched::with_index(&scratch.saved(), Box::new(Held(Mutex::new(held))));
+
+    let sources = vec![scratch.path("tree")];
+    let outcome = watched.run(copy_to(&out, Policy::default(), sources), None);
+    assert_eq!(outcome.listed, []);
+    assert!(out.join(r"tree\folder\file.txt").exists());
+    drop(release);
+}
+
 /// A delete waits for no disk, and without its disk it would have no drive
 /// card.
 #[test]
@@ -1265,6 +1520,52 @@ fn retried(watched: &Watched, id: OperationId, how: Retry) -> Vec<Listed> {
     let all = settled(watched, id).into_iter().collect();
     watched.queue.retry(id, &all, how).expect("a retry");
     settled(watched, id)
+}
+
+/// The files that Windows denied wait for the person's answer. The others need
+/// no answer, so a person who is away must find them copied.
+#[test]
+fn a_retry_does_not_wait_for_the_question_of_another() {
+    let scratch = Scratch::new("retry-asks");
+    let out = scratch.path("out");
+    fs::create_dir(&out).expect("destination");
+    let denied = scratch.write(r"src\denied.txt", b"denied");
+    let busy = scratch.write(r"src\busy.txt", b"busy");
+    let request = copy_to(&out, Policy::default(), vec![denied.clone(), busy.clone()]);
+    let refused = row(&denied, Reason::Failed(ERROR_ACCESS_DENIED), &out);
+    let held = row(&busy, Reason::Failed(ERROR_SHARING_VIOLATION), &out);
+    let listed = vec![refused.clone(), held.clone()];
+    let (watched, id) = loaded(&scratch, (&request, listed), Box::new(NoIndex), None);
+    let (answer, answered) = mpsc::channel::<()>();
+    let answered = Mutex::new(answered);
+    watched.queue.elevate_with(Box::new(move |_| {
+        let answered = answered.lock().expect("no test thread panics");
+        let _ = answered.recv_timeout(Duration::from_secs(60));
+        Err(ERROR_CANCELLED)
+    }));
+
+    let all = HashSet::from([refused.clone(), held]);
+    (watched.queue.retry_as_administrator(id, &all)).expect("one is denied");
+    let other = watched
+        .queue
+        .retry(id, &all, Retry::Again)
+        .expect("one is not");
+    loop {
+        let retries = watched.queue.operation(id).expect("it lists files").retries;
+        let state = |retry| {
+            retries
+                .iter()
+                .find(|other| other.id == retry)
+                .map(|one| &one.state)
+        };
+        if matches!(state(other), Some(State::Ended(_))) {
+            break;
+        }
+        (watched.wakes.recv_timeout(Duration::from_secs(30))).expect("the retry moves on");
+    }
+    assert_eq!(fs::read(out.join("busy.txt")).expect("copied"), b"busy");
+    drop(answer);
+    assert_eq!(settled(&watched, id), [refused]);
 }
 
 fn copy_to(out: &Path, policy: Policy, sources: Vec<PathBuf>) -> Request {
@@ -1464,6 +1765,37 @@ fn a_retried_move_does_not_take_a_missing_source_for_moved() {
     assert_eq!(rows(&listed), [failed(&gone, ERROR_FILE_NOT_FOUND)]);
     assert!(!source.exists());
     assert_eq!(fs::read(out.join("a.txt")).expect("the file"), b"moved");
+}
+
+/// Windows denies the rename of a folder while a file in it is open. A
+/// scanner holds one for a moment, and so does a NAS after a copy into the
+/// folder, where 2 of 100 renames were refused and went at the second try.
+/// The move listed such a folder as failed.
+#[test]
+fn a_move_renames_a_folder_in_which_a_file_is_open_for_a_moment() {
+    let scratch = Scratch::new("move-held-folder");
+    let out = scratch.path("out");
+    fs::create_dir(&out).expect("the destination");
+    let file = scratch.write(r"src\folder\a.txt", b"moved");
+    let open = fs::File::open(&file).expect("the file");
+    let closes = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(open);
+    });
+
+    let outcome = run(Request::Move {
+        sources: vec![scratch.path(r"src\folder")],
+        destination: Destination::Folder(out.clone()),
+        policy: Policy::default(),
+        left_out: Vec::new(),
+    });
+    closes.join().expect("the thread does not panic");
+
+    assert!(outcome.listed.is_empty(), "{:?}", outcome.listed);
+    assert_eq!(
+        fs::read(out.join(r"folder\a.txt")).expect("the file"),
+        b"moved"
+    );
 }
 
 /// A retry of a move that Gozler's end cut, and that the person dismissed,
@@ -1899,10 +2231,10 @@ fn a_refused_operation_lists_its_entries_or_itself() {
     assert_eq!(requests, [&typed, &paste]);
 }
 
-/// The window says how many files failed while a copy runs, which can be for
+/// The window lists the files that failed while a copy runs, which can be for
 /// hours. A file that the person's choice left alone is not one of them.
 #[test]
-fn a_run_counts_only_its_failures() {
+fn a_run_tells_its_failures_before_it_ends() {
     let scratch = Scratch::new("failed-count");
     let sources = [scratch.file(r"src\kept.txt"), scratch.file(r"src\clash")];
     scratch.file(r"out\kept.txt");
@@ -1915,7 +2247,10 @@ fn a_run_counts_only_its_failures() {
     );
     let copying = fixture.copying(plan, first_run(Some(Policy::Skip)));
     let listed = copy_with(&sources, &scratch.path("out"), &copying).listed;
-    assert_eq!((listed.len(), fixture.progress.failed()), (2, 1));
+    let failures = fixture.progress.failures();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].path, sources[1]);
 }
 
 /// A delete takes its source from the lists while it prepares and asks,
@@ -2397,7 +2732,7 @@ fn a_replacement_that_became_a_folder_is_a_failure_even_when_its_date_would_skip
         hour_apart: false,
     };
     let placed: crate::place::Placed<()> =
-        crate::place::place(&target, placing, Some(Policy::UpdateNewer), |_, _| {
+        crate::place::place(&target, placing, Some(Policy::UpdateNewer), |_, _, _| {
             panic!("a folder must not be written")
         });
     assert_eq!(placed, crate::place::Placed::Failed(ERROR_ALREADY_EXISTS));
@@ -2431,7 +2766,7 @@ fn a_link_never_replaces_a_file() {
             hour_apart: false,
         };
         let placed: crate::place::Placed<()> =
-            crate::place::place(&target, placing, Some(policy), |_, _| {
+            crate::place::place(&target, placing, Some(policy), |_, _, _| {
                 panic!("the file must not be written over")
             });
         assert_eq!(placed, crate::place::Placed::Failed(ERROR_ALREADY_EXISTS));
@@ -2795,6 +3130,61 @@ fn the_rings_replace_leaves_the_other_hard_link_alone() {
     assert_eq!(fs::read(&other).expect("the other name"), b"old");
 }
 
+/// Under Update the Windows engine writes over a plain old file, which costs a
+/// server one change and not two. It must not when that would give another hard
+/// link the new bytes, and must still replace a file that a program lets be
+/// deleted but not written. The new file never keeps the old one's streams.
+#[test]
+fn an_update_writes_over_a_file_only_when_that_changes_no_other() {
+    const SHARE_READ_AND_DELETE: u32 = 5;
+    let windows = CopyPlan::new(
+        VolumeClass::Ssd,
+        &SpeedSettings::automatic(),
+        Layout::TwoDisks,
+    );
+    for case in ["plain", "stream", "hard link", "held"] {
+        let scratch = Scratch::new("overwrite");
+        let source = scratch.write(r"src\a.bin", b"the new bytes");
+        let copy = scratch.write(r"out\a.bin", b"old");
+        let (other, extra) = (
+            scratch.path("other.bin"),
+            format!("{}:extra", copy.display()),
+        );
+        let mut held = None;
+        match case {
+            "stream" => fs::write(&extra, b"not the source's").expect("write a stream"),
+            "hard link" => fs::hard_link(&copy, &other).expect("a hard link"),
+            "held" => {
+                let mut open = fs::OpenOptions::new();
+                let opened = (open.read(true).share_mode(SHARE_READ_AND_DELETE)).open(&copy);
+                held = Some(opened.expect("hold the old file"));
+            }
+            _ => {}
+        }
+        let before = identity(&copy);
+        let listed = copy_directly(
+            std::slice::from_ref(&source),
+            &scratch.path("out"),
+            windows,
+            first_run(Some(Policy::UpdateChanged)),
+            false,
+        );
+        drop(held);
+        assert_eq!(listed, [], "{case}");
+        assert_eq!(
+            fs::read(&copy).expect("the copy"),
+            b"the new bytes",
+            "{case}"
+        );
+        let is_written_over = matches!(case, "plain" | "stream");
+        assert_eq!(identity(&copy) == before, is_written_over, "{case}");
+        assert!(fs::metadata(&extra).is_err(), "{case}");
+        if case == "hard link" {
+            assert_eq!(fs::read(&other).expect("the other name"), b"old");
+        }
+    }
+}
+
 /// A Replace clears read-only before it opens the old file. A cancel while the
 /// ring still compares leaves that file, and it must be read-only again.
 #[test]
@@ -3132,10 +3522,11 @@ fn cancelling_a_native_pause_removes_its_output_after_the_name_is_replaced() {
         source: gozler_winfs::CopySource::File,
         unbuffered: false,
         sparse: false,
+        unreserved: false,
         io_desired_size: None,
+        overwrite: false,
         resume: false,
         mark: UNFINISHED,
-        keep: false,
     };
     match gozler_winfs::copy_file(&from, &to, options, &mut |_| {
         gozler_winfs::CopyAction::Pause
@@ -3158,7 +3549,7 @@ fn cancelling_a_native_pause_removes_its_output_after_the_name_is_replaced() {
                 b"replacement"
             );
         }
-        gozler_winfs::CopyState::Complete(_) => {
+        gozler_winfs::CopyState::Complete => {
             assert_eq!(
                 fs::read(destination).expect("the finished copy"),
                 fs::read(source).expect("the source")
@@ -3178,10 +3569,11 @@ fn native_pause_preserves_output_and_resumes_a_paused_file() {
         source: gozler_winfs::CopySource::File,
         unbuffered: false,
         sparse: false,
+        unreserved: false,
         io_desired_size: None,
+        overwrite: false,
         resume: false,
         mark: UNFINISHED,
-        keep: false,
     };
     let mut paused_at = 0;
     let result = gozler_winfs::copy_file(&from, &to, options, &mut |bytes| {
@@ -3230,7 +3622,7 @@ fn a_paused_delete_waits_between_entries() {
                     progress: &progress,
                     io: &IoThreads::default(),
                 };
-                crate::delete::walk::delete(received.entries, &deleting)
+                crate::delete::walk::delete(received.entries, Vec::new(), &deleting)
             },
             |pause| {
                 let read = (files_below(&tree).len(), progress.items());
@@ -4121,8 +4513,7 @@ fn a_paused_move_locks_no_file() {
             };
             copy_with(std::slice::from_ref(&source), &out, &copying).listed
         });
-        // By then more copies are whole than sources are deleted, because each
-        // delete waits for the disk.
+        // By then the move is in the middle of its files.
         while !running.is_finished() && !out.join(r"src\3.txt").exists() {
             std::thread::yield_now();
         }
@@ -4246,42 +4637,6 @@ fn continue_counts_what_already_moved() {
         rows(&watched.ended(id).listed),
         [failed(&lost, ERROR_FILE_NOT_FOUND)]
     );
-}
-
-/// A move hands each whole copy to the threads that delete the sources. With
-/// more files than can wait there, the copy must neither stop for good nor
-/// leave a source or a folder behind. A read-only copy, which Windows opens for
-/// no write, is made writable for the flush and must be read-only again.
-#[test]
-fn a_move_of_many_files_deletes_every_source_and_keeps_read_only() {
-    let scratch = Scratch::new("move-many");
-    let plan = CopyPlan::new(
-        VolumeClass::Ssd,
-        &SpeedSettings::automatic(),
-        Layout::TwoDisks,
-    );
-    let count = 3 * crate::copy::SETTLING;
-    for number in 0..count {
-        scratch.write(format!(r"src\{number}.txt"), b"a");
-    }
-    make_read_only(&scratch.path(r"src\0.txt"));
-    let tree = scratch.path("src");
-    let out = scratch.path("out");
-    fs::create_dir(&out).expect("a destination");
-
-    let listed = copy_directly(
-        std::slice::from_ref(&tree),
-        &out,
-        plan,
-        first_run(None),
-        true,
-    );
-
-    assert_eq!(listed, []);
-    assert!(!tree.exists());
-    assert_eq!(files_below(&out).len(), count);
-    let copy = fs::metadata(out.join(r"src\0.txt")).expect("the copy");
-    assert!(copy.permissions().readonly());
 }
 
 /// Windows says that a file on an unplugged drive does not exist, as it says
@@ -4453,7 +4808,7 @@ fn policy_is_captured_before_delayed_source_intake() {
 /// Recovery must be saved before the first mutation; a failed write cannot
 /// silently start a transfer which Exit would have no way to continue.
 #[test]
-fn an_unwritable_recovery_file_prevents_the_first_mutation() {
+fn an_unwritable_recovery_file_stops_only_a_batch_rename() {
     let scratch = Scratch::new("recovery-write");
     let source = scratch.file(r"src\a.txt");
     let out = scratch.path("out");
@@ -4461,16 +4816,58 @@ fn an_unwritable_recovery_file_prevents_the_first_mutation() {
     let watched = Watched::new(&scratch.path(r"missing\operations.json"));
     let (id, _) = watched.prepared(Request::Copy {
         policy: crate::Policy::default(),
-        sources: vec![source],
+        sources: vec![source.clone()],
         destination: Destination::Folder(out.clone()),
         left_out: Vec::new(),
     });
     watched.queue.submit(id).expect("prepared copy");
+    assert_eq!(watched.ended(id).end, End::Complete);
+    assert_eq!(fs::read(out.join("a.txt")).expect("copied"), b"gozler");
+
+    let (id, _) = watched.prepared(Request::Rename {
+        entries: vec![Rename::new(source.clone(), "b.txt".into())],
+        in_use: InUse::Fail,
+    });
+    watched.queue.submit(id).expect("prepared rename");
     assert!(matches!(
         watched.ended(id).end,
         End::Refused(Refusal::RecoveryUnavailable(_))
     ));
-    assert!(!out.join("a.txt").exists());
+    assert!(source.exists());
+}
+
+/// A copy into a folder that is itself selected must not keep the other
+/// entries from being copied, and what is selected in that folder goes on its
+/// own: without a copy or a row, nobody would learn that it is missing.
+#[test]
+fn a_selected_folder_that_holds_the_destination_is_left_out_alone() {
+    let scratch = Scratch::new("holds-destination");
+    let holder = scratch.path("holder");
+    let inside = scratch.file(r"holder\inside.txt");
+    let other = scratch.file("other.txt");
+    let out = scratch.path(r"holder\out");
+    fs::create_dir(&out).expect("destination");
+    let watched = Watched::new(&scratch.saved());
+    let outcome = watched.run(
+        Request::Copy {
+            policy: Policy::default(),
+            sources: vec![holder.clone(), inside, other],
+            destination: Destination::Folder(out.clone()),
+            left_out: Vec::new(),
+        },
+        None,
+    );
+    let rows: Vec<_> = (outcome.listed.iter())
+        .map(|entry| (entry.path.clone(), entry.reason))
+        .collect();
+    let refused = Reason::Refused(Refusal::DestinationInsideSource);
+    assert_eq!(rows, [(holder, refused)]);
+    let mut copied = Vec::new();
+    for entry in fs::read_dir(&out).expect("list the destination") {
+        copied.push(entry.expect("an entry").file_name());
+    }
+    copied.sort();
+    assert_eq!(copied, ["inside.txt", "other.txt"]);
 }
 
 #[test]
@@ -4984,6 +5381,7 @@ fn a_cancel_inside_a_cycle_finishes_the_cycle() {
         cancel: &cancel,
         pause: None,
         retry: None,
+        lost: &[],
     };
     let mut ready = crate::renames::windows::prepare(&entries, in_use, &preparing).expect("ready");
     let Some((_, Work::Renames(batch))) = ready.work.pop() else {

@@ -538,10 +538,11 @@ mod measure {
             source: CopySource::File,
             unbuffered,
             sparse: false,
+            unreserved: false,
             io_desired_size,
+            overwrite: false,
             resume: false,
             mark: 0,
-            keep: false,
         };
         copy_file(&long(from), &long(to), options, &mut |_| {
             CopyAction::Continue

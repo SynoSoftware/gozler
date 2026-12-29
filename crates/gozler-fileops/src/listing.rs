@@ -1,6 +1,8 @@
 //! What the walks share: listing a folder (D4), which entries they enter,
 //! and paths built from a folder and a name.
 
+use std::collections::HashMap;
+
 use gozler_core::layout::{FolderEntry, walk_full_listing_buffer};
 use gozler_winfs::Entry;
 
@@ -15,6 +17,10 @@ pub(crate) const FILES_PER_ITEM: usize = 256;
 pub(crate) const LISTING_WORDS: usize = 64 * 1024 / 8;
 
 pub(crate) const BACKSLASH: u16 = b'\\' as u16;
+
+/// The entries of folders as a copy listed them, by the full path of each
+/// folder. A folder is here only when its whole listing is.
+pub(crate) type Listings = HashMap<Vec<u16>, Vec<FolderEntry>>;
 
 /// Lists `folder` into `page` and gives each entry to `each`, or
 /// `ERROR_INVALID_DATA` for an entry whose name a relative open cannot take.
@@ -75,8 +81,19 @@ pub(crate) fn read_names(
     page: &mut [u64],
     stopped: impl Fn() -> bool,
 ) -> Result<Names, u32> {
+    read_names_with(folder, page, stopped, |_| ())
+}
+
+/// [`read_names`], which also gives `met` each entry as [`list`] gives it.
+pub(crate) fn read_names_with(
+    folder: &Entry,
+    page: &mut [u64],
+    stopped: impl Fn() -> bool,
+    mut met: impl FnMut(&Result<FolderEntry, u32>),
+) -> Result<Names, u32> {
     let mut names = Names::default();
     list(folder, page, stopped, |listed| {
+        met(&listed);
         // A name a relative open cannot take is not one a copy could take.
         if let Ok(listed) = listed {
             let found = Found {

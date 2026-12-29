@@ -72,6 +72,11 @@ pub(crate) struct Saved {
     left_out: Vec<SavedLeftOut>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mirror: Option<bool>,
+    /// The person started this synchronization, so Continue goes on without a
+    /// look at its comparison. No key: it was only being compared, or was saved
+    /// before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    committed: Option<bool>,
     /// When the operation first ran, as a `FILETIME`, kept across Continue.
     /// No key: saved before it was recorded, so Continue finds no file
     /// unfinished.
@@ -121,6 +126,7 @@ enum SavedInUse {
 pub(crate) struct Restored {
     pub(crate) request: Request,
     pub(crate) started: Option<i64>,
+    pub(crate) committed: bool,
     pub(crate) settings: SpeedSettings,
 }
 
@@ -167,6 +173,14 @@ impl Saved {
         Some(saved)
     }
 
+    /// This synchronization, which the person started.
+    pub(crate) fn committed(self) -> Saved {
+        Saved {
+            committed: Some(true),
+            ..self
+        }
+    }
+
     /// What an operation is without its start and its selected entries, left
     /// out or not, of which it can have 100,000; only a synchronization,
     /// which has one, has it here. `None` for a new folder.
@@ -188,6 +202,7 @@ impl Saved {
             choice: None,
             left_out: Vec::new(),
             mirror: None,
+            committed: None,
             started: None,
             renames: Vec::new(),
             in_use: None,
@@ -319,6 +334,7 @@ impl Saved {
         Some(Restored {
             request,
             started: self.started,
+            committed: self.committed.unwrap_or_default(),
             settings,
         })
     }

@@ -1,17 +1,18 @@
 //! What gozlerd's index says of the selected folders: prepare's totals,
-//! because the person never waits for a walk that counts (D5), and how the
-//! files compare with the destination's. For a total
-//! gozlerd answers for a folder only where its index holds everything the
-//! disk holds below it: on a live volume, with every size known, and with
-//! Include settings that keep every entry there. Anywhere else the operation
-//! has no total.
+//! because the person never waits for a walk that counts (D5), how the
+//! files compare with the destination's, and what a synchronization need not
+//! list on the disk. For a total gozlerd answers for a folder only where its
+//! index holds everything the disk holds below it: on a live volume, with
+//! every size known, and with Include settings that keep every entry there.
+//! Anywhere else the operation has no total.
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use gozler_core::proto::{
-    CompareRequest, Compared, DaemonStatus, QueryResults, Returns, Rows, SearchRequest,
-    VolumeStatus, Want,
+    CompareRequest, Compared, DaemonStatus, QueryResults, Returns, Rows, SearchRequest, TreeFolder,
+    TreeRequest, VolumeStatus, Want,
 };
 use gozler_core::query::{Clause, Kind, ParsedQuery, Term, Test};
 use gozler_core::types::SortSpec;
@@ -24,8 +25,13 @@ pub(crate) trait Index: Send + Sync {
     /// The items and bytes below each of `folders`, in their order, without
     /// what its links lead to. `None` for a folder for which gozlerd cannot
     /// answer exactly, and for the root of a volume. Stops waiting for
-    /// gozlerd once `cancel` is set.
-    fn below(&self, folders: &[&Identity], cancel: &Arc<AtomicBool>) -> Vec<Option<Total>>;
+    /// gozlerd once `cancel` is set, and at `until`.
+    fn below(
+        &self,
+        folders: &[&Identity],
+        cancel: &Arc<AtomicBool>,
+        until: Option<Instant>,
+    ) -> Vec<Option<Total>>;
 
     /// Where the largest files are: for each of `folders`, in their order,
     /// the paths of its files of at least `from` bytes, at most [`LARGEST`],
@@ -41,15 +47,36 @@ pub(crate) trait Index: Send + Sync {
     /// How the entries of `request` compare with the folder they would go
     /// into, in their order, or `None` when gozlerd gives no answer, as one
     /// older than the request does not. Stops waiting for gozlerd once
-    /// `cancel` is set. An index that is not gozlerd compares nothing.
+    /// `cancel` is set, and at `until`. An index that is not gozlerd compares
+    /// nothing.
     fn compare(
         &self,
         _request: CompareRequest,
         _cancel: &Arc<AtomicBool>,
+        _until: Option<Instant>,
     ) -> Option<Vec<Option<Compared>>> {
         None
     }
+
+    /// Hands `folder` each folder in the tree of `request` that gozlerd
+    /// vouches for, as it comes. The caller lists every other folder of the
+    /// tree itself. Returns whether gozlerd gave all of them. Stops waiting for
+    /// it once `cancel` is set, and at `until` when no folder came by then. An
+    /// index that is not gozlerd vouches for none.
+    fn tree(
+        &self,
+        _request: TreeRequest,
+        _cancel: &Arc<AtomicBool>,
+        _until: Option<Instant>,
+        _folder: &mut dyn FnMut(TreeFolder),
+    ) -> bool {
+        false
+    }
 }
+
+/// How long an operation does nothing but wait for gozlerd, which answers in
+/// milliseconds unless the PC is busy. The work starts without a later answer.
+pub(crate) const PATIENCE: Duration = Duration::from_millis(50);
 
 /// The most files that [`Index::largest`] names for a folder.
 pub(crate) const LARGEST: u32 = 256;
@@ -166,9 +193,12 @@ mod gozlerd {
     use std::collections::{BTreeMap, HashMap};
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
+    use std::time::Instant;
 
     use gozler_client::{CancelToken, Client, ClientError};
-    use gozler_core::proto::{CompareRequest, Compared, PIPE_NAME, Returns, Rows, SearchRequest};
+    use gozler_core::proto::{
+        CompareRequest, Compared, PIPE_NAME, Returns, Rows, SearchRequest, TreeFolder, TreeRequest,
+    };
     use gozler_core::query::{Clause, Kind, ParsedQuery, SizeRange, Term, Test};
     use gozler_core::types::{SortDir, SortKey, SortSpec};
 
@@ -183,12 +213,19 @@ mod gozlerd {
     pub(crate) struct Gozlerd;
 
     impl Index for Gozlerd {
-        fn below(&self, folders: &[&Identity], cancel: &Arc<AtomicBool>) -> Vec<Option<Total>> {
+        fn below(
+            &self,
+            folders: &[&Identity],
+            cancel: &Arc<AtomicBool>,
+            until: Option<Instant>,
+        ) -> Vec<Option<Total>> {
             let mut totals = vec![None; folders.len()];
-            if folders.is_empty() {
+            // Prepare waits for the answer, which takes gozlerd longer than a
+            // share takes to open a folder.
+            if !folders.iter().any(|folder| folder.is_local()) {
                 return totals;
             }
-            let cancel = CancelToken::from(Arc::clone(cancel));
+            let cancel = token(cancel, until);
             let Ok(mut client) = Client::connect(PIPE_NAME, true, cancel) else {
                 return totals;
             };
@@ -223,6 +260,9 @@ mod gozlerd {
         }
 
         fn largest(&self, folders: &[&Identity], from: u64, cancel: &Arc<AtomicBool>) -> Largest {
+            if !folders.iter().any(|folder| folder.is_local()) {
+                return Largest::none(folders.len(), false);
+            }
             let cancel = CancelToken::from(Arc::clone(cancel));
             let mut client = match Client::connect(PIPE_NAME, true, cancel) {
                 Ok(client) => client,
@@ -311,10 +351,32 @@ mod gozlerd {
             &self,
             request: CompareRequest,
             cancel: &Arc<AtomicBool>,
+            until: Option<Instant>,
         ) -> Option<Vec<Option<Compared>>> {
-            let cancel = CancelToken::from(Arc::clone(cancel));
+            let cancel = token(cancel, until);
             let mut client = Client::connect(PIPE_NAME, true, cancel).ok()?;
             client.compare(request).ok()
+        }
+
+        fn tree(
+            &self,
+            request: TreeRequest,
+            cancel: &Arc<AtomicBool>,
+            until: Option<Instant>,
+            folder: &mut dyn FnMut(TreeFolder),
+        ) -> bool {
+            // A failure ends the answer early, as the end of the reading does,
+            // and the disk has the other folders.
+            Client::connect(PIPE_NAME, true, token(cancel, until))
+                .is_ok_and(|mut client| client.tree(request, folder).is_ok())
+        }
+    }
+
+    fn token(cancel: &Arc<AtomicBool>, until: Option<Instant>) -> CancelToken {
+        let token = CancelToken::from(Arc::clone(cancel));
+        match until {
+            Some(until) => token.until(until),
+            None => token,
         }
     }
 
@@ -325,17 +387,18 @@ mod gozlerd {
 
     /// Each entry's total: the entry, and everything below a folder that
     /// the walks enter. `None` for such a folder when `index` cannot answer
-    /// for it.
+    /// for it before `until`.
     pub(crate) fn totals(
         entries: &[&Selected],
         index: &dyn Index,
         cancel: &Arc<AtomicBool>,
+        until: Instant,
     ) -> Vec<Option<Total>> {
         let folders: Vec<&Identity> = (entries.iter())
             .filter(|entry| entered(entry))
             .map(|entry| &entry.identity)
             .collect();
-        let mut below = index.below(&folders, cancel).into_iter();
+        let mut below = index.below(&folders, cancel, Some(until)).into_iter();
         (entries.iter())
             .map(|&entry| {
                 if entered(entry) {
@@ -345,44 +408,72 @@ mod gozlerd {
                         bytes: below.bytes,
                     })
                 } else {
-                    // A link is copied or deleted as a link, without its
-                    // target's bytes.
-                    let bytes = if entry.folder() { 0 } else { entry.stat.size };
+                    let bytes = own_bytes(entry);
                     Some(Total { items: 1, bytes })
                 }
             })
             .collect()
     }
 
-    /// A delete's total, which gozlerd gives while the delete already runs,
-    /// because a total that is only shown never delays the work.
+    /// The bytes of an entry that the walks do not enter. A link is copied or
+    /// deleted as a link, without its target's bytes.
+    fn own_bytes(entry: &Selected) -> u64 {
+        if entry.folder() { 0 } else { entry.stat.size }
+    }
+
+    /// The total of an operation, which gozlerd gives while the operation
+    /// already runs, because a total that is only shown never delays the work.
     pub(crate) struct Counting {
         folders: Vec<Identity>,
-        /// Each selected entry, and each one that no longer exists, which
-        /// the run counts as deleted.
-        selected: u64,
+        /// The selected entries, and the bytes of those that are not entered.
+        selected: Total,
+        /// Not for a delete, whose progress counts entries.
+        counts_bytes: bool,
     }
 
     impl Counting {
-        pub(crate) fn of(entries: &[Selected], missing: u64) -> Counting {
+        /// Of a delete of `entries`. The run counts each of the `missing`,
+        /// selected entries that no longer exist, as deleted.
+        pub(crate) fn of_delete(entries: &[Selected], missing: u64) -> Counting {
             Counting {
-                folders: (entries.iter())
-                    .filter(|entry| entered(entry))
-                    .map(|entry| entry.identity.clone())
-                    .collect(),
-                selected: entries.len() as u64 + missing,
+                counts_bytes: false,
+                ..Counting::of_transfer(entries.iter(), missing)
             }
         }
 
-        /// The entries the delete covers. A delete copies no bytes, so its
-        /// progress counts entries.
+        /// Of a copy or a move that copies `entries`, and renames, or finds
+        /// gone, `others`.
+        pub(crate) fn of_transfer<'a>(
+            entries: impl Iterator<Item = &'a Selected>,
+            others: u64,
+        ) -> Counting {
+            let mut counting = Counting {
+                folders: Vec::new(),
+                selected: Total {
+                    items: others,
+                    bytes: 0,
+                },
+                counts_bytes: true,
+            };
+            for entry in entries {
+                counting.selected.items += 1;
+                if entered(entry) {
+                    counting.folders.push(entry.identity.clone());
+                } else {
+                    counting.selected.bytes += own_bytes(entry);
+                }
+            }
+            counting
+        }
+
         pub(crate) fn total(&self, index: &dyn Index, cancel: &Arc<AtomicBool>) -> Option<Total> {
             let folders: Vec<&Identity> = self.folders.iter().collect();
-            let below = index.below(&folders, cancel);
+            let below = index.below(&folders, cancel, None);
             let below = below.into_iter().sum::<Option<Total>>()?;
+            let bytes = self.selected.bytes + below.bytes;
             Some(Total {
-                items: self.selected + below.items,
-                bytes: 0,
+                items: self.selected.items + below.items,
+                bytes: if self.counts_bytes { bytes } else { 0 },
             })
         }
     }

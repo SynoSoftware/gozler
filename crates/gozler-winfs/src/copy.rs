@@ -10,22 +10,22 @@ use core::mem::{ManuallyDrop, size_of, zeroed};
 use core::ptr;
 
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER,
-    ERROR_PATH_NOT_FOUND, ERROR_REQUEST_PAUSED, GetLastError, HANDLE, NO_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_PATH_NOT_FOUND, ERROR_REQUEST_PAUSED,
+    GetLastError, NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    COPY_FILE_COPY_SYMLINK, COPY_FILE_DIRECTORY, COPY_FILE_ENABLE_SPARSE_COPY,
-    COPY_FILE_FAIL_IF_EXISTS, COPY_FILE_NO_BUFFERING, COPY_FILE_OPEN_AND_COPY_REPARSE_POINT,
-    COPY_FILE_RESUME_FROM_PAUSE, COPYFILE2_CALLBACK_CHUNK_FINISHED,
-    COPYFILE2_CALLBACK_STREAM_STARTED, COPYFILE2_EXTENDED_PARAMETERS,
-    COPYFILE2_EXTENDED_PARAMETERS_V2, COPYFILE2_MESSAGE, COPYFILE2_MESSAGE_ACTION,
-    COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE, COPYFILE2_PROGRESS_PAUSE, CopyFile2,
-    CreateDirectoryExW, CreateDirectoryW, CreateSymbolicLinkW, GetCompressedFileSizeW,
-    GetDiskFreeSpaceExW, GetFileAttributesExW, GetFileExInfoStandard, INVALID_FILE_SIZE,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW, SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE,
-    SYMBOLIC_LINK_FLAG_DIRECTORY, SetFileAttributesW, WIN32_FILE_ATTRIBUTE_DATA,
+    COPY_FILE_COPY_SYMLINK, COPY_FILE_DIRECTORY, COPY_FILE_DISABLE_PRE_ALLOCATION,
+    COPY_FILE_DONT_REQUEST_DEST_WRITE_DAC, COPY_FILE_ENABLE_SPARSE_COPY, COPY_FILE_FAIL_IF_EXISTS,
+    COPY_FILE_NO_BUFFERING, COPY_FILE_OPEN_AND_COPY_REPARSE_POINT, COPY_FILE_RESUME_FROM_PAUSE,
+    COPYFILE2_CALLBACK_CHUNK_FINISHED, COPYFILE2_CALLBACK_STREAM_STARTED,
+    COPYFILE2_EXTENDED_PARAMETERS, COPYFILE2_EXTENDED_PARAMETERS_V2, COPYFILE2_MESSAGE,
+    COPYFILE2_MESSAGE_ACTION, COPYFILE2_PROGRESS_CANCEL, COPYFILE2_PROGRESS_CONTINUE,
+    COPYFILE2_PROGRESS_PAUSE, CopyFile2, CreateDirectoryExW, CreateDirectoryW, CreateSymbolicLinkW,
+    GetCompressedFileSizeW, GetDiskFreeSpaceExW, GetFileAttributesExW, GetFileExInfoStandard,
+    INVALID_FILE_SIZE, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, SYMBOLIC_LINK_FLAG_DIRECTORY, SetFileAttributesW,
+    WIN32_FILE_ATTRIBUTE_DATA,
 };
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::entry::{Access, Entry};
 use crate::error::{WinError, last_error};
@@ -60,18 +60,23 @@ pub struct CopyOptions {
     /// `COPY_FILE_ENABLE_SPARSE_COPY`, which only Windows build 22621 and
     /// later knows.
     pub sparse: bool,
+    /// `COPY_FILE_DISABLE_PRE_ALLOCATION`, which only Windows build 19041 and
+    /// later knows.
+    pub unreserved: bool,
     /// `COPYFILE2_EXTENDED_PARAMETERS_V2::ioDesiredSize` in bytes, which
     /// only Windows build 22621 and later knows; `None` leaves the size to
     /// `CopyFile2`.
     pub io_desired_size: Option<u32>,
+    /// Writes over a file at the destination, which keeps its permissions, and
+    /// creates one where none is. A symbolic link there is itself written
+    /// over, never the file that it leads to. Only for [`CopySource::File`]
+    /// with a source that is no reparse point.
+    pub overwrite: bool,
     /// Resumes only the restart header left by an earlier paused call.
     pub resume: bool,
     /// The last write time that [`CopyAction::Mark`] and
     /// [`CopyAction::Pause`] give the destination until the copy ends.
     pub mark: i64,
-    /// Gives a whole copy back open ([`CopyState::Complete`]), so that waiting
-    /// for the disk ([`Entry::flush`]) needs no open of its own.
-    pub keep: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,9 +90,7 @@ pub enum CopyAction {
 }
 
 pub enum CopyState {
-    /// With [`CopyOptions::keep`], the copy's own handle, which can write and
-    /// lets nobody else open the copy. `None` when Windows did not give it.
-    Complete(Option<Entry>),
+    Complete,
     /// Owns the actual destination even if its name changes while paused.
     Paused(Entry),
 }
@@ -96,8 +99,6 @@ struct Progress<'a> {
     callback: &'a mut dyn FnMut(u64) -> CopyAction,
     /// Paused.
     destination: Option<Entry>,
-    keep: bool,
-    kept: Option<Entry>,
     capture_error: Option<WinError>,
     mark: i64,
     /// The destination has the mark, which each further stream and a resumed
@@ -106,18 +107,26 @@ struct Progress<'a> {
     marked: bool,
 }
 
-/// Copies `from` to `to`, which must not exist unless `options.resume`
-/// names a previous paused copy. `progress` receives bytes copied so far,
-/// including alternate streams. Cancel returns `ERROR_REQUEST_ABORTED`
-/// after deleting partial output; Pause retains the destination after writing
-/// its restart header, or reports Complete if the copy already finished.
+/// Copies `from` to `to`, which must not exist unless `options.overwrite`
+/// allows it or `options.resume` names a previous paused copy. `progress`
+/// receives bytes copied so far, including alternate streams. Cancel returns
+/// `ERROR_REQUEST_ABORTED` after deleting partial output; Pause retains the
+/// destination after writing its restart header, or reports Complete if the
+/// copy already finished.
 pub fn copy_file(
     from: &[u16],
     to: &[u16],
     options: CopyOptions,
     progress: &mut dyn FnMut(u64) -> CopyAction,
 ) -> Result<CopyState, WinError> {
-    let mut flags = COPY_FILE_FAIL_IF_EXISTS;
+    let mut flags = if options.overwrite {
+        COPY_FILE_COPY_SYMLINK
+    } else {
+        COPY_FILE_FAIL_IF_EXISTS
+    };
+    // The copy sets no permissions, and a small file is faster without the
+    // right to (docs/BENCHMARKS.md, "Two flags of the copy").
+    flags |= COPY_FILE_DONT_REQUEST_DEST_WRITE_DAC;
     if options.resume {
         flags |= COPY_FILE_RESUME_FROM_PAUSE;
     }
@@ -142,12 +151,13 @@ pub fn copy_file(
     if options.sparse {
         flags |= COPY_FILE_ENABLE_SPARSE_COPY;
     }
+    if options.unreserved {
+        flags |= COPY_FILE_DISABLE_PRE_ALLOCATION;
+    }
     let (from, to) = (nul(from), nul(to));
     let mut progress = Progress {
         callback: progress,
         destination: None,
-        keep: options.keep,
-        kept: None,
         capture_error: None,
         mark: options.mark,
         marked: options.resume,
@@ -200,7 +210,7 @@ pub fn copy_file(
             context: "CopyFile2",
         });
     }
-    Ok(CopyState::Complete(progress.kept))
+    Ok(CopyState::Complete)
 }
 
 unsafe extern "system" fn on_progress(
@@ -220,11 +230,6 @@ unsafe extern "system" fn on_progress(
             let started = message.Info.StreamStarted;
             if progress.marked {
                 mark(&borrowed(started.hDestinationFile), progress.mark);
-            }
-            // The first stream is the file's own data; each other one has a
-            // handle of its own.
-            if progress.keep && started.dwStreamNumber == 1 {
-                progress.kept = duplicate(started.hDestinationFile);
             }
         }
         if message.Type != COPYFILE2_CALLBACK_CHUNK_FINISHED {
@@ -256,28 +261,6 @@ unsafe extern "system" fn on_progress(
             }
         }
     }
-}
-
-/// # Safety
-///
-/// `handle` is live.
-unsafe fn duplicate(handle: HANDLE) -> Option<Entry> {
-    let mut kept = ptr::null_mut();
-    // SAFETY: the pseudo-handle of this process is always valid, `handle` is
-    // live, and `kept` receives a handle that `Entry` then owns.
-    let ok = unsafe {
-        let process = GetCurrentProcess();
-        DuplicateHandle(
-            process,
-            handle,
-            process,
-            &mut kept,
-            0,
-            0,
-            DUPLICATE_SAME_ACCESS,
-        )
-    };
-    (ok != 0).then(|| Entry(FileHandle(kept)))
 }
 
 fn mark(destination: &Entry, last_write: i64) {

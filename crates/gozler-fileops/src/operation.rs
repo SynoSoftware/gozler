@@ -191,6 +191,10 @@ pub struct Operation {
     /// It ended before the queue opened, which loaded it with what it still
     /// lists.
     pub restored: bool,
+    /// Whether Continue first shows the person what a synchronization would
+    /// change: one that waits at its comparison, or that was cut before the
+    /// person started it.
+    pub asks: bool,
     /// Whether Edit can change it: a copy or a move that never started. It
     /// stays so while the dialog is open, until it is cancelled.
     pub editable: bool,
@@ -424,9 +428,9 @@ pub struct Running {
     /// once.
     pub passed: u64,
     /// The entries listed so far whose reason is a failure
-    /// ([`Reason::is_failure`]). The entries themselves come with the
-    /// [`Outcome`].
-    pub failed: u64,
+    /// ([`Reason::is_failure`]), in the order they failed. The [`Outcome`]
+    /// lists them again, with those that were only left alone.
+    pub failures: Arc<Vec<Arc<Listed>>>,
     /// Prepare's total.
     pub total: Option<Total>,
     /// It moves no bytes: a move whose every entry is renamed on one
@@ -594,6 +598,7 @@ pub enum Refusal {
     SynchronizationRootsOverlap,
     #[error("the folders changed since comparison")]
     SynchronizationChanged,
+    /// Only in results that an earlier version saved.
     #[error("file and folder names conflict between the synchronization roots")]
     SynchronizationConflicts,
     #[error("the folders cannot be compared: Windows error {0}")]
@@ -728,6 +733,8 @@ pub enum Reason {
     NoSpace,
     /// The dialog showed that the entry does not fit, so the person knows.
     LeftOut(NoFit),
+    /// The entry is a link, and the destination's file system holds none.
+    LinkUnsupported,
     /// The operation was refused.
     Refused(Refusal),
     /// The choice left the entry alone because of what the destination
@@ -765,6 +772,7 @@ impl Reason {
             | Reason::Refused(_) => false,
             Reason::SynchronizationChanged
             | Reason::Failed(_)
+            | Reason::LinkUnsupported
             | Reason::Skipped(_)
             | Reason::SourceKept
             | Reason::SourceChanged => true,
@@ -897,7 +905,9 @@ pub(crate) struct Progress {
     /// Counted in `items`, although an earlier run of the operation counted
     /// them already.
     known: AtomicU64,
-    failed: AtomicU64,
+    /// [`Running::failures`]. A snapshot takes only the outer [`Arc`], so the
+    /// lock is never held for the length of the list.
+    failures: Mutex<Arc<Vec<Arc<Listed>>>>,
     /// Every entry that a run listed, failed or not.
     listed: AtomicU64,
     /// The sizes of the files started, which the drive's free space lacks
@@ -956,14 +966,12 @@ struct PauseState {
     manual: bool,
     yielded: bool,
     active: HashMap<std::thread::ThreadId, bool>,
-    /// How many [`Unfinished`] there are.
-    unfinished: usize,
     quiet: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl PauseState {
     fn is_quiet(&self) -> bool {
-        self.yielded && self.unfinished == 0 && !self.active.values().any(|&active| active)
+        self.yielded && !self.active.values().any(|&active| active)
     }
 
     fn take_quiet(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
@@ -990,31 +998,7 @@ impl Drop for Activity<'_> {
     }
 }
 
-/// Work that goes on during a pause until it is done, and that the priority
-/// gate waits for.
-pub(crate) struct Unfinished<'a>(&'a Pause);
-
-impl Drop for Unfinished<'_> {
-    fn drop(&mut self) {
-        self.0.beat();
-        let mut state = self.0.state.lock().expect("no engine thread panics");
-        state.unfinished -= 1;
-        let quiet = state.take_quiet();
-        drop(state);
-        if let Some(quiet) = quiet {
-            quiet();
-        }
-    }
-}
-
 impl Pause {
-    /// Called by an active thread, so the gate cannot be quiet before.
-    pub(crate) fn unfinished(&self) -> Unfinished<'_> {
-        let mut state = self.state.lock().expect("no engine thread panics");
-        state.unfinished += 1;
-        Unfinished(self)
-    }
-
     /// An engine thread finished a block, a chunk or an entry.
     pub(crate) fn beat(&self) {
         self.beats.fetch_add(1, Ordering::Relaxed);
@@ -1240,11 +1224,13 @@ impl Progress {
         (self.started.load(Ordering::Relaxed)).saturating_add(self.passed())
     }
 
-    /// Puts `entry` in `entries`, a run's list, and counts it when it
-    /// failed, as [`Running::failed`].
+    /// Puts `entry` in `entries`, a run's list, and in
+    /// [`Running::failures`] when it failed.
     pub(crate) fn list(&self, entries: &mut Vec<Listed>, entry: Listed) {
         if entry.reason.is_failure() {
-            self.failed.fetch_add(1, Ordering::Relaxed);
+            let failure = Arc::new(entry.clone());
+            let mut failures = self.failures.lock().expect("no engine thread panics");
+            Arc::make_mut(&mut failures).push(failure);
         }
         self.listed.fetch_add(1, Ordering::Relaxed);
         entries.push(entry);
@@ -1327,8 +1313,8 @@ impl Progress {
         self.passed.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn failed(&self) -> u64 {
-        self.failed.load(Ordering::Relaxed)
+    pub(crate) fn failures(&self) -> Arc<Vec<Arc<Listed>>> {
+        Arc::clone(&self.failures.lock().expect("no engine thread panics"))
     }
 }
 

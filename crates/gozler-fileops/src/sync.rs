@@ -1,5 +1,7 @@
-//! A synchronization compares complete trees before committing changes. The
-//! queue retains the reviewed intent; the window reads individual preview rows.
+//! A synchronization that the person reviews compares complete trees before it
+//! changes anything. The queue retains the reviewed intent; the window reads
+//! individual preview rows. One that nobody reviews copies as it compares
+//! (`prepare::Update`).
 
 #[cfg(windows)]
 pub(crate) mod windows;
@@ -62,7 +64,8 @@ impl Comparison {
         &self.by_action[action as usize]
     }
 
-    /// A comparison with conflicts cannot be synchronized.
+    /// A synchronization leaves conflicts as they are, and Mirror then keeps the
+    /// extras.
     pub fn has_conflicts(&self) -> bool {
         !self.with_action(SyncAction::Conflict).is_empty()
     }

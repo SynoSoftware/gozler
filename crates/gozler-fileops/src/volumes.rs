@@ -18,6 +18,10 @@ pub(crate) enum VolumeClass {
     /// A local volume that does not say whether it seeks, as behind some USB
     /// adapters.
     Unknown,
+    /// [`VolumeClass::Unknown`] on a USB bulk-only device. No copy tests
+    /// whether it seeks, because it serves one large file at a time either
+    /// way.
+    UnknownUsb,
     /// A network share, by its path. Its seek penalty cannot be read.
     Share,
 }
@@ -27,6 +31,7 @@ impl VolumeClass {
     /// command at a time is a bulk-only device.
     pub(crate) fn of_local(seek_penalty: Option<bool>, usb_bulk_only: bool) -> VolumeClass {
         match seek_penalty {
+            None if usb_bulk_only => VolumeClass::UnknownUsb,
             None => VolumeClass::Unknown,
             Some(true) => VolumeClass::HardDisk,
             Some(false) if usb_bulk_only => VolumeClass::Usb,
@@ -37,12 +42,17 @@ impl VolumeClass {
     /// Whether its number of files at once is only where a copy starts to
     /// search for the fastest one ([`crate::at_once`]).
     pub(crate) fn is_searched(self) -> bool {
-        matches!(self, VolumeClass::Unknown | VolumeClass::Share)
+        self.is_unknown() || self == VolumeClass::Share
     }
 
     /// Whether it is a local volume that seeks, or may.
     pub(crate) fn may_seek(self) -> bool {
-        matches!(self, VolumeClass::HardDisk | VolumeClass::Unknown)
+        self.is_unknown() || self == VolumeClass::HardDisk
+    }
+
+    /// Whether it is a local volume that does not say whether it seeks.
+    pub(crate) fn is_unknown(self) -> bool {
+        matches!(self, VolumeClass::Unknown | VolumeClass::UnknownUsb)
     }
 }
 
@@ -128,9 +138,6 @@ pub(crate) struct CopyPlan {
     pub(crate) searches: bool,
     /// Whether an end is a share, where the round trips of many files overlap.
     pub(crate) has_share: bool,
-    /// How many threads of a move wait at once until the destination has a
-    /// copy.
-    pub(crate) flushes: usize,
     /// From this size a file is copied unbuffered; `None` on a share, where
     /// every file is buffered so the round trips of one file overlap
     /// another's.
@@ -146,6 +153,20 @@ pub(crate) struct CopyPlan {
     /// reads from there read ahead, and AngelCOPY measured its ring 30 times
     /// slower between shares.
     pub(crate) ring: Option<RingPlan>,
+    /// The ends of unknown kind that a copy tests ([`CopyPlan::tested`]);
+    /// `None` when each end says what it is, or the plan is cautious anyway.
+    pub(crate) untested: Option<Untested>,
+}
+
+/// The local ends of a pair that do not say whether they seek, and what the
+/// plan gives large files when a copy finds that none of them does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Untested {
+    pub(crate) source: bool,
+    pub(crate) destination: bool,
+    large_from: u64,
+    large_lane: usize,
+    unbuffered_from: Option<u64>,
 }
 
 /// The pieces of a copy within one disk that seeks, or may: the disk jumps
@@ -163,23 +184,12 @@ pub(crate) fn even_piece(size: u64, most: u32) -> u32 {
     u32::try_from(piece.max(STEP)).expect("a piece is at most `most`, a u32")
 }
 
-/// The most threads of a move that wait for a local disk at once. On an NVMe
-/// SSD, 16 took five times as long for each file as 4.
-const SETTLERS: usize = 4;
+/// Between SSDs a smaller file is copied through Windows' cache, which returns
+/// while the SSD still writes. Unbuffered, a few such files took many times as
+/// long as robocopy's buffered copy.
+const SSD_UNBUFFERED_FROM: u64 = 256 * 1024 * 1024;
 
 impl CopyPlan {
-    /// How many threads of a move wait until the disk has a copy, at most
-    /// [`CopyPlan::flushes`] of them at once, and then delete its source. On a
-    /// share the wait and the delete are round trips, so they overlap as its
-    /// copies do.
-    pub(crate) fn settlers(&self) -> usize {
-        if self.has_share {
-            self.workers
-        } else {
-            self.workers.min(SETTLERS)
-        }
-    }
-
     /// The plan of the slower of the two `ends`, the source and the
     /// destination, without what the faster one cannot take either.
     pub(crate) fn between(
@@ -187,6 +197,44 @@ impl CopyPlan {
         settings: &SpeedSettings,
         layout: Layout,
     ) -> CopyPlan {
+        let mut plan = CopyPlan::of(ends, settings, layout);
+        let unknown = ends.map(|class| class == VolumeClass::Unknown);
+        let steady = ends.map(|class| match class {
+            VolumeClass::Unknown => VolumeClass::Ssd,
+            class => class,
+        });
+        // To a share and from one every file is buffered, so none shows the
+        // drive, and a hard disk seeks for certain.
+        let is_cautious = plan.has_share || steady.iter().any(|class| class.may_seek());
+        if unknown.contains(&true) && !is_cautious {
+            let steady = CopyPlan::of(steady, settings, layout);
+            plan.untested = Some(Untested {
+                source: unknown[0],
+                destination: unknown[1],
+                large_from: steady.large_from,
+                large_lane: steady.large_lane,
+                unbuffered_from: steady.unbuffered_from,
+            });
+        }
+        plan
+    }
+
+    /// The plan once a copy has found that neither end of `untested` seeks:
+    /// large files as between SSDs. The other files keep their number and its
+    /// search, and the ring its profile.
+    pub(crate) fn tested(self, untested: Untested) -> CopyPlan {
+        CopyPlan {
+            large_from: untested.large_from,
+            large_lane: untested.large_lane,
+            large_alone: false,
+            unbuffered_from: untested.unbuffered_from,
+            piece: None,
+            untested: None,
+            ..self
+        }
+    }
+
+    fn of(ends: [VolumeClass; 2], settings: &SpeedSettings, layout: Layout) -> CopyPlan {
         let [source, destination] = ends;
         let mut plan = CopyPlan::new(source.max(destination), settings, layout);
         match source.min(destination) {
@@ -200,16 +248,11 @@ impl CopyPlan {
         if ends == [VolumeClass::Ssd, VolumeClass::Share] {
             plan.ring = Some(RingPlan::share(plan.large_from));
         }
-        if destination == VolumeClass::Share {
-            plan.flushes = plan.workers;
-        }
         plan
     }
 
     /// `pair` is the slower class of the two ends, and `layout` says whether
-    /// they share a physical disk. [`CopyPlan::flushes`] is a local
-    /// destination's, because only [`CopyPlan::between`] knows which end that
-    /// is.
+    /// they share a physical disk.
     pub(crate) fn new(pair: VolumeClass, settings: &SpeedSettings, layout: Layout) -> CopyPlan {
         let workers = settings.workers.of(pair).get();
         let searches = pair.is_searched();
@@ -222,19 +265,18 @@ impl CopyPlan {
                 large_alone: false,
                 searches,
                 has_share: true,
-                flushes: SETTLERS,
                 unbuffered_from: None,
                 piece: None,
                 ring: None,
+                untested: None,
             },
-            VolumeClass::HardDisk | VolumeClass::Unknown => CopyPlan {
+            VolumeClass::HardDisk | VolumeClass::Unknown | VolumeClass::UnknownUsb => CopyPlan {
                 workers,
                 large_from: limit.min(MAYBE_SEEKS),
                 large_lane: 1,
                 large_alone: true,
                 searches,
                 has_share: false,
-                flushes: SETTLERS,
                 unbuffered_from: Some(limit),
                 piece: (layout == Layout::OneDisk).then_some(ONE_DISK_PIECE),
                 ring: Some(RingPlan::hard_disk(
@@ -242,6 +284,7 @@ impl CopyPlan {
                     layout,
                     settings.hard_disk == Engine::Ring,
                 )),
+                untested: None,
             },
             VolumeClass::Usb | VolumeClass::Ssd => CopyPlan {
                 workers,
@@ -253,23 +296,34 @@ impl CopyPlan {
                 large_alone: false,
                 searches,
                 has_share: false,
-                flushes: SETTLERS,
-                unbuffered_from: Some(limit),
+                unbuffered_from: Some(if pair == VolumeClass::Ssd {
+                    limit.max(SSD_UNBUFFERED_FROM)
+                } else {
+                    limit
+                }),
                 piece: None,
                 ring: Some(RingPlan::ssd(
                     settings.ring_ssd,
                     (settings.large_between_ssds == Engine::Ring).then_some(limit),
                 )),
+                untested: None,
             },
         }
     }
 }
 
 #[cfg(windows)]
-pub(crate) use read::{drives, read_volume};
+pub(crate) use read::{SHOWS_SEEKS_FROM, drives, read_volume, seeks};
 
 #[cfg(windows)]
 mod read {
+    use std::ffi::OsString;
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::{FileExt, OpenOptionsExt};
+    use std::time::{Duration, Instant};
+
     use super::{Disk, Volume, VolumeClass, fat_or_fat32};
     use crate::at_once::Drive;
     use crate::listing::BACKSLASH;
@@ -280,6 +334,63 @@ mod read {
 
     /// `STORAGE_BUS_TYPE`'s USB.
     const BUS_USB: i32 = 7;
+
+    /// A file from this size shows whether its drive seeks ([`seeks`]): the
+    /// places that the test reads are then too far apart for a drive to have
+    /// read ahead from one to the next.
+    pub(crate) const SHOWS_SEEKS_FROM: u64 = 8 * 1024 * 1024;
+
+    /// A read after a jump that takes this much longer than the read of the
+    /// block behind it waited for the drive to seek. A drive that does not
+    /// seek takes a tenth of it for either.
+    const SEEK: Duration = Duration::from_millis(2);
+
+    /// `FILE_FLAG_NO_BUFFERING`.
+    const NO_BUFFERING: u32 = 0x2000_0000;
+
+    /// Whether the drive that holds the file at `path` seeks. The file has
+    /// `size` bytes, at least [`SHOWS_SEEKS_FROM`], and its data is on the
+    /// drive, where this reads it without Windows' cache: a block at each of
+    /// five places far apart, and the block behind each, which no drive seeks
+    /// for. Three of the five decide, because another program can delay a
+    /// read. A file that cannot be read counts as one on a drive that seeks.
+    pub(crate) fn seeks(path: &[u16], size: u64) -> bool {
+        const BLOCK: u64 = 4096;
+        let test = || -> io::Result<bool> {
+            let file = (OpenOptions::new().read(true))
+                .custom_flags(NO_BUFFERING)
+                .open(OsString::from_wide(path))?;
+            // A read without the cache needs memory at a multiple of the
+            // drive's sector size.
+            let mut space = vec![0u8; 2 * BLOCK as usize];
+            let start = space.as_ptr().align_offset(BLOCK as usize);
+            let block = (start.checked_add(BLOCK as usize))
+                .and_then(|end| space.get_mut(start..end))
+                .ok_or_else(|| io::Error::other("no aligned block"))?;
+            let mut read = |offset: u64| -> io::Result<Duration> {
+                let began = Instant::now();
+                file.seek_read(block, offset)?;
+                Ok(began.elapsed())
+            };
+            let (mut slow, mut fast) = (0, 0);
+            // Each place is behind or far ahead of the one before.
+            for eighth in [5, 1, 4, 0, 3] {
+                let place = size / 8 * eighth / BLOCK * BLOCK;
+                let jump = read(place)?;
+                let behind = read(place + BLOCK)?;
+                if jump >= behind + SEEK {
+                    slow += 1;
+                } else {
+                    fast += 1;
+                }
+                if slow == 3 || fast == 3 {
+                    break;
+                }
+            }
+            Ok(slow > fast)
+        };
+        test().unwrap_or(true)
+    }
 
     /// The disks of `volume`, which `storage` describes, each under a name that
     /// a restart does not change. Windows can give a disk another number, so
@@ -405,10 +516,12 @@ mod tests {
         };
         assert_eq!(sizes(VolumeClass::Share), (maybe_seeks, None));
         assert_eq!(sizes(VolumeClass::HardDisk), (maybe_seeks, Some(limit)));
-        assert_eq!(sizes(VolumeClass::Ssd), (limit, Some(limit)));
+        // Between SSDs the cache takes a large file under 256 MiB.
+        assert_eq!(sizes(VolumeClass::Ssd), (limit, Some(256 * 1024 * 1024)));
+        assert_eq!(sizes(VolumeClass::Usb), (limit, Some(limit)));
         for class in [VolumeClass::HardDisk, VolumeClass::Ssd] {
             let plan = plan(class);
-            assert_eq!((plan.has_share, plan.flushes), (false, 4), "{class:?}");
+            assert!(!plan.has_share, "{class:?}");
             let ring = plan.ring.expect("the ring for Continue");
             assert_eq!(ring.from, None, "{class:?}");
         }
@@ -464,17 +577,27 @@ mod tests {
         assert_eq!(VolumeClass::Ssd.max(VolumeClass::Share), VolumeClass::Share);
     }
 
-    /// 16 waits at once take five times as long each on a local disk, whose
-    /// source can be on a share all the same. That share's deletes must not
-    /// drop to 4 at once with them.
+    /// A copy tests only the ends of unknown kind, and only where the answer
+    /// can change the plan. A test beside a hard disk would let two large
+    /// files seek on it, and one beside a share would read a file whose data
+    /// Windows still holds.
     #[test]
-    fn a_move_from_a_share_waits_for_its_local_disk_with_few_threads() {
+    fn only_a_pair_whose_unknown_ends_decide_is_tested() {
         let settings = SpeedSettings::automatic();
-        let threads = |ends| {
-            let plan = CopyPlan::between(ends, &settings, Layout::TwoDisks);
-            (plan.settlers(), plan.flushes)
-        };
-        assert_eq!(threads([VolumeClass::Share, VolumeClass::Ssd]), (16, 4));
-        assert_eq!(threads([VolumeClass::Ssd, VolumeClass::Share]), (16, 16));
+        let (ssd, unknown) = (VolumeClass::Ssd, VolumeClass::Unknown);
+        let plan = |ends| CopyPlan::between(ends, &settings, Layout::TwoDisks);
+        let tested = |ends| (plan(ends).untested).map(|ends| (ends.source, ends.destination));
+        assert_eq!(tested([unknown, unknown]), Some((true, true)));
+        assert_eq!(tested([ssd, unknown]), Some((false, true)));
+        let stick = VolumeClass::of_local(None, true);
+        for cautious in [VolumeClass::HardDisk, VolumeClass::Share, stick] {
+            assert_eq!(tested([unknown, cautious]), None, "{cautious:?}");
+        }
+        assert_eq!(tested([ssd, ssd]), None);
+        let first = plan([ssd, unknown]);
+        let then = first.tested(first.untested.expect("an unknown end"));
+        let large = |plan: CopyPlan| (plan.large_from, plan.large_lane, plan.large_alone);
+        assert_eq!(large(then), large(plan([ssd, ssd])));
+        assert_eq!(then.unbuffered_from, plan([ssd, ssd]).unbuffered_from);
     }
 }

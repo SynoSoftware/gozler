@@ -30,7 +30,7 @@ use crate::io_threads::IoThreads;
 use crate::operation::{
     self, End, Listed, Outcome, Pause, Prepared, Progress, Reason, Request, Shortfalls,
 };
-use crate::prepare::{Preparation, Ready, Work, asked, locations, prepare};
+use crate::prepare::{Aside, Preparation, Ready, Work, asked, locations, prepare};
 use crate::receive::verbatim;
 use crate::saved::orders::{Ordered, Orders, Report, ToAdministrator, ToWindow};
 use crate::taken::units;
@@ -227,8 +227,10 @@ pub(super) fn ready(request: &Request, retry: &Rerun, session: Session) -> Ready
         work: vec![(plan, Work::Administrator(Box::new(session)))],
         failures: Vec::new(),
         claim: None,
+        counting: None,
         paths: None,
         resolved: None,
+        aside: Aside::default(),
     }
 }
 
@@ -251,6 +253,7 @@ pub(super) fn follow(session: Session, rule: Rule, execution: &Execution<'_>) ->
             reached,
             lost: Vec::new(),
             cut: lost,
+            review: None,
         })
     });
     ran.unwrap_or_else(|_| Done {
@@ -362,7 +365,7 @@ fn serve(key: &str) -> Result<(), u32> {
         }
     };
     let controls = Controls::default();
-    std::thread::scope(|scope| {
+    gozler_winfs::threads::scope(|scope| {
         let work = scope.spawn(|| carry_out(&ordered, &controls));
         let answered = answer(&mut channel, &controls, || work.is_finished());
         if answered.is_err() {
@@ -392,7 +395,7 @@ impl Controls {
         // when the drive answers. The answers to the window do not wait for
         // that. Once only: a second time would end the calls that clean up.
         let io = Arc::clone(&self.io);
-        std::thread::spawn(move || io.cancel());
+        gozler_winfs::threads::spawn(move || io.cancel());
     }
 }
 
@@ -551,6 +554,7 @@ fn carry_out(ordered: &Ordered, controls: &Controls) -> Report {
             cancel,
             pause: None,
             retry: Some(&retry),
+            lost: &[],
         };
         match prepare(&request, &preparing) {
             Err(_) if cancel.load(Ordering::Relaxed) => end = End::Cancelled,
@@ -559,7 +563,8 @@ fn carry_out(ordered: &Ordered, controls: &Controls) -> Report {
                 listed.extend(end.list(asked(&request, Some(&retry))));
             }
             Ok(ready) => {
-                let mut left = Vec::new();
+                lost |= !ready.aside.locations.is_empty();
+                let mut left = ready.aside.entries;
                 let mut failures = ready.failures;
                 for (plan, mut work) in ready.work {
                     if let Work::Transfer(transfer) = &mut work
@@ -591,6 +596,7 @@ fn carry_out(ordered: &Ordered, controls: &Controls) -> Report {
                             index: &Gozlerd,
                             kept: &Kept::default(),
                             ahead: &|_: &[u16]| 0,
+                            count: &|_| (),
                             held: Some(&held),
                         },
                     );

@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use gozler_core::layout::FolderEntry;
 use gozler_winfs::{
     Access, EntryStat, Existing, HeldFolder, Reparse, create_folder, open_entry, path_attributes,
     rename, set_path_attributes,
@@ -17,16 +18,21 @@ use gozler_winfs::{
 use crate::conflicts::{Policy, time_there};
 use crate::copy::is_folder_path;
 use crate::delete::{Disposition, remove};
-use crate::listing::{is_folder, join, read_names};
+use crate::listing::{is_folder, join, read_names, read_names_with};
 use crate::names::{Found, Holder, Kind, Names, fold};
 use crate::operation::{Initialization, Left, Pause, Skipped};
 use crate::receive::{left, plain};
 use crate::retry::{retry, retry_also};
 use crate::win32::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_OPERATION_ABORTED,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, is_name_surrogate,
+    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_ARCHIVE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
+    is_name_surrogate,
 };
+
+/// The attributes that make Windows refuse to write over a file.
+const PROTECTION: u32 = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
 
 /// The folder of the destination tree that an entry goes into, shared by the
 /// entries that go there.
@@ -100,14 +106,37 @@ impl Target {
         page: &mut [u64],
         stopped: impl Fn() -> bool,
     ) -> Result<Self, u32> {
+        Self::existing_with(verbatim, page, stopped, |_| ())
+    }
+
+    /// [`Target::existing`], which also gives `met` each entry of the folder
+    /// as its listing gives it.
+    pub(crate) fn existing_with(
+        verbatim: Vec<u16>,
+        page: &mut [u64],
+        stopped: impl Fn() -> bool,
+        met: impl FnMut(&Result<FolderEntry, u32>),
+    ) -> Result<Self, u32> {
         let opened = open_entry(&verbatim, Access::List, Reparse::Open)
             .and_then(|folder| Ok((folder.attribute_tag()?, folder)));
         let (tag, folder) = opened.map_err(|error| error.code)?;
         if !is_folder(tag.attributes, tag.reparse_tag) {
             return Err(ERROR_ALREADY_EXISTS);
         }
-        let names = read_names(&folder, page, stopped)?;
+        let names = read_names_with(&folder, page, stopped, met)?;
         Ok(Self::new(verbatim, names, false))
+    }
+
+    /// Reads its names again for a part that starts later than the one that read
+    /// them, because another operation can have written here since. When it
+    /// cannot, a name taken meanwhile is met at the write.
+    pub(crate) fn renew(&self, page: &mut [u64], stopped: impl Fn() -> bool) {
+        let names = open_entry(&self.verbatim, Access::List, Reparse::Open)
+            .map_err(|error| error.code)
+            .and_then(|folder| read_names(&folder, page, stopped));
+        if let Ok(names) = names {
+            self.names.lock().expect("no worker panics").renew(names);
+        }
     }
 
     /// Creates the folder at `to` in this one, with the attributes of the
@@ -254,17 +283,18 @@ pub(crate) struct Placing<'a> {
 }
 
 /// Writes an entry at its name in `target` with `write`, which receives the
-/// path and whether it may write over a file there. Without Replace it is a
-/// copy, a create or a rename that refuses an existing name; with Replace,
-/// a rename over the file, or a copy that writes over it in place or after
-/// [`remove_replaced`]. A file that took the name after the listing then
+/// path, whether it may write over a file there, and whether that file
+/// [`is_plain`], which is known only under a rule that looks at it. Without
+/// Replace it is a copy, a create or a rename that refuses an existing name;
+/// with Replace, a rename over the file, or a copy that writes over it in place
+/// or after [`remove_replaced`]. A file that took the name after the listing then
 /// makes the write fail instead of being replaced, and the run's choice
 /// applies to it, except that a shared entry never replaces it.
 pub(crate) fn place<T>(
     target: &Target,
     placing: Placing<'_>,
     choice: Option<Policy>,
-    mut write: impl FnMut(&[u16], Existing) -> Result<T, u32>,
+    mut write: impl FnMut(&[u16], Existing, bool) -> Result<T, u32>,
 ) -> Placed<T> {
     let Placing {
         base,
@@ -283,10 +313,11 @@ pub(crate) fn place<T>(
         let to = join(&target.verbatim, &name);
         let updates = !recovering && matches!(policy, Policy::UpdateChanged | Policy::UpdateNewer);
         let mut known = None;
+        let mut found_plain = false;
         if replace && (updates || is_link) {
             let inspected = open_entry(&to, Access::Inspect, Reparse::Open)
-                .and_then(|entry| Ok((entry.attribute_tag()?, entry.stat()?)))
-                .map(|(tag, found)| {
+                .and_then(|entry| Ok((entry.attribute_tag()?, entry.stat_links()?)))
+                .map(|(tag, (found, links))| {
                     let there = (found.size, found.last_write);
                     let last_write = time_there((size, last_write), there, hour_apart);
                     (
@@ -295,22 +326,26 @@ pub(crate) fn place<T>(
                             last_write,
                             ..found
                         },
+                        links,
                     )
                 });
             match inspected {
-                Ok((tag, _))
+                Ok((tag, ..))
                     if (tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0) != is_folder
                         || (is_link && !is_name_surrogate(tag.reparse_tag)) =>
                 {
                     return Placed::Failed(ERROR_ALREADY_EXISTS);
                 }
-                Ok((_, found))
+                Ok((_, found, _))
                     if updates
                         && !policy.replaces(size, last_write, found.size, found.last_write) =>
                 {
                     return Placed::Skipped(policy.leaves(last_write, found.last_write));
                 }
-                Ok((tag, _)) => known = Some(tag.attributes),
+                Ok((tag, _, links)) => {
+                    known = Some(tag.attributes);
+                    found_plain = is_plain(tag.attributes, links);
+                }
                 Err(error) if crate::win32::is_gone(error.code) => {}
                 Err(error) => return Placed::Failed(error.code),
             }
@@ -324,7 +359,7 @@ pub(crate) fn place<T>(
         } else {
             Existing::Refuse
         };
-        let error = match write(&to, existing) {
+        let error = match write(&to, existing, found_plain) {
             Ok(written) => return Placed::Named { written, cleared },
             Err(error) => error,
         };
@@ -367,6 +402,17 @@ pub(crate) fn place<T>(
             Policy::Skip => return Placed::Skipped(Skipped::Exists),
         }
     }
+}
+
+/// Whether writing over a file changes nothing but that file: it has no other
+/// hard link, whose name would show the new bytes, it is no link, and it is not
+/// encrypted, compressed or sparse, which it would stay.
+fn is_plain(attributes: u32, links: u32) -> bool {
+    const USUAL: u32 = PROTECTION
+        | FILE_ATTRIBUTE_ARCHIVE
+        | FILE_ATTRIBUTE_NORMAL
+        | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+    attributes & !USUAL == 0 && links <= 1
 }
 
 /// A copy's Replace: deletes the entry at `path` itself, a link included,
@@ -435,7 +481,6 @@ pub(crate) fn replace_with(
 /// attributes when it cleared some. `known` are those that the caller has just
 /// read, so that they are not read twice.
 pub(crate) fn clear_protection(path: &[u16], known: Option<u32>) -> Result<Option<u32>, u32> {
-    const PROTECTION: u32 = FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
     match known.map_or_else(|| path_attributes(path), |known| Ok(Some(known))) {
         Ok(Some(attributes)) if attributes & PROTECTION != 0 => {
             let cleared = match attributes & !PROTECTION {

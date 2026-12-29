@@ -50,7 +50,7 @@ enum Limit {
 const LIMITS: [(&str, Limit); 10] = [
     (COPY, Limit::Beside(WINDOWS_COPY, 0)),
     (COPY_AGAIN, Limit::Calls(0)),
-    (REPLACE, Limit::Beside(WINDOWS_COPY, 9)),
+    (REPLACE, Limit::Beside(WINDOWS_COPY, 5)),
     (SYNCHRONIZE, Limit::Calls(0)),
     (SYNCHRONIZE_NEW, Limit::Beside(WINDOWS_COPY, 0)),
     (MIRROR, Limit::Calls(5)),

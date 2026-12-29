@@ -1,13 +1,15 @@
 //! What an operation receives: the selected entries, each read from the
 //! disk with its identity (D12), and the destination.
 
-use std::cell::Cell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use gozler_winfs::{Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, open_entry};
 
@@ -15,6 +17,7 @@ use crate::identity::{Identity, PathTrie, outermost};
 use crate::listing::{BACKSLASH, LISTING_WORDS, file_size, list, read_names};
 use crate::names::{Names, fold};
 use crate::operation::{Left, Listed, Pause, Place, Reason, Refusal};
+use crate::waits::STILL;
 use crate::win32::{FILE_ATTRIBUTE_DIRECTORY, is_gone};
 
 /// Windows' "The directory name is invalid", for a destination that is a
@@ -29,6 +32,13 @@ const LISTED_FROM: usize = 16;
 /// The listing stops after this many entries for each name it looks for, so
 /// a few names in a large folder cost no more than their opens.
 const LISTED_PER_NAME: usize = 32;
+
+/// How often [`read_volumes`] looks for a cancel and for a silent volume.
+const LOOK: Duration = Duration::from_millis(100);
+
+/// What a selected entry fails with whose volume does not answer: Windows'
+/// "The semaphore timeout period has expired", which a share gives then.
+const ERROR_SEM_TIMEOUT: u32 = 121;
 
 /// A selected entry that exists and whose identity was read.
 #[derive(Debug)]
@@ -105,30 +115,162 @@ pub(crate) struct Received {
     /// The indices of the sources whose identity cannot be read, with
     /// Windows' error. The operation does not touch them.
     pub(crate) failures: Vec<(usize, u32)>,
+    /// Those of `failures` whose volume did not answer while the others were
+    /// read. It can still answer later.
+    pub(crate) silent: HashSet<usize>,
+    /// The indices of the selected folders that hold the destination, or are
+    /// it. The operation does not touch them.
+    pub(crate) holders: Vec<usize>,
+}
+
+impl Received {
+    /// Takes in what a thread `read` of the sources with these `indices`.
+    fn take_in(&mut self, read: Received, indices: &[usize]) {
+        let entries = read.entries.into_iter().map(|entry| Selected {
+            index: indices[entry.index],
+            ..entry
+        });
+        self.entries.extend(entries);
+        (self.missing).extend(read.missing.into_iter().map(|at| indices[at]));
+        let failures = read.failures.into_iter();
+        (self.failures).extend(failures.map(|(at, error)| (indices[at], error)));
+    }
 }
 
 /// Reads each selected entry and the destination. An entry below another
-/// selected folder, or a second spelling of one, is dropped; a destination
-/// inside a selected folder is refused, as File Explorer refuses it. Stops
-/// early, with what it has read, when `cancel` is set.
+/// selected folder, or a second spelling of one, is dropped. A selected folder
+/// that holds the destination is left out, and refuses the operation only when
+/// nothing else is selected. Stops early, with what it has read, when `cancel`
+/// is set.
 pub(crate) fn receive(
     sources: &[impl AsRef<Path>],
     destination: Option<&Path>,
     cancel: &AtomicBool,
     pause: Option<&Pause>,
 ) -> Result<(Received, Option<Destination>), Refusal> {
-    let mut received = Received::default();
     let paths: Vec<Vec<u16>> = (sources.iter())
         .map(|source| source.as_ref().as_os_str().encode_wide().collect())
         .collect();
-    let mut listed = read_listed(&paths, cancel, pause);
-    let mut selected = Vec::new();
+    let mut received = read_volumes(paths, cancel, pause);
+    let mut selected = std::mem::take(&mut received.entries);
+    let destination = match destination {
+        Some(destination) => Some(open_destination(destination, cancel, pause)?),
+        None => None,
+    };
+    // Before the entries below a selected folder are dropped, because those of
+    // one that is left out go on their own.
+    if let Some(destination) = &destination {
+        let holding = holding(destination, &selected);
+        let is_all = holding.len() == selected.len()
+            && received.missing.is_empty()
+            && received.failures.is_empty();
+        if is_all && !holding.is_empty() {
+            return Err(Refusal::DestinationInsideSource);
+        }
+        let mut at = 0..;
+        selected.retain(|entry| {
+            let holds = at.next().is_some_and(|at| holding.contains(&at));
+            if holds {
+                received.holders.push(entry.index);
+            }
+            !holds
+        });
+    }
+    let identities: Vec<Identity> = selected.iter().map(|s| s.identity.clone()).collect();
+    let kept = outermost(&identities);
+    let mut selected: Vec<Option<Selected>> = selected.into_iter().map(Some).collect();
+    received.entries = kept
+        .into_iter()
+        .map(|i| selected[i].take().expect("each kept index is distinct"))
+        .collect();
+    Ok((received, destination))
+}
+
+/// The paths of one volume, which a thread reads.
+struct Reading {
+    /// Their indices in the sources.
+    indices: Vec<usize>,
+    /// It beats for each entry that the thread reads.
+    pause: Arc<Pause>,
+    beats: u64,
+    since: Instant,
+}
+
+/// Reads the entries at `paths`, those of each volume on a thread of its own.
+/// Once one volume is read, the entries of another that stands still are
+/// [`Received::silent`]. The thread of that one stays behind in the call that
+/// does not return, and owns all that it uses.
+fn read_volumes(paths: Vec<Vec<u16>>, cancel: &AtomicBool, pause: Option<&Pause>) -> Received {
+    let mut volumes: HashMap<Vec<u16>, Vec<usize>> = HashMap::new();
+    for (index, path) in paths.iter().enumerate() {
+        (volumes.entry(volume_root(&verbatim(path))).or_default()).push(index);
+    }
+    // One that can be paused runs already, on the volumes it was prepared for.
+    if volumes.len() < 2 || pause.is_some() {
+        return read(&paths, cancel, pause);
+    }
+    let over = Arc::new(AtomicBool::new(false));
+    let (done, answers) = mpsc::channel();
+    let mut reading: HashMap<usize, Reading> = HashMap::new();
+    for (at, indices) in volumes.into_values().enumerate() {
+        let paths: Vec<Vec<u16>> = indices.iter().map(|&index| paths[index].clone()).collect();
+        let pause = Arc::<Pause>::default();
+        let (done, over, beating) = (done.clone(), Arc::clone(&over), Arc::clone(&pause));
+        gozler_winfs::threads::spawn(move || {
+            let _ = done.send((at, read(&paths, &over, Some(&beating))));
+        });
+        let volume = Reading {
+            indices,
+            pause,
+            beats: 0,
+            since: Instant::now(),
+        };
+        reading.insert(at, volume);
+    }
+    let mut received = Received::default();
+    let mut has_answer = false;
+    while !reading.is_empty() && !cancel.load(Ordering::Relaxed) {
+        match answers.recv_timeout(LOOK) {
+            Ok((at, read)) => {
+                if let Some(volume) = reading.remove(&at) {
+                    received.take_in(read, &volume.indices);
+                    has_answer = true;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => unreachable!("this function holds a sender"),
+        }
+        reading.retain(|_, volume| {
+            let beats = volume.pause.beats();
+            if beats != volume.beats {
+                (volume.beats, volume.since) = (beats, Instant::now());
+            }
+            let is_silent = has_answer && volume.since.elapsed() >= STILL;
+            if is_silent {
+                let failed = volume.indices.iter().map(|&at| (at, ERROR_SEM_TIMEOUT));
+                received.failures.extend(failed);
+                received.silent.extend(&volume.indices);
+            }
+            !is_silent
+        });
+    }
+    over.store(true, Ordering::Relaxed);
+    received.entries.sort_unstable_by_key(|entry| entry.index);
+    received.missing.sort_unstable();
+    received.failures.sort_unstable();
+    received
+}
+
+/// Reads the entries at `paths`, all of them, in their order.
+fn read(paths: &[Vec<u16>], cancel: &AtomicBool, pause: Option<&Pause>) -> Received {
+    let mut received = Received::default();
+    let mut listed = read_listed(paths, cancel, pause);
     let mut roots: HashMap<Vec<u16>, bool> = HashMap::new();
     let mut is_there = |verbatim: &[u16]| {
         *(roots.entry(volume_root(verbatim)))
             .or_insert_with_key(|root| open_entry(root, Access::Inspect, Reparse::Follow).is_ok())
     };
-    for (index, (path, from_listing)) in paths.into_iter().zip(&mut listed).enumerate() {
+    for (index, (path, from_listing)) in paths.iter().zip(&mut listed).enumerate() {
         if let Some(pause) = pause {
             pause.wait(cancel);
         }
@@ -136,16 +278,16 @@ pub(crate) fn receive(
             break;
         }
         if let Some(entry) = from_listing.take() {
-            selected.push(entry);
+            received.entries.push(entry);
             continue;
         }
-        let verbatim = verbatim(&path);
+        let verbatim = verbatim(path);
         let read = open_entry(&verbatim, Access::Inspect, Reparse::Open)
             .and_then(|entry| Ok((entry.final_path()?, entry.attribute_tag()?, entry.stat()?)));
         match read {
-            Ok((identity, tag, stat)) => selected.push(Selected {
+            Ok((identity, tag, stat)) => received.entries.push(Selected {
                 index,
-                path,
+                path: path.clone(),
                 verbatim,
                 identity: Identity::new(identity),
                 tag,
@@ -157,31 +299,47 @@ pub(crate) fn receive(
             Err(error) => received.failures.push((index, error.code)),
         }
     }
-    let identities: Vec<Identity> = selected.iter().map(|s| s.identity.clone()).collect();
-    let (kept, trie) = outermost(&identities);
-    let destination = match destination {
-        Some(destination) => Some(open_destination(destination, &trie, cancel, pause)?),
-        None => None,
-    };
-    let mut selected: Vec<Option<Selected>> = selected.into_iter().map(Some).collect();
-    received.entries = kept
-        .into_iter()
-        .map(|i| selected[i].take().expect("each kept index is distinct"))
-        .collect();
-    Ok((received, destination))
+    received
 }
 
-/// The selected entries that a listing of their folder names exactly, read
-/// from it, for each folder that holds at least [`LISTED_FROM`] of them:
-/// the identity is the folder's final path and the listed name, which is
-/// the entry's final path. An entry the listing does not name exactly, such
-/// as one given by its short name, stays `None`, for its own open.
-pub(crate) fn read_listed(
+/// The entries of one folder that a listing of it looks for.
+pub(crate) struct Wanted<'a> {
+    names: RefCell<HashMap<&'a [u16], Vec<usize>>>,
+    /// How many more entries the listing may read.
+    budget: Cell<usize>,
+    cancel: &'a AtomicBool,
+    pause: Option<&'a Pause>,
+}
+
+impl Wanted<'_> {
+    /// Whether the listing ends. A folder of a million entries takes seconds,
+    /// so Pause holds it between pages.
+    pub(crate) fn is_over(&self) -> bool {
+        if let Some(pause) = self.pause {
+            pause.wait(self.cancel);
+        }
+        self.cancel.load(Ordering::Relaxed)
+            || self.names.borrow().is_empty()
+            || self.budget.get() == 0
+    }
+
+    /// The indices of the paths that the listed entry `name` is.
+    pub(crate) fn take(&self, name: &[u16]) -> Vec<usize> {
+        self.budget.set(self.budget.get().saturating_sub(1));
+        self.names.borrow_mut().remove(name).unwrap_or_default()
+    }
+}
+
+/// Opens each folder that holds at least [`LISTED_FROM`] of `paths`, and gives
+/// it to `read` with its final path and the names to look for. An entry that
+/// the listing does not name exactly, such as one given by its short name, is
+/// left for its own open, and so are those of a folder that does not open.
+pub(crate) fn find_listed(
     paths: &[Vec<u16>],
     cancel: &AtomicBool,
     pause: Option<&Pause>,
-) -> Vec<Option<Selected>> {
-    let mut read: Vec<Option<Selected>> = paths.iter().map(|_| None).collect();
+    mut read: impl FnMut(&Entry, &Identity, &Wanted<'_>),
+) {
     let mut folders: HashMap<&[u16], HashMap<&[u16], Vec<usize>>> = HashMap::new();
     for (index, path) in paths.iter().enumerate() {
         if let Some(at) = path.iter().rposition(|&unit| unit == BACKSLASH)
@@ -191,8 +349,7 @@ pub(crate) fn read_listed(
             names.entry(&path[at + 1..]).or_default().push(index);
         }
     }
-    let mut page = vec![0u64; LISTING_WORDS];
-    for (folder, mut names) in folders {
+    for (folder, names) in folders {
         if names.values().map(Vec::len).sum::<usize>() < LISTED_FROM {
             continue;
         }
@@ -213,45 +370,56 @@ pub(crate) fn read_listed(
         let Ok(identity) = entry.final_path().map(Identity::new) else {
             continue;
         };
-        let budget = names.len() * LISTED_PER_NAME;
-        let (seen, left) = (Cell::new(0), Cell::new(names.len()));
-        // A folder of a million entries takes seconds, so Pause holds it
-        // between pages.
-        let stopped = || {
-            if let Some(pause) = pause {
-                pause.wait(cancel);
-            }
-            cancel.load(Ordering::Relaxed) || left.get() == 0 || seen.get() > budget
+        let wanted = Wanted {
+            budget: Cell::new(names.len() * LISTED_PER_NAME),
+            names: RefCell::new(names),
+            cancel,
+            pause,
         };
-        // A folder that cannot be listed leaves its entries to their opens.
-        let _ = list(&entry, &mut page, stopped, |listed| {
-            seen.set(seen.get() + 1);
-            let Ok(listed) = listed else {
-                return;
-            };
-            let Some(indices) = names.remove(listed.name.as_slice()) else {
-                return;
-            };
-            left.set(left.get() - 1);
-            for index in indices {
-                read[index] = Some(Selected {
-                    index,
-                    path: paths[index].clone(),
-                    verbatim: verbatim(&paths[index]),
-                    identity: identity.child(&listed.name),
-                    tag: AttributeTag {
-                        attributes: listed.attributes,
-                        reparse_tag: listed.reparse_tag.unwrap_or(0),
-                    },
-                    stat: EntryStat {
-                        size: listed.size,
-                        created: listed.created,
-                        last_write: listed.last_write,
-                    },
-                });
-            }
-        });
+        read(&entry, &identity, &wanted);
     }
+}
+
+/// The selected entries that [`find_listed`] finds: the identity is the
+/// folder's final path and the listed name, which is the entry's final path.
+/// The others stay `None`.
+pub(crate) fn read_listed(
+    paths: &[Vec<u16>],
+    cancel: &AtomicBool,
+    pause: Option<&Pause>,
+) -> Vec<Option<Selected>> {
+    let mut read: Vec<Option<Selected>> = paths.iter().map(|_| None).collect();
+    let mut page = vec![0u64; LISTING_WORDS];
+    find_listed(paths, cancel, pause, |folder, identity, wanted| {
+        // A folder that cannot be listed leaves its entries to their opens.
+        let _ = list(
+            folder,
+            &mut page,
+            || wanted.is_over(),
+            |listed| {
+                let Ok(listed) = listed else {
+                    return;
+                };
+                for index in wanted.take(&listed.name) {
+                    read[index] = Some(Selected {
+                        index,
+                        path: paths[index].clone(),
+                        verbatim: verbatim(&paths[index]),
+                        identity: identity.child(&listed.name),
+                        tag: AttributeTag {
+                            attributes: listed.attributes,
+                            reparse_tag: listed.reparse_tag.unwrap_or(0),
+                        },
+                        stat: EntryStat {
+                            size: listed.size,
+                            created: listed.created,
+                            last_write: listed.last_write,
+                        },
+                    });
+                }
+            },
+        );
+    });
     read
 }
 
@@ -261,7 +429,6 @@ pub(crate) fn read_listed(
 /// refuses, and so does a file in its place.
 pub(crate) fn open_destination(
     destination: &Path,
-    sources: &PathTrie,
     cancel: &AtomicBool,
     pause: Option<&Pause>,
 ) -> Result<Destination, Refusal> {
@@ -308,9 +475,6 @@ pub(crate) fn open_destination(
     for name in &missing {
         identity = identity.child(name);
     }
-    if sources.covers(&identity) {
-        return Err(Refusal::DestinationInsideSource);
-    }
     Ok(Destination {
         verbatim,
         identity,
@@ -319,17 +483,71 @@ pub(crate) fn open_destination(
     })
 }
 
+/// The places in `selected` of the folders that hold the destination, or are it.
+/// A copy into such a folder would copy what it wrote, without an end. Where the
+/// paths do not show it ([`can_be_one`]), it asks the drives once for each
+/// folder above the destination, and once for each folder that holds a selected
+/// folder.
+fn holding(destination: &Destination, selected: &[Selected]) -> HashSet<usize> {
+    let to = &destination.identity;
+    let mut found = HashSet::new();
+    let mut shares = Vec::new();
+    let mut holders: HashMap<Identity, Vec<(usize, Vec<u16>)>> = HashMap::new();
+    for (at, folder) in (selected.iter().enumerate()).filter(|(_, entry)| entry.folder()) {
+        let from = &folder.identity;
+        let mut path = PathTrie::default();
+        path.insert(from);
+        if path.covers(to) {
+            found.insert(at);
+        } else if can_be_one(from, to) {
+            match from.parent() {
+                Some(holder) => {
+                    let names = holders.entry(holder).or_default();
+                    names.push((at, fold(from.name())));
+                }
+                None => shares.push((at, from)),
+            }
+        }
+    }
+    if shares.is_empty() && holders.is_empty() {
+        return found;
+    }
+    let shares: Vec<_> = (shares.into_iter())
+        .filter_map(|(at, share)| Some((at, file_identity(share)?)))
+        .collect();
+    let holders: Vec<_> = (holders.into_iter())
+        .filter_map(|(holder, names)| Some((file_identity(&holder)?, names)))
+        .collect();
+    // A folder that does not exist yet has no identity.
+    let exists = (destination.missing.iter()).try_fold(to.clone(), |folder, _| folder.parent());
+    let mut below: Option<Vec<u16>> = None;
+    for (folder, identity) in exists.iter().flat_map(upward) {
+        let is_here = |other: &FileIdentity| identity.as_ref() == Some(other);
+        found.extend(
+            (shares.iter())
+                .filter(|(_, share)| is_here(share))
+                .map(|(at, _)| *at),
+        );
+        let names = (holders.iter())
+            .filter(|(holder, _)| is_here(holder))
+            .flat_map(|(_, names)| names);
+        found.extend(
+            names
+                .filter(|(_, name)| below.as_ref() == Some(name))
+                .map(|(at, _)| *at),
+        );
+        below = Some(fold(folder.name()));
+    }
+    found
+}
+
 /// Whether `from` and `to` can be one folder although their paths do not show
 /// it: a share gives a folder a second name, as `\\PC\Data` for `D:\Data`. Two
 /// local volumes are never one folder, and within one volume the paths decide.
 /// So only a transfer with a share asks the drives ([`file_identity`]), and
 /// the start of every other one waits for nothing.
 pub(crate) fn can_be_one(from: &Identity, to: &Identity) -> bool {
-    const LOCAL: &str = r"\\?\Volume{";
-    let is_local = |identity: &Identity| {
-        (identity.volume().iter().copied().take(LOCAL.len())).eq(LOCAL.encode_utf16())
-    };
-    from.volume() != to.volume() && !(is_local(from) && is_local(to))
+    from.volume() != to.volume() && !(from.is_local() && to.is_local())
 }
 
 /// The identity of what `identity` names, which tells one entry that has two
@@ -367,7 +585,7 @@ fn is_volume_root(verbatim: &[u16]) -> bool {
 
 /// The root of the verbatim path's volume, with the backslash that opens it
 /// as a folder.
-fn volume_root(verbatim: &[u16]) -> Vec<u16> {
+pub(crate) fn volume_root(verbatim: &[u16]) -> Vec<u16> {
     let mut root = verbatim;
     while !is_volume_root(root)
         && let Some(at) = root.iter().rposition(|&unit| unit == BACKSLASH)

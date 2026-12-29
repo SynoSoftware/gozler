@@ -105,10 +105,18 @@ pub(crate) fn remove(
     disposition: &Disposition,
     open: impl Fn() -> Result<gozler_winfs::Entry, gozler_winfs::WinError>,
 ) -> Result<(), u32> {
-    let removed = crate::retry::retry(cancel, || {
-        let entry = open().map_err(|error| error.code)?;
-        disposition.delete_entry(&entry)
-    });
+    crate::retry::retry(cancel, || remove_once(disposition, &open))
+}
+
+/// [`remove`] without its retries.
+#[cfg(windows)]
+pub(crate) fn remove_once(
+    disposition: &Disposition,
+    open: impl Fn() -> Result<gozler_winfs::Entry, gozler_winfs::WinError>,
+) -> Result<(), u32> {
+    let removed = open()
+        .map_err(|error| error.code)
+        .and_then(|entry| disposition.delete_entry(&entry));
     match removed {
         Err(error) if crate::win32::is_gone(error) => Ok(()),
         removed => removed,

@@ -16,21 +16,23 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gozler_core::layout::FolderEntry;
-use gozler_winfs::{Access, Entry, Reparse, WinError, open_entry};
+use gozler_winfs::{Access, Reparse, WinError, open_entry};
 
-use super::{Disposition, Stayed, remove};
+use super::{Disposition, Stayed, remove, remove_once};
 use crate::again::Branch;
 use crate::io_threads::IoThreads;
 use crate::listing::{FILES_PER_ITEM, LISTING_WORDS, file_size, is_folder, join, list, name_of};
+use crate::names::fold;
 use crate::operation::{Listed, Pause, Progress, Reason};
 use crate::pool::{Lane, Pool};
-use crate::receive::{Selected, failure, plain, verbatim};
+use crate::receive::{Selected, failure, plain, receive, verbatim, volume_root};
+use crate::retry::Held;
 use crate::taken::units;
 use crate::win32::{ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, is_gone};
 
@@ -71,20 +73,59 @@ pub(crate) struct Deleting<'a> {
 }
 
 /// Deletes `entries` and everything below them, and returns each entry it
-/// could not delete, in the order the failures happened.
-pub(crate) fn delete(entries: Vec<Selected>, deleting: &Deleting<'_>) -> Vec<Listed> {
-    let mut volumes: HashMap<Vec<u16>, Arc<Disposition>> = HashMap::new();
-    let items = entries
-        .into_iter()
-        .map(|selected| {
-            let disposition = volumes
-                .entry(selected.identity.volume().to_vec())
-                .or_default()
-                .clone();
-            Work::Selected(selected, disposition)
-        })
-        .collect();
-    walk(items, &[], deleting).0
+/// could not delete, in the order the failures happened. The drives of `late`
+/// did not answer yet, so each is read on a thread of its own first.
+pub(crate) fn delete(
+    entries: Vec<Selected>,
+    late: Vec<PathBuf>,
+    deleting: &Deleting<'_>,
+) -> Vec<Listed> {
+    let mut silent: HashMap<Vec<u16>, Vec<PathBuf>> = HashMap::new();
+    for path in late {
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        (silent.entry(volume_root(&verbatim(&units))).or_default()).push(path);
+    }
+    gozler_winfs::threads::scope(|scope| {
+        let later: Vec<_> = (silent.into_values())
+            .map(|sources| scope.spawn(move || delete_late(&sources, deleting)))
+            .collect();
+        let mut failures = delete_read(entries, deleting);
+        for volume in later {
+            failures.extend(volume.join().expect("no worker panics"));
+        }
+        failures
+    })
+}
+
+/// Reads `sources`, which are on one volume, and deletes them.
+fn delete_late(sources: &[PathBuf], deleting: &Deleting<'_>) -> Vec<Listed> {
+    let received = {
+        let _entered = deleting.io.enter();
+        let received = receive(sources, None, deleting.cancel, Some(deleting.pause));
+        received.expect("only a destination refuses the entries").0
+    };
+    if deleting.cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    deleting.progress.add_items(received.missing.len() as u64);
+    let mut failures = Vec::new();
+    for (index, error) in received.failures {
+        let failed = Listed::new(sources[index].clone(), Reason::Failed(error));
+        deleting.progress.list(&mut failures, failed);
+    }
+    failures.extend(delete_read(received.entries, deleting));
+    failures
+}
+
+fn delete_read(entries: Vec<Selected>, deleting: &Deleting<'_>) -> Vec<Listed> {
+    let mut volumes: HashMap<Vec<u16>, (Arc<Disposition>, Vec<Work>)> = HashMap::new();
+    for selected in entries {
+        let volume = selected.identity.volume().to_vec();
+        let (disposition, items) = volumes.entry(volume).or_default();
+        items.push(Work::Selected(selected, Arc::clone(disposition), None));
+    }
+    let volumes = volumes.into_values().map(|(_, items)| items).collect();
+    walk_each(volumes, &[], deleting).0
 }
 
 /// Deletes what stayed of `files`, which `branches` lead to, and each folder
@@ -95,10 +136,34 @@ pub(crate) fn delete_again(
     branches: Vec<(Vec<u16>, Branch)>,
     deleting: &Deleting<'_>,
 ) -> (Vec<Listed>, Vec<PathBuf>) {
-    let items = (branches.into_iter())
-        .map(|(path, branch)| Work::Root(path, branch))
-        .collect();
-    walk(items, files, deleting)
+    let mut volumes: HashMap<Vec<u16>, Vec<Work>> = HashMap::new();
+    for (path, branch) in branches {
+        let volume = fold(&volume_root(&verbatim(&path)));
+        (volumes.entry(volume).or_default()).push(Work::Root(path, branch, None));
+    }
+    walk_each(volumes.into_values().collect(), files, deleting)
+}
+
+/// Walks the items of each of `volumes` with workers of their own, so a drive
+/// that does not answer holds up only what is on it.
+fn walk_each(
+    mut volumes: Vec<Vec<Work>>,
+    files: &[Listed],
+    deleting: &Deleting<'_>,
+) -> (Vec<Listed>, Vec<PathBuf>) {
+    let last = volumes.pop().unwrap_or_default();
+    gozler_winfs::threads::scope(|scope| {
+        let others: Vec<_> = (volumes.into_iter())
+            .map(|items| scope.spawn(move || walk(items, files, deleting)))
+            .collect();
+        let (mut failures, mut done) = walk(last, files, deleting);
+        for other in others {
+            let (failed, ended) = other.join().expect("no worker panics");
+            failures.extend(failed);
+            done.extend(ended);
+        }
+        (failures, done)
+    })
 }
 
 fn walk(
@@ -120,12 +185,14 @@ fn walk(
         walked: Mutex::default(),
         pool: Pool::new(items, workers, &stopped),
     };
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
+    gozler_winfs::threads::scope(|scope| {
+        let mut started = 0;
+        while walk.pool.wants_worker(started) {
             scope.spawn(|| {
                 let _entered = deleting.io.enter();
                 walk.work();
             });
+            started += 1;
         }
     });
     let taken = |paths: Mutex<Vec<PathBuf>>| paths.into_inner().expect("no worker panics");
@@ -138,14 +205,15 @@ fn walk(
     (failures, done)
 }
 
+/// With [`Held`], what another program refused before.
 enum Work {
-    Selected(Selected, Arc<Disposition>),
+    Selected(Selected, Arc<Disposition>, Option<Held>),
     List(Arc<Folder>),
-    Files(Arc<Folder>, Vec<FolderEntry>),
+    Files(Arc<Folder>, Vec<FolderEntry>, Option<Held>),
     /// Of a retry: a selected entry, by its path.
-    Root(Vec<u16>, Branch),
+    Root(Vec<u16>, Branch, Option<Held>),
     /// Of a retry: entries of a folder, by their names.
-    Again(Arc<Folder>, Vec<(Vec<u16>, Branch)>),
+    Again(Arc<Folder>, Vec<(Vec<u16>, Branch)>, Option<Held>),
 }
 
 struct Walk<'a> {
@@ -170,11 +238,13 @@ impl Walk<'_> {
         while let Some(work) = self.pool.next(Lane::Workers) {
             self.pause.wait(self.cancel);
             match work {
-                Work::Selected(selected, disposition) => self.selected(selected, disposition),
+                Work::Selected(selected, disposition, held) => {
+                    self.selected(selected, disposition, held);
+                }
                 Work::List(folder) => self.list(folder, &mut page),
-                Work::Files(folder, names) => self.files(folder, names),
-                Work::Root(path, branch) => self.again(&path, branch, None),
-                Work::Again(folder, entries) => self.entries_again(folder, entries),
+                Work::Files(folder, names, held) => self.files(folder, names, held),
+                Work::Root(path, branch, held) => self.again(&path, branch, None, held),
+                Work::Again(folder, entries, held) => self.entries_again(folder, entries, held),
             }
             self.pool.finish(Lane::Workers);
         }
@@ -182,6 +252,10 @@ impl Walk<'_> {
 
     fn push(&self, work: Work) {
         self.pool.push(work);
+    }
+
+    fn put_back(&self, work: Work, held: Held) {
+        self.pool.push_later(Lane::Workers, work, held);
     }
 
     fn cancelled(&self) -> bool {
@@ -240,7 +314,7 @@ impl Walk<'_> {
     /// Reads what a selected entry is on its own handle, because a Search
     /// selection holds no reparse tag and a junction taken for a folder
     /// would be entered.
-    fn selected(&self, selected: Selected, disposition: Arc<Disposition>) {
+    fn selected(&self, selected: Selected, disposition: Arc<Disposition>, held: Option<Held>) {
         let path = &selected.path;
         let opened = open_entry(&selected.verbatim, Access::Inspect, Reparse::Open)
             .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
@@ -252,7 +326,17 @@ impl Walk<'_> {
             // A link's own size, not its target's, as a listing gives it.
             let size = (entry.stat().ok()).and_then(|stat| file_size(tag.attributes, stat.size));
             let access = Access::delete(tag.attributes);
-            self.delete_entry(path, size, &disposition, None, || entry.reopen(access));
+            self.progress.start_file(path, None, 0);
+            match remove_once(&disposition, || entry.reopen(access)) {
+                Ok(()) => self.deleted(size.unwrap_or(0)),
+                Err(error) => match Held::next(held, error) {
+                    Some(held) => {
+                        let work = Work::Selected(selected, disposition, Some(held));
+                        self.put_back(work, held);
+                    }
+                    None => self.fail(path, error, size, None),
+                },
+            }
             return;
         }
         let folder = entry.reopen(Access::List).and_then(|entry| {
@@ -334,9 +418,9 @@ impl Walk<'_> {
     /// ([`Pool::push_files`]).
     fn queue_files(&self, folder: &Arc<Folder>, names: Vec<FolderEntry>) {
         folder.hold();
-        let work = Work::Files(Arc::clone(folder), names);
-        if let Some(Work::Files(folder, names)) = self.pool.push_files(work) {
-            self.files(folder, names);
+        let work = Work::Files(Arc::clone(folder), names, None);
+        if let Some(Work::Files(folder, names, held)) = self.pool.push_files(work) {
+            self.files(folder, names, held);
         }
     }
 
@@ -355,13 +439,12 @@ impl Walk<'_> {
         };
         if !is_folder(tag.attributes, tag.reparse_tag) {
             let access = Access::delete(tag.attributes);
-            self.delete_entry(
-                &path,
-                file_size(tag.attributes, listed.size),
-                &parent.disposition,
-                Some(parent),
-                || entry.reopen(access),
-            );
+            self.progress.start_file(&path, None, 0);
+            let size = file_size(tag.attributes, listed.size);
+            match remove(self.cancel, &parent.disposition, || entry.reopen(access)) {
+                Ok(()) => self.deleted(size.unwrap_or(0)),
+                Err(error) => self.fail(&path, error, size, Some(parent)),
+            }
             return;
         }
         let view = if tag.reparse_tag == 0 {
@@ -394,7 +477,11 @@ impl Walk<'_> {
         }
     }
 
-    fn files(&self, folder: Arc<Folder>, names: Vec<FolderEntry>) {
+    /// Deletes files of `folder`, and puts back those that another program
+    /// refuses.
+    fn files(&self, folder: Arc<Folder>, names: Vec<FolderEntry>, held: Option<Held>) {
+        let mut refused = Vec::new();
+        let mut next = None;
         for listed in names {
             self.pause.wait(self.cancel);
             if self.cancelled() {
@@ -404,15 +491,24 @@ impl Walk<'_> {
             self.progress.start_file(&path, None, 0);
             let access = Access::delete(listed.attributes);
             let open = || (folder.children()).open_child(&listed.name, access, Reparse::Open);
-            match remove(self.cancel, &folder.disposition, open) {
+            match remove_once(&folder.disposition, open) {
                 Ok(()) => self.deleted(listed.size),
-                Err(error) => {
-                    let size = file_size(listed.attributes, listed.size);
-                    self.fail(&path, error, size, Some(&folder));
-                }
+                Err(error) => match Held::next(held, error) {
+                    Some(held) => {
+                        next = Some(held);
+                        refused.push(listed);
+                    }
+                    None => {
+                        let size = file_size(listed.attributes, listed.size);
+                        self.fail(&path, error, size, Some(&folder));
+                    }
+                },
             }
         }
-        self.release(folder);
+        match next {
+            Some(held) => self.put_back(Work::Files(folder, refused, Some(held)), held),
+            None => self.release(folder),
+        }
     }
 
     /// Counts one item deleted, with `size`, its file's bytes.
@@ -420,23 +516,6 @@ impl Walk<'_> {
         // Items first: a report that stops the walk reads them.
         self.progress.add_items(1);
         self.progress.add_bytes(size);
-    }
-
-    /// Deletes one file or link, or keeps it with its failure. `size` is a
-    /// file's bytes.
-    fn delete_entry(
-        &self,
-        path: &[u16],
-        size: Option<u64>,
-        disposition: &Disposition,
-        parent: Option<&Folder>,
-        open: impl Fn() -> Result<Entry, WinError>,
-    ) {
-        self.progress.start_file(path, None, 0);
-        match remove(self.cancel, disposition, open) {
-            Ok(()) => self.deleted(size.unwrap_or(0)),
-            Err(error) => self.fail(path, error, size, parent),
-        }
     }
 
     /// An entry that failed to open: gone counts as deleted, anything else
@@ -498,26 +577,37 @@ impl Walk<'_> {
                 break;
             }
             folder.hold();
-            self.push(Work::Again(Arc::clone(&folder), item));
+            self.push(Work::Again(Arc::clone(&folder), item, None));
         }
         self.release(folder);
     }
 
-    fn entries_again(&self, folder: Arc<Folder>, entries: Vec<(Vec<u16>, Branch)>) {
+    fn entries_again(
+        &self,
+        folder: Arc<Folder>,
+        entries: Vec<(Vec<u16>, Branch)>,
+        held: Option<Held>,
+    ) {
         for (name, branch) in entries {
             self.pause.wait(self.cancel);
             if self.cancelled() {
                 folder.keep();
                 break;
             }
-            self.again(&join(&folder.path, &name), branch, Some(&folder));
+            self.again(&join(&folder.path, &name), branch, Some(&folder), held);
         }
         self.release(folder);
     }
 
     /// Deletes what a retry is for at `path`: the listed entry that stayed
     /// there, or what `branch` leads to below it.
-    fn again(&self, path: &[u16], mut branch: Branch, parent: Option<&Arc<Folder>>) {
+    fn again(
+        &self,
+        path: &[u16],
+        mut branch: Branch,
+        parent: Option<&Arc<Folder>>,
+        held: Option<Held>,
+    ) {
         let full = verbatim(path);
         let open = |access, reparse| match parent {
             Some(parent) => (parent.children()).open_child(name_of(path), access, reparse),
@@ -577,12 +667,25 @@ impl Walk<'_> {
                     };
                     let disposition = Disposition::default();
                     let disposition = parent.map_or(&disposition, |parent| &*parent.disposition);
-                    match remove(self.cancel, disposition, open) {
+                    match remove_once(disposition, open) {
                         Ok(()) => {
                             self.deleted(size);
                             self.finish(self.files[file].path.clone());
                         }
-                        Err(error) => self.list_again(file, Reason::Failed(error), parent),
+                        Err(error) => match Held::next(held, error) {
+                            Some(held) => {
+                                let work = match parent {
+                                    Some(parent) => {
+                                        parent.hold();
+                                        let entry = (name_of(path).to_vec(), branch);
+                                        Work::Again(Arc::clone(parent), vec![entry], Some(held))
+                                    }
+                                    None => Work::Root(path.to_vec(), branch, Some(held)),
+                                };
+                                return self.put_back(work, held);
+                            }
+                            None => self.list_again(file, Reason::Failed(error), parent),
+                        },
                     }
                     branch.file = None;
                     return self.gone(&branch);

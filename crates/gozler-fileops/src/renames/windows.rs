@@ -1,8 +1,8 @@
 //! A batch rename's disk work. Prepare reads each entry without following
-//! links (D12) and lists each new path's folder once, and `super::plan`
-//! decides the names and the order; the run renames without replacement, so
-//! a name that another program took since prepare is numbered, or fails
-//! Undo's entry, and is never replaced.
+//! links (D12), those of one folder from its listing, and lists each new
+//! path's folder once, and `super::plan` decides the names and the order; the
+//! run renames without replacement, so a name that another program took since
+//! prepare is numbered, or fails Undo's entry, and is never replaced.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -11,20 +11,25 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gozler_winfs::{Access, Existing, Reparse, create_folder, open_entry, path_attributes, rename};
+use gozler_core::layout::walk_listing_buffer;
+use gozler_core::types::Frn;
+use gozler_core::wtf8::to_utf16;
+use gozler_winfs::{
+    Access, Existing, FileIdentity, Reparse, create_folder, open_entry, path_attributes, rename,
+};
 
 use super::{BACKSLASH, Decision, Entry, Folder, InUse, Step, plan};
 use crate::conflicts::Run;
 use crate::copy::is_folder_path;
-use crate::identity::{Identity, PathTrie};
+use crate::identity::Identity;
 use crate::listing::{LISTING_WORDS, join};
 use crate::names::{Holder, Names, fold, numbered_name};
 use crate::operation::{
     self, Found, Left, Listed, Pause, Place, Prepared, Progress, Reason, Refusal, Rename, Renamed,
     Request, Total,
 };
-use crate::prepare::{Preparation, Ready, Work, locations};
-use crate::receive::{failure, left, open_destination, plain, verbatim};
+use crate::prepare::{Aside, Preparation, Ready, Work, locations};
+use crate::receive::{failure, find_listed, left, open_destination, plain, verbatim};
 use crate::waits::Plan;
 use crate::win32::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
@@ -145,6 +150,12 @@ pub(crate) fn prepare(
     let mut done = Vec::new();
     let mut planned = Vec::new();
     let mut entries = Vec::new();
+    // Those that Continue has already moved are looked for one by one.
+    let mut listed = if continuing {
+        asked.iter().map(|_| None).collect()
+    } else {
+        read_ids(asked, preparing)
+    };
     // Parallel to `entries`: the asked rename and the entry's identity.
     let mut read = Vec::new();
     let mut targets = Vec::new();
@@ -218,15 +229,18 @@ pub(crate) fn prepare(
             }
             _ => (original.clone(), false),
         };
-        let opened = open_entry(&at, Access::Inspect, Reparse::Open).and_then(|entry| {
-            Ok((
-                entry.final_path()?,
-                entry.current_identity()?,
-                entry.attribute_tag()?,
-            ))
-        });
-        let (identity, file, tag) = match opened {
-            Ok((identity, file, tag)) => (Identity::new(identity), file, tag),
+        let opened = match listed[index].take() {
+            Some(listed) => Ok(listed),
+            None => open_entry(&at, Access::Inspect, Reparse::Open).and_then(|entry| {
+                Ok((
+                    Identity::new(entry.final_path()?),
+                    entry.current_identity()?,
+                    entry.attribute_tag()?.attributes,
+                ))
+            }),
+        };
+        let (identity, file, attributes) = match opened {
+            Ok(opened) => opened,
             Err(error) => {
                 failures.push(failed(error.code));
                 unplaced.extend(at_temporary.then(|| rename.clone()));
@@ -253,7 +267,7 @@ pub(crate) fn prepare(
                 continue;
             }
         };
-        let is_folder = tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        let is_folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         planned.push(Entry {
             from: fold(identity.units()),
             folder,
@@ -337,12 +351,68 @@ pub(crate) fn prepare(
         )],
         failures,
         claim: None,
+        counting: None,
         paths: None,
         resolved: Some(Request::Rename {
             entries: resolved,
             in_use,
         }),
+        aside: Aside::default(),
     })
+}
+
+/// The final path, the file ID and the attributes of an entry.
+type Known = (Identity, FileIdentity, u32);
+
+/// What the listings of their folders say of the `asked` entries. `None` for
+/// one that is to be opened itself.
+fn read_ids(asked: &[Rename], preparing: &Preparation<'_>) -> Vec<Option<Known>> {
+    let paths: Vec<Vec<u16>> = (asked.iter())
+        .map(|rename| rename.path.as_os_str().encode_wide().collect())
+        .collect();
+    let mut read: Vec<Option<Known>> = asked.iter().map(|_| None).collect();
+    let mut page = vec![0u64; LISTING_WORDS];
+    find_listed(
+        &paths,
+        preparing.cancel,
+        preparing.pause,
+        |folder, identity, wanted| {
+            // Without a file ID, as on FAT, no listing gives one either.
+            let Ok(above) = folder.identity() else {
+                return;
+            };
+            let mut found = Vec::new();
+            while !wanted.is_over()
+                && let Ok(Some(bytes)) = folder.read_id_listing(&mut page)
+                && let Ok(files) = walk_listing_buffer(Frn(above.file_id), bytes)
+            {
+                for file in files {
+                    let name = to_utf16(&file.names[0].name);
+                    for index in wanted.take(&name) {
+                        let id = FileIdentity {
+                            volume_serial: above.volume_serial,
+                            file_id: file.frn.0,
+                        };
+                        read[index] = Some((identity.child(&name), id, file.attributes));
+                        found.push(index);
+                    }
+                }
+            }
+            // Continue finds the entries by the IDs that their handles give, and a
+            // server can list others.
+            let is_same = found.first().is_some_and(|&index| {
+                let handle = open_entry(&verbatim(&paths[index]), Access::Inspect, Reparse::Open);
+                let known = read[index].as_ref().map(|(_, id, _)| *id);
+                handle.and_then(|entry| entry.current_identity()).ok() == known
+            });
+            if !is_same {
+                for index in found {
+                    read[index] = None;
+                }
+            }
+        },
+    );
+    read
 }
 
 /// Opens and lists the folder `shown` of new paths, following links as a
@@ -352,12 +422,7 @@ fn open_folder(
     page: &mut [u64],
     preparing: &Preparation<'_>,
 ) -> Result<(Target, Folder, Vec<u16>), u32> {
-    let opened = open_destination(
-        shown,
-        &PathTrie::default(),
-        preparing.cancel,
-        preparing.pause,
-    );
+    let opened = open_destination(shown, preparing.cancel, preparing.pause);
     let destination = match opened {
         Ok(destination) => destination,
         Err(Refusal::DestinationUnreadable(code)) => return Err(code),

@@ -1,32 +1,34 @@
 //! Copies and moves 10,000 small files, and a few large ones, between fake
-//! drives, and synchronizes two drives that hold the same files, and shows for
+//! drives, copies fewer of both to a fake hard disk, and synchronizes two
+//! drives that hold the same files, and shows for
 //! each the file system calls in total, the calls per second and the files per
 //! second, beside those of other programs. It fails when a case needs more
-//! calls, or when Gozler is much slower than robocopy. The calls per second
+//! calls, or when Gozler is slower than robocopy. The calls per second
 //! alone would not show more calls: a drive at its limit does the same number
 //! each second, and the copy takes longer.
 //!
 //! FakeDrive holds no data and has a speed that the test sets, so nothing is
 //! written to a disk and the disk of the PC does not count. Set `FAKEDRIVE` to
-//! its `fakedrive.exe` and run `pwsh ./build.ps1 -Timing fake_drives`. Set
-//! `RSYNC` to the `rsync.exe` of MSYS2 to see that program beside robocopy, and
-//! `CASE` to parts of the names of the cases to run, with `;` between them.
+//! its `fakedrive.exe` and run the ignored test of the `fake_drives.exe` that
+//! `check.ps1 -Programs` brings. Set `RSYNC` to the `rsync.exe` of MSYS2 to see
+//! that program beside robocopy, and `CASE` to parts of the names of the cases
+//! to run, with `;` between them.
 #![cfg(windows)]
 
 mod common;
 
 use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Write};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-use gozler_fileops::Request;
-use gozler_winfs::own_process_calls;
+use gozler_fileops::{Engine, Request, SpeedSettings};
+use gozler_winfs::{own_process_calls, own_process_cycles, process_cycles};
 
-use common::{Saved, copy, files_below, move_to, msys, run};
+use common::{Busy, Saved, copy, files_below, move_to, msys, run_with, synchronize};
 
 const SMALL: u64 = 10_000;
 const LARGE: u64 = 20;
@@ -62,6 +64,8 @@ struct Case {
     /// It is a share of a server.
     share: bool,
     work: Work,
+    /// Gozler runs it with its own ring too.
+    ring: bool,
     /// The calls and the time of all files together with the engine of commit
     /// a734751, from before the search for the best number of files at the same
     /// time, measured on the owner's PC. That engine took a fake drive for a hard
@@ -75,7 +79,7 @@ struct Case {
     most: u64,
 }
 
-const CASES: [Case; 8] = [
+const CASES: [Case; 10] = [
     Case {
         name: "Copy small files to an SSD",
         files: SMALL,
@@ -83,6 +87,7 @@ const CASES: [Case; 8] = [
         disk: "ssd",
         share: false,
         work: Work::Copy,
+        ring: false,
         before: Some((242_033, Duration::from_millis(3_440))),
         most: 242_150,
     },
@@ -93,6 +98,7 @@ const CASES: [Case; 8] = [
         disk: "network",
         share: true,
         work: Work::Copy,
+        ring: false,
         before: Some((241_729, Duration::from_millis(25_510))),
         most: 241_850,
     },
@@ -103,6 +109,7 @@ const CASES: [Case; 8] = [
         disk: "ssd",
         share: false,
         work: Work::Move,
+        ring: false,
         before: Some((392_338, Duration::from_millis(4_870))),
         most: 362_450,
     },
@@ -113,6 +120,7 @@ const CASES: [Case; 8] = [
         disk: "network",
         share: true,
         work: Work::Move,
+        ring: false,
         before: Some((392_035, Duration::from_millis(29_290))),
         most: 362_150,
     },
@@ -123,8 +131,32 @@ const CASES: [Case; 8] = [
         disk: "ssd",
         share: false,
         work: Work::Copy,
+        ring: true,
         before: Some((696, Duration::from_millis(5_500))),
         most: 2_100,
+    },
+    // A fake hard disk does 100 operations a second, so it gets few files.
+    Case {
+        name: "Copy small files to a hard disk",
+        files: 300,
+        size: "1K-64K",
+        disk: "hdd",
+        share: false,
+        work: Work::Copy,
+        ring: false,
+        before: None,
+        most: 7_550,
+    },
+    Case {
+        name: "Copy large files to a hard disk",
+        files: 6,
+        size: "64M",
+        disk: "hdd",
+        share: false,
+        work: Work::Copy,
+        ring: true,
+        before: None,
+        most: 800,
     },
     Case {
         name: "Synchronize with a server, nothing changed",
@@ -133,6 +165,7 @@ const CASES: [Case; 8] = [
         disk: "network",
         share: true,
         work: Work::Synchronize,
+        ring: false,
         before: None,
         most: 1_400,
     },
@@ -143,6 +176,7 @@ const CASES: [Case; 8] = [
         disk: "network",
         share: true,
         work: Work::Update,
+        ring: false,
         before: None,
         most: 8_800,
     },
@@ -153,6 +187,7 @@ const CASES: [Case; 8] = [
         disk: "network",
         share: true,
         work: Work::Mirror(200),
+        ring: false,
         before: None,
         most: 2_950,
     },
@@ -289,7 +324,10 @@ impl Job {
 /// What copies or moves the files.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
-    Gozler,
+    Gozler(SpeedSettings),
+    /// Gozler's Sync or Mirror as the Copy dialog starts it: at once, without
+    /// the comparison that `Gozler` shows the person first.
+    AtOnce,
     Robocopy,
     /// Of MSYS2, whose name for the drive `G:` is `/g/`.
     Rsync,
@@ -300,7 +338,7 @@ impl Tool {
     fn command(self, case: &Case, fakes: &Fakes) -> Option<Command> {
         let mut command;
         match self {
-            Tool::Gozler => return None,
+            Tool::Gozler(_) | Tool::AtOnce => return None,
             Tool::Robocopy => {
                 command = Command::new("robocopy");
                 (command.args([&fakes.from, &fakes.to]))
@@ -328,16 +366,31 @@ impl Tool {
     }
 }
 
-/// The calls and the time of one run of `tool` on `case`. Gozler's queue
+/// What one run of a tool took.
+struct Run {
+    calls: u64,
+    time: Duration,
+    cycles: u64,
+    /// The share of the processor time that was busy, in percent; `None` when
+    /// it was not measured.
+    busy: Option<u32>,
+}
+
+/// Runs `tool` once on `case`. The cycles are those of Gozler's process or of
+/// the program that was started, not of the programs that it starts, and they
+/// do not grow when other work keeps the processor busy, as the time does. The
+/// busy share counts every program, so it shows that other work. Gozler's queue
 /// keeps its operations in `saved`.
-fn measure(program: &str, case: &Case, tool: Tool, saved: &Path) -> (u64, Duration) {
+fn measure(program: &str, case: &Case, tool: Tool, saved: &Path) -> Run {
     let fakes = Fakes::start(program, case);
     let measured = if let Some(mut command) = tool.command(case, &fakes) {
-        let began = Instant::now();
+        let (load, began) = (Busy::start(), Instant::now());
         let mut child = command.spawn().expect("start the program");
         let job = Job::of(&child);
         let code = child.wait().expect("it ends").code();
         let time = began.elapsed();
+        let busy = Some(load.percent());
+        let cycles = process_cycles(child.as_handle()).expect("the program's handle is open");
         // Robocopy's codes below 8 all mean that every file was copied.
         let most = if tool == Tool::Robocopy { 7 } else { 0 };
         assert!(
@@ -345,7 +398,12 @@ fn measure(program: &str, case: &Case, tool: Tool, saved: &Path) -> (u64, Durati
             "{}: {code:?}",
             case.name
         );
-        (job.calls(), time)
+        Run {
+            calls: job.calls(),
+            time,
+            cycles,
+            busy,
+        }
     } else {
         let sources = || {
             (std::fs::read_dir(&fakes.from).expect("list the source"))
@@ -361,9 +419,23 @@ fn measure(program: &str, case: &Case, tool: Tool, saved: &Path) -> (u64, Durati
                 mirror: matches!(case.work, Work::Mirror(_)),
             },
         };
-        let (began, before) = (Instant::now(), own_process_calls());
-        run(saved, request);
-        let measured = (own_process_calls() - before, began.elapsed());
+        let (load, began) = (Busy::start(), Instant::now());
+        let before = own_process_calls();
+        let cycles = own_process_cycles();
+        match tool {
+            Tool::Gozler(settings) => run_with(saved, request, settings),
+            Tool::AtOnce => {
+                let mirror = matches!(case.work, Work::Mirror(_));
+                synchronize(saved, &fakes.from, &fakes.to, mirror);
+            }
+            Tool::Robocopy | Tool::Rsync => unreachable!("every other tool is a program"),
+        }
+        let measured = Run {
+            calls: own_process_calls() - before,
+            time: began.elapsed(),
+            cycles: own_process_cycles() - cycles,
+            busy: Some(load.percent()),
+        };
         // The next run starts with no operation of this one.
         let _ = std::fs::remove_file(saved);
         measured
@@ -391,18 +463,26 @@ fn no_change_slows_a_copy_between_fake_drives() {
     let mut slower = String::new();
     // Prints and returns the fewest calls and the shortest time of `runs`: a
     // program that holds a file for a moment only adds calls and time.
-    let row = |name: &str, files: u64, runs: &[(u64, Duration)]| {
-        let total = runs.iter().map(|run| run.0).min().expect("a run");
-        let time = runs.iter().map(|run| run.1).min().expect("a run");
+    let row = |name: &str, files: u64, runs: &[Run]| {
+        let total = runs.iter().map(|run| run.calls).min().expect("a run");
+        let time = runs.iter().map(|run| run.time).min().expect("a run");
+        let cycles = runs.iter().map(|run| run.cycles).min().expect("a run");
         let seconds = time.as_secs_f64();
         let each: Vec<_> = (runs.iter())
-            .map(|run| format!("{:.2}", run.1.as_secs_f64()))
+            .map(|run| format!("{:.2}", run.time.as_secs_f64()))
             .collect();
+        let lowest = runs.iter().filter_map(|run| run.busy).min();
+        let highest = runs.iter().filter_map(|run| run.busy).max();
+        let busy = match (lowest, highest) {
+            (Some(lowest), Some(highest)) => format!("{lowest}-{highest}"),
+            _ => "-".to_owned(),
+        };
         println!(
-            "  {name:<22} {total:>9} {:>9.1} {:>9.0} {:>9.0} {seconds:>8.2}  {}",
+            "  {name:<22} {total:>9} {:>9.1} {:>9.0} {:>9.0} {:>9.2} {seconds:>8.2} {busy:>7}  {}",
             total as f64 / files as f64,
             total as f64 / seconds,
             files as f64 / seconds,
+            cycles as f64 / 1e9,
             each.join(", "),
         );
         (total, time)
@@ -411,24 +491,57 @@ fn no_change_slows_a_copy_between_fake_drives() {
     let is_wanted = |case: &&Case| wanted.split(';').any(|part| case.name.contains(part));
     for case in CASES.iter().filter(is_wanted) {
         println!(
-            "\n{:<24} {:>9} {:>9} {:>9} {:>9} {:>8}  Each run",
-            case.name, "Calls", "Per file", "Calls/s", "Files/s", "Seconds"
+            "\n{:<24} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8} {:>7}  Each run",
+            case.name, "Calls", "Per file", "Calls/s", "Files/s", "G cycles", "Seconds", "Busy %"
         );
-        if let Some(before) = case.before {
+        if let Some((calls, time)) = case.before {
+            // Its cycles and its busy share were not measured.
+            let before = Run {
+                calls,
+                time,
+                cycles: 0,
+                busy: None,
+            };
             row("Gozler before", case.files, &[before]);
         }
-        let (mut gozler, mut robocopy) = (Vec::new(), Vec::new());
+        let automatic = Tool::Gozler(SpeedSettings::automatic());
+        let ringed = Tool::Gozler(SpeedSettings {
+            hard_disk: Engine::Ring,
+            large_between_ssds: Engine::Ring,
+            ..SpeedSettings::automatic()
+        });
+        let synchronizes = matches!(
+            case.work,
+            Work::Synchronize | Work::Update | Work::Mirror(_)
+        );
+        let (mut gozler, mut ring, mut robocopy) = (Vec::new(), Vec::new(), Vec::new());
+        let mut at_once = Vec::new();
         for _ in 0..ROUNDS {
-            gozler.push(measure(&program, case, Tool::Gozler, &saved.0));
+            gozler.push(measure(&program, case, automatic, &saved.0));
+            if case.ring {
+                ring.push(measure(&program, case, ringed, &saved.0));
+            }
+            if synchronizes {
+                at_once.push(measure(&program, case, Tool::AtOnce, &saved.0));
+            }
             robocopy.push(measure(&program, case, Tool::Robocopy, &saved.0));
         }
         let (total, time) = row("Gozler now", case.files, &gozler);
-        let (_, robocopy) = row("robocopy /mt:16", case.files, &robocopy);
+        if case.ring {
+            row("Gozler, ring", case.files, &ring);
+        }
+        if synchronizes {
+            row("Gozler, at once", case.files, &at_once);
+        }
+        let (_, fastest) = row("robocopy /mt:16", case.files, &robocopy);
         if has_rsync {
             let rsync = measure(&program, case, Tool::Rsync, &saved.0);
             row("rsync", case.files, &[rsync]);
         }
-        let times = time.as_secs_f64() / robocopy.as_secs_f64();
+        if robocopy.iter().all(|run| run.time < time) {
+            slower += &format!("{}: every run is slower than robocopy's.\n", case.name);
+        }
+        let times = time.as_secs_f64() / fastest.as_secs_f64();
         if times > SLOWEST {
             slower += &format!(
                 "{}: {times:.1} times as long as robocopy. At most {SLOWEST} times is allowed.\n",

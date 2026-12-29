@@ -6,8 +6,11 @@
 //! first number. For small files on a share it doubles the number while that is
 //! faster, because a server that is far away needs more files at once to fill
 //! the line. When the first number is the best so far, it tries half of it, and
-//! so on down to one file. All lower numbers are tried, because a hard disk is
-//! as slow with 2 large files as with 16 and fast only with one. The window
+//! so on down to one file, until one is slower. Equal ones do not end that,
+//! because a hard disk is as slow with 2 large files as with 16 and fast only
+//! with one. Most drives are slower with fewer files, so only a copy that has
+//! run for a while tries them, and a short one loses no time; a copy that ends
+//! more files a second than a seeking drive can never tries them. The window
 //! saves the number, so a drive is measured once, and again only when the
 //! person asks. A copy whose two ends can both be the slow one measures for
 //! itself, never above a saved number, and saves nothing.
@@ -33,9 +36,13 @@ const GAP: Duration = Duration::from_secs(3);
 /// A smaller number wins only when it is this much faster, so chance does not
 /// decide.
 const FASTER: f64 = 1.1;
-/// A number that is this much slower than the best ends the search, because the
-/// drive gains from more files at once and the numbers left are smaller.
-const MUCH: f64 = 1.5;
+/// How long a copy runs before it tries fewer files at once. On a simulated SSD
+/// these trials took a sixth of the time of a copy of 4 seconds.
+const FEWER_AFTER: Duration = Duration::from_secs(10);
+/// Files a second that a drive which seeks does not reach. A copy that ends
+/// more of them with its first number tries no fewer: only a drive that seeks
+/// is faster with fewer files, and the trials would slow every other one.
+const SEEKS_BELOW: f64 = 250.0;
 
 /// How many files that are not large a drive copies at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -396,11 +403,12 @@ impl Drives {
 pub(crate) struct Pace<'a> {
     kept: &'a Kept,
     drives: &'a Drives,
-    plan: CopyPlan,
     searching: Mutex<Searching>,
 }
 
 struct Searching {
+    /// The copy's plan as it is now ([`Pace::replan`]).
+    plan: CopyPlan,
     /// [`Drives::requests`] when the search began.
     requests: u64,
     /// `None` when the plan's number is not to be questioned.
@@ -414,22 +422,31 @@ struct Searching {
 
 impl<'a> Pace<'a> {
     pub(crate) fn new(kept: &'a Kept, drives: &'a Drives, plan: CopyPlan) -> Pace<'a> {
-        let searching = Searching::new(&kept.lock(), drives, &plan);
+        let searching = Searching::new(&kept.lock(), drives, plan);
         Pace {
             kept,
             drives,
-            plan,
             searching: Mutex::new(searching),
         }
+    }
+
+    /// Goes on with `plan` for the large files, which the copy has when it
+    /// found out what its drives are. The other files keep their search.
+    pub(crate) fn replan(&self, plan: CopyPlan) {
+        let mut searching = self.searching.lock().expect("no worker panics");
+        let large = Searching::new(&self.kept.lock(), self.drives, plan).large;
+        searching.plan = plan;
+        searching.large = large;
     }
 
     /// The number that `lane` starts with.
     pub(crate) fn first(&self, lane: Lane) -> usize {
         let mut searching = self.searching.lock().expect("no worker panics");
         let table = self.kept.lock();
+        let plan = searching.plan;
         (self.drives.known(&table.known, lane))
             .or_else(|| searching.lane(lane).as_ref().map(Search::number))
-            .unwrap_or_else(|| self.start(&table.known, lane))
+            .unwrap_or_else(|| self.start(&plan, &table.known, lane))
     }
 
     /// Tells whether a large file is copied beside the workers. When that
@@ -441,7 +458,8 @@ impl<'a> Pace<'a> {
         if std::mem::replace(&mut searching.beside_large, is_beside) != is_beside
             && matches!(searching.workers, Some(Search::On(_)))
         {
-            searching.workers = Searching::new(&self.kept.lock(), self.drives, &self.plan).workers;
+            let plan = searching.plan;
+            searching.workers = Searching::new(&self.kept.lock(), self.drives, plan).workers;
         }
     }
 
@@ -462,18 +480,19 @@ impl<'a> Pace<'a> {
     fn number(&self, lane: Lane, copied: Option<(u64, Instant)>) -> usize {
         let mut searching = self.searching.lock().expect("no worker panics");
         let mut table = self.kept.lock();
+        let plan = searching.plan;
         if searching.requests != self.drives.requests(&table) {
-            *searching = Searching::new(&table, self.drives, &self.plan);
+            *searching = Searching::new(&table, self.drives, plan);
         }
         if let Some(known) = self.drives.known(&table.known, lane) {
             return known;
         }
         let disturbed = copied.is_some_and(|(_, now)| searching.disturbs(lane, now));
         let Some(search) = searching.lane(lane) else {
-            return self.start(&table.known, lane);
+            return self.start(&plan, &table.known, lane);
         };
         if disturbed {
-            let start = self.start(&table.known, lane);
+            let start = self.start(&plan, &table.known, lane);
             // Only the large files are disturbed.
             *search = Search::new(start, start);
         }
@@ -507,8 +526,8 @@ impl<'a> Pace<'a> {
     }
 
     /// The number of `lane` while nothing better is found.
-    fn start(&self, known: &KnownDrives, lane: Lane) -> usize {
-        self.drives.limited(known, lane, usual(&self.plan, lane))
+    fn start(&self, plan: &CopyPlan, known: &KnownDrives, lane: Lane) -> usize {
+        self.drives.limited(known, lane, usual(plan, lane))
     }
 
     /// Keeps a number for the drive that decided it.
@@ -541,10 +560,10 @@ fn usual(plan: &CopyPlan, lane: Lane) -> usize {
 }
 
 impl Searching {
-    fn new(table: &Table, drives: &Drives, plan: &CopyPlan) -> Searching {
+    fn new(table: &Table, drives: &Drives, plan: CopyPlan) -> Searching {
         let known = &table.known;
         let wanted = drives.all.iter().any(|drive| drives.detects(drive, known));
-        let workers = usual(plan, Lane::Workers);
+        let workers = usual(&plan, Lane::Workers);
         let first = if wanted { workers.max(START) } else { workers };
         let limited = |lane, number| drives.limited(known, lane, number);
         let start = limited(Lane::Workers, first);
@@ -555,8 +574,9 @@ impl Searching {
         } else {
             start
         };
-        let large = limited(Lane::Large, usual(plan, Lane::Large));
+        let large = limited(Lane::Large, usual(&plan, Lane::Large));
         Searching {
+            plan,
             requests: drives.requests(table),
             workers: (wanted || plan.searches).then(|| Search::new(start, most)),
             large: (plan.searches).then(|| Search::new(large, large)),
@@ -597,6 +617,7 @@ impl Search {
             number: start,
             phase: Phase::First,
             trial: Trial::after(start),
+            began: None,
         })
     }
 
@@ -631,16 +652,20 @@ struct Trials {
     number: usize,
     phase: Phase,
     trial: Trial,
+    /// When the first file ended.
+    began: Option<Instant>,
 }
 
-/// What a search measures now. All but the first hold the fastest number so
-/// far.
+/// What a search measures now, with the fastest number so far where another
+/// one than the first can be it.
 #[derive(Clone, Copy)]
 enum Phase {
     /// The number it starts with.
     First,
     /// Numbers above the first.
     Up(Measured),
+    /// The first number again, until the copy may try fewer files.
+    Wait,
     /// Numbers below the first.
     Down(Measured),
     /// The first number once more. The best must beat it again, because the
@@ -664,13 +689,14 @@ impl Measured {
 impl Trials {
     /// Counts a file, and returns the fastest number once it is found.
     fn ended(&mut self, bytes: u64, now: Instant) -> Option<usize> {
+        let began = *self.began.get_or_insert(now);
         let measured = Measured {
             number: self.number,
             rate: self.trial.ended(self.number, bytes, now)?,
         };
         match self.phase {
             Phase::First if self.start < self.most => self.up(measured),
-            Phase::First => self.down(measured, self.start / 2),
+            Phase::First | Phase::Wait => self.fewer(measured, now.duration_since(began)),
             Phase::Up(best) => {
                 if measured.beats(best) {
                     if measured.number < self.most {
@@ -682,10 +708,11 @@ impl Trials {
                     self.check(best)
                 } else {
                     // Even when more is much slower, fewer can be faster.
-                    self.down(best, self.start / 2)
+                    self.fewer(best, now.duration_since(began))
                 }
             }
-            Phase::Down(best) if best.rate.beats(measured.rate, MUCH) => self.check(best),
+            // The drive gains from more files, and the numbers left are smaller.
+            Phase::Down(best) if best.beats(measured) => self.check(best),
             Phase::Down(best) => {
                 let wins = measured.beats(best);
                 let best = if wins { measured } else { best };
@@ -702,6 +729,19 @@ impl Trials {
     /// Goes on above `best`, the number measured last.
     fn up(&mut self, best: Measured) -> Option<usize> {
         self.measure(Phase::Up(best), (best.number * 2).min(self.most))
+    }
+
+    /// Goes on below the first number, which is the `best`, once the copy `ran`
+    /// long enough. A drive that is too fast to be one that seeks keeps the
+    /// first number, and the search ends.
+    fn fewer(&mut self, best: Measured, ran: Duration) -> Option<usize> {
+        if self.start > 1 && ran < FEWER_AFTER {
+            return self.measure(Phase::Wait, self.start);
+        }
+        if best.rate.files >= SEEKS_BELOW {
+            return self.check(best);
+        }
+        self.down(best, self.start / 2)
     }
 
     /// Goes on with `number`, or ends the search below one file.
@@ -853,6 +893,32 @@ mod tests {
         assert_eq!(found(|number| 20.0 * number as f64), 64);
         assert_eq!(found(|number| 400.0 / number as f64), 1);
         assert_eq!(found(|number| 20.0 * number.min(32) as f64), 32);
+    }
+
+    /// A copy of a few seconds never slows itself down to try fewer files, also
+    /// not on a drive that is faster with them.
+    #[test]
+    fn a_short_copy_keeps_the_first_number() {
+        let (kept, drives) = (Kept::default(), Drives::default());
+        let pace = Pace::new(&kept, &drives, plan());
+        let mut now = Instant::now();
+        for _ in 0..900 {
+            now += Duration::from_millis(10);
+            assert_eq!(pace.ended(Lane::Workers, MIB, now), 16);
+        }
+    }
+
+    /// A drive that ends 800 files a second does not seek, so a copy of 25
+    /// seconds never tries fewer files there.
+    #[test]
+    fn a_drive_too_fast_to_seek_is_not_tried_with_fewer_files() {
+        let (kept, drives) = (Kept::default(), Drives::default());
+        let pace = Pace::new(&kept, &drives, plan());
+        let mut now = Instant::now();
+        for _ in 0..20_000 {
+            now += Duration::from_micros(1_250);
+            assert_eq!(pace.ended(Lane::Workers, 2_048, now), 16);
+        }
     }
 
     /// The next copy, also after a restart, starts with the drive's number. The
@@ -1078,7 +1144,7 @@ mod tests {
         let (kept, drives) = (Kept::default(), from_ssd_to_share());
         let pace = Pace::new(&kept, &drives, plan());
         let mut now = Instant::now();
-        for file in 0..8_000 {
+        for file in 0..10_000 {
             let is_beside = matches!(file, 0..150 | 1_200..1_400);
             now += Duration::from_millis(if is_beside { 10 } else { 2 });
             pace.beside_large(is_beside);

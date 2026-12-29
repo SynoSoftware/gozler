@@ -17,26 +17,28 @@ use core::ptr;
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
-    FILE_NETWORK_OPEN_INFORMATION, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
-    FileNetworkOpenInformation, NtOpenFile, NtQueryInformationFile,
+    FILE_DIRECTORY_FILE, FILE_NETWORK_OPEN_INFORMATION, FILE_OPEN_FOR_BACKUP_INTENT,
+    FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileNetworkOpenInformation, NtOpenFile,
+    NtQueryInformationFile,
 };
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_NO_MORE_FILES,
-    ERROR_UNRECOGNIZED_VOLUME, INVALID_HANDLE_VALUE, RtlNtStatusToDosError, UNICODE_STRING,
+    ERROR_UNRECOGNIZED_VOLUME, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+    STATUS_NOT_A_DIRECTORY, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO,
     FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
     FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA,
-    FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
-    FileFullDirectoryInfo, FileIdInfo, FileStandardInfo, FlushFileBuffers,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
-    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID,
-    VOLUME_NAME_NT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileAttributeTagInfo, FileBasicInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo, FileIdExtdDirectoryInfo,
+    FileIdInfo, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+    VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
 };
 
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
@@ -100,8 +102,13 @@ impl Access {
         }
     }
 
-    fn synchronous(self) -> bool {
-        self == Access::List
+    /// The `NtOpenFile` options. On a share, folders opened with
+    /// `FILE_DIRECTORY_FILE` list about 10 % faster (docs/BENCHMARKS.md).
+    fn options(self) -> u32 {
+        match self {
+            Access::List => FILE_SYNCHRONOUS_IO_NONALERT | FILE_DIRECTORY_FILE,
+            _ => 0,
+        }
     }
 }
 
@@ -171,6 +178,14 @@ pub fn hold_entry(path: &[u16], access: Access) -> Result<Entry, WinError> {
 }
 
 fn open(path: &[u16], access: Access, reparse: Reparse, share: u32) -> Result<Entry, WinError> {
+    // `CreateFileW` has no flag for `FILE_DIRECTORY_FILE`. It opens a path with
+    // the prefix `\\?\` as this one.
+    const PREFIX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    if access == Access::List && path.starts_with(&PREFIX) {
+        let mut path = path.to_vec();
+        path[1] = u16::from(b'?');
+        return nt_open(&At::Path(&path), access, reparse, share);
+    }
     let path: Vec<u16> = path.iter().copied().chain(Some(0)).collect();
     // Backup semantics also open folders.
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
@@ -196,6 +211,77 @@ fn open(path: &[u16], access: Access, reparse: Reparse, share: u32) -> Result<En
     Ok(Entry(FileHandle(handle)))
 }
 
+/// What `NtOpenFile` opens.
+enum At<'a> {
+    /// A full path with the prefix `\??\`, opened as `CreateFileW` opens one.
+    Path(&'a [u16]),
+    /// A name in an open folder.
+    Child(&'a FileHandle, &'a [u16]),
+}
+
+/// An entry that is no folder opens for [`Access::List`] too.
+fn nt_open(at: &At<'_>, access: Access, reparse: Reparse, share: u32) -> Result<Entry, WinError> {
+    let (root, name, flags, intent) = match *at {
+        At::Path(path) => (
+            ptr::null_mut(),
+            path,
+            OBJ_CASE_INSENSITIVE,
+            FILE_OPEN_FOR_BACKUP_INTENT,
+        ),
+        At::Child(folder, name) => (folder.as_handle(), name, 0, 0),
+    };
+    let bytes = u16::try_from(2 * name.len()).map_err(|_| WinError {
+        code: ERROR_FILENAME_EXCED_RANGE,
+        context: "NtOpenFile",
+    })?;
+    let mut options = intent | access.options();
+    if reparse == Reparse::Open {
+        options |= FILE_OPEN_REPARSE_POINT;
+    }
+    loop {
+        let mut handle = ptr::null_mut();
+        // SAFETY: `object_name` points into `name` and `attributes` at
+        // `object_name`; both outlive the call. `root` is null or the handle
+        // that `at` borrows. The call writes the new handle and the status
+        // block, both live stack slots.
+        let status = unsafe {
+            let object_name = UNICODE_STRING {
+                Length: bytes,
+                MaximumLength: bytes,
+                Buffer: name.as_ptr().cast_mut(),
+            };
+            let attributes = OBJECT_ATTRIBUTES {
+                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+                RootDirectory: root,
+                ObjectName: &object_name,
+                Attributes: flags,
+                ..Default::default()
+            };
+            let mut io: IO_STATUS_BLOCK = zeroed();
+            NtOpenFile(
+                &mut handle,
+                access.rights(),
+                &attributes,
+                &mut io,
+                share,
+                options,
+            )
+        };
+        if status == STATUS_NOT_A_DIRECTORY && options & FILE_DIRECTORY_FILE != 0 {
+            options &= !FILE_DIRECTORY_FILE;
+            continue;
+        }
+        if status < 0 {
+            return Err(WinError {
+                // SAFETY: a pure status-code translation.
+                code: unsafe { RtlNtStatusToDosError(status) },
+                context: "NtOpenFile",
+            });
+        }
+        return Ok(Entry(FileHandle(handle)));
+    }
+}
+
 impl Entry {
     /// Opens `name` in this folder. A name of several components follows the
     /// links on the way to the last one, whatever `reparse` says.
@@ -205,51 +291,7 @@ impl Entry {
         access: Access,
         reparse: Reparse,
     ) -> Result<Entry, WinError> {
-        let bytes = u16::try_from(2 * name.len()).map_err(|_| WinError {
-            code: ERROR_FILENAME_EXCED_RANGE,
-            context: "NtOpenFile",
-        })?;
-        let mut options = 0;
-        if access.synchronous() {
-            options |= FILE_SYNCHRONOUS_IO_NONALERT;
-        }
-        if reparse == Reparse::Open {
-            options |= FILE_OPEN_REPARSE_POINT;
-        }
-        let mut handle = ptr::null_mut();
-        // SAFETY: `object_name` points into `name` and `attributes` at
-        // `object_name`; both outlive the call. The call writes the new
-        // handle and the status block, both live stack slots.
-        let status = unsafe {
-            let object_name = UNICODE_STRING {
-                Length: bytes,
-                MaximumLength: bytes,
-                Buffer: name.as_ptr().cast_mut(),
-            };
-            let attributes = OBJECT_ATTRIBUTES {
-                Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
-                RootDirectory: self.0.as_handle(),
-                ObjectName: &object_name,
-                ..Default::default()
-            };
-            let mut io: IO_STATUS_BLOCK = zeroed();
-            NtOpenFile(
-                &mut handle,
-                access.rights(),
-                &attributes,
-                &mut io,
-                SHARE_ALL,
-                options,
-            )
-        };
-        if status < 0 {
-            return Err(WinError {
-                // SAFETY: a pure status-code translation.
-                code: unsafe { RtlNtStatusToDosError(status) },
-                context: "NtOpenFile",
-            });
-        }
-        Ok(Entry(FileHandle(handle)))
+        nt_open(&At::Child(&self.0, name), access, reparse, SHARE_ALL)
     }
 
     /// Opens this same entry again with `access`, so no swap of its name can
@@ -377,7 +419,13 @@ impl Entry {
     /// answers its two questions without a request to the drive when the
     /// entry was opened for synchronous use, as a copy opens its files.
     pub fn stat(&self) -> Result<EntryStat, WinError> {
-        self.basic_standard().map(|(stat, _)| stat)
+        self.basic_standard().map(|(stat, _, _)| stat)
+    }
+
+    /// [`Entry::stat`] and [`Entry::link_count`], with the requests of the
+    /// first alone.
+    pub fn stat_links(&self) -> Result<(EntryStat, u32), WinError> {
+        (self.basic_standard()).map(|(stat, _, links)| (stat, links))
     }
 
     /// [`Entry::stat`] and the entry's attributes, in one request to the
@@ -408,10 +456,11 @@ impl Entry {
             return Ok((stat, info.FileAttributes));
         }
         // The drive of a program can lack that class.
-        self.basic_standard()
+        (self.basic_standard()).map(|(stat, attributes, _)| (stat, attributes))
     }
 
-    fn basic_standard(&self) -> Result<(EntryStat, u32), WinError> {
+    /// With the entry's attributes and how many names it has.
+    fn basic_standard(&self) -> Result<(EntryStat, u32, u32), WinError> {
         // SAFETY: as in `attribute_tag`, for each class's struct.
         unsafe {
             let mut basic: FILE_BASIC_INFO = zeroed();
@@ -424,23 +473,14 @@ impl Entry {
             {
                 return Err(last_error("GetFileInformationByHandleEx (FileBasicInfo)"));
             }
+            let standard = self.standard_info()?;
             let stat = EntryStat {
-                size: self.standard_info()?.EndOfFile.max(0).unsigned_abs(),
+                size: standard.EndOfFile.max(0).unsigned_abs(),
                 created: basic.CreationTime,
                 last_write: basic.LastWriteTime,
             };
-            Ok((stat, basic.FileAttributes))
+            Ok((stat, basic.FileAttributes, standard.NumberOfLinks))
         }
-    }
-
-    /// Waits until the file's data and its entry are on the disk. The entry was
-    /// opened with [`Access::Write`].
-    pub fn flush(&self) -> Result<(), WinError> {
-        // SAFETY: the handle is live.
-        if unsafe { FlushFileBuffers(self.0.as_handle()) } == 0 {
-            return Err(last_error("FlushFileBuffers"));
-        }
-        Ok(())
     }
 
     /// How many names the file has: more than one with another hard link.
@@ -496,20 +536,30 @@ impl Entry {
     /// `FILE_FULL_DIR_INFO` entries, as bytes. `Ok(None)` when the listing is
     /// done. The buffer is `u64`s because the entries are 8-byte aligned.
     pub fn read_listing<'b>(&self, buf: &'b mut [u64]) -> Result<Option<&'b [u8]>, WinError> {
+        self.read_page(FileFullDirectoryInfo, buf)
+    }
+
+    /// [`Entry::read_listing`] as a chain of `FILE_ID_EXTD_DIR_INFO` entries,
+    /// which hold each entry's file ID. Some file systems and servers refuse
+    /// it.
+    pub fn read_id_listing<'b>(&self, buf: &'b mut [u64]) -> Result<Option<&'b [u8]>, WinError> {
+        self.read_page(FileIdExtdDirectoryInfo, buf)
+    }
+
+    fn read_page<'b>(
+        &self,
+        class: FILE_INFO_BY_HANDLE_CLASS,
+        buf: &'b mut [u64],
+    ) -> Result<Option<&'b [u8]>, WinError> {
         let len = size_of_val(buf);
         let bytes = buf.as_mut_ptr().cast::<u8>();
         // SAFETY: `bytes` is the start of `buf`, which is `len` writable bytes
         // that outlive the call.
         let ok = unsafe {
-            GetFileInformationByHandleEx(
-                self.0.as_handle(),
-                FileFullDirectoryInfo,
-                bytes.cast(),
-                len as u32,
-            )
+            GetFileInformationByHandleEx(self.0.as_handle(), class, bytes.cast(), len as u32)
         };
         if ok == 0 {
-            let error = last_error("GetFileInformationByHandleEx (FileFullDirectoryInfo)");
+            let error = last_error("GetFileInformationByHandleEx (a folder listing)");
             // An empty root folder that lists no `.`, as on FAT32, answers its
             // first listing with `ERROR_FILE_NOT_FOUND`.
             return match error.code {

@@ -55,6 +55,19 @@ impl Location {
         }
     }
 
+    /// Of a selected entry whose drive or share does not answer, so nothing is
+    /// known of it but the path.
+    #[cfg(windows)]
+    pub(crate) fn unread(path: &std::path::Path) -> Location {
+        use std::os::windows::ffi::OsStrExt;
+
+        let path: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let mut volume = crate::receive::volume_root(&crate::receive::verbatim(&path));
+        // [`Location::new`] adds the backslash.
+        volume.pop();
+        Location::new(&path, &volume, Vec::new(), Access::Read)
+    }
+
     /// Its disks as the window reads them, each blocking nothing yet.
     pub(crate) fn devices(&self, hold: Hold) -> impl Iterator<Item = Device> {
         self.disks.iter().map(move |disk| Device {

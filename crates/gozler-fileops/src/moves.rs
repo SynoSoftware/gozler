@@ -18,8 +18,11 @@ use crate::location::Reach;
 use crate::names::{Kind, fold};
 use crate::operation::{Left, Listed, Pause, Progress, Reason};
 use crate::place::{Placed, Placing, Target, place};
+use crate::retry::retry_also;
 use crate::tree::same_entry;
-use crate::win32::{ERROR_ALREADY_EXISTS, FILE_ATTRIBUTE_DIRECTORY, is_gone, is_name_surrogate};
+use crate::win32::{
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILE_ATTRIBUTE_DIRECTORY, is_gone, is_name_surrogate,
+};
 
 pub(crate) struct Moving<'a> {
     pub(crate) rule: Rule,
@@ -55,6 +58,7 @@ pub(crate) fn move_by_rename(
         listed: Vec::new(),
         page: vec![0u64; LISTING_WORDS],
         disposition: Disposition::default(),
+        refused: false,
     };
     let mut left = Vec::new();
     let mut reached = Vec::new();
@@ -96,6 +100,9 @@ struct Run<'a> {
     listed: Vec<Listed>,
     page: Vec<u64>,
     disposition: Disposition,
+    /// The rename of a folder stayed refused through its retries, so a
+    /// permission refuses it, and the folders after it are tried once.
+    refused: bool,
 }
 
 impl Run<'_> {
@@ -206,10 +213,26 @@ impl Run<'_> {
                     shared: moved.shared,
                     hour_apart: false,
                 };
-                let renamed = |to: &[u16], existing| {
-                    rename(moved.from, to, existing).map_err(|error| error.code)
+                // A folder is not renamed while a file in it is open: Windows
+                // and a server then deny access. A scanner holds a file for a
+                // moment, and a NAS still holds the files that a copy wrote
+                // there, so the rename of a folder is tried again as a delete
+                // is.
+                let waits = placing.is_folder && !self.refused;
+                let cancel = self.moving.cancel;
+                let mut stayed = false;
+                let renamed = |to: &[u16], existing, _| {
+                    let once = || rename(moved.from, to, existing).map_err(|error| error.code);
+                    if !waits {
+                        return once();
+                    }
+                    let result = retry_also(cancel, |code| code == ERROR_ACCESS_DENIED, once);
+                    stayed = matches!(result, Err(ERROR_ACCESS_DENIED));
+                    result
                 };
-                match place(target, placing, choice, renamed) {
+                let placed = place(target, placing, choice, renamed);
+                self.refused |= stayed;
+                match placed {
                     Placed::Named { .. } => {
                         self.moving.progress.add_items(1);
                         true

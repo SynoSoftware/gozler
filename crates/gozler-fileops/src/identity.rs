@@ -61,6 +61,13 @@ impl Identity {
         &self.0[..end]
     }
 
+    /// Whether it is on a volume that Windows names by a GUID, as each local
+    /// drive and no share. gozlerd names its volumes so, and knows no other.
+    pub(crate) fn is_local(&self) -> bool {
+        const NAMED: &str = r"\\?\Volume{";
+        (self.0.iter().copied().take(NAMED.len())).eq(NAMED.encode_utf16())
+    }
+
     /// The path below the volume part, without a leading backslash; empty
     /// for a volume root.
     pub(crate) fn below_volume(&self) -> &[u16] {
@@ -132,9 +139,8 @@ impl PathTrie {
 
 /// The selected entries to act on, as indices in selection order. An entry
 /// below another selected folder is dropped, because it goes with that
-/// folder, and so is a second spelling of one entry. Returns them with the
-/// trie of what is kept.
-pub(crate) fn outermost(sources: &[Identity]) -> (Vec<usize>, PathTrie) {
+/// folder, and so is a second spelling of one entry.
+pub(crate) fn outermost(sources: &[Identity]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..sources.len()).collect();
     // An outer folder has fewer components than anything below it, so it is
     // in the trie before them.
@@ -144,8 +150,7 @@ pub(crate) fn outermost(sources: &[Identity]) -> (Vec<usize>, PathTrie) {
     for i in order {
         kept[i] = trie.insert(&sources[i]);
     }
-    let kept = (0..sources.len()).filter(|&i| kept[i]).collect();
-    (kept, trie)
+    (0..sources.len()).filter(|&i| kept[i]).collect()
 }
 
 #[cfg(test)]
@@ -168,9 +173,9 @@ mod tests {
             id(r"\\?\Volume{1}\proj"),
             id(r"\\?\Volume{2}\proj\src"),
         ];
-        let (kept, trie) = outermost(&sources);
-        assert_eq!(kept, [1, 2, 4]);
-        // A destination inside a source is refused through the same trie.
+        assert_eq!(outermost(&sources), [1, 2, 4]);
+        let mut trie = PathTrie::default();
+        trie.insert(&sources[1]);
         assert!(trie.covers(&id(r"\\?\Volume{1}\proj\out")));
         assert!(trie.covers(&id(r"\\?\Volume{1}\proj")));
         assert!(!trie.covers(&id(r"\\?\Volume{1}")));

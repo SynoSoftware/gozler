@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use gozler_winfs::threads::JoinHandle;
 use gozler_winfs::{
     Access, Existing, Reparse, create_folder, free_space, open_entry, rename, system_time,
 };
@@ -21,7 +21,7 @@ use gozler_winfs::{
 use crate::again::{self, Held, Ran, Rerun, Retry};
 use crate::at_once::{AtOnce, Kept, KnownDrives};
 use crate::conflicts::{Policy, Rule, Run};
-use crate::copy::{Copied, Copying, Source, copy, is_folder_path};
+use crate::copy::{Copied, Copying, Source, Synchronizing, copy, is_folder_path};
 use crate::delete::walk::{self, Deleting};
 use crate::facts::{Facts, facts};
 use crate::fit::{Claim, NoFit};
@@ -37,8 +37,8 @@ use crate::operation::{
 };
 use crate::place::Target;
 use crate::prepare::{
-    Gone, Preparation, Ready, Transfer, Work, aimed, asked, entries, left_out, prepare,
-    without_room,
+    Aside, Gone, Preparation, Ready, Transfer, Update, Work, aimed, asked, entries, left_out,
+    prepare, without_room,
 };
 use crate::receive::{failure, plain};
 use crate::saved::{self, Ended, Restored, Saved, SavedRetry};
@@ -142,6 +142,8 @@ enum Recovery {
         request: Arc<Request>,
         started: i64,
         settings: SpeedSettings,
+        /// [`Restored::committed`].
+        committed: bool,
         saved: OnceLock<Option<Saved>>,
     },
     Retry {
@@ -170,9 +172,13 @@ impl Recovery {
                 request,
                 started,
                 settings,
+                committed,
                 saved,
             } => saved
-                .get_or_init(|| Saved::new(request, *started, settings))
+                .get_or_init(|| {
+                    let saved = Saved::new(request, *started, settings)?;
+                    Some(if *committed { saved.committed() } else { saved })
+                })
                 .as_ref(),
             Self::Ended { .. } | Self::Retry { .. } => None,
         }
@@ -282,7 +288,7 @@ struct Tracked {
     continuing: Option<Rule>,
     /// Explicit Sync/Mirror consent from the destination dialog; recovery
     /// requires a fresh preview instead of retaining this consent.
-    synchronize: Option<crate::Destination>,
+    synchronize: Option<Started>,
     /// Its sources are taken, from submit until the window releases it, and
     /// not only while it prepares.
     takes: bool,
@@ -300,11 +306,29 @@ struct Tracked {
     renames: bool,
     /// What it takes of the destination's drive, from submit on.
     claim: Option<Claim>,
+    /// From submit until its first part starts.
+    counting: Option<Counting>,
     measured: Measured,
     /// The person cancelled it: the end that the window shows from the press
     /// on, until its threads have ended and `phase` holds its whole end.
     cancelled: Option<Arc<Outcome>>,
     released: Released,
+}
+
+/// A synchronization that the person started, so that it does not wait for them
+/// at its comparison.
+#[derive(Clone)]
+enum Started {
+    /// Prepare decides the folder from this choice.
+    At(crate::Destination),
+    /// Prepare decided the folder, which the request names.
+    Again,
+}
+
+/// What a retry does when its turn comes.
+enum Step {
+    Ask,
+    Prepare(Option<Box<administrator::Session>>),
 }
 
 /// What the window's release did to a cancelled operation whose threads
@@ -333,8 +357,12 @@ struct Measured {
 enum Phase {
     Receiving,
     /// A retry that waits behind an earlier one of the same operation. Two at
-    /// once could write one file, each with names of its own.
-    Behind,
+    /// once could write one file, each with names of its own. One as
+    /// administrator has the process for it once the person allowed that.
+    Behind(Option<Box<administrator::Session>>),
+    /// Windows asks the person whether a retry may run as administrator. It
+    /// changes nothing meanwhile, so the other retries go on.
+    Asking,
     Cancelling,
     Preparing,
     Prepared(Box<Ready>),
@@ -358,18 +386,32 @@ struct Away {
     reached: Vec<PathBuf>,
     /// Of that run, which the window shows while the operation waits.
     progress: Arc<Progress>,
-    /// What went away.
-    locations: Vec<Location>,
+    missed: Vec<Missed>,
     /// When the operation first ran ([`Run::Continue`]).
     started: Option<i64>,
     since: Instant,
     /// When the last try started.
     tried: Instant,
-    /// A thread opens the roots now.
-    trying: bool,
     /// The window names the locations. It does not at once, because a short
     /// break is over before the person could read them.
     named: bool,
+}
+
+/// A location that went away.
+struct Missed {
+    location: Location,
+    /// A thread opens its root now, which can hang while the others are back.
+    trying: bool,
+}
+
+/// A try of a location that went away, on a thread of its own.
+struct Try {
+    id: OperationId,
+    io: Arc<IoThreads>,
+    location: Location,
+    /// [`Away::since`], which tells whether the operation still waits for the
+    /// same break.
+    since: Instant,
 }
 
 impl Away {
@@ -378,7 +420,7 @@ impl Away {
     /// after the locations are back is short against the break.
     fn is_due(&self, now: Instant) -> bool {
         let gap = (self.tried.saturating_duration_since(self.since) / 8).clamp(TICK, RETRY);
-        !self.trying && now.saturating_duration_since(self.tried) >= gap
+        now.saturating_duration_since(self.tried) >= gap
     }
 }
 
@@ -388,17 +430,18 @@ struct Scheduled {
     order: u64,
     started: Option<u64>,
     rule: Rule,
-    /// The files that it uses. They can be 100,000, so a phase that holds
-    /// them is freed outside the queue's lock.
-    paths: Option<Paths>,
-    /// The queued operations whose files meet `paths`, whichever goes first.
-    /// One that left the queue can still be in it ([`Operations::meet`]).
-    meets: Vec<OperationId>,
     completion: Arc<Mutex<Completion>>,
 }
 
 struct Part {
     plan: Plan,
+    /// The files that it uses. They can be 100,000, so a phase that holds
+    /// them is freed outside the queue's lock.
+    paths: Option<Arc<Paths>>,
+    /// The parts of other queued operations whose files meet `paths`, whichever
+    /// goes first. One that left the queue can still be in it
+    /// ([`Operations::meet`]).
+    meets: Vec<TransferId>,
     pause: Arc<Pause>,
     state: PartState,
     /// The operations that it waits for, each once.
@@ -438,7 +481,7 @@ struct Look {
     /// its locations.
     changed: bool,
     roots: Vec<(Arc<IoThreads>, Location, Arc<AtomicBool>)>,
-    away: Vec<(OperationId, Arc<IoThreads>, Vec<Location>)>,
+    away: Vec<Try>,
     /// Waiting operations, each with the folder to read the free space of.
     waiting: Vec<(OperationId, Arc<IoThreads>, Vec<u16>)>,
 }
@@ -506,6 +549,8 @@ struct Done {
     /// The second process ended before it said what it did, so an unfinished
     /// file can be left of it.
     cut: bool,
+    /// What Mirror would delete, for the person to look at.
+    review: Option<Box<crate::sync::windows::Review>>,
 }
 
 impl Done {
@@ -517,6 +562,7 @@ impl Done {
             reached: Vec::new(),
             lost: Vec::new(),
             cut: false,
+            review: None,
         }
     }
 }
@@ -724,8 +770,8 @@ impl Queue {
     }
 
     /// Starts an explicitly chosen Sync or Mirror without a preview. The
-    /// destination follows Copy's folder/new-name rules. Comparison and all
-    /// Mirror safeguards still run; conflicts refuse the operation.
+    /// destination follows Copy's folder/new-name rules. All Mirror safeguards
+    /// still run.
     pub fn synchronize_reserved(
         &self,
         reserved: ReservedId,
@@ -742,7 +788,7 @@ impl Queue {
         };
         self.accept_reserved(reserved, request, settings);
         if let Some(operation) = self.shared.lock().by_id.get_mut(&id) {
-            operation.synchronize = Some(destination);
+            operation.synchronize = Some(Started::At(destination));
         }
         Shared::prepare(&self.shared, id);
     }
@@ -1159,16 +1205,14 @@ impl Queue {
                 as_administrator,
                 ..Rerun::new(id, (files, how), &request, &outcome.listed)
             };
-            let mut operation = Tracked::new(Arc::new(asked), settings, Phase::Behind);
+            let mut operation = Tracked::new(Arc::new(asked), settings, Phase::Behind(None));
             operation.retry = Some(Arc::new(rerun));
             let ReservedId(retry) = self.reserve_id();
             let mut operations = self.shared.lock();
             operations.by_id.insert(retry, operation);
             (retry, operations.advance(id))
         };
-        if let Some(next) = next {
-            Shared::prepare(&self.shared, next);
-        }
+        Shared::go_on(&self.shared, next);
         (self.shared.wake)();
         Some(retry)
     }
@@ -1208,7 +1252,7 @@ impl Queue {
     /// end (`conflicts::classify`). Of an ended operation it continues the
     /// interrupted retries.
     pub fn resume(&self, id: OperationId) -> Result<(), NotInterrupted> {
-        let mut prepares = Vec::new();
+        let mut next = Vec::new();
         {
             let mut operations = self.shared.lock();
             let interrupted = operations.interrupted(id);
@@ -1224,21 +1268,20 @@ impl Queue {
                 };
                 let ended = Some(self.shared.loaded);
                 operation.continuing = Some(run_again(&restored.request, restored.started, ended));
+                operation.synchronize = restored.committed.then_some(Started::Again);
                 match operation.retry.as_ref().map(|retry| retry.parent) {
                     Some(parent) => {
-                        operation.phase = Phase::Behind;
-                        prepares.extend(operations.advance(parent));
+                        operation.phase = Phase::Behind(None);
+                        next.extend(operations.advance(parent));
                     }
                     None => {
                         operation.phase = Phase::Preparing;
-                        prepares.push(id);
+                        next.push((id, Step::Prepare(None)));
                     }
                 }
             }
         }
-        for id in prepares {
-            Shared::prepare(&self.shared, id);
-        }
+        Shared::go_on(&self.shared, next);
         (self.shared.wake)();
         Ok(())
     }
@@ -1282,7 +1325,7 @@ impl Queue {
                     continue;
                 }
                 match &operation.phase {
-                    Phase::Away(_) | Phase::Behind | Phase::Queued(_) => {}
+                    Phase::Away(_) | Phase::Behind(_) | Phase::Asking | Phase::Queued(_) => {}
                     Phase::Preparing
                         if operation.place.is_some()
                             || operation.retry.is_some()
@@ -1345,8 +1388,8 @@ impl Queue {
         let (mut facts, paths) = facts(request, &*self.shared.index, &ahead, cancel);
         let operations = self.shared.lock();
         let rank = operations.place_of(edited);
-        facts.follows = operations.preceding(edited, Some(rank), |_, run| {
-            (run.paths.as_ref()).is_some_and(|earlier| earlier.meet(&paths))
+        facts.follows = operations.preceding(edited, Some(rank), |_, part| {
+            (part.paths.as_ref()).is_some_and(|earlier| earlier.meet(&paths))
         });
         facts
     }
@@ -1531,26 +1574,42 @@ impl Operations {
             .collect()
     }
 
-    /// Lets the first retry of `parent` that waits behind another one
-    /// prepare, unless one is at work. The caller prepares the one returned.
-    fn advance(&mut self, parent: OperationId) -> Option<OperationId> {
-        let at_work = |operation: &Tracked| {
-            operation.is_retry_of(parent)
-                && !matches!(
-                    operation.phase,
-                    Phase::Behind | Phase::Interrupted(_) | Phase::Ended(_)
-                )
-        };
-        if self.by_id.values().any(at_work) {
-            return None;
-        }
-        for (&id, operation) in &mut self.by_id {
-            if operation.is_retry_of(parent) && matches!(operation.phase, Phase::Behind) {
-                operation.phase = Phase::Preparing;
-                return Some(id);
+    /// Lets the first retry of `parent` that waits behind another one go,
+    /// unless one is at work, and the first that has to ask the person, unless
+    /// one asks. The caller takes their steps ([`Shared::go_on`]).
+    fn advance(&mut self, parent: OperationId) -> Vec<(OperationId, Step)> {
+        let (mut works, mut asks) = (false, false);
+        for operation in (self.by_id.values()).filter(|operation| operation.is_retry_of(parent)) {
+            match operation.phase {
+                Phase::Behind(_) | Phase::Interrupted(_) | Phase::Ended(_) => {}
+                Phase::Asking => asks = true,
+                _ => works = true,
             }
         }
-        None
+        let mut next = Vec::new();
+        for (&id, operation) in &mut self.by_id {
+            let Some(retry) = operation
+                .retry
+                .as_ref()
+                .filter(|retry| retry.parent == parent)
+            else {
+                continue;
+            };
+            let Phase::Behind(session) = &mut operation.phase else {
+                continue;
+            };
+            if retry.as_administrator && session.is_none() {
+                if !std::mem::replace(&mut asks, true) {
+                    operation.phase = Phase::Asking;
+                    next.push((id, Step::Ask));
+                }
+            } else if !std::mem::replace(&mut works, true) {
+                let session = session.take();
+                operation.phase = Phase::Preparing;
+                next.push((id, Step::Prepare(session)));
+            }
+        }
+        next
     }
 
     /// The operation `id` or its retries, those of them that are
@@ -1610,10 +1669,16 @@ impl Operations {
                         look.changed = true;
                     }
                     if !operation.paused && away.is_due(now) {
-                        away.trying = true;
                         away.tried = now;
-                        let io = Arc::clone(&operation.io);
-                        look.away.push((id, io, away.locations.clone()));
+                        for missed in away.missed.iter_mut().filter(|missed| !missed.trying) {
+                            missed.trying = true;
+                            look.away.push(Try {
+                                id,
+                                io: Arc::clone(&operation.io),
+                                location: missed.location.clone(),
+                                since: away.since,
+                            });
+                        }
                     }
                 }
                 _ => {}
@@ -1702,11 +1767,8 @@ impl Operations {
                 .collect();
             // Most operations meet no other, and `preceding` ranks every
             // operation of the queue before it asks.
-            if let Phase::Queued(run) = &operation.phase
-                && run.started.is_none()
-                && !run.meets.is_empty()
-            {
-                let meets = |other, _: &Scheduled| run.meets.contains(&other);
+            if !part.has_started() && !part.meets.is_empty() {
+                let meets = |other, _: &Part| part.meets.contains(&other);
                 for other in self.preceding(Some(id.operation), rank, meets) {
                     if !first.contains(&other) {
                         first.push(other);
@@ -1768,29 +1830,34 @@ impl Operations {
             }
     }
 
-    /// Those of the queued operations that go before the operation `id` of
-    /// `rank`, which has not started, because their files `meet` its files
-    /// ([`Paths::meet`]). Those that started go before it whatever their
-    /// rank, except when the person put it first: they can be making room for
-    /// it. One that cannot go on holds it up no more than on a disk.
+    /// Those of the queued operations with a part that goes before a part of
+    /// the operation `id` of `rank`, which has not started, because its files
+    /// `meet` those of that part ([`Paths::meet`]). A part that started goes
+    /// before it whatever its rank, except when the person put `id` first: it
+    /// can be making room for it. One that cannot go on holds it up no more
+    /// than on a disk.
     fn preceding(
         &self,
         id: Option<OperationId>,
         rank: Option<Rank>,
-        meet: impl Fn(OperationId, &Scheduled) -> bool,
+        meet: impl Fn(TransferId, &Part) -> bool,
     ) -> Vec<OperationId> {
         let is_first = matches!(rank, Some(Rank::First(_)));
         let precedes = |other: OperationId, operation: &Tracked| {
             let Phase::Queued(run) = &operation.phase else {
                 return false;
             };
-            let started = run.started.is_some() && !is_first;
             Some(other) != id
-                && run.parts.iter().any(|part| {
+                && run.parts.iter().enumerate().any(|(index, part)| {
+                    let started = part.has_started() && !is_first;
+                    let transfer = TransferId {
+                        operation: other,
+                        index,
+                    };
                     (started || self.rank(other, operation, part) < rank)
+                        && meet(transfer, part)
                         && self.goes_on(operation, part)
                 })
-                && meet(other, run)
         };
         (self.by_id.iter())
             .filter(|&(&other, operation)| precedes(other, operation))
@@ -1798,26 +1865,47 @@ impl Operations {
             .collect()
     }
 
-    /// Compares `paths`, the files of `id`, which enters the queue, with those
-    /// of every queued operation, and returns the operations that they meet.
-    /// Each of these notes `id` too, because a retry, a new order or an edit
+    /// Compares `paths`, the files of each part of `id`, which enters the queue,
+    /// with those of every queued part, and returns the parts that each meets.
+    /// Those note the part of `id` too, because a retry, a new order or an edit
     /// can put either of the two first. What they noted of `id` when it was in
     /// the queue before is dropped, because its files can be others now.
-    fn meet(&mut self, id: OperationId, paths: Option<&Paths>) -> Vec<OperationId> {
-        let mut meets = Vec::new();
+    fn meet(&mut self, id: OperationId, paths: &[Option<Arc<Paths>>]) -> Vec<Vec<TransferId>> {
+        let mut meets = vec![Vec::new(); paths.len()];
         for (&other, operation) in &mut self.by_id {
             let Phase::Queued(run) = &mut operation.phase else {
                 continue;
             };
-            run.meets.retain(|&met| met != id);
-            if let (Some(theirs), Some(paths)) = (&run.paths, paths)
-                && theirs.meet(paths)
-            {
-                run.meets.push(id);
-                meets.push(other);
+            for (at, theirs) in run.parts.iter_mut().enumerate() {
+                theirs.meets.retain(|met| met.operation != id);
+                for (index, own) in paths.iter().enumerate() {
+                    if let (Some(their_paths), Some(own)) = (&theirs.paths, own)
+                        && their_paths.meet(own)
+                    {
+                        theirs.meets.push(TransferId {
+                            operation: id,
+                            index,
+                        });
+                        meets[index].push(TransferId {
+                            operation: other,
+                            index: at,
+                        });
+                    }
+                }
             }
         }
         meets
+    }
+
+    /// The files that the unfinished parts of the operations in the queue use,
+    /// other than `id`.
+    fn used(&self, id: OperationId) -> Vec<(OperationId, Arc<Paths>)> {
+        (self.transfers())
+            .filter(|(transfer, _, part)| transfer.operation != id && !part.is_done())
+            .filter_map(|(transfer, _, part)| {
+                Some((transfer.operation, Arc::clone(part.paths.as_ref()?)))
+            })
+            .collect()
     }
 
     /// Closes the gate of each transfer that has to stop: those of
@@ -1986,6 +2074,11 @@ impl Operations {
 }
 
 impl Part {
+    /// Whether it ran, and so can have changed files.
+    fn has_started(&self) -> bool {
+        !matches!(self.state, PartState::Ready(_))
+    }
+
     /// Whether it needs its devices no more.
     fn is_done(&self) -> bool {
         matches!(self.state, PartState::Ending | PartState::Ended)
@@ -2051,8 +2144,7 @@ impl Part {
 
 /// How an operation that `started` then runs again after it was cut before
 /// `ended` ([`Run::Continue`]). A
-/// synchronization compares again, because the approval to delete was for the
-/// folders as they were.
+/// synchronization finds what is left to copy as its first run does.
 fn run_again(request: &Request, started: Option<i64>, ended: Option<i64>) -> Rule {
     Rule {
         choice: request.policy(),
@@ -2088,6 +2180,7 @@ impl Tracked {
             total: None,
             renames: false,
             claim: None,
+            counting: None,
             measured: Measured::default(),
             cancelled: None,
             released: Released::No,
@@ -2128,7 +2221,8 @@ impl Tracked {
             Vec::new(),
             Shortfalls::default(),
         );
-        outcome.completed = outcome.completed.saturating_sub(progress.failed());
+        let failed = progress.failures().len() as u64;
+        outcome.completed = outcome.completed.saturating_sub(failed);
         outcome
     }
 
@@ -2175,7 +2269,8 @@ impl Tracked {
                     true
                 }
                 Phase::Receiving
-                | Phase::Behind
+                | Phase::Behind(_)
+                | Phase::Asking
                 | Phase::Preparing
                 | Phase::Prepared(_)
                 | Phase::Compared { .. } => false,
@@ -2273,8 +2368,8 @@ impl Shared {
                 opened.store(location.opens(), Ordering::Relaxed);
             });
         }
-        for (id, io, locations) in look.away {
-            self.try_locations(id, io, locations, &[]);
+        for again in look.away {
+            self.try_location(again, &[]);
         }
         for (id, io, folder) in look.waiting {
             let shared = Arc::clone(self);
@@ -2326,21 +2421,14 @@ impl Shared {
         (self.wake)();
     }
 
-    /// Opens the roots of `locations`, which the operation `id` waits for, on
-    /// a thread of its own, and again after each of `waits` while they stay
-    /// closed.
-    fn try_locations(
-        self: &Arc<Self>,
-        id: OperationId,
-        io: Arc<IoThreads>,
-        locations: Vec<Location>,
-        waits: &'static [Duration],
-    ) {
+    /// Opens the root of a location that an operation waits for, on a thread of
+    /// its own, and again after each of `waits` while it stays closed.
+    fn try_location(self: &Arc<Self>, again: Try, waits: &'static [Duration]) {
         let shared = Arc::clone(self);
         self.spawn(move || {
             let opens = || {
-                let _entered = io.enter();
-                locations.iter().all(Location::opens)
+                let _entered = again.io.enter();
+                again.location.opens()
             };
             let mut back = opens();
             for &wait in waits {
@@ -2349,7 +2437,7 @@ impl Shared {
                 }
                 back = opens();
             }
-            shared.tried(id, back);
+            shared.tried(&again, back);
         });
     }
 
@@ -2364,8 +2452,10 @@ impl Shared {
         !self.closing.load(Ordering::Relaxed)
     }
 
-    /// Runs the operation `id` again when its locations are `back`.
-    fn tried(self: &Arc<Self>, id: OperationId, back: bool) {
+    /// Runs the operation again when the location of `again` is `back`. Prepare
+    /// leaves out what is on another one that is not.
+    fn tried(self: &Arc<Self>, again: &Try, back: bool) {
+        let id = again.id;
         let away = {
             let mut operations = self.lock();
             let Some(operation) = operations.by_id.get_mut(&id) else {
@@ -2374,7 +2464,12 @@ impl Shared {
             let Phase::Away(away) = &mut operation.phase else {
                 return;
             };
-            away.trying = false;
+            if away.since != again.since {
+                return;
+            }
+            for missed in &mut away.missed {
+                missed.trying &= missed.location.root != again.location.root;
+            }
             if !back || operation.paused {
                 let named = std::mem::replace(&mut away.named, true);
                 drop(operations);
@@ -2384,7 +2479,9 @@ impl Shared {
                 return;
             }
             operation.continuing = Some(run_again(&operation.request, away.started, None));
-            operation.synchronize = None;
+            if operation.synchronize.is_some() {
+                operation.synchronize = Some(Started::Again);
+            }
             operation.progress = Arc::default();
             let Phase::Away(away) = std::mem::replace(&mut operation.phase, Phase::Preparing)
             else {
@@ -2392,7 +2489,7 @@ impl Shared {
             };
             away
         };
-        Shared::prepare_after(self, id, Some(away));
+        Shared::prepare_after(self, id, Some(away), None);
         (self.wake)();
     }
 
@@ -2405,9 +2502,10 @@ impl Shared {
         lost: Vec<Location>,
         named: bool,
     ) -> Option<Finished> {
-        let io = {
+        let id = finished.id;
+        let (io, since) = {
             let mut operations = self.lock();
-            let Some(operation) = operations.by_id.get_mut(&finished.id) else {
+            let Some(operation) = operations.by_id.get_mut(&id) else {
                 return Some(finished);
             };
             let Phase::Queued(run) = &operation.phase else {
@@ -2423,20 +2521,32 @@ impl Shared {
                 outcome: finished.outcome,
                 reached: finished.reached,
                 progress: Arc::clone(&operation.progress),
-                locations: lost.clone(),
+                missed: (lost.iter().cloned())
+                    .map(|location| Missed {
+                        location,
+                        trying: true,
+                    })
+                    .collect(),
                 started,
                 since: now,
                 tried: now,
-                trying: true,
                 named,
             }));
             let replaced = std::mem::replace(&mut operation.phase, away);
             drop(operations);
             // Outside the lock, because its files can be many.
             drop(replaced);
-            io
+            (io, now)
         };
-        self.try_locations(finished.id, io, lost, &SOON);
+        for location in lost {
+            let first = Try {
+                id,
+                io: Arc::clone(&io),
+                location,
+                since,
+            };
+            self.try_location(first, &SOON);
+        }
         self.tick();
         (self.wake)();
         None
@@ -2484,7 +2594,7 @@ impl Shared {
     fn spawn(&self, thread: impl FnOnce() + Send + 'static) {
         let mut threads = self.threads.lock().expect("no queue thread panics");
         threads.retain(|thread| !thread.is_finished());
-        threads.push(std::thread::spawn(thread));
+        threads.push(gozler_winfs::threads::spawn(thread));
     }
 
     /// Works out the folder of the sources of `id`, sets it while its request
@@ -2501,12 +2611,59 @@ impl Shared {
 
     /// Prepares the operation `id`, which is preparing, on its own thread.
     fn prepare(shared: &Arc<Shared>, id: OperationId) {
-        Shared::prepare_after(shared, id, None);
+        Shared::prepare_after(shared, id, None, None);
     }
 
-    /// [`Shared::prepare`] for an operation that waited for a location, which
-    /// it waits for again when the location is gone once more.
-    fn prepare_after(shared: &Arc<Shared>, id: OperationId, away: Option<Box<Away>>) {
+    /// Takes the steps that [`Operations::advance`] gave.
+    fn go_on(shared: &Arc<Shared>, next: Vec<(OperationId, Step)>) {
+        for (id, step) in next {
+            match step {
+                Step::Ask => Shared::ask(shared, id),
+                Step::Prepare(session) => Shared::prepare_after(shared, id, None, session),
+            }
+        }
+    }
+
+    /// Has Windows ask the person whether the retry `id` may run as
+    /// administrator, on a thread that waits for the answer. The retry then
+    /// waits for its turn, or ends.
+    fn ask(shared: &Arc<Shared>, id: OperationId) {
+        let cancel = match shared.lock().by_id.get(&id) {
+            Some(operation) => Arc::clone(&operation.cancel),
+            None => return,
+        };
+        let thread = Arc::clone(shared);
+        shared.spawn(move || {
+            let elevate = thread.elevate.get().map(|elevate| &**elevate);
+            let Ok(session) = administrator::ask(elevate, &cancel) else {
+                return thread.end_unasked(id, &cancel);
+            };
+            let next = {
+                let mut operations = thread.lock();
+                let Some(operation) = operations.by_id.get_mut(&id) else {
+                    return;
+                };
+                let (Phase::Asking, Some(retry)) = (&operation.phase, &operation.retry) else {
+                    return;
+                };
+                let parent = retry.parent;
+                operation.phase = Phase::Behind(Some(Box::new(session)));
+                operations.advance(parent)
+            };
+            Shared::go_on(&thread, next);
+            (thread.wake)();
+        });
+    }
+
+    /// [`Shared::prepare`] for an operation that waited: `away` for a drive, for
+    /// which it waits again when that is gone once more, or for the process
+    /// `session` that runs it as administrator.
+    fn prepare_after(
+        shared: &Arc<Shared>,
+        id: OperationId,
+        away: Option<Box<Away>>,
+        session: Option<Box<administrator::Session>>,
+    ) {
         let (request, retry, settings, continuing, synchronize, cancel, io) = {
             let mut operations = shared.lock();
             let Some(operation) = operations.by_id.get_mut(&id) else {
@@ -2536,16 +2693,10 @@ impl Shared {
                 (thread.wake)();
             }
             thread.set_folder(id, &request);
-            let session = match retry.as_deref().filter(|retry| retry.as_administrator) {
-                Some(_) => match administrator::ask(
-                    thread.elevate.get().map(|elevate| &**elevate),
-                    &cancel,
-                ) {
-                    Ok(session) => Some(session),
-                    Err(_) => return thread.end_unasked(id, &cancel),
-                },
-                None => None,
-            };
+            let lost: Vec<Location> = (away.iter())
+                .flat_map(|away| &away.missed)
+                .map(|missed| missed.location.clone())
+                .collect();
             let entered = io.enter();
             let first = Rule {
                 choice: request.policy(),
@@ -2559,17 +2710,31 @@ impl Shared {
                 cancel: &cancel,
                 pause: None,
                 retry: retry.as_deref(),
+                lost: &lost,
             };
             let prepared = match (&synchronize, session, retry.as_deref()) {
                 (_, Some(session), Some(retry)) => {
-                    Ok(administrator::ready(&request, retry, session))
+                    Ok(administrator::ready(&request, retry, *session))
                 }
-                (Some(destination), ..) => {
-                    crate::prepare::synchronize(&request, destination, &preparing)
+                (Some(Started::At(destination)), ..) => {
+                    crate::prepare::synchronize(&request, Some(destination), &preparing, &io)
+                }
+                (Some(Started::Again), ..) => {
+                    crate::prepare::synchronize(&request, None, &preparing, &io)
                 }
                 (None, ..) => prepare(&request, &preparing),
             };
             drop(entered);
+            // Outside the lock, because the entries can be many. An operation
+            // that enters the queue after this is met by whole parts. A retry
+            // waits for no files.
+            let prepared = prepared.map(|ready| {
+                if retry.is_some() {
+                    return ready;
+                }
+                let others = thread.lock().used(id);
+                ready.apart(&others)
+            });
             let turn = {
                 let mut operations = thread.lock();
                 let Some(operation) = operations.by_id.get_mut(&id) else {
@@ -2583,9 +2748,14 @@ impl Shared {
                 match prepared {
                     Err(refusal) => {
                         drop(operations);
-                        if let Some(away) = away
-                            && !away.locations.iter().all(Location::opens)
+                        if let Some(mut away) = away
+                            && !lost.iter().all(Location::opens)
                         {
+                            // A try that ended meanwhile found no operation
+                            // that waits.
+                            for missed in &mut away.missed {
+                                missed.trying = false;
+                            }
                             {
                                 let mut operations = thread.lock();
                                 if let Some(operation) = operations.by_id.get_mut(&id)
@@ -2615,9 +2785,10 @@ impl Shared {
                         // Until prepare decides it, the destination of a
                         // chosen synchronization is the one in `synchronize`.
                         let entries = match (&*request, &synchronize) {
-                            (Request::Synchronize { source, .. }, Some(destination)) => {
-                                aimed(std::slice::from_ref(source), destination)
-                            }
+                            (
+                                Request::Synchronize { source, .. },
+                                Some(Started::At(destination)),
+                            ) => aimed(std::slice::from_ref(source), destination),
                             _ => asked(&request, retry.as_deref()),
                         };
                         let mut outcome = Outcome::ended(End::Refused(refusal));
@@ -2630,8 +2801,12 @@ impl Shared {
                     }
                     Ok(mut ready) => {
                         for (_, work) in &ready.work {
-                            if let Work::Transfer(transfer) = work {
-                                thread.kept.meet(&transfer.drives);
+                            match work {
+                                Work::Transfer(transfer) => thread.kept.meet(&transfer.drives),
+                                Work::Update(update) => {
+                                    thread.kept.meet(&update.transfer.drives);
+                                }
+                                _ => {}
                             }
                         }
                         // The decided destination stands for the asked one
@@ -2671,7 +2846,7 @@ impl Shared {
             let Some(operation) = operations.by_id.get_mut(&id) else {
                 return;
             };
-            if !matches!(operation.phase, Phase::Preparing) || cancel.load(Ordering::Relaxed) {
+            if !matches!(operation.phase, Phase::Asking) || cancel.load(Ordering::Relaxed) {
                 return;
             }
             operation.ending = true;
@@ -2682,7 +2857,13 @@ impl Shared {
     }
 
     fn enqueue(&self, operations: &mut Operations, id: OperationId, ready: Ready) -> Turn {
-        let meets = operations.meet(id, ready.paths.as_ref());
+        let paths: Vec<_> = (ready.work.iter())
+            .map(|(_, work)| match work {
+                Work::Transfer(transfer) => Some(Arc::clone(&transfer.paths)),
+                _ => ready.paths.clone(),
+            })
+            .collect();
+        let meets = operations.meet(id, &paths);
         let operation = operations.by_id.get_mut(&id).expect("the caller found it");
         let order = operation.place.take().unwrap_or_else(|| {
             let last = operations.next_order;
@@ -2693,6 +2874,7 @@ impl Shared {
         operation.takes = true;
         operation.total = ready.prepared.total;
         operation.claim = ready.claim;
+        operation.counting = ready.counting;
         operation.measured = Measured::default();
         operation.renames = ready.work.iter().all(|(_, work)| match work {
             Work::Transfer(transfer) => transfer.moving && transfer.copied.is_empty(),
@@ -2702,7 +2884,8 @@ impl Shared {
             | Work::Administrator(_)
             | Work::NewFolder { .. }
             | Work::Compare(_)
-            | Work::Synchronize(_) => false,
+            | Work::Synchronize(_)
+            | Work::Update(_) => false,
         });
         let rule = Rule {
             choice,
@@ -2712,8 +2895,8 @@ impl Shared {
         };
         let completion = Arc::new(Mutex::new(Completion {
             remaining: ready.work.len(),
-            lost: Vec::new(),
-            left: Vec::new(),
+            lost: ready.aside.locations,
+            left: ready.aside.entries,
             reached: Vec::new(),
             listed: Vec::new(),
             end: End::Complete,
@@ -2731,7 +2914,7 @@ impl Shared {
         } else if ready
             .work
             .iter()
-            .any(|(_, work)| matches!(work, Work::Synchronize(_)))
+            .any(|(_, work)| matches!(work, Work::Synchronize(_) | Work::Update(_)))
         {
             crate::RunningPhase::Synchronizing
         } else {
@@ -2741,8 +2924,11 @@ impl Shared {
         let parts = ready
             .work
             .into_iter()
-            .map(|(plan, work)| Part {
+            .zip(paths.into_iter().zip(meets))
+            .map(|((plan, work), (paths, meets))| Part {
                 plan,
+                paths,
+                meets,
                 pause: Arc::default(),
                 watch: Watch::new(&Pause::default(), Instant::now()),
                 state: PartState::Ready(Box::new(Start {
@@ -2762,8 +2948,6 @@ impl Shared {
             order,
             started: None,
             rule,
-            paths: ready.paths,
-            meets,
             completion,
         });
         self.schedule(operations)
@@ -2833,8 +3017,11 @@ impl Shared {
                                 .to_owned();
                             // A continued batch rename plans its temporary
                             // names again, so its saved entry names those.
-                            _replaced = (operation.continuing.is_some()
-                                && matches!(*operation.request, Request::Rename { .. }))
+                            // So does a synchronization that the person started
+                            // after its comparison was saved.
+                            _replaced = (operation.synchronize.is_some()
+                                || (operation.continuing.is_some()
+                                    && matches!(*operation.request, Request::Rename { .. })))
                             .then(|| saved.by_id.remove(&id.operation));
                             saved.by_id.entry(id.operation).or_insert_with(|| {
                                 Arc::new(match &operation.retry {
@@ -2850,6 +3037,7 @@ impl Shared {
                                         request: Arc::clone(&operation.request),
                                         started: timestamp,
                                         settings: operation.settings,
+                                        committed: operation.synchronize.is_some(),
                                         saved: OnceLock::new(),
                                     },
                                 })
@@ -2874,109 +3062,120 @@ impl Shared {
     fn start(self: &Arc<Self>, Turn { starts, stops }: Turn) {
         self.tick();
         for admitted in starts {
-            let Admitted {
-                id,
-                start,
-                pause,
-                completion,
-            } = admitted;
-            let (request, retry, reach, settings, cancel, closing, progress, io) = {
-                let operations = self.lock();
-                let operation = &operations.by_id[&id.operation];
-                let reach = match &operation.phase {
-                    Phase::Queued(run) => run.parts[id.index].plan.reach(),
-                    _ => Reach::default(),
-                };
-                (
-                    Arc::clone(&operation.request),
-                    operation.retry.clone(),
-                    reach,
-                    operation.settings,
-                    Arc::clone(&operation.cancel),
-                    Arc::clone(&operation.closing),
-                    Arc::clone(&operation.progress),
-                    Arc::clone(&operation.io),
-                )
-            };
-            let shared = Arc::clone(self);
-            self.spawn(move || {
-                if let Work::Delete { entries, missing } = &start.work {
-                    shared.count(
-                        id.operation,
-                        Counting::of(entries, *missing),
-                        Arc::clone(&cancel),
-                    );
-                }
-                let saved = shared.write_saved().operations.map_err(|error| {
-                    End::Refused(Refusal::RecoveryUnavailable(write_error(&error)))
-                });
-                let _entered = io.enter();
-                let names_entries =
-                    matches!(start.work, Work::Transfer(_) | Work::Administrator(_));
-                let mut done = match *start {
-                    Start {
-                        work: Work::Compare(roots),
-                        ..
-                    } => {
-                        let compared = match saved {
-                            Ok(()) if cancel.load(Ordering::Relaxed) => Err(End::Cancelled),
-                            Ok(()) => {
-                                let _active = pause.enter(&cancel);
-                                roots.compare(&cancel, &pause, &io)
-                            }
-                            Err(end) => Err(end),
-                        };
-                        match compared {
-                            Ok(review) => match shared.finish_comparison(id, review) {
-                                Ok(()) => return,
-                                Err(end) => Done::ended(end),
-                            },
-                            Err(end) => Done::ended(end),
-                        }
-                    }
-                    start => match saved {
-                        Ok(()) => run(
-                            start,
-                            &Execution {
-                                settings: &settings,
-                                request: Some(&request),
-                                retry: retry.as_deref(),
-                                cancel: &cancel,
-                                closing: &closing,
-                                pause: &pause,
-                                reach: &reach,
-                                progress: &progress,
-                                io: &io,
-                                index: &*shared.index,
-                                kept: &shared.kept,
-                                ahead: &|volume: &[u16]| {
-                                    shared.lock().ahead(volume, Some(id.operation))
-                                },
-                                held: None,
-                            },
-                        ),
-                        Err(end) => {
-                            let mut done = Done::ended(end);
-                            if let Work::Transfer(transfer) = &start.work {
-                                done.left = transfer.left();
-                                done.outcome.listed = not_in_work(start.failures, &progress);
-                            } else if let Work::Administrator(_) = &start.work {
-                                done.left = asked(&request, retry.as_deref());
-                            }
-                            done
-                        }
-                    },
-                };
-                // Any other work is the whole operation in one part.
-                if !names_entries && matches!(done.outcome.end, End::DiskFull(_) | End::Refused(_))
-                {
-                    done.left = asked(&request, retry.as_deref());
-                }
-                done.lost = reach.into_lost();
-                shared.finish_part(id, done, completion);
-            });
+            self.spawn(self.worker(admitted));
         }
         self.quiesce(stops);
+    }
+
+    /// What a thread does to run the part `admitted`.
+    fn worker(self: &Arc<Self>, admitted: Admitted) -> Box<dyn FnOnce() + Send> {
+        let Admitted {
+            id,
+            start,
+            pause,
+            completion,
+        } = admitted;
+        let (request, retry, reach, settings, cancel, closing, progress, io) = {
+            let operations = self.lock();
+            let operation = &operations.by_id[&id.operation];
+            let reach = match &operation.phase {
+                Phase::Queued(run) => run.parts[id.index].plan.reach(),
+                _ => Reach::default(),
+            };
+            (
+                Arc::clone(&operation.request),
+                operation.retry.clone(),
+                reach,
+                operation.settings,
+                Arc::clone(&operation.cancel),
+                Arc::clone(&operation.closing),
+                Arc::clone(&operation.progress),
+                Arc::clone(&operation.io),
+            )
+        };
+        let counting = (self.lock().by_id.get_mut(&id.operation))
+            .and_then(|operation| operation.counting.take());
+        if let Some(counting) = counting {
+            self.count(id.operation, counting, Arc::clone(&cancel));
+        }
+        let shared = Arc::clone(self);
+        Box::new(move || {
+            // Without the record, the person cannot continue the operation
+            // after a crash, and loses no file. Only a batch rename needs
+            // it, to give the entries at temporary names theirs back.
+            let saved = match shared.write_saved().operations {
+                Err(error) if matches!(start.work, Work::Renames(_)) => Err(End::Refused(
+                    Refusal::RecoveryUnavailable(write_error(&error)),
+                )),
+                _ => Ok(()),
+            };
+            let _entered = io.enter();
+            let names_entries = matches!(
+                start.work,
+                Work::Transfer(_) | Work::Update(_) | Work::Administrator(_)
+            );
+            let mut done = match *start {
+                Start {
+                    work: Work::Compare(roots),
+                    ..
+                } => {
+                    let compared = if cancel.load(Ordering::Relaxed) {
+                        Err(End::Cancelled)
+                    } else {
+                        let _active = pause.enter(&cancel);
+                        roots.compare(&*shared.index, &cancel, &pause, &io)
+                    };
+                    match compared {
+                        Ok(review) => match shared.finish_comparison(id, review) {
+                            Ok(()) => return,
+                            Err(end) => Done::ended(end),
+                        },
+                        Err(end) => Done::ended(end),
+                    }
+                }
+                start => match saved {
+                    Ok(()) => run(
+                        start,
+                        &Execution {
+                            settings: &settings,
+                            request: Some(&request),
+                            retry: retry.as_deref(),
+                            cancel: &cancel,
+                            closing: &closing,
+                            pause: &pause,
+                            reach: &reach,
+                            progress: &progress,
+                            io: &io,
+                            index: &*shared.index,
+                            kept: &shared.kept,
+                            ahead: &|volume: &[u16]| {
+                                shared.lock().ahead(volume, Some(id.operation))
+                            },
+                            count: &|total| {
+                                let mut operations = shared.lock();
+                                if let Some(operation) = operations.by_id.get_mut(&id.operation) {
+                                    operation.total = Some(total);
+                                }
+                            },
+                            held: None,
+                        },
+                    ),
+                    Err(end) => Done::ended(end),
+                },
+            };
+            if let Some(review) = done.review.take() {
+                match shared.finish_comparison(id, *review) {
+                    Ok(()) => return,
+                    Err(end) => done = Done::ended(end),
+                }
+            }
+            // Any other work is the whole operation in one part.
+            if !names_entries && matches!(done.outcome.end, End::DiskFull(_) | End::Refused(_)) {
+                done.left = asked(&request, retry.as_deref());
+            }
+            done.lost = reach.into_lost();
+            shared.finish_part(id, done, completion);
+        })
     }
 
     fn finish_comparison(
@@ -2994,11 +3193,10 @@ impl Shared {
                 return Err(End::Cancelled);
             }
             // The person looks at the comparison first when nothing would be
-            // left there.
-            let synchronize = operation.synchronize.is_some() && !review.empties();
-            if synchronize && review.comparison.has_conflicts() {
-                return Err(End::Refused(Refusal::SynchronizationConflicts));
-            }
+            // left there, and before the deletes of one that runs again.
+            let synchronize = operation.synchronize.is_some()
+                && !review.empties()
+                && !(operation.continuing.is_some() && review.deletes());
             let Phase::Queued(run) = &operation.phase else {
                 unreachable!("comparison retains its admitted part");
             };
@@ -3014,13 +3212,20 @@ impl Shared {
             };
             if synchronize {
                 self.commit_comparison(&mut operations, id.operation)
-                    .expect("an unconflicted comparison was just retained")
+                    .expect("a comparison was just retained")
             } else {
                 self.schedule(&mut operations)
             }
         };
-        self.start(turn);
+        let (own, starts): (Vec<_>, Vec<_>) =
+            (turn.starts.into_iter()).partition(|part| part.id.operation == id.operation);
+        self.start(Turn { starts, ..turn });
         (self.wake)();
+        // This thread goes on with the synchronization, because on a busy PC a
+        // new one waits long for its first turn.
+        for part in own {
+            self.worker(part)();
+        }
         Ok(())
     }
 
@@ -3031,7 +3236,7 @@ impl Shared {
     ) -> Result<Turn, NotCompared> {
         let operation = operations.by_id.get_mut(&id).ok_or(NotCompared)?;
         match &operation.phase {
-            Phase::Compared { review, .. } if !review.comparison.has_conflicts() => {}
+            Phase::Compared { .. } => {}
             _ => return Err(NotCompared),
         }
         let Phase::Compared { review, plan } =
@@ -3041,16 +3246,19 @@ impl Shared {
         };
         operation.progress = Arc::default();
         operation.continuing = None;
+        operation.synchronize = Some(Started::Again);
         let ready = Ready {
             prepared: crate::Prepared {
                 entries: 1,
                 total: Some(review.total()),
             },
             claim: review.claim(),
-            paths: Some(review.paths()),
+            counting: None,
+            paths: Some(Arc::new(review.paths())),
             work: vec![(plan, Work::Synchronize(review))],
             failures: Vec::new(),
             resolved: None,
+            aside: Aside::default(),
         };
         Ok(self.enqueue(operations, id, ready))
     }
@@ -3067,6 +3275,8 @@ impl Shared {
             reached,
             lost,
             cut,
+            // The worker has given it to `finish_comparison`.
+            review: _,
         } = done;
         let (turn, progress, started, stood_still) = {
             let mut operations = self.lock();
@@ -3271,9 +3481,7 @@ impl Shared {
         };
         // Outside the lock, because its files can be many.
         drop(replaced);
-        if let Some(next) = next {
-            Shared::prepare(self, next);
-        }
+        Shared::go_on(self, next);
     }
 
     /// Takes what the retry `id` did, which ran `retry` as `request`, into
@@ -3401,8 +3609,9 @@ impl Shared {
         });
     }
 
-    /// Asks gozlerd for a running delete's total on a thread of its own, and
-    /// shows it when gozlerd answers before the delete ends.
+    /// Asks gozlerd for a running operation's total on a thread of its own, and
+    /// shows it when gozlerd answers before the operation ends. A Mirror that
+    /// has compared since has the better one.
     fn count(self: &Arc<Self>, id: OperationId, counting: Counting, cancel: Arc<AtomicBool>) {
         let shared = Arc::clone(self);
         self.spawn(move || {
@@ -3413,7 +3622,7 @@ impl Shared {
                 let mut operations = shared.lock();
                 match operations.by_id.get_mut(&id) {
                     Some(operation) if matches!(&operation.phase, Phase::Queued(run) if run.started.is_some()) => {
-                        operation.total = Some(total);
+                        operation.total.get_or_insert(total);
                     }
                     _ => return,
                 }
@@ -3534,8 +3743,8 @@ fn snapshot(
     grants: &Grants<'_>,
 ) -> ((u8, u64), Operation) {
     let (place, state) = match &operation.phase {
-        Phase::Receiving | Phase::Preparing => ((2, id.0), State::Preparing),
-        Phase::Behind => (
+        Phase::Receiving | Phase::Asking | Phase::Preparing => ((2, id.0), State::Preparing),
+        Phase::Behind(_) => (
             (1, u64::MAX),
             State::Waiting {
                 on: vec![operations.shown_by(id)],
@@ -3637,7 +3846,7 @@ fn snapshot(
                     items: progress.items(),
                     bytes: progress.bytes(),
                     passed: progress.passed(),
-                    failed: progress.failed(),
+                    failures: progress.failures(),
                     total: operation.total,
                     renames: operation.renames,
                     paused: operation.paused,
@@ -3655,13 +3864,13 @@ fn snapshot(
                 items: away.progress.items(),
                 bytes: away.progress.bytes(),
                 passed: away.progress.passed(),
-                failed: away.progress.failed(),
+                failures: away.progress.failures(),
                 total: operation.total,
                 renames: operation.renames,
                 paused: operation.paused,
                 yielded: false,
-                waiting_for: (away.locations.first().filter(|_| away.named))
-                    .map(|location| location.name.clone()),
+                waiting_for: (away.missed.first().filter(|_| away.named))
+                    .map(|missed| missed.location.name.clone()),
                 current: None,
             }),
         ),
@@ -3678,6 +3887,13 @@ fn snapshot(
             folder,
             state,
             restored: operation.restored,
+            asks: match &operation.phase {
+                Phase::Compared { .. } => true,
+                Phase::Interrupted(restored) => {
+                    matches!(*operation.request, Request::Synchronize { .. }) && !restored.committed
+                }
+                _ => false,
+            },
             editable: operation.is_editable(),
             devices: devices(id, operation, grants),
             retries: Vec::new(),
@@ -3713,12 +3929,13 @@ fn devices(id: OperationId, operation: &Tracked, grants: &Grants<'_>) -> Vec<Dev
                 })
                 .collect()
         }
-        Phase::Away(away) => (away.locations.iter())
+        Phase::Away(away) => (away.missed.iter())
             .filter(|_| away.named)
-            .map(|location| (location, Hold::Silent))
+            .map(|missed| (&missed.location, Hold::Silent))
             .collect(),
         Phase::Receiving
-        | Phase::Behind
+        | Phase::Behind(_)
+        | Phase::Asking
         | Phase::Cancelling
         | Phase::Preparing
         | Phase::Compared { .. }
@@ -3782,6 +3999,8 @@ struct Execution<'a> {
     /// The bytes that the operations before this one will still write to the
     /// volume that the volume part of an identity names.
     ahead: &'a dyn Fn(&[u16]) -> u64,
+    /// Takes the total of an operation that learns it while it runs.
+    count: &'a dyn Fn(Total),
     /// Set in the second process, which runs with administrator rights.
     held: Option<&'a administrator::Sources>,
 }
@@ -3844,13 +4063,19 @@ fn run(start: Start, execution: &Execution<'_>) -> Done {
                 reached,
                 lost: Vec::new(),
                 cut: false,
+                review: None,
             };
         }
+        Work::Update(updating) => return update(*updating, rule, execution),
         Work::Administrator(session) => return administrator::follow(*session, rule, execution),
-        Work::Delete { entries, missing } => {
+        Work::Delete {
+            entries,
+            missing,
+            late,
+        } => {
             // A selected entry that no longer exists counts as deleted.
             progress.add_items(missing);
-            listed.extend(walk::delete(entries, &deleting));
+            listed.extend(walk::delete(entries, late, &deleting));
         }
         Work::DeleteAgain { files, branches } => {
             let (failed, done) = walk::delete_again(&files, branches, &deleting);
@@ -3859,7 +4084,7 @@ fn run(start: Start, execution: &Execution<'_>) -> Done {
         }
         Work::Transfer(transfer) => {
             let moving = transfer.moving;
-            let copied = run_transfer(*transfer, rule, execution, &BTreeSet::new());
+            let copied = run_transfer(*transfer, rule, execution, None);
             listed.extend(copied.listed);
             left = copied.left;
             reached = copied.reached;
@@ -3947,6 +4172,7 @@ fn run(start: Start, execution: &Execution<'_>) -> Done {
         reached,
         lost: Vec::new(),
         cut: false,
+        review: None,
     }
 }
 
@@ -3992,7 +4218,6 @@ fn run_synchronization(
         pause,
         reach,
         progress,
-        io,
         kept,
         ..
     } = *execution;
@@ -4023,6 +4248,7 @@ fn run_synchronization(
                 cancel,
                 pause: Some(pause),
                 retry: None,
+                lost: &[],
             },
         )
         .map(Some)
@@ -4053,10 +4279,12 @@ fn run_synchronization(
             unreachable!("a copy prepares only transfer work");
         };
         kept.meet(&transfer.drives);
-        let copied = run_transfer(*transfer, rule, execution, review.omitted());
-        listed.extend(
-            (copied.listed.into_iter()).filter(|entry| !matches!(entry.reason, Reason::Skipped(_))),
-        );
+        let synchronizing = Synchronizing {
+            omitted: review.omitted(),
+            listings: None,
+        };
+        let copied = run_transfer(*transfer, rule, execution, Some(synchronizing));
+        listed.extend(copied.listed.into_iter().filter(is_of_synchronization));
         shortfalls.to_windows += copied.shortfalls.to_windows;
         shortfalls.clones_refused += copied.shortfalls.clones_refused;
         shortfalls.lookup = shortfalls.lookup.or(copied.shortfalls.lookup);
@@ -4066,24 +4294,148 @@ fn run_synchronization(
     }
     let end = if cancel.load(Ordering::Relaxed) {
         End::Cancelled
-    } else if review.deletes() && !reach.is_lost() {
-        let _active = pause.enter(cancel);
-        match review.verify_output(cancel, pause, io) {
-            Err(end) => end,
-            Ok(false) => {
-                progress.list(&mut listed, review.extras_kept());
-                End::Complete
-            }
-            Ok(true) => {
-                let (removed, end) = review.remove_extras(cancel, pause, io, progress);
-                listed.extend(removed);
-                end
-            }
-        }
+    } else if !reach.is_lost() {
+        delete_extras(&review, execution, &mut listed)
     } else {
         End::Complete
     };
     Outcome::new(end, progress.items(), progress.bytes(), listed, shortfalls)
+}
+
+/// Whether a synchronization lists `entry`, which its copy lists. What it
+/// skips stands at the destination as the source has it.
+fn is_of_synchronization(entry: &Listed) -> bool {
+    !matches!(entry.reason, Reason::Skipped(_))
+}
+
+/// Deletes the extras of `review` once all else stands at the destination.
+fn delete_extras(
+    review: &crate::sync::windows::Review,
+    execution: &Execution<'_>,
+    listed: &mut Vec<Listed>,
+) -> End {
+    let Execution {
+        cancel,
+        pause,
+        progress,
+        io,
+        ..
+    } = *execution;
+    if !review.deletes() {
+        if review.keeps_for_conflicts() {
+            progress.list(listed, review.extras_kept());
+        }
+        return End::Complete;
+    }
+    let _active = pause.enter(cancel);
+    match review.verify_output(cancel, pause, io) {
+        Err(end) => end,
+        Ok(false) => {
+            progress.list(listed, review.extras_kept());
+            End::Complete
+        }
+        Ok(true) => {
+            let (removed, end) = review.remove_extras(cancel, pause, io, progress);
+            listed.extend(removed);
+            end
+        }
+    }
+}
+
+/// Runs an [`Update`]. After a copy, Mirror compares the folders, and only when
+/// the copy met an extra. It takes from the copy the folders that the copy
+/// listed on both sides, so it lists none of them a second time, and the delete
+/// checks each extra again.
+fn update(mut updating: Update, rule: Rule, execution: &Execution<'_>) -> Done {
+    let Execution {
+        cancel,
+        pause,
+        reach,
+        progress,
+        io,
+        index,
+        ..
+    } = *execution;
+    let compare = |roots: Box<crate::sync::windows::Roots>| {
+        let _active = pause.enter(cancel);
+        (roots.compare(index, cancel, pause, io)).map_err(|end| match end {
+            // It goes on when the drive is back.
+            End::Refused(Refusal::ComparisonFailed(error)) if reach.loses(error) => End::Complete,
+            end => end,
+        })
+    };
+    // The index gives both trees in less time than one listing takes. One that
+    // runs again copies first, because the person may have to look at what is
+    // to be deleted, and the copy does not need the answer.
+    if !updating.asks
+        && let Some(roots) = updating.roots.take_if(|roots| roots.ask(index))
+    {
+        return match compare(roots) {
+            Ok(review) => Done {
+                review: Some(Box::new(review)),
+                ..Done::ended(End::Complete)
+            },
+            Err(end) => Done {
+                left: updating.transfer.left(),
+                ..Done::ended(end)
+            },
+        };
+    }
+    let mirrored = updating.roots.filter(|roots| roots.mirrors());
+    // The person who looks at the comparison must see the folders as they are
+    // after the copy, and not what the copy still had to do.
+    let listings = (mirrored.is_some() && !updating.asks).then(Mutex::default);
+    let synchronizing = Synchronizing {
+        omitted: &BTreeSet::new(),
+        listings: listings.as_ref(),
+    };
+    let copied = run_transfer(updating.transfer, rule, execution, Some(synchronizing));
+    let mut listed: Vec<Listed> = (copied.listed.into_iter())
+        .filter(is_of_synchronization)
+        .collect();
+    let mut end = copied.end.unwrap_or(End::Complete);
+    let mut reviewed = None;
+    if end == End::Complete
+        && copied.met_extras
+        && !cancel.load(Ordering::Relaxed)
+        && !reach.is_lost()
+        && let Some(mut roots) = mirrored
+    {
+        if let Some(listings) = listings {
+            roots.give(listings.into_inner().expect("no worker panics"));
+        }
+        end = match compare(roots) {
+            // The source had entries when the person chose Mirror.
+            Ok(review) if review.empties() => End::Refused(Refusal::SynchronizationChanged),
+            Ok(review) if updating.asks && review.deletes() => {
+                reviewed = Some(Box::new(review));
+                End::Complete
+            }
+            Ok(review) => {
+                (execution.count)(review.total());
+                delete_extras(&review, execution, &mut listed)
+            }
+            Err(end) => end,
+        };
+    }
+    if cancel.load(Ordering::Relaxed) {
+        end = End::Cancelled;
+        reviewed = None;
+    }
+    Done {
+        outcome: Outcome::new(
+            end,
+            progress.items(),
+            progress.bytes(),
+            listed,
+            copied.shortfalls,
+        ),
+        left: copied.left,
+        reached: copied.reached,
+        lost: Vec::new(),
+        cut: false,
+        review: reviewed,
+    }
 }
 
 /// Whether an interrupted move took `gone` to its folder below `destination`:
@@ -4133,13 +4485,13 @@ fn has_arrived(
         || (keeps_both && (numbered(false) || numbered(true)))
 }
 
-/// Runs a copy or a move, without the entries `omitted`
-/// ([`Copying::omitted`]).
+/// Runs a copy or a move, or the copy of a synchronization, which is
+/// `synchronizing`.
 fn run_transfer(
     transfer: Transfer,
     rule: Rule,
     execution: &Execution<'_>,
-    omitted: &BTreeSet<Vec<u16>>,
+    synchronizing: Option<Synchronizing<'_>>,
 ) -> Copied {
     let Execution {
         cancel,
@@ -4160,15 +4512,28 @@ fn run_transfer(
         reached: Vec::new(),
         end: None,
         shortfalls: Shortfalls::default(),
+        met_extras: false,
     };
     let destination = Arc::clone(&transfer.destination);
-    let target = destination.ready.get_or_init(pause, cancel, || {
+    let room = Arc::clone(&transfer.room);
+    let fits = room.fits.get_or_init(pause, cancel, || {
+        Arc::new(room.admit(&destination.received, transfer.target.max_file, ahead))
+    });
+    if let Some(refusal) =
+        (fits.refusal).filter(|_| transfer.is_alone && !cancel.load(Ordering::Relaxed))
+    {
+        done.left = transfer.left();
+        done.end = Some(End::Refused(refusal));
+        return done;
+    }
+    let mut page = vec![0u64; LISTING_WORDS];
+    let mut is_known = true;
+    let target = destination.target.get_or_init(pause, cancel, || {
+        is_known = false;
         if cancel.load(Ordering::Relaxed) {
             return Err(End::Cancelled);
         }
         let received = &destination.received;
-        let fits = (destination.admit(transfer.target.max_file, ahead)).map_err(End::Refused)?;
-        let mut page = vec![0u64; LISTING_WORDS];
         let unreadable = |error| End::Refused(Refusal::DestinationUnreadable(error));
         let mut made = false;
         let mut verbatim = received.verbatim.clone();
@@ -4203,15 +4568,15 @@ fn run_transfer(
         if execution.held.is_some() {
             target = target.hold().map_err(unreadable)?;
         }
-        Ok((Arc::new(target), fits.into()))
+        Ok(Arc::new(target))
     });
     // A cancel stops the listing of the destination as an error does.
     if cancel.load(Ordering::Relaxed) {
         done.end = Some(End::Cancelled);
         return done;
     }
-    let (target, fits) = match target {
-        Ok(ready) => ready,
+    let target = match target {
+        Ok(target) => target,
         Err(end) => {
             done.left = transfer.left();
             done.end = match end {
@@ -4221,8 +4586,10 @@ fn run_transfer(
             return done;
         }
     };
+    if is_known {
+        target.renew(&mut page, || cancel.load(Ordering::Relaxed));
+    }
     let Transfer {
-        destination: _,
         missing,
         renamed,
         copied,
@@ -4232,11 +4599,12 @@ fn run_transfer(
         local,
         drives,
         target: target_volume,
+        ..
     } = transfer;
     let mut fitting = Vec::with_capacity(copied.len());
     for (source, place) in copied.into_iter().zip(places) {
         if fits.entries[place] == Some(NoFit::NoSpace) {
-            let entry = &destination.entries[place];
+            let entry = &room.entries[place];
             progress.leave(entry.total.map_or(0, |total| total.bytes));
             let failed = without_room(&source, entry);
             progress.list(&mut done.listed, failed);
@@ -4328,7 +4696,7 @@ fn run_transfer(
             kept,
             drives: &drives,
             roomy: fits.roomy,
-            omitted,
+            synchronizing,
             local,
         };
         let copied = copy(copied, target, &copying);
@@ -4337,6 +4705,7 @@ fn run_transfer(
         done.reached.extend(copied.reached);
         done.end = copied.end;
         done.shortfalls = copied.shortfalls;
+        done.met_extras = copied.met_extras;
     }
     done
 }
@@ -4415,6 +4784,8 @@ mod tests {
 
     fn part(disks: &[u32], running: bool) -> Part {
         Part {
+            paths: None,
+            meets: Vec::new(),
             plan: Plan::new(
                 disks
                     .iter()
@@ -4461,8 +4832,6 @@ mod tests {
                     choice: None,
                     run: Run::First { started: None },
                 },
-                paths: None,
-                meets: Vec::new(),
                 completion: Arc::new(Mutex::new(Completion {
                     remaining: 1,
                     lost: Vec::new(),
@@ -4527,8 +4896,10 @@ mod tests {
             work: vec![(first(&operation).plan.clone(), work)],
             failures: Vec::new(),
             claim: None,
-            paths: Some(paths),
+            counting: None,
+            paths: Some(Arc::new(paths)),
             resolved: None,
+            aside: Aside::default(),
         };
         operation.place = operation.order();
         operation.phase = Phase::Preparing;
@@ -4662,6 +5033,26 @@ mod tests {
         operations.by_id.get_mut(&OperationId(0)).unwrap().paused = true;
         shared.schedule(&mut operations);
         assert!(runs(&operations, 1));
+    }
+
+    /// The entries that no other operation uses start at once, and those that an
+    /// earlier copy still fills must wait also once the others started, or they
+    /// end complete with files missing.
+    #[test]
+    fn a_part_waits_for_the_files_that_it_uses_itself() {
+        let shared = shared();
+        let mut operations = Operations::default();
+        let fills = [r"D:\photos", r"S:\photos"];
+        enter(&mut operations, (0, on(0, &[1], false)), fills);
+        let reads = [r"S:\photos", r"U:\photos"];
+        enter(&mut operations, (1, on(1, &[2], false)), reads);
+        let second = operations.by_id.get_mut(&OperationId(1)).unwrap();
+        scheduled(second).parts.push(part(&[3], false));
+        assert_eq!(admitted(&shared, &mut operations), [key(1, 1)]);
+        assert!(admitted(&shared, &mut operations).is_empty());
+        assert_eq!(waits(&operations, 1), [0]);
+        end(&mut operations, 0);
+        assert_eq!(admitted(&shared, &mut operations), [key(1, 0)]);
     }
 
     /// An operation can get before a waiting copy after both are in the queue,
@@ -5237,6 +5628,9 @@ mod tests {
         };
         let second = Transfer {
             destination: Arc::clone(&transfer.destination),
+            room: Arc::clone(&transfer.room),
+            is_alone: true,
+            paths: Arc::clone(&transfer.paths),
             missing: Vec::new(),
             renamed: Vec::new(),
             copied: vec![transfer.copied.pop().unwrap()],
@@ -5522,14 +5916,14 @@ mod tests {
         assert!(scratch.path(r"one\first.bin").exists());
     }
 
-    /// The folder `src\tree` with a file that no disk has room for, and beside
-    /// it a small file. The large one is sparse and holds no data, so nothing
+    /// A small file, and beside it the folder `src\tree` with a file that no
+    /// disk has room for. The large one is sparse and holds no data, so nothing
     /// here fills a disk.
     fn too_large(scratch: &crate::tests::Scratch) -> [PathBuf; 2] {
         let tree = scratch.path(r"src\tree");
         std::fs::create_dir_all(&tree).unwrap();
         crate::tests::write_sparse(&tree.join("big.bin"), 8 << 40, &[]);
-        [tree, scratch.write(r"src\small.txt", b"small")]
+        [scratch.write(r"src\small.txt", b"small"), tree]
     }
 
     /// Copies `sources`, the last one first, to the folder `out`, whose disk
@@ -5559,7 +5953,8 @@ mod tests {
             let (_, Work::Transfer(transfer)) = &mut ready.work[0] else {
                 panic!("copy")
             };
-            // One worker takes the last source first, and completes it.
+            // One worker takes the last source first, so the small file comes
+            // after the large one.
             transfer.plan = CopyPlan {
                 workers: 1,
                 ..CopyPlan::new(VolumeClass::Ssd, &settings, Layout::OneDisk)
@@ -5592,14 +5987,15 @@ mod tests {
         assert_eq!(name, Some("tree (2)".as_ref()));
     }
 
-    /// A full disk must say what was not copied, also after a restart: each
+    /// A file without room must not keep a smaller one from being copied. The
+    /// result must say what was not copied, also after a restart: each
     /// selected entry that is not complete, by the entry itself and not by
     /// the file in it that met the full disk, and not one that is complete.
     #[test]
     fn a_full_disk_lists_the_entries_that_are_not_complete() {
         let scratch = crate::tests::Scratch::new("disk-full");
         let sources = too_large(&scratch);
-        let tree = sources[0].clone();
+        let tree = sources[1].clone();
         let out = scratch.path("out");
         let (queue, wakes) = woken(&scratch);
         let outcome = fill(&queue, &wakes, sources, out.clone());
@@ -5615,6 +6011,7 @@ mod tests {
             stayed: None,
         };
         assert_eq!(outcome.listed, [left]);
+        assert_eq!(std::fs::read(out.join("small.txt")).unwrap(), b"small");
         drop(queue);
 
         let (queue, _wakes) = woken(&scratch);
@@ -5668,6 +6065,55 @@ mod tests {
             assert!(outcome.listed.is_empty(), "{:?}", outcome.listed);
             assert_eq!(std::fs::read(out.join("a.bin")).unwrap(), b"a");
         }
+    }
+
+    /// Two drives can go away at once, as with two shares of one server. The
+    /// files of the one that is back must not wait for the other, and those of
+    /// the other must not be listed as gone.
+    #[test]
+    fn a_copy_goes_on_with_the_drive_that_is_back_first() {
+        let scratch = crate::tests::Scratch::new("one-back");
+        let sources = [r"one\a.bin", r"two\b.bin"].map(|name| scratch.write(name, b"a"));
+        let [one, two] = ["one", "two"].map(|name| scratch.path(name));
+        let out = scratch.path("out");
+        std::fs::create_dir(&out).unwrap();
+        let (queue, wakes) = woken(&scratch);
+        let request = Request::Copy {
+            policy: crate::Policy::default(),
+            sources: sources.to_vec(),
+            destination: crate::Destination::Folder(out.clone()),
+            left_out: Vec::new(),
+        };
+        let id = queue.prepare(request, SpeedSettings::automatic());
+        wait_for(&queue, &wakes, id, |state| {
+            matches!(state, State::Prepared(_))
+        });
+        if let Phase::Prepared(ready) = &mut queue.shared.lock().by_id.get_mut(&id).unwrap().phase {
+            ready.work[0].0 = Plan::of(vec![location(one.clone(), 1), location(two.clone(), 2)]);
+        }
+        let unplugged = ["first", "second"].map(|name| scratch.path(name));
+        std::fs::rename(&one, &unplugged[0]).unwrap();
+        std::fs::rename(&two, &unplugged[1]).unwrap();
+        queue.submit(id).unwrap();
+        wait_for(&queue, &wakes, id, |state| waits_for(state).is_some());
+
+        let plug = |from: &PathBuf, to: &PathBuf| {
+            std::fs::rename(from, to).unwrap();
+            if let Phase::Away(away) = &mut queue.shared.lock().by_id.get_mut(&id).unwrap().phase {
+                away.tried -= RETRY;
+            }
+        };
+        plug(&unplugged[0], &one);
+        wait_for(&queue, &wakes, id, |state| waits_for(state) == Some(&two));
+        assert_eq!(std::fs::read(out.join("a.bin")).unwrap(), b"a");
+        plug(&unplugged[1], &two);
+        let ended = |state: &State| matches!(state, State::Ended(_));
+        let State::Ended(outcome) = wait_for(&queue, &wakes, id, ended) else {
+            panic!("ended")
+        };
+        assert_eq!(outcome.end, End::Complete);
+        assert!(outcome.listed.is_empty(), "{:?}", outcome.listed);
+        assert_eq!(std::fs::read(out.join("b.bin")).unwrap(), b"a");
     }
 
     /// Submits a copy that keeps its disk until the returned sender goes.
@@ -5836,6 +6282,7 @@ mod tests {
             &self,
             folders: &[&crate::identity::Identity],
             _: &Arc<AtomicBool>,
+            _: Option<Instant>,
         ) -> Vec<Option<Total>> {
             let gate = self.gates.lock().unwrap().pop();
             if let Some(gate) = gate {

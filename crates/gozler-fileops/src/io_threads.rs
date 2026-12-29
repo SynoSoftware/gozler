@@ -14,13 +14,15 @@ pub(crate) struct IoThreads(Mutex<Vec<ThreadIoHandle>>);
 impl IoThreads {
     /// Registers the calling thread until the returned guard drops. A thread
     /// whose handle cannot be read runs unregistered, and a cancel then
-    /// waits for its call.
+    /// waits for its call. A thread that has entered already stays registered
+    /// once, until its first guard drops: a second [`cancel_synchronous_io`]
+    /// would end the call that cleans up after the first.
     pub(crate) fn enter(&self) -> Entered<'_> {
-        let thread = current_thread_io_handle().ok();
+        let mut threads = self.0.lock().expect("no worker panics");
+        let thread = (current_thread_io_handle().ok())
+            .filter(|thread| threads.iter().all(|one| one.thread_id != thread.thread_id));
         let id = thread.as_ref().map(|thread| thread.thread_id);
-        if let Some(thread) = thread {
-            self.0.lock().expect("no worker panics").push(thread);
-        }
+        threads.extend(thread);
         Entered { threads: self, id }
     }
 
@@ -43,5 +45,26 @@ impl Drop for Entered<'_> {
             let mut threads = self.threads.0.lock().expect("no worker panics");
             threads.retain(|thread| thread.thread_id != id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A thread that stands here twice gets two cancels for one press. One
+    /// that leaves with its second guard gets none, and Cancel then waits for
+    /// the drive.
+    #[test]
+    fn a_thread_that_enters_twice_is_registered_once_until_its_first_guard_drops() {
+        let threads = IoThreads::default();
+        let registered = || threads.0.lock().expect("no test thread panics").len();
+        let first = threads.enter();
+        let second = threads.enter();
+        assert_eq!(registered(), 1);
+        drop(second);
+        assert_eq!(registered(), 1);
+        drop(first);
+        assert_eq!(registered(), 0);
     }
 }

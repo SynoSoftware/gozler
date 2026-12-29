@@ -147,6 +147,9 @@ pub struct FolderEntry {
     /// The reparse tag of a reparse point. MS-FSCC puts it in `EaSize` when
     /// `FILE_ATTRIBUTE_REPARSE_POINT` is set.
     pub reparse_tag: Option<u32>,
+    /// The size of its extended attributes. `None` when it is not known, as
+    /// for a reparse point, whose tag has the field.
+    pub ea_size: Option<u32>,
 }
 
 /// Parses one `FileFullDirectoryInfo` listing page into its entries, without
@@ -174,6 +177,7 @@ pub fn walk_full_listing_buffer(buf: &[u8]) -> Result<Vec<FolderEntry>, LayoutWa
         let name: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
         if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
             let attributes = raw.file_attributes.get();
+            let is_reparse_point = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
             entries.push(FolderEntry {
                 name,
                 attributes,
@@ -185,8 +189,8 @@ pub fn walk_full_listing_buffer(buf: &[u8]) -> Result<Vec<FolderEntry>, LayoutWa
                 created: raw.creation_time.get(),
                 last_write: raw.last_write_time.get(),
                 changed: raw.change_time.get(),
-                reparse_tag: (attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-                    .then_some(raw.ea_size.get()),
+                reparse_tag: is_reparse_point.then_some(raw.ea_size.get()),
+                ea_size: (!is_reparse_point).then_some(raw.ea_size.get()),
             });
         }
         let next = raw.next_entry_offset.get();
@@ -329,6 +333,7 @@ mod tests {
                     last_write: 133_800_000_000_000_000,
                     changed: 133_800_000_000_000_001,
                     reparse_tag: Some(0xA000_0003),
+                    ea_size: None,
                 },
                 FolderEntry {
                     name: "a.txt".encode_utf16().collect(),
@@ -338,6 +343,7 @@ mod tests {
                     last_write: 133_800_000_000_000_000,
                     changed: 133_800_000_000_000_001,
                     reparse_tag: None,
+                    ea_size: Some(64),
                 },
             ]
         );
