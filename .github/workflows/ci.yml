@@ -5,6 +5,10 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      programs:
+        description: Also build an installer to try and the drive timing tests
+        type: boolean
   # A new advisory against a static lockfile arrives without anyone pushing, and
   # `dtolnay/rust-toolchain@stable` moves under us between releases. Note GitHub
   # disables cron on a repo with 60 days of no activity (it emails first), so
@@ -27,7 +31,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -95,10 +99,40 @@ jobs:
     env:
       RUSTFLAGS: -D warnings
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
       - run: cargo check --workspace
+
+  # What `check.ps1 -Programs` brings to the owner's machine, which only runs
+  # it. Without GOZLER_RELEASE, the setup has the next patch version and its
+  # build date, so it upgrades the installed gozler and is told from a release.
+  programs:
+    if: ${{ inputs.programs }}
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Installer
+        shell: pwsh
+        run: ./installer/Build.ps1 -Compiler (./installer/Get-Compiler.ps1)
+      - name: Drive timing tests
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/installer/*.exe dist
+          cargo test --release --workspace --test fake_drives --test real_drives --no-run --message-format json |
+            ConvertFrom-Json |
+            Where-Object { $_.executable -and $_.target.kind -contains 'test' } |
+            ForEach-Object { Copy-Item $_.executable "dist/$($_.target.name).exe" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: programs
+          path: dist
+          if-no-files-found: error
+          retention-days: 3
 
   # Supply-chain gate: enforce the deny.toml policy (licenses, yanked crates,
   # advisories, unknown sources). cargo-deny is graph-wide and deny.toml has no
@@ -106,7 +140,7 @@ jobs:
   deny:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses sources

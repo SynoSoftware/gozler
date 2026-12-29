@@ -135,7 +135,7 @@ The old code grows by row at the same rate, so at the full size it would
 need about 25 GB for the export by name and 46 GB by path.
 
 With the sorted index, measured with the same steps in
-`crates/gozler-daemon/examples/deep_export.rs`, on an index of 667 MB: the
+`crates/gozler-core/examples/deep_export.rs`, on an index of 667 MB: the
 time is the daemon's part, from the scan to the last page. The index is
 smaller here because this probe measures it after `optimize_storage`, as
 gozlerd runs it after each build; at 1/20 the same index measures 41 MB

@@ -343,7 +343,7 @@ it.
 
 **Owner ruling: fake drives first.** A test or a measurement of a copy, move,
 delete or synchronization runs first on the drives that FakeDrive simulates
-(`pwsh ./build.ps1 -Timing fake_drives`, with `FAKEDRIVE` set to
+(`fake_drives.exe` from `check.ps1 -Programs`, with `FAKEDRIVE` set to
 `C:\SynoSoftware\FakeDrive\build\fakedrive.exe`). It runs on a real drive once
 it has passed there. Start on the real drive only for what a fake drive cannot
 show, such as how a real file system or server behaves, and say so.
@@ -412,25 +412,27 @@ is verified by running it.
 batches: finish the agreed change, replace or delete its temporary paths, and
 review it before you compile. Reuse valid review and verification evidence.
 
-**Owner ruling: every build needs the owner's approval.** The PC has a 15 W
-CPU, so a build is slow and slows down everything else. A build is any
-compilation or test run: `check.ps1`, `build.ps1` in any mode, a benchmark, a
-probe or a release package.
+**Owner ruling: a build on GitHub needs no approval, and one on this PC does.**
+Run `check.ps1` yourself when the work is ready for it. The PC has a 15 W CPU,
+so a build there is slow and slows down everything else, and the owner approves
+each one. A build is any compilation or test run: `check.ps1`, `build.ps1` in
+any mode, a benchmark, a probe or a release package.
 
-1. **Before you ask,** finish the code, and check that the code, `docs/` and
+1. **Before any build,** finish the code, and check that the code, `docs/` and
    the open issues cannot answer the question. A mechanism that a plan or
    `docs/DESIGN.md` rejected already has its answer, and so does a narrower
    form of it. All sessions share this
-   checkout, so if another session has built your code, use its result. Then
-   ask, and say in one sentence what the build will tell us.
+   checkout, so if another session has built your code, use its result. For a
+   build on this PC, then ask, and say in one sentence what it will tell us.
 2. **Before you start,** check whether another session still codes on the
-   current tree. If one does, do not start: say who it is, and ask the owner
-   if they are sure.
-3. **One approval is for one build, until it passes.** Fix everything it
-   reports as well as you can, and build again until it passes. When the same
-   error returns after your fix, stop and report it instead. The next
-   build needs a new approval. If the owner stops a build, ask again only
-   for a new reason.
+   current tree or already has a run on GitHub. If one does, agree with it on
+   one run for both: `check.ps1` sends the whole tree, and a second one ends
+   the first.
+3. **Build until it passes.** Fix everything a build reports as well as you
+   can, and build again. When the same error returns after your fix, stop and
+   report it instead. One approval covers these repeats on this PC, and the
+   next build there needs a new one. If the owner stops a build, ask before
+   you start it again, and only for a new reason.
 
 Without a build, say in your report what is not verified.
 
@@ -450,13 +452,18 @@ against `docs/COMMENTS.md`, and for a changed contract (the wire protocol,
 command-line output, saved settings) name every consumer and what it needs.
 
 Final verification is the CI workflow on GitHub, which also checks the window,
-takes about 4 minutes and leaves the laptop free. Ask for it as for any build;
-the approval covers the push. The owner accepts that unfinished work is public
+takes about 4 minutes and leaves the laptop free. The ruling above covers its
+push to the branch `work`, and the owner accepts that unfinished work is public
 there. Run `pwsh ./check.ps1`: it sends the whole working tree, other sessions'
 edits included, to the branch `work`, waits for the result, deletes the branch,
 and leaves `main`, the index and the files as they are. Name each new untracked
 file with `-Add`. When GitHub cannot run it, `pwsh ./build.ps1 -AllTests` is
 the final verification.
+
+**Owner ruling: GitHub compiles, this laptop runs.** For an installer to try or
+a timing test on fake or real drives, `check.ps1 -Programs` has GitHub build
+the setup, `fake_drives.exe` and `real_drives.exe` and downloads them. Run a
+timing test with `--ignored --nocapture --test-threads=1`.
 
 **Owner ruling: tests run separately.** A plain `build.ps1` run checks
 formatting, clippy and the docs, and runs no test. Run tests on this laptop

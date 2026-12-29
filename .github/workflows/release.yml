@@ -16,7 +16,7 @@ jobs:
   version-guard:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Compare the pushed tag (minus its leading `v`) against the workspace
       # version in Cargo.toml. Fail loudly on any mismatch so the fix is to
@@ -40,27 +40,9 @@ jobs:
     permissions:
       contents: write # required to create the release and upload assets
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2 # after the toolchain: keyed off the rustc version
-
-      # Setup.iss needs Inno Setup 7.1, so install that exact version instead of
-      # relying on whatever the runner image carries. The pinned hash is the release asset signed by Pyrsys B.V., the Inno
-      # Setup publisher, so a replaced download fails here.
-      - name: Install Inno Setup
-        shell: pwsh
-        run: |
-          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.0-x64.exe'
-          Invoke-WebRequest -OutFile $installer `
-            https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe
-          if ((Get-FileHash $installer -Algorithm SHA256).Hash -ne '0362A383ED217D4C4239B5933866DD96D3EB2102737DA92F80F6057A4B40DF2F') {
-            throw 'The Inno Setup download does not match the pinned SHA-256.'
-          }
-          $dir = Join-Path $env:RUNNER_TEMP 'inno'
-          $setup = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList `
-            "/CURRENTUSER /PORTABLE=1 /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /DIR=`"$dir`""
-          if ($setup.ExitCode -ne 0) { throw "Inno Setup did not install (exit $($setup.ExitCode))." }
-          "INNO_COMPILER=$dir\ISCC.exe" >> $env:GITHUB_ENV
 
       # Builds the release binaries, pairs gozler-ui.exe with gozlerd.exe
       # (installer/Pair.ps1), and builds target/installer/gozler-<version>-x64-Setup.exe.
@@ -73,7 +55,7 @@ jobs:
           GOZLER_RELEASE: "1"
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          ./installer/Build.ps1 -Compiler $env:INNO_COMPILER
+          ./installer/Build.ps1 -Compiler (./installer/Get-Compiler.ps1)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "version=$($env:RELEASE_TAG.Substring(1))" >> $env:GITHUB_OUTPUT
           $notes = "target/release-notes/gozler-$env:RELEASE_TAG.md"

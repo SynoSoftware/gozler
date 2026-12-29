@@ -8,6 +8,9 @@ param(
     # Untracked files to send too, such as a new module. The others are listed
     # and stay here, so no private file becomes public unnoticed.
     [string[]] $Add = @(),
+    # Has GitHub also build an installer to try and the programs of the drive
+    # timing tests, and puts them in target\programs\<run>.
+    [switch] $Programs,
     # Makes the commit and shows what it holds, but pushes nothing.
     [switch] $DryRun
 )
@@ -35,7 +38,8 @@ try {
 
     git push --force origin "${commit}:refs/heads/work"
     $pushed = $true
-    gh workflow run ci.yml --repo $repo --ref work
+    $inputs = @(if ($Programs) { '-f', 'programs=true' })
+    gh workflow run ci.yml --repo $repo --ref work @inputs
     # GitHub lists a started run only after a moment.
     $run = foreach ($try in 1..20) {
         Start-Sleep -Seconds 3
@@ -53,6 +57,11 @@ try {
             ForEach-Object { $_ -replace '(\x1b|\^\[)\[[0-9;]*m' -replace '\t\S*\d{4}-\d\d-\d\dT[\d:.]+Z ', "`t" } |
             Where-Object { $_ -notmatch '\.\.\. (ok|ignored.*)$|\t +(Compiling|Checking|Downloading|Downloaded|Documenting) ' }
         exit 1
+    }
+    if ($Programs) {
+        $folder = Join-Path $PSScriptRoot "target\programs\$run"
+        gh run download $run --repo $repo --name programs --dir $folder
+        Write-Host "The programs are in $folder"
     }
 }
 finally {

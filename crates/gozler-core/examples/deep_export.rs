@@ -14,7 +14,7 @@
 //! With `sums`, the search also counts every match's files, folders and
 //! sizes, as the window's first chunk asks.
 //!
-//! Usage: `cargo run --release -p gozler-daemon --example deep_export --
+//! Usage: `cargo run --release -p gozler-core --example deep_export --
 //! <branches> <name|path|merge> [limit|all] [sums]`
 
 use gozler_core::index::settle::Batch;
