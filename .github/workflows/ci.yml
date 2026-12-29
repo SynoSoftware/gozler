@@ -118,6 +118,9 @@ jobs:
       - name: Installer
         shell: pwsh
         run: ./installer/Build.ps1 -Compiler (./installer/Get-Compiler.ps1)
+      - name: Update over a stuck search and window
+        shell: pwsh
+        run: ./installer/Test-Update.ps1 (Get-Item target/installer/*.exe).FullName
       - name: Drive timing tests
         shell: pwsh
         run: |

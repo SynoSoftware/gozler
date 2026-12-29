@@ -1001,6 +1001,18 @@ pub(crate) fn quit_modal_loops() {
     }
 }
 
+/// Whether a `WM_QUIT` ended the modal window that ran over `owner`. Such a
+/// window answers as if the person had chosen its default button, so the
+/// caller treats it as cancelled. Windows also leaves `owner` disabled, which
+/// it does not after the person's own answer, so this enables it.
+pub(crate) fn quit_ended_modal(owner: Hwnd) -> bool {
+    let ended = quit_pending();
+    if ended {
+        owner.set_enabled(true);
+    }
+    ended
+}
+
 /// Whether a `WM_QUIT` waits in this thread's queue, which stays there.
 pub(crate) fn quit_pending() -> bool {
     let mut msg = MSG::default();

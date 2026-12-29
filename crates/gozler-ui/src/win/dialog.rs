@@ -287,9 +287,7 @@ pub(crate) fn run_modal<D: DialogProc>(
             LPARAM(std::ptr::from_ref(&running) as isize),
         )
     };
-    if super::window::quit_pending() {
-        // A WM_QUIT ended the dialog with its default button's ID, which
-        // is not the person's choice.
+    if super::window::quit_ended_modal(owner) {
         return Ok(DialogEnd::Cancel);
     }
     match result {

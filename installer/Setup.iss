@@ -23,6 +23,10 @@
 #define WindowClass "gozler.ui"
 #define ExitMessage "gozler.ui.exit"
 #define ExitCloses 1
+; The request to close the dialogs, and the answer while they close:
+; CLOSE_DIALOGS_MESSAGE and DIALOGS_CLOSE in the same module.
+#define CloseDialogsMessage "gozler.ui.close_dialogs"
+#define DialogsClose 1
 
 [Setup]
 AppId={#AppId}
@@ -150,6 +154,9 @@ const
   EnvironmentKey = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment';
   SMTO_ABORTIFHUNG = 2;
   SMTO_NOTIMEOUTIFNOTHUNG = 8;
+  PROCESS_TERMINATE = $0001;
+  PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+  SYNCHRONIZE = $00100000;
   // The service's settings key and its list of users and groups who see
   // every file: SETTINGS_KEY and SEE_EVERY_FILE_VALUE in gozler-core's
   // include module.
@@ -589,12 +596,25 @@ function KillTimer(Window: HWND; Id: NativeUInt): BOOL;
 function SetForegroundWindow(Window: HWND): BOOL;
   external 'SetForegroundWindow@user32.dll stdcall';
 
-procedure BringWizardToFront(Window: HWND; Message: Cardinal; Id: NativeUInt; Time: DWORD);
+procedure mouse_event(Flags, X, Y, Data: DWORD; ExtraInfo: NativeUInt);
+  external 'mouse_event@user32.dll stdcall';
+
+// Windows lets only the program that had the last input take the front, and
+// that is never Setup, because the person answered the administrator prompt or
+// used another window. The empty mouse event moves and clicks nothing, and it
+// makes Setup that program. Without it the taskbar button only flashes.
+procedure BringWizardToFront;
+begin
+  mouse_event(0, 0, 0, 0, 0);
+  BringToFrontAndRestore;
+  SetForegroundWindow(WizardForm.Handle);
+end;
+
+procedure WizardShown(Window: HWND; Message: Cardinal; Id: NativeUInt; Time: DWORD);
 begin
   if not WizardForm.Visible then exit;
   KillTimer(0, Id);
-  BringToFrontAndRestore;
-  SetForegroundWindow(WizardForm.Handle);
+  BringWizardToFront;
 end;
 
 // The height for row I, from the height that Inno measured for it.
@@ -775,7 +795,7 @@ begin
   // Inno shows the wizard only after InitializeWizard and the first
   // CurPageChanged, so the window comes to the front from a timer.
   if not WizardSilent then
-    SetTimer(0, 0, 100, CreateCallback(@BringWizardToFront));
+    SetTimer(0, 0, 100, CreateCallback(@WizardShown));
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -859,29 +879,55 @@ function GetWindowThreadProcessId(Window: HWND; var ProcessId: Cardinal): Cardin
 function AllowSetForegroundWindow(ProcessId: Cardinal): BOOL;
   external 'AllowSetForegroundWindow@user32.dll stdcall';
 
+// The answer of Window to the registered message Name, and 0 when it gives
+// none. No timeout while the window answers other messages, so the person can
+// take their time over a question it asks first.
+function AskWindow(const Window: HWND; const Name: String): Longint;
+var
+  Answer: Longint;
+begin
+  Result := 0;
+  if SendMessageTimeout(Window, RegisterWindowMessage(Name), 0, 0,
+    SMTO_ABORTIFHUNG or SMTO_NOTIMEOUTIFNOTHUNG, 5000, Answer) <> 0 then
+    Result := Answer;
+end;
+
+// Asks Window to close its dialogs, because it does not exit while one is
+// open, and then to exit as File > Exit does, the request a start of another
+// build sends (DESIGN.md: Window lifetime): it exits at once, or asks the
+// person first while file operations run. Returns the window's answer to the
+// request to exit.
+function AskToExit(const Window: HWND): Longint;
+var
+  ProcessId: Cardinal;
+  Waited: Integer;
+begin
+  Waited := 0;
+  while (Waited < 10000) and
+    (AskWindow(Window, '{#CloseDialogsMessage}') = {#DialogsClose}) do
+  begin
+    Sleep(100);
+    Waited := Waited + 100;
+  end;
+  // Lets the window and its Exit question come in front of the setup.
+  GetWindowThreadProcessId(Window, ProcessId);
+  AllowSetForegroundWindow(ProcessId);
+  Result := AskWindow(Window, '{#ExitMessage}');
+end;
+
+function CloseOtherWindows: Boolean; forward;
+
 // A running window locks gozler-ui.exe and does not exit when the Restart
-// Manager asks it to. So this asks it to exit as File > Exit does, the
-// request a start of another build sends (DESIGN.md: Window lifetime): it
-// exits at once, or asks the person first while file operations run. True
-// when no window runs any more.
+// Manager asks it to, so this asks it to exit. True when no window runs any
+// more.
 function CloseWindow: Boolean;
 var
   Window: HWND;
-  ProcessId: Cardinal;
-  Answer: Longint;
   Waited: Integer;
 begin
   Window := FindWindowByClassName('{#WindowClass}');
   if Window <> 0 then
-  begin
-    // Lets the window and its Exit question come in front of the setup.
-    GetWindowThreadProcessId(Window, ProcessId);
-    AllowSetForegroundWindow(ProcessId);
-    // No timeout while the window answers other messages, so the person can
-    // take their time over the Exit question.
-    if (SendMessageTimeout(Window, RegisterWindowMessage('{#ExitMessage}'), 0, 0,
-      SMTO_ABORTIFHUNG or SMTO_NOTIMEOUTIFNOTHUNG, 5000, Answer) <> 0) and
-      (Answer = {#ExitCloses}) then
+    if AskToExit(Window) = {#ExitCloses} then
     begin
       // The process holds the mutex until it has joined its threads, which
       // can take longer than its window.
@@ -892,8 +938,160 @@ begin
         Waited := Waited + 100;
       end;
     end;
-  end;
   Result := not CheckForMutexes('{#InstanceMutex}');
+  if Result then
+    Result := CloseOtherWindows;
+end;
+
+function OpenProcess(Access: DWORD; Inherit: BOOL; ProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function QueryFullProcessImageName(Process: THandle; Flags: DWORD; Name: String;
+  var Length: DWORD): BOOL;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+function TerminateProcess(Process: THandle; ExitCode: UINT): BOOL;
+  external 'TerminateProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+// The open process ProcessId when Executable is what it runs, and 0 otherwise.
+// The id comes from a list, and another program can have it by now, so the open
+// process itself names its file.
+function OpenProgram(const ProcessId: DWORD; const Executable: String): THandle;
+var
+  Name: String;
+  Count: DWORD;
+begin
+  Result := OpenProcess(PROCESS_TERMINATE or PROCESS_QUERY_LIMITED_INFORMATION or SYNCHRONIZE,
+    False, ProcessId);
+  if Result = 0 then exit;
+  Count := 32767;
+  SetLength(Name, Count);
+  if QueryFullProcessImageName(Result, 0, Name, Count) then
+    if SameText(Copy(Name, 1, Count), Executable) then exit;
+  CloseHandle(Result);
+  Result := 0;
+end;
+
+// Ends each process that runs the program Name of this install and meets
+// Condition, the end of a WMI query, and waits until it is gone. A failure
+// leaves the files in use to Inno's own message.
+procedure EndProcesses(const Name, Condition: String);
+var
+  Locator, Services, Processes, Listed: Variant;
+  Executable: String;
+  Process: THandle;
+  ProcessId: DWORD;
+  I: Integer;
+begin
+  Executable := ExpandConstant('{app}\') + Name;
+  try
+    Locator := CreateOleObject('WbemScripting.SWbemLocator');
+    Services := Locator.ConnectServer('.', 'root\CIMV2');
+    // Not by ExecutablePath, which is empty for a process that never started.
+    Processes := Services.ExecQuery(
+      'SELECT ProcessId FROM Win32_Process WHERE Name = ''' + Name + '''' + Condition);
+    for I := 0 to Processes.Count - 1 do
+    begin
+      Listed := Processes.ItemIndex(I);
+      ProcessId := Listed.ProcessId;
+      Process := OpenProgram(ProcessId, Executable);
+      if Process <> 0 then
+      begin
+        if TerminateProcess(Process, 1) then
+        begin
+          WaitForSingleObject(Process, 5000);
+          Log('Ended ' + Executable + ', process ' + IntToStr(ProcessId));
+        end;
+        CloseHandle(Process);
+      end;
+    end;
+  except
+    Log('Listing each running ' + Name + ' failed: ' + GetExceptionMessage);
+  end;
+end;
+
+// Ends each gozler.exe of this install that still runs. It locks its file, and
+// one that hangs, or that was never let to start, does not close when the
+// Restart Manager asks. It only reads, so ending it loses a search and no data.
+procedure EndSearches;
+begin
+  EndProcesses('gozler.exe', '');
+end;
+
+function GetCurrentProcessId: DWORD;
+  external 'GetCurrentProcessId@kernel32.dll stdcall';
+function ProcessIdToSessionId(ProcessId: DWORD; var SessionId: DWORD): BOOL;
+  external 'ProcessIdToSessionId@kernel32.dll stdcall';
+
+function FindWindowEx(Parent, After: HWND; ClassName, Title: NativeInt): HWND;
+  external 'FindWindowExW@user32.dll stdcall';
+function GetClassName(Window: HWND; Name: String; MaxCount: Integer): Integer;
+  external 'GetClassNameW@user32.dll stdcall';
+
+// A window that CloseWindow does not find locks gozler-ui.exe too: one started
+// with --data-dir has its own class and mutex, and another window has no
+// mutex. This asks each window of this install on this desktop to exit, as
+// CloseWindow does. Then it ends each process that is left in this Windows
+// session: its window is on another desktop, as a test's window can be, or does
+// not answer, so no message reaches it and the person cannot exit it. The
+// window of another signed-in user stays, because it can be in the middle of a
+// move, and only that user can answer its Exit question. True when no window
+// stays in this session.
+function CloseOtherWindows: Boolean;
+var
+  Executable, Name: String;
+  Listed: array of HWND;
+  Window: HWND;
+  Process: THandle;
+  ProcessId: Cardinal;
+  Session: DWORD;
+  Answer: Longint;
+  I, Count: Integer;
+begin
+  Result := True;
+  Executable := ExpandConstant('{app}\gozler-ui.exe');
+  // Listed before the first question, because the list cannot go on from a
+  // window that has closed.
+  Window := FindWindowEx(0, 0, 0, 0);
+  while Window <> 0 do
+  begin
+    SetLength(Name, 256);
+    Count := GetClassName(Window, Name, 256);
+    // A main window's class is this one, alone or before the suffix that
+    // --data-dir adds.
+    if Pos('{#WindowClass}', Copy(Name, 1, Count)) = 1 then
+    begin
+      SetArrayLength(Listed, GetArrayLength(Listed) + 1);
+      Listed[GetArrayLength(Listed) - 1] := Window;
+    end;
+    Window := FindWindowEx(0, Window, 0, 0);
+  end;
+  for I := 0 to GetArrayLength(Listed) - 1 do
+    // 0 for a window that closed with its process's main window.
+    if GetWindowThreadProcessId(Listed[I], ProcessId) <> 0 then
+    begin
+      Process := OpenProgram(ProcessId, Executable);
+      if Process <> 0 then
+      begin
+        Answer := AskToExit(Listed[I]);
+        if Answer = {#ExitCloses} then
+        begin
+          // Not 0 while the process still runs.
+          if WaitForSingleObject(Process, 10000) <> 0 then
+            Result := False;
+        end
+        // A window without an Exit of its own, such as a compare window,
+        // answers 0, and so does one that does not respond.
+        else if Answer <> 0 then
+          Result := False;
+        CloseHandle(Process);
+      end;
+    end;
+  if Result then
+    if ProcessIdToSessionId(GetCurrentProcessId, Session) then
+      EndProcesses('gozler-ui.exe', ' AND SessionId = ' + IntToStr(Session));
 end;
 
 function RemoveUserSettings: String;
@@ -922,6 +1120,11 @@ begin
     Result := CustomMessage('WindowStays');
     exit;
   end;
+  // When Gozler's window closes, Windows puts the next one in front, which can
+  // be another program's, and Setup and its messages would stay behind it.
+  if not WizardSilent then
+    BringWizardToFront;
+  EndSearches;
   // The running daemon locks gozlerd.exe, and "gozlerd install" does not
   // restart a service that already runs, so stop it before the files change.
   // net.exe waits for the stop; its error when nothing runs is expected.
@@ -1001,7 +1204,10 @@ begin
     end;
   end;
   if CurUninstallStep = usUninstall then
+  begin
+    EndSearches;
     RemoveFolderFromPath(HKLM, EnvironmentKey, ExpandConstant('{app}'));
+  end;
   if CurUninstallStep = usPostUninstall then
     RegDeleteKeyIncludingSubkeys(HKLM64, SettingsKey);
 end;

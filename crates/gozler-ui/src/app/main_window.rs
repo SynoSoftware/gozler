@@ -423,6 +423,9 @@ struct Created {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Ending {
     Running,
+    /// The dialogs end for the setup, and the window runs on
+    /// ([`super::CLOSE_DIALOGS_MESSAGE`]).
+    Dialogs,
     ForSetup,
     ForReset,
 }
@@ -489,6 +492,9 @@ pub(crate) struct MainWindow {
     /// A start of another program asks this window to exit
     /// ([`super::EXIT_MESSAGE`]).
     exit_message: u32,
+    /// The setup asks this window to close its dialogs
+    /// ([`super::CLOSE_DIALOGS_MESSAGE`]).
+    close_dialogs_message: u32,
     pub(super) tray: Tray,
     pub(super) wear: Wear,
     pub(super) shortcuts: Shortcuts,
@@ -699,6 +705,7 @@ impl MainWindow {
             taskbar_created: win::instance::register_message("TaskbarCreated"),
             taskbar_button_created: win::instance::register_message("TaskbarButtonCreated"),
             exit_message: win::instance::register_message(super::EXIT_MESSAGE),
+            close_dialogs_message: win::instance::register_message(super::CLOSE_DIALOGS_MESSAGE),
             tray: Tray::new(),
             wear: Wear::new(),
             shortcuts: Shortcuts::new(),
@@ -1477,16 +1484,23 @@ impl MainWindow {
 
     /// Exits as File > Exit does after the message loop has ended, when the
     /// setup asked for it in [`MainWindow::run_setup`]. Whether the message
-    /// loop runs again: while the compare windows' saves that Exit waits
-    /// for run, after which Exit goes on, or when the person kept Gozler.
+    /// loop runs again: after only the dialogs ended, while the compare
+    /// windows' saves that Exit waits for run, after which Exit goes on, or
+    /// when the person kept Gozler.
     pub(super) fn close_for_setup(&self, hwnd: Hwnd) -> bool {
-        if self.ending.get() != Ending::ForSetup {
-            return false;
+        match self.ending.get() {
+            Ending::Running | Ending::ForReset => false,
+            Ending::Dialogs => {
+                self.ending.set(Ending::Running);
+                true
+            }
+            Ending::ForSetup => {
+                // Exit sets it again when it ends Gozler; until then the
+                // window runs as before.
+                self.ending.set(Ending::Running);
+                !self.exit(hwnd, Ending::ForSetup)
+            }
         }
-        // Exit sets it again when it ends Gozler; until then the window
-        // runs as before.
-        self.ending.set(Ending::Running);
-        !self.exit(hwnd, Ending::ForSetup)
     }
 
     /// Setup can end the message loop before destroying the window, so its
@@ -6321,7 +6335,7 @@ impl WindowProc for MainWindow {
             Message::Destroy => {
                 // A window gone before the loop ended leaves nothing for
                 // close_for_setup to close.
-                if self.ending.get() == Ending::ForSetup {
+                if matches!(self.ending.get(), Ending::Dialogs | Ending::ForSetup) {
                     self.ending.set(Ending::Running);
                 }
                 // Exit can come inside a modal step's loop, and the steps
@@ -6416,9 +6430,10 @@ impl WindowProc for MainWindow {
             }
             // A start of another program (DESIGN.md: Window lifetime).
             // A window with a dialog open comes forward instead, because
-            // the dialog's loop runs on the window.
+            // the dialog's loop runs on the window. So does one whose
+            // dialogs are still ending.
             Message::Other(msg) if msg == self.exit_message => {
-                let closes = if hwnd.is_enabled() {
+                let closes = if hwnd.is_enabled() && self.ending.get() == Ending::Running {
                     self.exit_answering(hwnd)
                 } else {
                     self.show_window(hwnd);
@@ -6430,6 +6445,17 @@ impl WindowProc for MainWindow {
                     super::EXIT_STAYS
                 };
                 Some(LRESULT(answer))
+            }
+            // The answer says that the dialogs close until the main loop runs
+            // again, because an exit inside their loops would destroy the
+            // window under them. A second WM_QUIT would end that loop too.
+            Message::Other(msg) if msg == self.close_dialogs_message => {
+                if self.ending.get() == Ending::Running && !hwnd.is_enabled() {
+                    self.ending.set(Ending::Dialogs);
+                    win::window::quit_modal_loops();
+                }
+                let closing = self.ending.get() != Ending::Running;
+                Some(LRESULT(if closing { super::DIALOGS_CLOSE } else { 0 }))
             }
             Message::Other(clipboard::CLIPBOARD_CHANGED) => {
                 self.model

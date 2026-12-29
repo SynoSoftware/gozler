@@ -120,6 +120,9 @@ pub(crate) fn pick_accounts(owner: Hwnd) -> io::Result<Vec<String>> {
         picker.Initialize(&mut init).map_err(io_error)?;
         picker.InvokeDialog(owner.0)
     };
+    if super::window::quit_ended_modal(owner) {
+        return Ok(Vec::new());
+    }
     match chosen {
         Ok(data) => Ok(chosen_sids(&data)),
         // Cancel answers S_FALSE with no data object.

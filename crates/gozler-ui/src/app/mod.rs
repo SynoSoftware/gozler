@@ -37,11 +37,18 @@ const SHOW_MESSAGE: &str = "gozler.ui.show";
 /// another program and for the setup and uninstaller. It answers
 /// [`EXIT_CLOSES`] or [`EXIT_STAYS`]; a build from before this message
 /// answers 0. `installer\Setup.iss` repeats this name, [`INSTANCE_MUTEX`],
-/// [`WINDOW_CLASS`] and [`EXIT_CLOSES`].
+/// [`WINDOW_CLASS`] and [`EXIT_CLOSES`], and finds a window with `--data-dir`
+/// by the class name that starts with [`WINDOW_CLASS`].
 const EXIT_MESSAGE: &str = "gozler.ui.exit";
 const EXIT_CLOSES: isize = 1;
 /// The person kept the running file operations, or a dialog is open.
 const EXIT_STAYS: isize = 2;
+/// Asks a window to close its dialogs as Cancel does, before the setup or
+/// the uninstaller sends [`EXIT_MESSAGE`]. It answers [`DIALOGS_CLOSE`]
+/// while they close, so the setup asks again, and 0 once none is open, as a
+/// build from before this message does. `installer\Setup.iss` repeats both.
+const CLOSE_DIALOGS_MESSAGE: &str = "gozler.ui.close_dialogs";
+const DIALOGS_CLOSE: isize = 1;
 /// How long a second start waits for a first process without a window,
 /// which shows one as it starts or lets go of the mutex as it ends, before
 /// it shows a window of its own.
@@ -215,8 +222,8 @@ pub(crate) fn run() {
         arguments.sign_in,
         arguments.request,
     );
-    // The setup's update ends the loop before Gozler exits, and Exit can
-    // wait for compare windows to save, which needs the loop again.
+    // The setup ends the loop to close the dialogs or to update, and the
+    // window then runs on, or Exit waits for compare windows to save.
     loop {
         win::window::run_message_loop(hwnd, &|| window.accelerators());
         if !window.close_for_setup(hwnd) {

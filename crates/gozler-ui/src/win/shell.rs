@@ -49,12 +49,12 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Downloads, FOLDERID_LocalAppData, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
     FOS_NOTESTFILECREATE, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
     HDROP, IFileOpenDialog, IFileSaveDialog, IFileSystemBindData, IFileSystemBindData_Impl,
-    ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent, ILRemoveLastID, IShellItem,
-    IShellItem2, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, KNOWN_FOLDER_FLAG, SEE_MASK_FLAG_NO_UI,
-    SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHCreateDataObject, SHCreateItemFromParsingName,
-    SHDoDragDrop, SHELLEXECUTEINFOW, SHGetKnownFolderPath, SHOP_FILEPATH, SHObjectProperties,
-    SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH, STR_FILE_SYS_BIND_DATA,
-    ShellExecuteExW,
+    ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent, ILRemoveLastID, IModalWindow,
+    IShellItem, IShellItem2, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, KNOWN_FOLDER_FLAG,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHCreateDataObject,
+    SHCreateItemFromParsingName, SHDoDragDrop, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
+    SHOP_FILEPATH, SHObjectProperties, SHOpenFolderAndSelectItems, SHParseDisplayName,
+    SIGDN_FILESYSPATH, STR_FILE_SYS_BIND_DATA, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetShellWindow, GetWindowThreadProcessId, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL,
@@ -519,8 +519,7 @@ pub(crate) fn save_dialog(
             let _ = dialog.SetFolder(&folder);
         }
         dialog.SetFileName(&HSTRING::from(file_name)).ok()?;
-        let _modal = super::present::modal_loop();
-        dialog.Show(Some(owner.0)).ok()?;
+        show_picker(&dialog, owner)?;
         let index = dialog.GetFileTypeIndex().ok()?;
         let path = dialog
             .GetResult()
@@ -557,8 +556,7 @@ pub(crate) fn pick_folder(owner: Hwnd, start: Option<&str>) -> Option<String> {
         {
             let _ = dialog.SetFolder(&folder);
         }
-        let _modal = super::present::modal_loop();
-        dialog.Show(Some(owner.0)).ok()?;
+        show_picker(&dialog, owner)?;
         let path = dialog
             .GetResult()
             .ok()?
@@ -568,6 +566,20 @@ pub(crate) fn pick_folder(owner: Hwnd, start: Option<&str>) -> Option<String> {
         CoTaskMemFree(Some(path.0.cast_const().cast()));
         text.ok()
     }
+}
+
+/// Shows `dialog` over `owner` until it closes; `None` when it gives no choice.
+///
+/// # Safety
+/// `dialog` belongs to the calling thread's apartment.
+unsafe fn show_picker(dialog: &IModalWindow, owner: Hwnd) -> Option<()> {
+    let _modal = super::present::modal_loop();
+    // SAFETY: the caller's dialog, and a plain window handle.
+    let shown = unsafe { dialog.Show(Some(owner.0)) };
+    if super::window::quit_ended_modal(owner) {
+        return None;
+    }
+    shown.ok()
 }
 
 /// Shows the Windows file dialog for programs, titled `title`, whose file
@@ -644,8 +656,7 @@ pub(crate) fn pick_file(owner: Hwnd, title: &str, name: &str, spec: &str) -> Opt
             .ok()?;
         dialog.SetFileTypes(&filter).ok()?;
         dialog.SetTitle(&HSTRING::from(title)).ok()?;
-        let _modal = super::present::modal_loop();
-        dialog.Show(Some(owner.0)).ok()?;
+        show_picker(&dialog, owner)?;
         let path = dialog
             .GetResult()
             .ok()?
