@@ -1117,7 +1117,7 @@ impl MainWindow {
         let status = StatusCaptions::new(&self.model.borrow(), &*self.numbers.borrow());
         self.show_status(&status);
         // Read after the render, which starts or ends the wait.
-        let held = self.controls().status.transfer_remaining(Instant::now());
+        let held = self.controls().status.held_remaining(Instant::now());
         let parent = self.panel(Side::Left).list.hwnd().parent();
         if let Some(remaining) = notice.into_iter().chain(unlocked).chain(held).min() {
             parent.set_timer(

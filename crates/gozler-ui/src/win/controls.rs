@@ -48,9 +48,9 @@ use windows::Win32::UI::Controls::{
     LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
     LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,
     PROGRESS_CLASSW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK,
-    TTM_ADDTOOLW, TTM_GETTEXTW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE,
-    TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32,
-    WC_LISTVIEWW,
+    TTM_ADDTOOLW, TTM_GETTEXTW, TTM_GETTOOLINFOW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH,
+    TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX,
+    TTTOOLINFOW, UDM_SETRANGE32, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
@@ -1636,8 +1636,17 @@ impl Tooltip {
 
     /// Moves area `area` to `rect`, in its parent's client coordinates.
     pub(crate) fn place_area(&self, area: usize, rect: layout::Rect) {
+        let rect = super::to_rect(rect);
+        let mut placed = self.area_tool(area, RECT::default(), &mut []);
+        placed.lpszText = PWSTR::null();
+        // SAFETY: `placed` is a local the call fills in; with a null text
+        // pointer it copies no text.
+        unsafe { send_pointer(self.tip, TTM_GETTOOLINFOW, 0, &raw mut placed) };
+        if placed.rect == rect {
+            return;
+        }
         let mut text = wide("");
-        let tool = self.area_tool(area, super::to_rect(rect), &mut text);
+        let tool = self.area_tool(area, rect, &mut text);
         // SAFETY: `tool` outlives the call, which reads only its rectangle.
         unsafe { send_pointer(self.tip, TTM_NEWTOOLRECTW, 0, &raw const tool) };
     }

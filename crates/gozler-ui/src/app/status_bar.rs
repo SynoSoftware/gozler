@@ -96,6 +96,9 @@ pub(super) struct StatusBar {
     part_tips: Option<Tooltip>,
     transfer: Option<Transfer>,
     warning: Option<WarningEntry>,
+    /// The width that the left group holds, so "Searching…" between two
+    /// counts moves nothing after it.
+    view_held: Cell<Held>,
     /// The width that the warning holds, and where it stands while it shows.
     warning_held: Cell<Held>,
     warning_place: Cell<Option<Rect>>,
@@ -148,6 +151,7 @@ impl StatusBar {
             part_tips: Some(Tooltip::create_areas(bar.hwnd(), TIP_AREAS)?),
             transfer: None,
             warning: None,
+            view_held: Cell::new(Held::default()),
             warning_held: Cell::new(Held::default()),
             warning_place: Cell::new(None),
             split: Cell::new(None),
@@ -564,9 +568,13 @@ impl StatusBar {
             .collect();
         let view = self.view.hwnd().text();
         let view = if view.is_empty() {
+            self.view_held.set(Held::default());
             Px(0)
         } else {
-            self.bar.first_part_width(&view)
+            let mut held = self.view_held.get();
+            let width = held.fit(self.bar.first_part_width(&view), Instant::now());
+            self.view_held.set(held);
+            width
         };
         let dpi = self.bar.hwnd().dpi();
         let width = self.bar.hwnd().client_size().width;
@@ -727,13 +735,14 @@ impl StatusBar {
             })
     }
 
-    /// How long until the transfer entry or the warning needs another render to give back
-    /// room that its texts no longer need.
-    pub(super) fn transfer_remaining(&self, now: Instant) -> Option<Duration> {
+    /// How long until the left group, the transfer entry or the warning needs
+    /// another render to give back room that its texts no longer need.
+    pub(super) fn held_remaining(&self, now: Instant) -> Option<Duration> {
         let warning =
             (self.warning_place.get()).and_then(|_| self.warning_held.get().remaining(now));
         let transfer = self.transfer.and_then(|transfer| transfer.remaining(now));
-        transfer.into_iter().chain(warning).min()
+        let view = self.view_held.get().remaining(now);
+        transfer.into_iter().chain(warning).chain(view).min()
     }
 
     fn right_group(&self) -> usize {

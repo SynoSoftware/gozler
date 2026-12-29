@@ -7,7 +7,7 @@ use crate::win::{Hwnd, wide};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FillRect, HDC,
-    HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    HGDIOBJ, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, WindowFromDC,
 };
 use windows::Win32::UI::Controls::{
     NMHDR, SB_GETICON, SB_GETPARTS, SB_GETRECT, SB_GETTEXTLENGTHW, SB_GETTEXTW, SB_GETTIPTEXTW,
@@ -17,7 +17,7 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DrawIconEx, GWL_STYLE, GetParent, GetWindowLongPtrW, GetWindowRect, HICON, IsChild,
-    SendMessageW, SetWindowLongPtrW, WM_COMMAND, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
+    PRF_CLIENT, SendMessageW, SetWindowLongPtrW, WM_COMMAND, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
     WM_ERASEBKGND, WM_NCDESTROY, WM_NOTIFY, WM_PAINT, WM_PRINTCLIENT, WM_SIZE, WS_CLIPCHILDREN,
     WS_EX_CONTROLPARENT, WS_THICKFRAME,
 };
@@ -292,15 +292,17 @@ impl StatusBar {
     /// Sets the tooltip of `part`, which shows while its text is cut off.
     pub(crate) fn set_tip(self, part: usize, text: &str) {
         let text = wide(text);
-        let capacity = (text.len() + 1).min(u16::MAX as usize);
-        let mut shown = vec![0u16; capacity];
-        // SAFETY: `shown` holds the character count packed into the high
-        // word; the low word identifies the part.
+        let mut shown = vec![0u16; text.len() + 1];
+        // The bar takes the size in bytes: with a count of characters it
+        // copies half the text, which never equals the new one.
+        let bytes = (shown.len() * 2).min(u16::MAX as usize);
+        // SAFETY: `shown` holds the `bytes` bytes packed into the high word;
+        // the low word identifies the part.
         unsafe {
             send_pointer(
                 self.0,
                 SB_GETTIPTEXTW,
-                part | (capacity << 16),
+                part | (bytes << 16),
                 shown.as_mut_ptr(),
             )
         };
@@ -315,8 +317,9 @@ impl StatusBar {
 
 /// The procedure of the status bar, before its own: it passes the
 /// notifications of the controls in its parts to its parent, which handles
-/// them as its own controls', answers their colour requests while dark, and
-/// paints the bar where Windows has no dark one.
+/// them as its own controls', answers their colour requests while dark, has
+/// the bar draw the ground that a toolbar in a part asks for, and paints the
+/// bar where Windows has no dark one.
 unsafe extern "system" fn status_bar_procedure(
     hwnd: HWND,
     msg: u32,
@@ -350,6 +353,21 @@ unsafe extern "system" fn status_bar_procedure(
         }
     }
     match msg {
+        // A toolbar in a part asks for the ground behind it with the bar's
+        // erase alone, into its own DC. The erase draws the bar's base,
+        // which the dark visual style makes lighter than a part, so the bar
+        // draws its parts over it too.
+        //
+        // SAFETY: the message's DC, which a stale handle only makes fail.
+        WM_ERASEBKGND if unsafe { WindowFromDC(HDC(wparam.0 as *mut _)) } != hwnd => {
+            // SAFETY: the parameters are the ones Windows passed; the bar's
+            // own procedure draws both.
+            unsafe {
+                DefSubclassProc(hwnd, msg, wparam, lparam);
+                DefSubclassProc(hwnd, WM_PRINTCLIENT, wparam, LPARAM(PRF_CLIENT as isize));
+            }
+            return LRESULT(1);
+        }
         // The labels in its parts, on its ground.
         WM_CTLCOLORMSGBOX..=WM_CTLCOLORSTATIC => {
             if let Some(answer) =

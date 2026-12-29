@@ -108,11 +108,14 @@ impl Hwnd {
     /// The text as UTF-16 units, which an edit control's positions count.
     pub(crate) fn text_units(self) -> Vec<u16> {
         // SAFETY: plain values.
-        let length = unsafe { GetWindowTextLengthW(self.0) };
-        let mut buffer = vec![0u16; usize::try_from(length).unwrap_or(0) + 1];
+        let length = usize::try_from(unsafe { GetWindowTextLengthW(self.0) }).unwrap_or(0);
+        let mut buffer = vec![0u16; length + 1];
         // SAFETY: the call writes at most the buffer's length.
         let copied = unsafe { GetWindowTextW(self.0, &mut buffer) };
-        buffer.truncate(usize::try_from(copied).unwrap_or(0));
+        // A SysLink also counts the NUL that ends its text. With the NUL the
+        // text equals no text it is compared with, so each setter that
+        // checks for a change would set it and paint it again.
+        buffer.truncate(usize::try_from(copied).unwrap_or(0).min(length));
         buffer
     }
 
