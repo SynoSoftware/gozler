@@ -13,6 +13,10 @@
 //! instead, and [`walk_listing_buffer`] turns one folder listing into the
 //! same [`LayoutFile`] entries, one name each.
 //!
+//! The journal does not say which names a file has after a hard link came or
+//! went, so the daemon asks the file, and [`walk_links_buffer`] reads the
+//! answer.
+//!
 //! `gozler-fileops` lists folders on any file system, FAT included, and
 //! [`walk_full_listing_buffer`] turns its listings into [`FolderEntry`]s,
 //! and its ring reads `BackupRead`'s stream headers with
@@ -23,6 +27,7 @@
 //! `unsafe`; the Win32 layer only ever hands this module raw bytes.
 
 mod backup;
+mod links;
 mod listing;
 mod notify;
 mod parse;
@@ -30,6 +35,7 @@ mod parse;
 pub use backup::{
     BACKUP_HEADER_LEN, BackupHeaderError, BackupStream, BackupStreamHeader, parse_backup_header,
 };
+pub use links::walk_links_buffer;
 pub use listing::{FolderEntry, walk_full_listing_buffer, walk_listing_buffer};
 pub use notify::{Notified, NotifyAction, walk_notify_buffer};
 

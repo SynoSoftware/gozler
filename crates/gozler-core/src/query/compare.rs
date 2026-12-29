@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 /// The entries after which one hold of the source volume lists no further
 /// folder, so the journal tail and other requests wait for one turn and not
 /// for the whole comparison, and a [`Batch`] stays small.
-const HOLD_ENTRIES: usize = 1 << 16;
+pub(super) const HOLD_ENTRIES: usize = 1 << 16;
 
 /// A name of a [`CompareRequest`] that no entry can have, so the answer
 /// "nothing has this name" would be wrong.
@@ -101,7 +101,8 @@ pub fn compare<V: IndexedVolume>(
     Ok(comparison.finish())
 }
 
-fn volume_of<'v, V: IndexedVolume>(volumes: &'v [V], guid: &str) -> Option<&'v V> {
+/// The volume whose GUID path is `guid`, with or without its last backslash.
+pub fn volume_of<'v, V: IndexedVolume>(volumes: &'v [V], guid: &str) -> Option<&'v V> {
     let guid = guid.trim_end_matches('\\');
     volumes.iter().find(|volume| {
         let held = volume.mounts().guid.trim_end_matches('\\');
@@ -109,28 +110,29 @@ fn volume_of<'v, V: IndexedVolume>(volumes: &'v [V], guid: &str) -> Option<&'v V
     })
 }
 
-/// When a comparison ends early.
-struct Limit<'a> {
-    deadline: Instant,
-    stop: &'a AtomicBool,
+/// When a walk of the index ends early.
+pub(super) struct Limit<'a> {
+    pub(super) deadline: Instant,
+    pub(super) stop: &'a AtomicBool,
 }
 
 impl Limit<'_> {
-    fn is_over(&self) -> bool {
+    pub(super) fn is_over(&self) -> bool {
         self.stop.load(atomic::Ordering::Relaxed) || Instant::now() >= self.deadline
     }
 }
 
-/// One volume of a comparison, and what the viewer sees of it.
-struct Side<'a, V> {
-    volume: &'a V,
+/// One volume that a walk reads under several holds, and what the viewer sees
+/// of it.
+pub(super) struct Side<'a, V> {
+    pub(super) volume: &'a V,
     viewer: Viewer<'a>,
     /// The viewer's answers, with the index instance they hold for.
     seen_by: Option<(u64, SeenBy)>,
 }
 
 impl<'a, V> Side<'a, V> {
-    fn new(volume: &'a V, viewer: Viewer<'a>) -> Self {
+    pub(super) fn new(volume: &'a V, viewer: Viewer<'a>) -> Self {
         Side {
             volume,
             viewer,
@@ -141,7 +143,7 @@ impl<'a, V> Side<'a, V> {
     /// What the viewer sees of `index`, this volume's index as it is held
     /// now. The viewer is asked again only when the index was replaced,
     /// because an answer can cost an access check for each descriptor.
-    fn seen_by(&mut self, index: &VolumeIndex) -> &SeenBy {
+    pub(super) fn seen_by(&mut self, index: &VolumeIndex) -> &SeenBy {
         let instance = index.instance();
         if (self.seen_by.as_ref()).is_none_or(|(asked, _)| *asked != instance) {
             self.seen_by = Some((instance, self.viewer.seen_by(index)));

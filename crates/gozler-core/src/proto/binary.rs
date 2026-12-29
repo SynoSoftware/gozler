@@ -92,6 +92,9 @@ use crate::wtf8;
 pub const RESP_TAG_JSON: u8 = 0;
 /// Response frame tag: the body is a binary results page (this module).
 pub const RESP_TAG_RESULTS: u8 = 1;
+/// Response frame tag: the body is a binary tree page ([`super::tree`]). Only
+/// a [`Request::Tree`](super::Request::Tree) is answered with one.
+pub const RESP_TAG_TREE: u8 = 2;
 
 const FLAG_MORE: u8 = 1;
 const FLAG_VOLUMES_INCOMPLETE: u8 = 1 << 1;
@@ -122,9 +125,9 @@ const NO_PARENT: u32 = u32::MAX;
 /// terabytes; a GUID path, `\\?\Volume{GUID}\`, is far shorter.
 const MAX_VOLUME_LEN: usize = 64;
 
-/// A truncated or malformed binary results page.
+/// A truncated or malformed binary page.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
-#[error("malformed binary results page: {0}")]
+#[error("malformed binary page: {0}")]
 pub struct BinError(&'static str);
 
 /// The folders of a reply's [`ResultNames`] that its pages have sent, with
@@ -568,18 +571,26 @@ fn push_named(out: &mut Vec<u8>, id: u32, name: &[u8]) {
 }
 
 /// Appends `bytes` after their length.
-fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn push_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(bytes);
 }
 
-struct Reader<'a> {
+/// Reads a page's fields in their order, each checked against its end.
+pub(super) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn u8(&mut self) -> Result<u8, BinError> {
+    pub(super) fn new(buf: &'a [u8]) -> Self {
+        Reader { buf, pos: 0 }
+    }
+    /// The bytes not read yet.
+    pub(super) fn left(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+    pub(super) fn u8(&mut self) -> Result<u8, BinError> {
         let b = *self.buf.get(self.pos).ok_or(BinError("truncated"))?;
         self.pos += 1;
         Ok(b)
@@ -590,13 +601,13 @@ impl<'a> Reader<'a> {
         self.pos = end;
         Ok(slice.try_into().expect("slice len N"))
     }
-    fn u32(&mut self) -> Result<u32, BinError> {
+    pub(super) fn u32(&mut self) -> Result<u32, BinError> {
         Ok(u32::from_le_bytes(self.arr()?))
     }
-    fn u64(&mut self) -> Result<u64, BinError> {
+    pub(super) fn u64(&mut self) -> Result<u64, BinError> {
         Ok(u64::from_le_bytes(self.arr()?))
     }
-    fn i64(&mut self) -> Result<i64, BinError> {
+    pub(super) fn i64(&mut self) -> Result<i64, BinError> {
         Ok(i64::from_le_bytes(self.arr()?))
     }
     fn u128(&mut self) -> Result<u128, BinError> {
@@ -612,12 +623,15 @@ impl<'a> Reader<'a> {
         let len = self.u32()? as usize;
         self.bytes(len)
     }
+    pub(super) fn text(&mut self) -> Result<&'a str, BinError> {
+        core::str::from_utf8(self.name()?).map_err(|_| BinError("a text is not UTF-8"))
+    }
     fn volume(&mut self) -> Result<&'a str, BinError> {
-        let volume = self.name()?;
+        let volume = self.text()?;
         if volume.len() > MAX_VOLUME_LEN {
             return Err(BinError("a volume is too long"));
         }
-        core::str::from_utf8(volume).map_err(|_| BinError("a volume is not UTF-8"))
+        Ok(volume)
     }
 }
 
@@ -630,7 +644,7 @@ pub fn decode_results_payload(
     body: &[u8],
     names: &mut ResultNames,
 ) -> Result<QueryResults, BinError> {
-    let mut r = Reader { buf: body, pos: 0 };
+    let mut r = Reader::new(body);
     let total = r.u64()?;
     let generation = r.u64()?;
     let flags = r.u8()?;

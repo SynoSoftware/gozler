@@ -29,7 +29,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
 use windows_sys::Wdk::System::SystemServices::{FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
-    ERROR_FILE_NOT_FOUND, HANDLE, RtlNtStatusToDosError, UNICODE_STRING, WAIT_OBJECT_0,
+    ERROR_FILE_NOT_FOUND, HANDLE, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_DEVICE_DISK, FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, FileStandardInfo,
@@ -45,7 +45,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::entry::{Access, Entry, Reparse, open_entry};
-use crate::error::{WinError, last_error};
+use crate::error::{WinError, last_error, status_error};
 use crate::file_id::FileHandle;
 use crate::links::final_path;
 use crate::processes::{open_process, process_ids};
@@ -758,14 +758,6 @@ fn status_block() -> IO_STATUS_BLOCK {
     // SAFETY: IO_STATUS_BLOCK is a status and a count, for which all zero
     // bytes are a valid value.
     unsafe { zeroed() }
-}
-
-fn status_error(status: i32, context: &'static str) -> WinError {
-    WinError {
-        // SAFETY: a pure status-code translation.
-        code: unsafe { RtlNtStatusToDosError(status) },
-        context,
-    }
 }
 
 #[cfg(test)]

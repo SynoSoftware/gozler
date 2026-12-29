@@ -31,6 +31,7 @@ use gozler_core::proto::{ProtoError, SERVICE_NAME};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 /// Why a request to the daemon failed.
 #[derive(Debug)]
@@ -166,30 +167,41 @@ impl Repair {
 /// [`ClientError::Cancelled`] at its next check of the token. A token that
 /// is never set never cancels.
 #[derive(Clone, Debug, Default)]
-pub struct CancelToken(Arc<AtomicBool>);
+pub struct CancelToken {
+    flag: Arc<AtomicBool>,
+    until: Option<Instant>,
+}
 
 impl CancelToken {
+    /// This token, which also cancels at `until`.
+    pub fn until(self, until: Instant) -> Self {
+        CancelToken {
+            until: Some(until),
+            ..self
+        }
+    }
+
     /// Cancels every request that holds a clone of this token.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.flag.store(true, Ordering::Relaxed);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.flag.load(Ordering::Relaxed) || self.until.is_some_and(|until| Instant::now() >= until)
     }
 }
 
 /// A token set by whoever holds `flag`, such as a file operation's cancel.
 impl From<Arc<AtomicBool>> for CancelToken {
     fn from(flag: Arc<AtomicBool>) -> Self {
-        CancelToken(flag)
+        CancelToken { flag, until: None }
     }
 }
 
 /// The flag of `token`, for work that takes a bare one.
 impl From<CancelToken> for Arc<AtomicBool> {
     fn from(token: CancelToken) -> Self {
-        token.0
+        token.flag
     }
 }
 

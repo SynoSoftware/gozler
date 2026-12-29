@@ -178,7 +178,7 @@ pub use watch::{FolderWatch, Signal, WatchEvent, WatchRelease, watch_folder};
 pub use file_layout::query_file_layout;
 
 #[cfg(windows)]
-pub use links::{Link, file_links};
+pub use links::{Links, file_links};
 
 #[cfg(windows)]
 pub use file_stat::{FileStat, stat_file};

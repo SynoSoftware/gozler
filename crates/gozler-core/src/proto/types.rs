@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::tree::TreePage;
 use crate::attributes::Attributes;
 use crate::include::IndexSettings;
 use crate::index::Counts;
@@ -101,6 +102,20 @@ pub enum Request {
     /// How the files of selected entries compare with the ones in the folder
     /// they would be copied into ([`Response::Compared`]).
     Compare(CompareRequest),
+    /// What stands in a folder and in every folder below it, for a program
+    /// that would otherwise list them on the disk, as [`Response::Tree`]
+    /// pages.
+    Tree(TreeRequest),
+}
+
+/// The folder a [`Request::Tree`] lists.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeRequest {
+    /// The GUID path of its volume, as [`VolumeStatus::guid`], with or without
+    /// its last backslash.
+    pub volume: String,
+    pub file_id: Frn,
 }
 
 /// What a [`Request::Holders`] asks about.
@@ -734,6 +749,10 @@ pub enum Response {
     /// request's order. `None` is an entry that is not in the index or that
     /// the client may not see, which the reply does not tell apart.
     Compared { entries: Vec<Option<Compared>> },
+    /// Reply to [`Request::Tree`]: the folders that the index vouches for. It
+    /// leaves out every folder of which it cannot be sure, and says nothing
+    /// about it: the client lists a folder it did not get on the disk.
+    Tree(TreePage),
     /// The request failed.
     Error {
         /// Machine-readable failure class.

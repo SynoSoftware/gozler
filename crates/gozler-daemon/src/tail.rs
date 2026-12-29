@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use gozler_core::alarm::Watched;
 use gozler_core::disk::BUS_NVME;
 use gozler_core::include::VolumeRules;
-use gozler_core::index::settle::{Batch, OpenFiles, read_unread_links, settle_batch};
+use gozler_core::index::settle::{Batch, OpenFiles, prove_names, read_unread_links, settle_batch};
 use gozler_core::links::{ReparseTarget, parse_reparse_data};
 use gozler_core::types::Frn;
 use gozler_core::usn::ParsedUsnRecord;
@@ -221,6 +221,16 @@ struct ReadPosition {
     /// or finds nothing new. A field apart from `replay_until`, which a walk
     /// of missed folders starts again.
     build_end: Option<i64>,
+    /// The proof the tail works on. A rescan starts without one and takes the
+    /// request again, because a new journal numbers its changes anew.
+    proof: Option<Proof>,
+}
+
+/// An answer that requests wait for ([`VolumeState::prove`]).
+struct Proof {
+    ticket: u64,
+    /// The end of the changes made before the requests asked, a USN.
+    end: i64,
 }
 
 impl ReadPosition {
@@ -234,7 +244,14 @@ impl ReadPosition {
             failures: None,
             replay_until: filesystem.builds_by_walk().then_some(end),
             build_end: Some(end),
+            proof: None,
         }
+    }
+
+    /// Takes the proof once the reads have passed every change it means.
+    fn reached_proof(&mut self) -> Option<Proof> {
+        let read_to = self.start_usn;
+        self.proof.take_if(|proof| read_to >= proof.end)
     }
 
     /// Whether the next read starts before the end of a walk's changes.
@@ -252,9 +269,10 @@ impl ReadPosition {
     }
 }
 
-/// The journal's next USN now, so the end of the changes made during a build
-/// or a folder walk that has just ended. When the journal cannot say, the end
-/// is unknown, and only a read that finds nothing new ends the replay.
+/// The journal's next USN now, so the end of every change made until now, such
+/// as those made during a build or a folder walk that has just ended. When the
+/// journal cannot say, the end is unknown, and only a read that finds nothing
+/// new has passed them.
 fn changes_end(handle: &VolumeHandle) -> i64 {
     match query_usn_journal(handle) {
         Ok(JournalQuery::Active(journal)) => journal.next_usn,
@@ -415,6 +433,22 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
             store_open_sizes(&mut disk, &mut open);
             continue 'tail;
         }
+        if pos.proof.is_none()
+            && let Some(ticket) = state.proof_asked()
+        {
+            let end = changes_end(handle);
+            pos.proof = Some(Proof { ticket, end });
+        }
+        if let Some(Proof { ticket, .. }) = pos.reached_proof() {
+            let proven = prove_names(state, &mut disk, cancelled);
+            if proven.is_none() {
+                tracing::info!(
+                    volume = %state.mount_prefix(),
+                    "the index may lack a name, so a synchronization lists this volume's folders on the disk"
+                );
+            }
+            state.answer_proof(ticket, proven);
+        }
         // A path that can no longer prove the index is in sync breaks out
         // with the reason to rebuild it; every other path continues.
         let (reason, detail) = 'rescan: {
@@ -459,9 +493,14 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                             // every change made during a build or a walk.
                             pos.replay_until = None;
                             pos.build_end = None;
+                            if let Some(proof) = &mut pos.proof {
+                                proof.end = walk.next_usn;
+                            }
                         }
                         pos.start_usn = walk.next_usn;
-                        std::thread::sleep(IDLE_POLL);
+                        if pos.proof.is_none() {
+                            state.idle(IDLE_POLL);
+                        }
                         continue 'tail;
                     }
                     let batch = Batch {

@@ -11,7 +11,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 
 use crate::error::{WinError, last_error};
-use crate::file_id::open_by_id;
+use crate::file_id::{is_being_deleted, open_by_id};
 use crate::volume::VolumeHandle;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -28,12 +28,20 @@ pub struct FileStat {
 }
 
 /// Opens the file identified by `id` on `volume` and reads its size,
-/// last-write time and creation time. Returns `Ok(None)` when the file cannot be opened (already
-/// deleted, or transiently locked): a non-fatal "nothing to refresh", since
-/// the structural create/delete was already applied from the journal.
+/// last-write time and creation time. `Ok(None)` when the file is gone or
+/// being deleted: nothing to refresh, because the journal's delete record
+/// removes it.
+///
+/// # Errors
+///
+/// [`WinError`] when the file is there and cannot be read, so the values the
+/// caller holds may be old.
 pub fn stat_file(volume: &VolumeHandle, id: u128) -> Result<Option<FileStat>, WinError> {
-    let Ok(Some(file)) = open_by_id(volume, id, FILE_READ_ATTRIBUTES) else {
-        return Ok(None);
+    let file = match open_by_id(volume, id, FILE_READ_ATTRIBUTES) {
+        Ok(Some(file)) => file,
+        Ok(None) => return Ok(None),
+        Err(error) if is_being_deleted(volume, id, &error) => return Ok(None),
+        Err(error) => return Err(error),
     };
     // SAFETY: `info` is a plain struct the call fills, and `file` is live.
     // The size/mtime arithmetic below stays in safe code.

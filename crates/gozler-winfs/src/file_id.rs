@@ -121,7 +121,7 @@ pub fn root_folder_id(guid_path: &str) -> Result<u128, WinError> {
 }
 
 /// The file ID of the file or folder at `path`, a NUL-terminated UTF-16 path.
-pub(crate) fn path_file_id(path: &[u16]) -> Result<u128, WinError> {
+fn path_file_id(path: &[u16]) -> Result<u128, WinError> {
     assert_eq!(path.last(), Some(&0), "path is NUL-terminated");
     // SAFETY: `path` is a NUL-terminated path; no security attributes and no
     // template handle are supplied.
@@ -444,13 +444,13 @@ pub(crate) fn check_descriptor(descriptor: &[u8]) -> Result<(), WinError> {
     Ok(())
 }
 
-/// Whether a folder that refused to open has a delete pending: it was deleted
-/// while another process still has it open. Windows deletes only an empty
-/// folder and creates nothing in one with a delete pending, so it holds
+/// Whether a file or folder that refused to open has a delete pending: it was
+/// deleted while another process still has it open. Windows deletes only an
+/// empty folder and creates nothing in one with a delete pending, so it holds
 /// nothing to list. It refuses every open with `ERROR_ACCESS_DENIED`, even one
-/// that asks for no access, which a folder whose access list refuses listing
+/// that asks for no access, which an entry whose access list refuses the open
 /// still allows.
-fn is_being_deleted(volume: &VolumeHandle, id: u128, error: &WinError) -> bool {
+pub(crate) fn is_being_deleted(volume: &VolumeHandle, id: u128, error: &WinError) -> bool {
     error.code == ERROR_ACCESS_DENIED
         && match open_by_id(volume, id, 0) {
             Ok(handle) => handle.is_none(),

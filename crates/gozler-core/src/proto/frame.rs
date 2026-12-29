@@ -156,7 +156,8 @@ pub enum RespFrameError {
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     /// The binary body of a
-    /// [`RESP_TAG_RESULTS`](super::binary::RESP_TAG_RESULTS) frame was malformed.
+    /// [`RESP_TAG_RESULTS`](super::binary::RESP_TAG_RESULTS) or
+    /// [`RESP_TAG_TREE`](super::binary::RESP_TAG_TREE) frame was malformed.
     #[error("{0}")]
     Binary(#[from] super::binary::BinError),
     /// The frame's first byte was not a known response tag.
@@ -177,7 +178,7 @@ pub fn encode_response_frame(resp: &Response, out: &mut Vec<u8>) {
 }
 
 /// Decodes one tagged response frame (as popped from [`FrameDecoder`]),
-/// dispatching on the leading tag byte to JSON or the binary results codec.
+/// dispatching on the leading tag byte to JSON or one of the binary codecs.
 /// `names` holds the folders that the reply's earlier results pages sent, as
 /// [`decode_results_payload`](super::binary::decode_results_payload) reads
 /// them; a new reply starts with an empty one.
@@ -190,6 +191,9 @@ pub fn decode_response_frame(
         Some((&super::binary::RESP_TAG_RESULTS, body)) => Ok(Response::Results(
             super::binary::decode_results_payload(body, names)?,
         )),
+        Some((&super::binary::RESP_TAG_TREE, body)) => {
+            Ok(Response::Tree(super::tree::decode_tree_payload(body)?))
+        }
         Some((&tag, _)) => Err(RespFrameError::UnknownTag(tag)),
         None => Err(RespFrameError::Empty),
     }

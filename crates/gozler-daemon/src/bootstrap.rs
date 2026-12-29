@@ -16,7 +16,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use gozler_core::include::VolumeRules;
 use gozler_core::index::settle::{self, FileLink, FileStat, Listed, VolumeReads};
 use gozler_core::index::{IdWidth, VolumeIndex};
-use gozler_core::layout::{RECOMMENDED_LAYOUT_FLAGS, walk_layout_buffer, walk_listing_buffer};
+use gozler_core::layout::{
+    RECOMMENDED_LAYOUT_FLAGS, walk_layout_buffer, walk_links_buffer, walk_listing_buffer,
+};
 use gozler_core::types::{Frn, IndexProgress};
 use gozler_core::usn::{record_usn, walk_enum_buffer};
 use gozler_winfs::{
@@ -588,19 +590,18 @@ impl VolumeReads for Disk<'_> {
 
     fn links(&mut self, frn: Frn) -> Result<Option<Vec<FileLink>>> {
         match file_links(self.handle, frn.0) {
-            Ok(links) => Ok(links.map(|links| {
-                links
-                    .into_iter()
-                    .map(|link| {
-                        let mut name = Vec::new();
-                        gozler_core::wtf8::from_utf16(&link.name, &mut name);
-                        FileLink {
-                            folder: Frn(link.folder),
-                            name,
-                        }
-                    })
-                    .collect()
-            })),
+            Ok(None) => Ok(None),
+            Ok(Some(links)) => {
+                let ids = if links.wide {
+                    IdWidth::Wide
+                } else {
+                    IdWidth::Narrow
+                };
+                let names = walk_links_buffer(&links.bytes, ids).inspect_err(|e| {
+                    tracing::debug!(volume = %self.volume, ?frn, error = %e, "link parse failed");
+                })?;
+                Ok(Some(names))
+            }
             Err(e) => {
                 // A busy volume can fail many walks, so only each new kind
                 // reaches the service's log.

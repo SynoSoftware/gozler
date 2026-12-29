@@ -28,12 +28,13 @@ use gozler_core::proto::{
     CallerSees, CompareRequest, DaemonStatus, DecodeError, Decoded, MAX_CLIENT_FRAME, MemPair,
     OLDEST_PROTO_VERSION, PIPE_NAME, PROTO_VERSION, ProtoError, Request, Response,
     ResultSnapshotId, Returns, Rows, SentFolders, SnapshotRowsRequest, SortSnapshotRequest,
-    VolumeMemory, VolumeStatus, Want, decode_request, encode_page, encode_response_frame,
-    encode_snapshot_page,
+    TreePage, TreeRequest, VolumeMemory, VolumeStatus, Want, decode_request, encode_page,
+    encode_response_frame, encode_snapshot_page,
 };
 use gozler_core::query::{
     CompiledQuery, FoldersLeftOut, HeldVolume, IntoSnapshotError, ResultRows, ResultSnapshot,
-    RowsSpec, SnapshotRows, SortAgainError, Stopped, TotalsError, Viewer, search_totals,
+    RowsSpec, SnapshotRows, SortAgainError, Stopped, TotalsError, TreePages, Viewer, search_totals,
+    volume_of,
 };
 use gozler_core::scope::{Scope, VolumeMounts};
 use gozler_winfs::{PipeSecurity, build_pipe_security};
@@ -103,6 +104,12 @@ const SLOW_REQUEST: Duration = Duration::from_secs(1);
 /// another.
 const MAX_SCOPES: usize = 64;
 
+/// How long an idle thread of the blocking pool stays, on which every request
+/// runs. Tokio ends one after 10 seconds, and the next request then starts a
+/// new thread, which on a PC whose processors are all busy waits many times
+/// longer for its first turn than a waiting thread does for its wake.
+const BLOCKING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Runs the pipe server until stopped. Blocks on a tokio runtime.
 ///
 /// Stops on either Ctrl+C (console mode) or `shutdown` flipping to `true` (the
@@ -117,6 +124,7 @@ pub(crate) fn run(
     let security = build_pipe_security().context("building pipe security descriptor")?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_keep_alive(BLOCKING_KEPT)
         .build()
         .context("building tokio runtime")?;
     let shared = Arc::new(Shared {
@@ -379,17 +387,22 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
             // pool, because it reads the registry. Asked for each frame, so
             // a change to the stored list applies at the next search. Taken
             // after the decode, because a search with `my_permissions` sees
-            // only what the caller's own token may list.
+            // only what the caller's own token may list, and so does a tree,
+            // which stands for listings that the caller would make.
             let pipe = server
                 .as_handle()
                 .try_clone_to_owned()
                 .context("duplicating the pipe handle")?;
             let (decoded, access) = tokio::task::spawn_blocking(move || {
                 let decoded = decode_request(&frame);
-                let my_permissions = matches!(
-                    &decoded,
-                    Ok(Decoded { request: Request::Search(search), .. }) if search.my_permissions
-                );
+                let my_permissions = match &decoded {
+                    Ok(Decoded { request, .. }) => match request {
+                        Request::Search(search) => search.my_permissions,
+                        Request::Tree(_) => true,
+                        _ => false,
+                    },
+                    Err(_) => false,
+                };
                 (
                     decoded,
                     access::of_pipe_client(pipe.as_handle(), my_permissions),
@@ -621,6 +634,7 @@ fn kind(decoded: &Result<Decoded, DecodeError>) -> &'static str {
         Request::DiskHealth => "disk health",
         Request::Holders(_) => "holders",
         Request::Compare(_) => "compare",
+        Request::Tree(_) => "tree",
     }
 }
 
@@ -749,6 +763,7 @@ impl Serving<'_> {
                 return self.reply(crate::holders::answer(asked, viewer, stop));
             }
             Request::Compare(asked) => return self.compare(&asked, viewer),
+            Request::Tree(asked) => return self.tree(&asked, viewer),
             Request::Hello { .. }
             | Request::Status { .. }
             | Request::SettingsSaved
@@ -1058,6 +1073,32 @@ impl Serving<'_> {
             Err(invalid) => refusal(invalid.to_string()),
         };
         self.reply(response);
+    }
+
+    /// Answers a [`Request::Tree`] with what `viewer` sees, once the index
+    /// holds every change made before the request. One empty page answers for
+    /// a volume that is not indexed or that cannot prove its index.
+    fn tree(&mut self, asked: &TreeRequest, viewer: Viewer<'_>) {
+        // The client lists folders on the disk meanwhile, so a long wait here
+        // costs it nothing.
+        const PROOF_LIMIT: Duration = Duration::from_secs(5);
+        let volume = volume_of(self.volumes.as_slice(), &asked.volume);
+        let proven = volume.and_then(|volume| {
+            let proven = volume.prove(PROOF_LIMIT, self.stop)?;
+            Some((volume, proven))
+        });
+        let Some((volume, proven)) = proven else {
+            return self.reply(Response::Tree(TreePage {
+                folders: Vec::new(),
+                more: false,
+            }));
+        };
+        let mut pages = TreePages::new(&**volume, proven, asked.file_id, viewer);
+        while let Some(page) = pages.next_page(self.stop) {
+            if !(self.emit)(page) {
+                return;
+            }
+        }
     }
 
     /// Names the scope folders a search left out before its answer, when it
@@ -1744,6 +1785,7 @@ mod tests {
             Request::CountIncluded(IndexSettings::default()),
             snapshot_read,
             compare_request(101, r"\\?\Volume{none}"),
+            tree_request(),
         ] {
             match answer_as(&vols, &refused, &request) {
                 Response::Error {
@@ -2139,6 +2181,50 @@ mod tests {
         })));
         assert_eq!(missing(&Access::Sees(Visibility::Everything)), (5, true));
         assert_eq!(missing(&filtered), (0, false));
+    }
+
+    /// A request for the tree of `Windows` on a test volume.
+    fn tree_request() -> Request {
+        Request::Tree(gozler_core::proto::TreeRequest {
+            volume: TEST_GUID.into(),
+            file_id: Frn(100),
+        })
+    }
+
+    /// Mirror deletes what a source folder lacks, so a tree comes only from an
+    /// index that its tail has just proven. No tail follows a snapshot, which
+    /// searches treat as complete, and it answers at once with no folder.
+    #[test]
+    fn a_tree_comes_only_from_an_index_that_its_tail_proves() {
+        let everything = Access::Sees(Visibility::Everything);
+        let folders = |vols: &VolumeSet| match answer_as(vols, &everything, &tree_request()) {
+            Response::Tree(page) => page.folders.into_iter().map(|f| f.path).collect::<Vec<_>>(),
+            other => panic!("a tree, not {other:?}"),
+        };
+        let snapshot = volume(r"C:\", windows_index(), VolumePhase::Snapshot);
+        assert!(folders(&set(&[snapshot])).is_empty());
+
+        let live = live_volume(r"C:\");
+        let vols = set(std::slice::from_ref(&live));
+        let answers = |proven: Option<u64>| {
+            std::thread::scope(|scope| {
+                let tail = scope.spawn(|| {
+                    let ticket = loop {
+                        match live.proof_asked() {
+                            Some(ticket) => break ticket,
+                            None => std::thread::yield_now(),
+                        }
+                    };
+                    live.answer_proof(ticket, proven);
+                });
+                let folders = folders(&vols);
+                tail.join().expect("the tail answers");
+                folders
+            })
+        };
+        assert!(answers(None).is_empty());
+        let instance = live.index().instance();
+        assert_eq!(answers(Some(instance)), ["", "System32"]);
     }
 
     /// A comparison that lacks its destination, holds a field this daemon

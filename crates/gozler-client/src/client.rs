@@ -8,8 +8,8 @@ use gozler_core::include::IndexSettings;
 use gozler_core::proto::{
     CompareEntry, CompareRequest, Compared, DaemonStatus, Disk, FrameDecoder, Holders,
     HoldersRequest, MAX_SERVER_FRAME, PROTO_VERSION, ProtoError, QueryResults, QueryTotals,
-    Request, Response, ResultSnapshotId, SERVICE_NAME, SearchRequest, WearReply, WearRequest,
-    decode_response_frame, encode_request,
+    Request, Response, ResultSnapshotId, SERVICE_NAME, SearchRequest, TreeFolder, TreeRequest,
+    WearReply, WearRequest, decode_response_frame, encode_request,
 };
 use gozler_core::query::{FoldersLeftOut, ResultNames};
 use gozler_winfs::{ClientPipe, ServiceState};
@@ -410,6 +410,41 @@ impl Client {
             }
         }
         Ok(compared)
+    }
+
+    /// Hands each folder that the index vouches for in the tree of `request`
+    /// to `folder` as it arrives ([`Request::Tree`]). A folder of the tree
+    /// that never comes is one to list on the disk. A deadline of the cancel
+    /// token holds only until the first folders arrive.
+    ///
+    /// Fails with [`ClientError::Refused`] when the service cannot tell who
+    /// asks, and with [`ProtoError::UnknownRequest`] in it from a service
+    /// older than this request. The folders that came before a failure hold.
+    pub fn tree(
+        &mut self,
+        request: TreeRequest,
+        mut folder: impl FnMut(TreeFolder),
+    ) -> Result<(), ClientError> {
+        self.send(&Request::Tree(request))?;
+        loop {
+            match self.next_response()? {
+                Response::Tree(page) => {
+                    self.cancel.until = None;
+                    page.folders.into_iter().for_each(&mut folder);
+                    if !page.more {
+                        return Ok(());
+                    }
+                }
+                Response::Error { code, message } => {
+                    return Err(ClientError::Refused { code, message });
+                }
+                _ => {
+                    return Err(ClientError::Communication(
+                        "unexpected reply to tree".into(),
+                    ));
+                }
+            }
+        }
     }
 
     /// Sends a [`Request::Wear`] and waits for its reply. The service holds

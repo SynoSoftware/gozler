@@ -39,6 +39,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use gozler_core::include::VolumeRules;
@@ -48,7 +49,7 @@ use gozler_core::index::{NTFS_ROOT_FRN, VolumeIndex};
 use gozler_core::scope::VolumeMounts;
 use gozler_core::types::{IndexProgress, VolumePhase};
 use parking_lot::{
-    MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, RwLock, RwLockReadGuard,
+    Condvar, MappedRwLockReadGuard, MappedRwLockWriteGuard, Mutex, RwLock, RwLockReadGuard,
     RwLockUpgradableReadGuard, RwLockWriteGuard,
 };
 
@@ -66,6 +67,28 @@ pub(crate) struct VolumeState {
     /// owes since the last build began or the tail last took it. Never held
     /// with another lock.
     rules: Mutex<Rules>,
+    proofs: Proofs,
+}
+
+/// The requests that need an index with every change made before they asked,
+/// and the tail's answers. The journal says nothing of a change that the tail
+/// has not read yet, so a volume that is `Live` can still lag behind its disk.
+#[derive(Default)]
+struct Proofs {
+    /// Never held with another lock.
+    turns: Mutex<Turns>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Turns {
+    /// The last ticket a request took.
+    asked: u64,
+    /// The last ticket the tail answered, which answers every earlier one.
+    answered: u64,
+    /// The answer: the instance of the index that then held every name of its
+    /// volume, `None` when it could lack one.
+    proven: Option<u64>,
 }
 
 struct Phase {
@@ -254,6 +277,59 @@ impl VolumeState {
                 next: Owed::Nothing,
                 unbuilt: Owed::Nothing,
             }),
+            proofs: Proofs::default(),
+        }
+    }
+
+    /// Waits until the tail has applied every change made before this call,
+    /// and returns the instance of the index that then holds every name of the
+    /// volume. `None` when the index can lack a name, when no tail follows the
+    /// volume, when the tail does not answer within `limit`, and once `stop`
+    /// is set. The volume can change again at once, as it can while a program
+    /// lists its folders.
+    pub(crate) fn prove(&self, limit: Duration, stop: &AtomicBool) -> Option<u64> {
+        /// How often the wait asks `stop`.
+        const STOP_CHECK: Duration = Duration::from_millis(20);
+        if self.phase() != VolumePhase::Live {
+            return None;
+        }
+        let deadline = Instant::now() + limit;
+        let mut turns = self.proofs.turns.lock();
+        turns.asked += 1;
+        let ticket = turns.asked;
+        self.proofs.changed.notify_all();
+        while turns.answered < ticket {
+            let now = Instant::now();
+            if now >= deadline || stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let wait = STOP_CHECK.min(deadline - now);
+            self.proofs.changed.wait_for(&mut turns, wait);
+        }
+        turns.proven
+    }
+
+    /// The last ticket of [`Self::prove`] that waits for an answer. The tail
+    /// takes it before it asks the journal how far it reaches, so that end
+    /// lies after every change the request means.
+    pub(crate) fn proof_asked(&self) -> Option<u64> {
+        let turns = self.proofs.turns.lock();
+        (turns.asked > turns.answered).then_some(turns.asked)
+    }
+
+    /// Answers every request up to `ticket`, as [`Turns::proven`] says.
+    pub(crate) fn answer_proof(&self, ticket: u64, proven: Option<u64>) {
+        let mut turns = self.proofs.turns.lock();
+        turns.answered = ticket;
+        turns.proven = proven;
+        self.proofs.changed.notify_all();
+    }
+
+    /// Waits for `time`, or until a request asks for a proof.
+    pub(crate) fn idle(&self, time: Duration) {
+        let mut turns = self.proofs.turns.lock();
+        if turns.asked == turns.answered {
+            self.proofs.changed.wait_for(&mut turns, time);
         }
     }
 
@@ -498,6 +574,7 @@ impl VolumeState {
                 next: Owed::Nothing,
                 unbuilt: Owed::Nothing,
             }),
+            proofs: Proofs::default(),
         }
     }
 }
@@ -702,6 +779,8 @@ mod tests {
     use gozler_core::usn::record::{ParsedUsnRecord, USN_REASON_FILE_CREATE};
     use gozler_winfs::JournalInfo;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     #[test]
     fn indexing_progress_belongs_to_the_build_not_the_published_index() {
@@ -925,6 +1004,40 @@ mod tests {
         volume.request_build();
         let _ = volume.begin_build();
         assert_eq!(volume.take_owed(), Owed::Nothing, "the build began");
+    }
+
+    /// The tail takes a ticket, reads the end of the journal and works up to
+    /// it. A request that comes meanwhile can mean a later change, so that
+    /// answer is not its answer.
+    #[test]
+    fn an_answer_is_not_for_a_request_that_came_after_the_tail_began() {
+        let indexed = Indexed {
+            index: VolumeIndex::new(NTFS_ROOT_FRN),
+            metadata_pending: false,
+            journal_max_bytes: None,
+            built: true,
+        };
+        let volume = VolumeState::in_state(r"D:\", indexed, VolumePhase::Live);
+        let never = AtomicBool::new(false);
+        let prove = || volume.prove(Duration::from_secs(30), &never);
+        let next_ticket = |after: Option<u64>| {
+            loop {
+                match volume.proof_asked() {
+                    Some(ticket) if Some(ticket) != after => return ticket,
+                    _ => std::thread::yield_now(),
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(prove);
+            let ticket = next_ticket(None);
+            let second = scope.spawn(prove);
+            let later = next_ticket(Some(ticket));
+            volume.answer_proof(ticket, Some(7));
+            assert_eq!(first.join().expect("the first request ends"), Some(7));
+            volume.answer_proof(later, None);
+            assert_eq!(second.join().expect("the second request ends"), None);
+        });
     }
 
     /// A volume whose first build failed was still never indexed, so the

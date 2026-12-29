@@ -123,7 +123,7 @@ enum Compaction {
 
 /// One resolved hard link: the containing directory's entry plus the link
 /// name. Passed to [`VolumeIndex::reconcile_links`] by the daemon after it
-/// walks `FindFirstFileNameW`.
+/// asked the file for its names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkTarget {
     pub parent: EntryIdx,
@@ -687,7 +687,7 @@ impl VolumeIndex {
     /// same bytes.
     ///
     /// [`DescriptorId`]: super::DescriptorId
-    pub(crate) fn instance(&self) -> u64 {
+    pub fn instance(&self) -> u64 {
         self.instance
     }
     pub fn generation(&self) -> u64 {
@@ -1132,6 +1132,11 @@ impl VolumeIndex {
         self.unread_links.len()
     }
 
+    /// The files of [`Self::note_unread_links`], of every round.
+    pub(crate) fn unread_links(&self) -> impl Iterator<Item = Frn> + '_ {
+        self.unread_links.keys().copied()
+    }
+
     /// Sets the security descriptor of folder `frn`. This is the one way a
     /// folder gets a descriptor; a journal record only takes one away until
     /// it is read again. A `frn` that is not a folder, or not in the index,
@@ -1425,8 +1430,8 @@ impl VolumeIndex {
         }
     }
 
-    /// Reconciles the hard-link set of `frn` to exactly `actual` (the daemon's
-    /// `FindFirstFileNameW` result). An empty `actual` deletes the file.
+    /// Reconciles the hard-link set of `frn` to exactly `actual`, the names
+    /// that the file itself gave. An empty `actual` deletes the file.
     pub fn reconcile_links(&mut self, frn: Frn, actual: &[LinkTarget]) {
         self.unread_links.remove(&frn);
         let kept;
@@ -1459,6 +1464,15 @@ impl VolumeIndex {
             return;
         };
         self.set_chain_stat(head, Some(size), Some(mtime), None);
+    }
+
+    /// Makes the date of `frn` unknown, because it changed and its size and
+    /// date could not be read. With its old date it would pass for a file that
+    /// did not change.
+    pub fn forget_date(&mut self, frn: Frn) {
+        if let Some(head) = self.head_of(frn) {
+            self.set_chain_stat(head, None, Some(MTIME_UNKNOWN), None);
+        }
     }
 
     /// Sets a file's date created on every entry in its hard-link chain,

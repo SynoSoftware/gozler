@@ -8,7 +8,8 @@
 //! scope, sort, and a limit; [`order`] owns the result order the engine and
 //! the page builder both sort by; `rows` runs a search over one or more
 //! volumes, through [`IndexedVolume`], and reads its rows a page at a time;
-//! [`compare()`] compares selected entries with a destination folder.
+//! [`compare()`] compares selected entries with a destination folder;
+//! [`TreePages`] lists the folders of a tree that the index vouches for.
 
 mod compare;
 mod dates;
@@ -22,9 +23,10 @@ mod related;
 mod rows;
 mod slots;
 mod through;
+mod tree;
 pub(crate) mod wildcard;
 
-pub use compare::{InvalidName, compare};
+pub use compare::{InvalidName, compare, volume_of};
 pub use dates::{DateField, DateRange, QueryStart};
 pub use engine::{CompiledQuery, MatchSums, MatchedParts, SizeOverflow, Totals, extension};
 pub use mask::{MaskError, MaskScratch, NameMask};
@@ -40,3 +42,4 @@ pub use rows::{
     SnapshotRow, SnapshotRows, SortAgainError, Stopped, TooManyVolumes, TotalsError, Viewer,
     run_query, search_totals,
 };
+pub use tree::TreePages;

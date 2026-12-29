@@ -74,8 +74,8 @@ pub trait VolumeReads {
     /// is gone or being deleted.
     fn folder_descriptor(&mut self, frn: Frn) -> Result<Option<Vec<u8>>, Self::Error>;
 
-    /// The size and date of `frn`; `Ok(None)` when there is nothing to
-    /// refresh, such as a file that is gone or locked.
+    /// The size and date of `frn`; `Ok(None)` when it is gone or being
+    /// deleted.
     fn stat(&mut self, frn: Frn) -> Result<Option<FileStat>, Self::Error>;
 
     /// Every current name of `frn`, each with its folder; `Ok(None)` when the
@@ -309,9 +309,10 @@ pub fn walk_folders<R: VolumeReads>(
 ///
 /// A descriptor read that fails leaves its folder with none, which hides the
 /// folder's entries, and [`VolumeIndex::unread_folder_count`] counts it.
-/// A size or date read that fails skips that file. A link read that fails, or
-/// a link in a folder the index does not hold yet, keeps the file's names
-/// until [`read_unread_links`] reads them.
+/// A size or date read that fails leaves the file without a date
+/// ([`VolumeIndex::forget_date`]). A link read that fails, or a link in a
+/// folder the index does not hold yet, keeps the file's names until
+/// [`read_unread_links`] reads them.
 ///
 /// # Errors
 ///
@@ -433,15 +434,18 @@ pub fn settle_batch<R: VolumeReads>(
     dirty.sort_unstable();
     dirty.dedup();
     let mut stats = Vec::with_capacity(dirty.len());
+    let mut unread = Vec::new();
     for frn in dirty {
         if cancelled() {
             return Ok(settled);
         }
-        if let Ok(Some(stat)) = reads.stat(frn) {
-            stats.push((frn, stat));
+        match reads.stat(frn) {
+            Ok(Some(stat)) => stats.push((frn, stat)),
+            Ok(None) => {}
+            Err(_) => unread.push(frn),
         }
     }
-    if !stats.is_empty() || !writes.is_empty() {
+    if !stats.is_empty() || !unread.is_empty() || !writes.is_empty() {
         index.write(|i| {
             // Before `set_stat`, which replaces the sizes before.
             if !writes.is_empty() {
@@ -464,6 +468,9 @@ pub fn settle_batch<R: VolumeReads>(
                 if i.change_mark() == mark {
                     i.note_file(*frn);
                 }
+            }
+            for &frn in &unread {
+                i.forget_date(frn);
             }
         });
     }
@@ -489,6 +496,43 @@ pub fn read_unread_links<R: VolumeReads>(
     if !files.is_empty() {
         read_links(index, reads, files, cancelled);
     }
+}
+
+/// At most this many files are asked about for one [`prove_names`], because
+/// the tail reads no journal meanwhile.
+const MOST_DOUBTS: usize = 256;
+
+/// The index's instance ([`VolumeIndex::instance`]) when the index holds
+/// every name on its volume, `None` when it may lack one. The caller has
+/// settled every change up to now. Two things can still hide a name: a file
+/// whose names could not be read, which this reads again, and a folder that
+/// the index lacks. An entry below such a folder has no full path, and only a
+/// file that is gone may stay without one.
+pub fn prove_names<R: VolumeReads>(
+    index: &impl SharedIndex,
+    reads: &mut R,
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<u64> {
+    let (never_read, unread, pathless) = index.read(|i| {
+        let pathless = i.orphans().map(|idx| i.entry(idx).frn());
+        (
+            i.stats().link_reconciles_dropped > 0,
+            i.unread_links().collect::<Vec<Frn>>(),
+            pathless.take(MOST_DOUBTS + 1).collect::<Vec<Frn>>(),
+        )
+    });
+    if never_read || unread.len() + pathless.len() > MOST_DOUBTS {
+        return None;
+    }
+    for frn in pathless {
+        if cancelled() || !matches!(reads.stat(frn), Ok(None)) {
+            return None;
+        }
+    }
+    if !unread.is_empty() && !read_links(index, reads, unread, &mut cancelled) {
+        return None;
+    }
+    index.read(|i| (i.unread_link_count() == 0).then(|| i.instance()))
 }
 
 /// Reads every name of each of `files` and reconciles the index to them in
@@ -728,7 +772,7 @@ impl OpenSizes {
 #[cfg(test)]
 mod tests {
     use super::{
-        Batch, FileLink, FileStat, Listed, OpenFiles, VolumeReads, Walk, WalkFailed,
+        Batch, FileLink, FileStat, Listed, OpenFiles, VolumeReads, Walk, WalkFailed, prove_names,
         read_unread_links, settle_batch, walk_folders,
     };
     use crate::alarm::Watched;
@@ -816,6 +860,8 @@ mod tests {
         links: HashMap<Frn, Result<Vec<FileLink>, &'static str>>,
         descriptors: HashMap<Frn, Result<Option<Vec<u8>>, &'static str>>,
         sizes: HashMap<Frn, u64>,
+        /// The files that are there and whose size and date cannot be read.
+        unreadable: Vec<Frn>,
     }
 
     fn descriptor(frn: Frn) -> Vec<u8> {
@@ -856,6 +902,9 @@ mod tests {
         }
 
         fn stat(&mut self, frn: Frn) -> Result<Option<FileStat>, Self::Error> {
+            if self.unreadable.contains(&frn) {
+                return Err("the disk does not answer");
+            }
             Ok(self.sizes.get(&frn).map(|&size| FileStat {
                 size,
                 mtime: 0,
@@ -1101,6 +1150,67 @@ mod tests {
 
         assert_eq!(paths(&index), set(&["b.txt"]));
         assert_eq!(index.borrow().unread_link_count(), 0);
+    }
+
+    /// A file that changed and could not be read must not keep its old date: a
+    /// synchronization would take it for unchanged and never copy it.
+    #[test]
+    fn a_changed_file_that_cannot_be_read_has_no_date() {
+        let (locked, gone) = (id(200), id(201));
+        let index = index_of(&[(locked, ROOT, "a.txt", false), (gone, ROOT, "b.txt", false)]);
+        for file in [locked, gone] {
+            index.borrow_mut().set_stat(file, 5, 50);
+        }
+        let mut reads = Fake {
+            unreadable: vec![locked],
+            ..Fake::default()
+        };
+        let written = USN_REASON_DATA_EXTEND | USN_REASON_CLOSE;
+        let changes = [
+            record(locked, ROOT, "a.txt", false, written),
+            record(gone, ROOT, "b.txt", false, written),
+        ];
+
+        settle(&index, &mut reads, &changes, false).expect("settles");
+
+        let index = index.borrow();
+        let date = |file| {
+            let head = index.head_of(file).expect("the file is in the index");
+            index.entry(head).mtime()
+        };
+        assert_eq!((date(locked), date(gone)), (None, Some(50)));
+    }
+
+    /// Each doubt about a name withholds the proof while the disk may hold a
+    /// name that the index lacks, and no longer: a synchronization that took
+    /// such an index as whole would leave files out without a word, and one
+    /// that never got a proof would list every drive from the disk.
+    #[test]
+    fn an_index_proves_its_names_only_when_the_disk_settles_each_doubt() {
+        let (folder, file, lacking) = (id(100), id(200), id(300));
+        let prove = |index: &RefCell<VolumeIndex>, reads: &mut Fake| {
+            prove_names(index, reads, || false).is_some()
+        };
+        let whole = [(folder, ROOT, "a", true), (file, folder, "a.txt", false)];
+        assert!(prove(&index_of(&whole), &mut Fake::default()));
+
+        // The names of a file could not be read, and then can.
+        let index = index_of(&whole);
+        index.borrow_mut().note_unread_links(&[file]);
+        let mut reads = Fake::default();
+        reads.links.insert(file, Err("the disk does not answer"));
+        assert!(!prove(&index, &mut reads));
+        reads.links.insert(file, Ok(vec![link(ROOT, "b.txt")]));
+        assert!(prove(&index, &mut reads));
+        assert_eq!(paths(&index), set(&["a", "b.txt"]));
+
+        // A file stands in a folder that the index lacks, and then is gone.
+        let index = index_of(&[(file, lacking, "a.txt", false)]);
+        let mut reads = Fake::default();
+        reads.sizes.insert(file, 5);
+        assert!(!prove(&index, &mut reads));
+        reads.sizes.clear();
+        assert!(prove(&index, &mut reads));
     }
 
     /// The size step adds a write's growth from the size the index held

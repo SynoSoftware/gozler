@@ -1,47 +1,47 @@
-//! Hard-link set enumeration: every name a file record currently has.
+//! Every name a file has, read from the file itself.
 //!
 //! A USN `HARD_LINK_CHANGE` record names exactly one link and may name a DEAD
 //! one, so the index can never learn a file's real link set from the journal
 //! alone. This asks the filesystem instead, and the daemon feeds the answer to
 //! `gozler_core::index::VolumeIndex::reconcile_links`.
 //!
-//! Cost is paid only when a hard-link change arrives, which is rare, or for a
-//! renamed file while the journal replays a folder walk. Each name costs one
-//! more open, to read its folder's file ID. The caller runs it with the index
-//! write lock RELEASED: like `stat_file`, these are blocking file opens and
-//! must never sit inside the lock every query contends on.
+//! The question goes to the handle that opened the file by its ID. The names
+//! that `FindFirstFileNameW` gives would each have to be opened by their path,
+//! which Windows refuses for a file that only its own installer may read, and
+//! which fails when a folder above it is renamed meanwhile.
 //!
-//! Returns raw UTF-16 exactly as Win32 gave it. NTFS names can contain unpaired
-//! surrogates, so decoding is left to `gozler-core`'s WTF-8 layer rather than being
-//! lossily flattened here.
+//! The caller runs it with the index write lock RELEASED: like `stat_file`,
+//! this is a blocking file open and must never sit inside the lock every query
+//! contends on. The answer is raw bytes; `gozler-core` parses them.
 
+use core::mem::{size_of_val, zeroed};
+
+use windows_sys::Wdk::Storage::FileSystem::{
+    FileHardLinkFullIdInformation, FileHardLinkInformation, NtQueryInformationFile,
+};
 use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_NAME, ERROR_MORE_DATA,
-    ERROR_TOO_MANY_LINKS, HANDLE, INVALID_HANDLE_VALUE,
+    ERROR_INSUFFICIENT_BUFFER, HANDLE, STATUS_BUFFER_OVERFLOW, STATUS_INVALID_PARAMETER,
 };
-use windows_sys::Win32::Storage::FileSystem::{
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FindClose, FindFirstFileNameW, FindNextFileNameW,
-    GetFinalPathNameByHandleW, VOLUME_NAME_GUID,
-};
+use windows_sys::Win32::Storage::FileSystem::{FILE_READ_ATTRIBUTES, GetFinalPathNameByHandleW};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use crate::error::{WinError, last_error};
-use crate::file_id::{open_by_id, path_file_id};
+use crate::error::{WinError, last_error, status_error};
+use crate::file_id::{is_being_deleted, open_by_id};
 use crate::volume::VolumeHandle;
 
-const BACKSLASH: u16 = b'\\' as u16;
+/// The first buffer for a file's names, in `u64`s, because the entries are
+/// 8-byte aligned. It holds the names of almost every file.
+const LINKS_WORDS: usize = 512;
+/// The largest answer taken, in bytes. A file on NTFS has at most 1024 names
+/// of 255 units.
+const MOST_LINKS_BYTES: usize = 1 << 20;
 
-/// Starting buffer for a link name, in UTF-16 units. Grown on `ERROR_MORE_DATA`.
-const NAME_BUF_UNITS: usize = 512;
-/// Refuse to walk a pathological link set rather than spin. NTFS caps hard links
-/// at 1024 per file.
-const MAX_LINKS: usize = 4096;
-
-/// One hard-link name of a file.
-pub struct Link {
-    /// The file ID of the folder that holds the name.
-    pub folder: u128,
-    /// The name, as raw UTF-16.
-    pub name: Vec<u16>,
+/// Every current name of a file, as `gozler_core::layout::walk_links_buffer`
+/// reads it.
+pub struct Links {
+    pub bytes: Vec<u8>,
+    /// The folder IDs in `bytes` are 128 bits wide, as those of ReFS are.
+    pub wide: bool,
 }
 
 /// Every current hard-link name of file `id`, each with its folder's file ID.
@@ -50,56 +50,64 @@ pub struct Link {
 /// yet know the folder's current name: while the journal replays a build, a
 /// path can name a folder that a later record renames or swaps.
 ///
-/// `Ok(None)` means the file is gone: its file ID no longer opens. There is
-/// nothing to reconcile, because the journal's delete record removes the file,
-/// and the caller must NOT treat it as an empty link set.
+/// `Ok(None)` means the file is gone or being deleted. There is nothing to
+/// reconcile, because the journal's delete record removes the file, and the
+/// caller must NOT treat it as an empty link set.
 ///
 /// # Errors
-/// Returns [`WinError`] for every other failure, including a walk that fails
-/// part way. The caller makes the index hold exactly the links it gets, so a
-/// partial set would delete the links the walk did not reach.
-pub fn file_links(volume: &VolumeHandle, id: u128) -> Result<Option<Vec<Link>>, WinError> {
-    let Some(file) = open_by_id(volume, id, FILE_READ_ATTRIBUTES)? else {
-        return Ok(None);
-    };
+/// Returns [`WinError`] for every other failure, an answer that holds only a
+/// part of the names included. The caller makes the index hold exactly the
+/// links it gets, so a partial set would delete the others.
+pub fn file_links(volume: &VolumeHandle, id: u128) -> Result<Option<Links>, WinError> {
+    match open_by_id(volume, id, FILE_READ_ATTRIBUTES) {
+        Ok(Some(file)) => links_of(file.as_handle()).map(Some),
+        Ok(None) => Ok(None),
+        Err(error) if is_being_deleted(volume, id, &error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
 
-    // FindFirstFileNameW needs an openable path, and the index's own path for
-    // this file is exactly what may be stale (it is why we are reconciling), so
-    // ask the filesystem. The GUID form works on a volume with no drive letter.
-    let anchor = final_path(file.as_handle(), VOLUME_NAME_GUID | FILE_NAME_NORMALIZED);
-    drop(file);
-    let anchor = anchor?;
+fn links_of(file: HANDLE) -> Result<Links, WinError> {
+    // NTFS refuses the class with 128-bit IDs. The other one would cut an ID of
+    // ReFS short, so it is asked only then.
+    if let Some(bytes) = query_links(file, FileHardLinkFullIdInformation)? {
+        return Ok(Links { bytes, wide: true });
+    }
+    match query_links(file, FileHardLinkInformation)? {
+        Some(bytes) => Ok(Links { bytes, wide: false }),
+        None => Err(status_error(STATUS_INVALID_PARAMETER, CONTEXT)),
+    }
+}
 
-    // `\\?\Volume{GUID}`: the anchor up to the backslash after the `\\?\`
-    // prefix. Every link path continues from there.
-    let unexpected = |context| WinError {
-        code: ERROR_INVALID_NAME,
-        context,
-    };
-    let volume_len = anchor
-        .iter()
-        .skip(4)
-        .position(|&c| c == BACKSLASH)
-        .ok_or(unexpected("GetFinalPathNameByHandleW"))?
-        + 4;
-    walk_links(&anchor)?
-        .into_iter()
-        .map(|path| {
-            let split = path
-                .iter()
-                .rposition(|&c| c == BACKSLASH)
-                .ok_or(unexpected("FindNextFileNameW"))?;
-            // The root keeps its backslash; any other folder opens without.
-            let mut folder = anchor[..volume_len].to_vec();
-            folder.extend_from_slice(&path[..split.max(1)]);
-            folder.push(0);
-            Ok(Link {
-                folder: path_file_id(&folder)?,
-                name: path[split + 1..].to_vec(),
-            })
-        })
-        .collect::<Result<_, _>>()
-        .map(Some)
+const CONTEXT: &str = "NtQueryInformationFile (hard links)";
+
+/// The whole answer of `class`, or `None` when the filesystem does not know
+/// it.
+fn query_links(file: HANDLE, class: i32) -> Result<Option<Vec<u8>>, WinError> {
+    let mut answer = vec![0u64; LINKS_WORDS];
+    loop {
+        let len = size_of_val(answer.as_slice());
+        // SAFETY: `file` is live for this call, `io` is a live stack slot, and
+        // `answer` holds the length passed, aligned for the entries.
+        let status = unsafe {
+            let mut io: IO_STATUS_BLOCK = zeroed();
+            NtQueryInformationFile(file, &mut io, answer.as_mut_ptr().cast(), len as u32, class)
+        };
+        // `BytesNeeded` is the first field, and `answer` started as zeros.
+        let needed = answer[0] as u32 as usize;
+        match status {
+            STATUS_INVALID_PARAMETER => return Ok(None),
+            STATUS_BUFFER_OVERFLOW if (len + 1..=MOST_LINKS_BYTES).contains(&needed) => {
+                answer = vec![0u64; needed.div_ceil(size_of::<u64>())];
+            }
+            0 => {
+                return Ok(Some(
+                    answer.iter().flat_map(|word| word.to_le_bytes()).collect(),
+                ));
+            }
+            _ => return Err(status_error(status, CONTEXT)),
+        }
+    }
 }
 
 /// `GetFinalPathNameByHandleW` into an owned NUL-terminated UTF-16 buffer.
@@ -140,62 +148,35 @@ pub(crate) fn final_path(file: HANDLE, flags: u32) -> Result<Vec<u16>, WinError>
     Ok(buf)
 }
 
-/// Walks `FindFirstFileNameW`/`FindNextFileNameW` over an anchor path. Returns
-/// the whole link set or an error, never part of it.
-fn walk_links(anchor: &[u16]) -> Result<Vec<Vec<u16>>, WinError> {
-    let mut buf = vec![0u16; NAME_BUF_UNITS];
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::{Access, Reparse, open_entry};
+    use std::os::windows::ffi::OsStrExt;
 
-    let find = loop {
-        let mut len = buf.len() as u32;
-        // SAFETY: `anchor` is NUL-terminated; `len` names `buf`'s capacity and
-        // the API writes at most that many units, updating `len` to what it
-        // needs.
-        let find = unsafe { FindFirstFileNameW(anchor.as_ptr(), 0, &mut len, buf.as_mut_ptr()) };
-        if find != INVALID_HANDLE_VALUE {
-            break find;
+    /// A file whose names take more than the first buffer holds. Taken as the
+    /// whole set, the part that fits would delete the other names from the
+    /// index.
+    #[test]
+    fn all_names_of_a_file_are_read_when_they_need_a_larger_buffer() {
+        const NAMES: u32 = 48;
+        let folder = std::env::temp_dir().join(format!("gozler-links-{}", std::process::id()));
+        std::fs::create_dir(&folder).expect("the temporary folder takes a folder");
+        let first = folder.join("first.txt");
+        std::fs::write(&first, b"x").expect("the folder takes a file");
+        for n in 1..NAMES {
+            let name = format!("{n:0>100}");
+            std::fs::hard_link(&first, folder.join(name)).expect("the file takes a hard link");
         }
-        let error = last_error("FindFirstFileNameW");
-        if error.code == ERROR_MORE_DATA && len as usize > buf.len() {
-            buf = vec![0u16; len as usize];
-        } else {
-            // Also a file deleted or renamed since it was opened. Only the
-            // file ID proves a file gone; a path that stopped resolving may
-            // belong to a live file with an unreconciled link.
-            return Err(error);
-        }
-    };
-
-    let mut links = vec![take_name(&buf)];
-    let walked = loop {
-        if links.len() > MAX_LINKS {
-            break Err(WinError {
-                code: ERROR_TOO_MANY_LINKS,
-                context: "FindNextFileNameW",
-            });
-        }
-        let mut len = buf.len() as u32;
-        // SAFETY: `find` is the live search handle; `len` names `buf`'s capacity.
-        if unsafe { FindNextFileNameW(find, &mut len, buf.as_mut_ptr()) } != 0 {
-            links.push(take_name(&buf));
-            continue;
-        }
-        let error = last_error("FindNextFileNameW");
-        match error.code {
-            ERROR_HANDLE_EOF => break Ok(links),
-            ERROR_MORE_DATA if len as usize > buf.len() => buf = vec![0u16; len as usize],
-            _ => break Err(error),
-        }
-    };
-
-    // SAFETY: `find` came from FindFirstFileNameW and is closed exactly once.
-    unsafe {
-        FindClose(find);
+        let path: Vec<u16> = (r"\\?\".encode_utf16())
+            .chain(first.as_os_str().encode_wide())
+            .collect();
+        let entry = open_entry(&path, Access::Inspect, Reparse::Open).expect("the file opens");
+        let links = links_of(entry.0.as_handle());
+        drop(entry);
+        std::fs::remove_dir_all(&folder).expect("the test's folder goes");
+        let bytes = links.expect("the names are read").bytes;
+        assert!(bytes.len() > LINKS_WORDS * size_of::<u64>());
+        assert_eq!(bytes[4..8], NAMES.to_le_bytes());
     }
-    walked
-}
-
-/// Copies the NUL-terminated name out of the scratch buffer.
-fn take_name(buf: &[u16]) -> Vec<u16> {
-    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    buf[..end].to_vec()
 }
