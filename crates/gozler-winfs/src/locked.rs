@@ -28,12 +28,8 @@ use windows_sys::Win32::System::ProcessStatus::{K32GetModuleInformation, MODULEI
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::error::{WinError, last_error};
+use crate::pages::{PAGE_BYTES, PAGES_ALIGN};
 use crate::working_set::pin_working_set;
-
-const PAGE: usize = 4096;
-
-/// Windows places each reservation on its allocation granularity.
-const GRANULARITY: usize = 64 * 1024;
 
 /// The least address range a block reserves, so a small buffer that grows
 /// moves seldom. Reserved addresses cost no memory.
@@ -224,7 +220,7 @@ impl State {
     fn commit(&mut self, base: usize, size: usize) -> bool {
         let block = (self.blocks.get_mut(&base)).expect("a live block is in the map");
         let refused = block.locked < block.committed;
-        let to = size.next_multiple_of(PAGE);
+        let to = size.next_multiple_of(PAGE_BYTES);
         if to > block.committed {
             // SAFETY: the pages lie inside the block's reserved range.
             let done = unsafe {
@@ -293,9 +289,9 @@ impl State {
 /// has no room for that. Returns its base and its length.
 fn reserve(size: usize) -> Option<(NonNull<u8>, usize)> {
     let roomy = (size.saturating_mul(4).max(LEAST_RESERVED))
-        .checked_next_multiple_of(GRANULARITY)
+        .checked_next_multiple_of(PAGES_ALIGN)
         .unwrap_or(usize::MAX);
-    let exact = size.next_multiple_of(GRANULARITY);
+    let exact = size.next_multiple_of(PAGES_ALIGN);
     [roomy, exact].into_iter().find_map(|bytes| {
         // SAFETY: a new reservation at an address the system chooses; no
         // existing memory is touched.
@@ -321,7 +317,7 @@ unsafe impl Allocator for LockedPages {
         if layout.size() == 0 {
             return Ok(dangling(layout));
         }
-        if layout.align() > GRANULARITY {
+        if layout.align() > PAGES_ALIGN {
             return Err(AllocError);
         }
         let (base, reserved) = reserve(layout.size()).ok_or(AllocError)?;
@@ -362,7 +358,7 @@ unsafe impl Allocator for LockedPages {
         if old_layout.size() == 0 {
             return self.allocate(new_layout);
         }
-        if new_layout.align() > GRANULARITY {
+        if new_layout.align() > PAGES_ALIGN {
             return Err(AllocError);
         }
         let addr = ptr.as_ptr() as usize;
@@ -436,7 +432,7 @@ mod tests {
         assert_eq!(buffer.as_ptr() as usize, base, "the buffer moved");
         assert!(is_locked(base), "the first page is not locked");
         assert!(
-            is_locked(base + (2 << 20) - PAGE),
+            is_locked(base + (2 << 20) - PAGE_BYTES),
             "a grown page is not locked"
         );
         assert!(LockedPages::held().locked >= 2 << 20);
@@ -467,13 +463,13 @@ mod tests {
         assert_eq!(buffer.as_ptr() as usize, base, "the buffer moved");
         assert!(!is_locked(base), "the growth locked a refused page");
         assert!(
-            !is_locked(base + (3 << 20) - PAGE),
+            !is_locked(base + (3 << 20) - PAGE_BYTES),
             "the growth locked a new page of a refused block"
         );
         LockedPages::lock_rest();
         assert!(is_locked(base), "lock_rest left the first page unlocked");
         assert!(
-            is_locked(base + (3 << 20) - PAGE),
+            is_locked(base + (3 << 20) - PAGE_BYTES),
             "lock_rest left the last slice unlocked"
         );
     }

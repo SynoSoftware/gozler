@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -31,8 +30,8 @@ use gozler_winfs::{
 /// Floor for the USN journal: large enough that routine churn does not wrap it
 /// before we finish bootstrapping. [`journal_target_bytes`] may ask for more.
 const JOURNAL_MIN_SIZE: u64 = 64 * 1024 * 1024;
-/// Ceiling for [`journal_target_bytes`]: past 1 GiB the horizon is weeks and
-/// the space stops being free.
+/// Ceiling for [`journal_target_bytes`]: 1 GiB holds weeks of changes, longer
+/// than any build takes, and more would only cost disk space.
 const JOURNAL_MAX_SIZE: u64 = 1024 * 1024 * 1024;
 /// 8 MiB trimmed from the front when the journal is full. Kept small on
 /// purpose: NTFS trims slowly, and a large delta stalls the writer.
@@ -126,8 +125,10 @@ pub(crate) fn indexed_filesystem(vol: &VolumeInfo) -> Result<Filesystem, String>
     // A volume without one, such as Windows' hidden recovery partition, has
     // no path that File Explorer or any program opens, so its files are no
     // result a person can use.
-    if vol.mounts.is_empty() {
-        return Err("no drive letter or mount folder".into());
+    match vol.mounts.as_deref() {
+        Some([]) => return Err("no drive letter or mount folder".into()),
+        Some(_) => {}
+        None => return Err("its drive letter or mount folder could not be read".into()),
     }
     match vol.filesystem.as_deref() {
         Some("NTFS") => Ok(Filesystem::Ntfs),
@@ -165,7 +166,7 @@ pub(crate) fn scan_all() -> Result<Vec<BootstrappedVolume>> {
             .iter()
             .map(|(vol, filesystem, rules)| {
                 let label = gozler_core::scope::VolumeMounts {
-                    mounts: &vol.mounts,
+                    mounts: vol.mounts.as_deref().unwrap_or_default(),
                     guid: &vol.guid_path,
                 }
                 .display_prefix();
@@ -227,21 +228,20 @@ fn bootstrap_volume(
     // The journal is only needed for the live tail; a one-shot scan reads the
     // volume directly, so an unavailable journal is not fatal here.
     let journal = ensure_journal(&handle, &vol.guid_path);
-    // First-time bootstrap passes no stop flag, so the rebuild can never abort.
     let built = build_index(
         &handle,
         &vol.guid_path,
         filesystem,
         rules,
         &journal,
-        None,
+        || false,
         |_| {},
     )?
-    .expect("build_index cannot abort without a stop flag");
+    .expect("a build that is never cancelled gives an index");
 
     Ok(BootstrappedVolume {
         guid_path: vol.guid_path.clone(),
-        mounts: vol.mounts.clone(),
+        mounts: vol.mounts.clone().unwrap_or_default(),
         read_secs: built.read_secs,
         enum_secs: built.enum_secs,
         journal,
@@ -325,8 +325,8 @@ impl MftProgress {
 /// storage optimized for publishing and its names ranked. Shared by
 /// first-time bootstrap and the live tail's rescan (after a USN journal
 /// wrap/deletion), which rebuilds the index on the handle it already owns.
-/// Returns `None` when `stop` aborts the build. The journal is the caller's
-/// concern.
+/// Asks `cancelled` before each read of the volume, and returns `None` once it
+/// says stop. The journal is the caller's concern.
 ///
 /// On NTFS, one FILE_LAYOUT pass gives every file its names, size and date,
 /// so the MFT is read once. When that pass stops part way, the MFT enumeration
@@ -349,10 +349,9 @@ pub(crate) fn build_index(
     filesystem: Filesystem,
     rules: &Arc<VolumeRules>,
     journal: &JournalSetup,
-    stop: Option<&AtomicBool>,
+    cancelled: impl Fn() -> bool,
     report: impl Fn(IndexProgress),
 ) -> Result<Option<BuiltIndex>> {
-    let cancelled = || stop.is_some_and(|s| s.load(Ordering::Relaxed));
     // Read from the volume on every filesystem: NTFS gives record 5, and
     // ReFS gives its own, so neither root is assumed.
     let root = Frn(root_folder_id(guid_path).context("reading the root folder's file ID")?);
@@ -373,7 +372,7 @@ pub(crate) fn build_index(
             let walked = settle::walk_folders(
                 &mut Disk::new(handle, guid_path),
                 &[root],
-                cancelled,
+                &cancelled,
                 |listed| {
                     listed.apply(&mut index);
                     match listed {
@@ -402,7 +401,7 @@ pub(crate) fn build_index(
             let pass = layout_pass(
                 &mut index,
                 &mut buf,
-                cancelled,
+                &cancelled,
                 &mut progress,
                 &report,
                 &mut security,
@@ -420,7 +419,7 @@ pub(crate) fn build_index(
                         handle,
                         &mut index,
                         &mut buf,
-                        cancelled,
+                        &cancelled,
                         &mut progress,
                         &report,
                     )?
@@ -449,7 +448,7 @@ pub(crate) fn build_index(
             &mut index,
             security,
             &mut Disk::new(handle, guid_path),
-            cancelled,
+            &cancelled,
         ) else {
             return Ok(None);
         };
@@ -814,13 +813,13 @@ fn layout_pass(
 /// How large the USN journal on a volume should be, given the volume's total
 /// size (`None` when it could not be read).
 ///
-/// The journal is the only thing that lets a restart replay instead of
-/// rescan, so its size sets the longest downtime gozler can recover from without
-/// a full MFT scan. On a busy volume Windows' default 32 MB holds only hours of
-/// changes, so a cursor saved at night is purged by morning. The cost is disk:
-/// the journal never shrinks, and its maximum is real space once the volume has
-/// churned that much. Every other journal consumer (Windows Search, backup
-/// tools) shares it and is only helped by a larger one.
+/// The journal must keep every change made while a build runs or while the
+/// tail is held up, such as by a disk that does not answer. When it drops one
+/// that the tail has not read, the whole volume is built again. A slow ReFS
+/// walk on a busy volume needs the most room. The cost is disk: the journal
+/// never shrinks, and its maximum is real space once the volume has churned
+/// that much. Every other journal consumer (Windows Search, backup tools)
+/// shares it and is only helped by a larger one.
 ///
 /// Policy: 1/4096 of the volume, clamped to [[`JOURNAL_MIN_SIZE`], 1 GiB].
 /// A 256 GB laptop disk gets 64 MiB, a 2 TB disk 512 MiB, anything from 4 TB
@@ -871,11 +870,11 @@ pub(crate) enum JournalSetup {
 ///
 /// Never fatal: a one-shot scan reads the MFT directly and does not need the
 /// journal. An active journal smaller than [`journal_target_bytes`] is grown
-/// in place; a failure to grow is logged as an error, because every restart
-/// then falls back to a full scan, but the journal is still used at its
-/// current size. An absent journal is created on
-/// the spot and used if creation succeeds. Every other outcome logs a note and
-/// leaves live updates unavailable.
+/// in place; a failure to grow is logged as an error, because a small journal
+/// can drop a change before it is read, and the volume is then built again,
+/// but the journal is still used at its current size. An absent journal is
+/// created on the spot and used if creation succeeds. Every other outcome logs
+/// a note and leaves live updates unavailable.
 pub(crate) fn ensure_journal(handle: &VolumeHandle, guid_path: &str) -> JournalSetup {
     let target = journal_target_bytes(volume_total_bytes(guid_path).ok());
     match query_usn_journal(handle) {
@@ -890,7 +889,7 @@ pub(crate) fn ensure_journal(handle: &VolumeHandle, guid_path: &str) -> JournalS
                     error = %e,
                     wanted_mib,
                     actual_mib,
-                    "could not grow the USN journal; at this size a restart after more than a few hours of changes must rescan the whole volume"
+                    "could not grow the USN journal; when it drops a change before it is read, such as during a long build, the whole volume is read again"
                 );
                 return JournalSetup::Active(info);
             }
@@ -1041,7 +1040,7 @@ mod tests {
     fn a_volume_without_a_mount_is_not_indexed() {
         let volume = |mounts: &[&str]| VolumeInfo {
             guid_path: r"\\?\Volume{d0b34515-aad9-46e5-bb8c-eaeabd515c12}\".into(),
-            mounts: mounts.iter().map(|m| m.to_string()).collect(),
+            mounts: Some(mounts.iter().map(|m| m.to_string()).collect()),
             is_fixed: true,
             filesystem: Some("NTFS".into()),
         };

@@ -34,7 +34,13 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 /// [`Request::Holders`]: gozler_core::proto::Request::Holders
 pub(crate) fn answer(request: HoldersRequest, viewer: Viewer<'_>, stop: &AtomicBool) -> Response {
     let started = Instant::now();
-    let _turn = ONE_AT_A_TIME.lock();
+    let Some(_turn) = ONE_AT_A_TIME.try_lock_for(MOST_TIME) else {
+        return Response::Holders(Holders {
+            files: Vec::new(),
+            protected: 0,
+            late: true,
+        });
+    };
     let stopped = || stop.load(Ordering::Relaxed) || started.elapsed() > MOST_TIME;
     let asked = Asked::new(request.paths);
     let wanted: Wanted = Arc::new(move |path: &[u16]| asked.above(path).is_some());

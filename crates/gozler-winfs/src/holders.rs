@@ -26,14 +26,14 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileFsDeviceInformation, FileProcessIdsUsingFileInformation, NtQueryInformationFile,
     NtQueryVolumeInformationFile,
 };
+use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Wdk::System::SystemServices::{FILE_FS_DEVICE_INFORMATION, FILE_REMOTE_DEVICE};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_CLOSE_SOURCE, DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED,
-    ERROR_FILE_NOT_FOUND, HANDLE, UNICODE_STRING, WAIT_OBJECT_0,
+    ERROR_FILE_NOT_FOUND, HANDLE, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_DEVICE_DISK, FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, FileStandardInfo,
-    GetFileInformationByHandleEx, VOLUME_NAME_NT,
+    FILE_DEVICE_DISK, FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::ProcessStatus::{
@@ -44,7 +44,7 @@ use windows_sys::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
-use crate::entry::{Access, Entry, Reparse, open_entry};
+use crate::entry::{Access, Entry, Reparse, info, open_entry};
 use crate::error::{WinError, last_error, status_error};
 use crate::file_id::FileHandle;
 use crate::links::final_path;
@@ -55,9 +55,6 @@ const SYSTEM_EXTENDED_HANDLE_INFORMATION: i32 = 64;
 
 /// `SYSTEM_INFORMATION_CLASS::SystemProcessIdInformation`.
 const SYSTEM_PROCESS_ID_INFORMATION: i32 = 88;
-
-/// `STATUS_INFO_LENGTH_MISMATCH`: the buffer is too small.
-const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
 
 /// The buffer the first call for the handle table tries, in bytes, which
 /// holds some 400,000 handles.
@@ -84,16 +81,6 @@ const NAME_WAIT: Duration = Duration::from_millis(250);
 /// handles wait on purpose, and each thread keeps some memory and its copy of
 /// the handle.
 const MOST_STUCK: usize = 32;
-
-#[link(name = "ntdll", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn NtQuerySystemInformation(
-        class: i32,
-        information: *mut u64,
-        length: u32,
-        returned: *mut u32,
-    ) -> i32;
-}
 
 /// `SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX`: one handle of one process.
 #[repr(C)]
@@ -647,7 +634,7 @@ fn handle_table() -> Result<Vec<TableEntry>, WinError> {
         let status = unsafe {
             NtQuerySystemInformation(
                 SYSTEM_EXTENDED_HANDLE_INFORMATION,
-                buffer.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
                 u32::try_from(bytes).expect("MOST_TABLE fits in a u32"),
                 ptr::null_mut(),
             )
@@ -740,18 +727,7 @@ fn is_on_disk(file: &Entry, shares: bool) -> bool {
 }
 
 fn is_folder(file: &Entry) -> bool {
-    let mut info = FILE_STANDARD_INFO::default();
-    // SAFETY: the handle is open, and `info` is a live out param of the size
-    // and the class passed.
-    let ok = unsafe {
-        GetFileInformationByHandleEx(
-            file.0.as_handle(),
-            FileStandardInfo,
-            ptr::from_mut(&mut info).cast(),
-            size_of::<FILE_STANDARD_INFO>() as u32,
-        )
-    };
-    ok != 0 && info.Directory
+    info::<FILE_STANDARD_INFO>(file.0.as_handle()).is_ok_and(|info| info.Directory)
 }
 
 fn status_block() -> IO_STATUS_BLOCK {

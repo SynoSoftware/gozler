@@ -5,19 +5,17 @@
 //! keeps every change from the first read on, also while the caller lists
 //! the folder, and the caller then applies them on its listing. Its thread
 //! waits for the changes or for a [`Signal`], so stopping it never depends
-//! on a cancel reaching the thread in time. Another thread can also close
-//! the watch's handle at once through its [`WatchRelease`], as Windows asks
-//! before it removes the folder's drive. The changes come back as raw
+//! on a cancel reaching the thread in time. The changes come back as raw
 //! `FILE_NOTIFY_INFORMATION` bytes; `gozler-core` parses them.
 
 use core::mem::zeroed;
 use core::ptr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, GetLastError, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -27,41 +25,15 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 
 use crate::error::{WinError, last_error};
-
-/// A kernel handle that this module closes once.
-struct Handle(HANDLE);
-
-// SAFETY: a kernel object reference, which any thread of the process may
-// use; the watch's handle is used under its mutex, and an event's calls are
-// safe from any thread.
-unsafe impl Send for Handle {}
-// SAFETY: as above; a shared `Handle` is only an event, whose `SetEvent`
-// and waits are safe from several threads at once.
-unsafe impl Sync for Handle {}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        // SAFETY: a handle this module opened and owns; closed once, here.
-        unsafe { CloseHandle(self.0) };
-    }
-}
-
-fn event() -> Result<Handle, WinError> {
-    // SAFETY: a manual-reset event with no name or security attributes.
-    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-    if event.is_null() {
-        return Err(last_error("CreateEventW"));
-    }
-    Ok(Handle(event))
-}
+use crate::util::{event, nul};
 
 /// A signal that a watching thread waits for beside the changes, so that
 /// another thread can stop it at once; once set, it stays set.
-pub struct Signal(Handle);
+pub struct Signal(OwnedHandle);
 
 impl Signal {
     pub fn new() -> Result<Signal, WinError> {
@@ -70,19 +42,15 @@ impl Signal {
 
     pub fn set(&self) {
         // SAFETY: a live event handle.
-        unsafe { SetEvent(self.0.0) };
+        unsafe { SetEvent(self.0.as_raw_handle()) };
     }
 }
 
-/// The watch's handle, which its thread reads with and another thread may
-/// close first.
-type Shared = Arc<Mutex<Option<Handle>>>;
-
 /// An open watch on one folder, armed from the moment it opened.
 pub struct FolderWatch {
-    handle: Shared,
+    handle: OwnedHandle,
     /// Set when a read completes.
-    done: Handle,
+    done: OwnedHandle,
     /// Boxed so that its address stays fixed while a read is pending.
     overlapped: Box<OVERLAPPED>,
     buffer: Box<[u64]>,
@@ -102,24 +70,13 @@ pub enum WatchEvent<'a> {
     Stopped,
 }
 
-/// Closes a watch's handle from another thread, which ends its pending read.
-pub struct WatchRelease(Shared);
-
-impl WatchRelease {
-    /// Closes the handle at once, without waiting for the watching thread,
-    /// which then ends its wait. Closing it again does nothing.
-    pub fn release(&self) {
-        drop(self.0.lock().unwrap_or_else(PoisonError::into_inner).take());
-    }
-}
-
 /// Opens a watch on the folder at `path`, a full path with the `\\?\` or
 /// `\\?\UNC\` prefix and without a NUL, and arms it, so it keeps every
 /// change from now on. `words` sizes its buffer; a network share takes at
 /// most 64 KiB. Every open shares read, write and delete, so the watch never
 /// stops another program, or a delete of the folder.
 pub fn watch_folder(path: &[u16], words: usize) -> Result<FolderWatch, WinError> {
-    let path: Vec<u16> = path.iter().copied().chain(Some(0)).collect();
+    let path = nul(path);
     // SAFETY: `path` is NUL-terminated and outlives the call; no security
     // attributes and no template are supplied.
     let handle = unsafe {
@@ -136,9 +93,9 @@ pub fn watch_folder(path: &[u16], words: usize) -> Result<FolderWatch, WinError>
     if handle == INVALID_HANDLE_VALUE {
         return Err(last_error("CreateFileW (watch_folder)"));
     }
-    let handle = Handle(handle);
     let mut watch = FolderWatch {
-        handle: Arc::new(Mutex::new(Some(handle))),
+        // SAFETY: a new handle that nothing else owns.
+        handle: unsafe { OwnedHandle::from_raw_handle(handle) },
         done: event()?,
         // SAFETY: OVERLAPPED is plain data, valid when zeroed.
         overlapped: Box::new(unsafe { zeroed() }),
@@ -150,40 +107,26 @@ pub fn watch_folder(path: &[u16], words: usize) -> Result<FolderWatch, WinError>
 }
 
 impl FolderWatch {
-    /// What another thread closes the handle with.
-    pub fn releaser(&self) -> WatchRelease {
-        WatchRelease(Arc::clone(&self.handle))
-    }
-
     /// The handle's value, which `RegisterDeviceNotificationW` names so
-    /// Windows asks before it removes the folder's drive; `None` once it is
-    /// released.
-    pub fn handle_value(&self) -> Option<isize> {
-        let handle = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
-        handle.as_ref().map(|handle| handle.0 as isize)
+    /// Windows asks before it removes the folder's drive.
+    pub fn handle_value(&self) -> isize {
+        self.handle.as_raw_handle() as isize
     }
 
     /// Starts the next read.
     fn arm(&mut self) -> Result<(), WinError> {
-        let handle = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(handle) = handle.as_ref() else {
-            return Err(WinError {
-                code: ERROR_OPERATION_ABORTED,
-                context: "ReadDirectoryChangesW (released)",
-            });
-        };
         // SAFETY: OVERLAPPED is plain data, valid when zeroed.
         *self.overlapped = unsafe { zeroed() };
-        self.overlapped.hEvent = self.done.0;
+        self.overlapped.hEvent = self.done.as_raw_handle();
         // The last read's completion left the event set.
         // SAFETY: a live event handle.
-        unsafe { ResetEvent(self.done.0) };
+        unsafe { ResetEvent(self.done.as_raw_handle()) };
         let len = size_of_val(&*self.buffer) as u32;
         // SAFETY: the buffer and the OVERLAPPED are boxed, so they stay at
         // their addresses until the read completes, which `Drop` waits for.
         let ok = unsafe {
             ReadDirectoryChangesW(
-                handle.0,
+                self.handle.as_raw_handle(),
                 self.buffer.as_mut_ptr().cast(),
                 len,
                 0,
@@ -212,7 +155,7 @@ impl FolderWatch {
         if !self.pending {
             self.arm()?;
         }
-        let waits = [self.done.0, stop.0.0];
+        let waits = [self.done.as_raw_handle(), stop.0.as_raw_handle()];
         let quiet = u32::try_from(quiet.as_millis()).unwrap_or(INFINITE - 1);
         // SAFETY: two live event handles.
         let waited = unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, quiet) };
@@ -222,18 +165,12 @@ impl FolderWatch {
         if waited != WAIT_OBJECT_0 {
             return Ok(WatchEvent::Stopped);
         }
-        let handle = self.handle.lock().unwrap_or_else(PoisonError::into_inner);
         self.pending = false;
-        let Some(handle) = handle.as_ref() else {
-            return Err(WinError {
-                code: ERROR_OPERATION_ABORTED,
-                context: "ReadDirectoryChangesW (released)",
-            });
-        };
+        let handle = self.handle.as_raw_handle();
         let mut returned = 0u32;
         // SAFETY: the read completed, as its event says, so the call only
         // reads the OVERLAPPED.
-        let ok = unsafe { GetOverlappedResult(handle.0, &*self.overlapped, &mut returned, 0) };
+        let ok = unsafe { GetOverlappedResult(handle, &*self.overlapped, &mut returned, 0) };
         if ok == 0 {
             let error = last_error("ReadDirectoryChangesW");
             return if error.code == ERROR_NOTIFY_ENUM_DIR {
@@ -253,21 +190,13 @@ impl FolderWatch {
 
 impl Drop for FolderWatch {
     fn drop(&mut self) {
-        let handle = self
-            .handle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
         if self.pending {
-            if let Some(handle) = &handle {
-                // SAFETY: the pending read of this handle and OVERLAPPED.
-                unsafe { CancelIoEx(handle.0, &*self.overlapped) };
-            }
-            // A cancelled read, or one whose handle another thread closed,
-            // still completes, and only then may its buffer go.
+            // SAFETY: the pending read of this handle and OVERLAPPED.
+            unsafe { CancelIoEx(self.handle.as_raw_handle(), &*self.overlapped) };
+            // A cancelled read still completes, and only then may its buffer
+            // go.
             // SAFETY: a live event handle.
-            unsafe { WaitForSingleObject(self.done.0, INFINITE) };
+            unsafe { WaitForSingleObject(self.done.as_raw_handle(), INFINITE) };
         }
-        drop(handle);
     }
 }

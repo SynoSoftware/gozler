@@ -24,8 +24,8 @@ const TAG_RETIRED: u64 = 2;
 pub(crate) enum Pulse {
     /// The tail loop is turning; [`awake_secs`] of its last stamp.
     Beat(u64),
-    /// The tail is inside a legitimately long, non-stamping operation (a full
-    /// MFT rebuild); [`awake_secs`] of when it entered.
+    /// The tail builds its volume's index; [`awake_secs`] of the last step it
+    /// began. A step can take far longer than a turn of the tail loop.
     Busy(u64),
     /// The tail thread returned. Not stuck, and not coming back on its own.
     Retired,
@@ -63,14 +63,15 @@ impl TailPulse {
         }
     }
 
-    /// Marks the tail busy until the returned guard drops, which restores a
-    /// fresh beat so a long rebuild does not read as an instant stall the
-    /// moment it finishes. Scopes must not nest (the inner drop would end the
-    /// outer scope early); the tail has exactly one, around `rescan`.
+    /// Marks the tail busy until the returned guard drops; call
+    /// [`BusyGuard::stamp`] as each step begins. The drop restores a fresh
+    /// beat so a long last step does not read as an instant stall the moment
+    /// it finishes. Scopes must not nest (the inner drop would end the outer
+    /// scope early); the tail has exactly one, around `rescan`.
     pub(crate) fn busy_scope(&self) -> BusyGuard<'_> {
-        self.0
-            .store(pack(TAG_BUSY, awake_secs()), Ordering::Relaxed);
-        BusyGuard(self)
+        let busy = BusyGuard(self);
+        busy.stamp();
+        busy
     }
 
     /// Publishes `Retired` when the returned guard drops. Hold it across the
@@ -82,6 +83,13 @@ impl TailPulse {
 
 /// Restores a fresh [`Pulse::Beat`] on drop. See [`TailPulse::busy_scope`].
 pub(crate) struct BusyGuard<'a>(&'a TailPulse);
+
+impl BusyGuard<'_> {
+    /// Stamps [`Pulse::Busy`] as of now.
+    pub(crate) fn stamp(&self) {
+        (self.0.0).store(pack(TAG_BUSY, awake_secs()), Ordering::Relaxed);
+    }
+}
 
 impl Drop for BusyGuard<'_> {
     fn drop(&mut self) {

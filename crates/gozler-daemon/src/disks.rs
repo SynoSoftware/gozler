@@ -126,7 +126,7 @@ fn read_all() -> Read {
         };
         for number in numbers {
             let mounts = disks.entry(number).or_default();
-            mounts.extend_from_slice(&volume.mounts);
+            mounts.extend_from_slice(volume.mounts.as_deref().unwrap_or_default());
         }
     }
     Ok(disks

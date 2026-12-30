@@ -153,9 +153,7 @@ pub fn decode_request(frame: &[u8]) -> Result<Decoded, DecodeError> {
 }
 
 /// Whether `want` fails to decode as a [`Want`] and names the variant it
-/// holds; then that name goes on `skipped`, once. The writes want goes as
-/// `--writes`, the option that asks for it, because the name `Writes` is
-/// also the name of the query test, which [`typed_parts`] would expand.
+/// holds; then that name goes on `skipped`, once.
 fn skip_want(want: &Value, skipped: &mut Vec<String>) -> bool {
     let Some(name) = Some(want)
         .filter(|want| !decodes::<Want>(want))
@@ -163,7 +161,7 @@ fn skip_want(want: &Value, skipped: &mut Vec<String>) -> bool {
     else {
         return false;
     };
-    note(if name == "Writes" { "--writes" } else { name }, skipped);
+    note(name, skipped);
     true
 }
 

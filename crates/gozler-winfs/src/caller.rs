@@ -575,17 +575,12 @@ mod tests {
     }
 
     fn process_token() -> OwnedHandle {
-        owned(
-            open_current_process_token(TOKEN_QUERY | TOKEN_DUPLICATE)
-                .expect("the test's own token opens"),
-        )
+        open_current_process_token(TOKEN_QUERY | TOKEN_DUPLICATE)
+            .expect("the test's own token opens")
     }
 
-    fn token_user(token: HANDLE) -> Sid {
-        let user = token_information(token, TokenUser).expect("the token's user reads");
-        // SAFETY: the buffer starts with a TOKEN_USER whose SID points into
-        // the buffer, which lives here.
-        unsafe { Sid::copy_from((*user.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    fn user_of(token: &OwnedHandle) -> Sid {
+        token_user(token.as_raw_handle()).expect("the token's user reads")
     }
 
     /// An impersonation-level copy of `token`, which a thread can take on to
@@ -793,7 +788,7 @@ mod tests {
     #[test]
     fn may_list_agrees_with_opening_the_folder() {
         let process = process_token();
-        let user = token_user(process.as_raw_handle());
+        let user = user_of(&process);
         let everyone = Sid(Sid::EVERYONE.into());
         let low: Sid = "S-1-16-4096".parse().expect("Low integrity SID");
 
@@ -950,7 +945,7 @@ mod tests {
     /// breaks the identification rule with no error.
     #[test]
     fn pipe_gives_an_identification_token_or_none() {
-        let user = token_user(process_token().as_raw_handle());
+        let user = user_of(&process_token());
         for (case, flags) in [
             (
                 "identification client",
@@ -962,7 +957,7 @@ mod tests {
             let token = pipe_client_token(server.as_handle())
                 .expect("the client's token reads")
                 .unwrap_or_else(|| panic!("{case}: a token"));
-            assert_eq!(token_user(token.handle()), user, "{case}");
+            assert_eq!(user_of(&token.0), user, "{case}");
             assert_eq!(
                 impersonation_level(token.handle()).expect("level reads"),
                 SecurityIdentification,
@@ -984,7 +979,7 @@ mod tests {
     #[test]
     fn enabled_sids_leave_out_deny_only_sids_and_restricted_tokens() {
         let process = process_token();
-        let user = token_user(process.as_raw_handle());
+        let user = user_of(&process);
         let everyone = Sid(Sid::EVERYONE.into());
         let sids_of = |token: &OwnedHandle| {
             ClientToken::identification_copy(token.as_raw_handle())

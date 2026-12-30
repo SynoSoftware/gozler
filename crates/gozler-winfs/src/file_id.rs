@@ -27,14 +27,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ExtendedFileIdType, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_INFO,
     FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdExtdDirectoryInfo, FileIdInfo,
-    GetFileInformationByHandleEx, OPEN_EXISTING, OpenFileById, READ_CONTROL,
+    FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
+    OpenFileById, READ_CONTROL,
 };
 
+use crate::entry::info;
 use crate::error::{WinError, last_error};
 use crate::ioctl::{
-    FSCTL_GET_REPARSE_POINT, FSCTL_READ_FILE_USN_DATA, ReadFileUsnData, ioctl_in_bytes,
-    ioctl_out_bytes,
+    FSCTL_GET_REPARSE_POINT, FSCTL_READ_FILE_USN_DATA, ReadFileUsnData, control, ioctl_in_bytes,
 };
 use crate::util::to_wide_nul;
 use crate::volume::VolumeHandle;
@@ -52,7 +52,7 @@ const DESCRIPTOR_PARTS: u32 = OWNER_SECURITY_INFORMATION
     | DACL_SECURITY_INFORMATION
     | LABEL_SECURITY_INFORMATION;
 
-/// An open file, folder, volume or event; `CloseHandle` on drop.
+/// An open file, folder, volume or completion port; `CloseHandle` on drop.
 pub(crate) struct FileHandle(pub(crate) HANDLE);
 
 impl FileHandle {
@@ -140,20 +140,7 @@ fn path_file_id(path: &[u16]) -> Result<u128, WinError> {
         return Err(last_error("CreateFileW (path_file_id)"));
     }
     let file = FileHandle(handle);
-    // SAFETY: `info` is a plain struct the call fills, and its size is passed.
-    let info = unsafe {
-        let mut info: FILE_ID_INFO = zeroed();
-        let ok = GetFileInformationByHandleEx(
-            file.as_handle(),
-            FileIdInfo,
-            ptr::from_mut(&mut info).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        );
-        if ok == 0 {
-            return Err(last_error("GetFileInformationByHandleEx (FileIdInfo)"));
-        }
-        info
-    };
+    let info: FILE_ID_INFO = info(file.as_handle())?;
     Ok(u128::from_le_bytes(info.FileId.Identifier))
 }
 
@@ -298,23 +285,8 @@ pub fn read_reparse_point(volume: &VolumeHandle, id: u128) -> Result<Option<Vec<
     };
     // Reading a cloud placeholder's reparse data may invoke its filter.
     // Inspect the tag first and ask only folder links for their data.
-    // SAFETY: the handle is live and the output has the declared size.
-    let tag = unsafe {
-        let mut info: FILE_ATTRIBUTE_TAG_INFO = zeroed();
-        if GetFileInformationByHandleEx(
-            file.as_handle(),
-            FileAttributeTagInfo,
-            ptr::from_mut(&mut info).cast(),
-            size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-        ) == 0
-        {
-            return Err(last_error(
-                "GetFileInformationByHandleEx (FileAttributeTagInfo)",
-            ));
-        }
-        info.ReparseTag
-    };
-    if !matches!(tag, 0xA000_0003 | 0xA000_000C) {
+    let tag: FILE_ATTRIBUTE_TAG_INFO = info(file.as_handle())?;
+    if !matches!(tag.ReparseTag, 0xA000_0003 | 0xA000_000C) {
         return Ok(None);
     }
     reparse_data(file.as_handle())
@@ -325,16 +297,25 @@ pub fn read_reparse_point(volume: &VolumeHandle, id: u128) -> Result<Option<Vec<
 pub(crate) fn reparse_data(file: HANDLE) -> Result<Option<Vec<u8>>, WinError> {
     // MAXIMUM_REPARSE_DATA_BUFFER_SIZE: no reparse point holds more.
     let mut out = vec![0u8; 16 * 1024];
-    match ioctl_out_bytes(file, FSCTL_GET_REPARSE_POINT, &mut out) {
+    // SAFETY: there is no input, and `out` is live for the size passed.
+    let answered = unsafe {
+        control(
+            file,
+            FSCTL_GET_REPARSE_POINT,
+            ptr::null(),
+            0,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+            "DeviceIoControl (FSCTL_GET_REPARSE_POINT)",
+        )
+    };
+    match answered {
         Ok(written) => {
             out.truncate(written as usize);
             Ok(Some(out))
         }
-        Err(ERROR_NOT_A_REPARSE_POINT) => Ok(None),
-        Err(code) => Err(WinError {
-            code,
-            context: "DeviceIoControl (FSCTL_GET_REPARSE_POINT)",
-        }),
+        Err(error) if error.code == ERROR_NOT_A_REPARSE_POINT => Ok(None),
+        Err(error) => Err(error),
     }
 }
 

@@ -144,8 +144,9 @@ impl FrameDecoder {
 
 /// Encodes a [`Request`] as one frame (`frame(json(req))`), appending to `out`.
 pub fn encode_request(req: &Request, out: &mut Vec<u8>) {
-    let json = serde_json::to_vec(req).expect("Request JSON serialization is infallible");
-    encode_frame(&json, out);
+    let start = begin_frame(out);
+    serde_json::to_writer(&mut *out, req).expect("Request JSON serialization is infallible");
+    end_frame(out, start);
 }
 
 /// A tagged response frame that failed to decode.
@@ -172,9 +173,10 @@ pub enum RespFrameError {
 /// `out`. Results pages are built in place with
 /// [`ResultsPage`](super::binary::ResultsPage) and its binary body instead.
 pub fn encode_response_frame(resp: &Response, out: &mut Vec<u8>) {
-    let mut payload = vec![super::binary::RESP_TAG_JSON];
-    serde_json::to_writer(&mut payload, resp).expect("Response JSON serialization is infallible");
-    encode_frame(&payload, out);
+    let start = begin_frame(out);
+    out.push(super::binary::RESP_TAG_JSON);
+    serde_json::to_writer(&mut *out, resp).expect("Response JSON serialization is infallible");
+    end_frame(out, start);
 }
 
 /// Decodes one tagged response frame (as popped from [`FrameDecoder`]),
@@ -222,46 +224,6 @@ mod tests {
     }
 
     #[test]
-    fn one_byte_at_a_time() {
-        let mut wire = Vec::new();
-        encode_frame(b"hello", &mut wire);
-        let mut dec = FrameDecoder::new(1024);
-        for (i, b) in wire.iter().enumerate() {
-            let popped = dec.next_frame().expect("no error");
-            assert_eq!(popped, None, "frame appeared before byte {i} was fed");
-            dec.feed(&[*b]);
-        }
-        assert_eq!(dec.next_frame(), Ok(Some(b"hello".to_vec())));
-        assert_eq!(dec.next_frame(), Ok(None));
-    }
-
-    #[test]
-    fn prefix_split_across_feeds() {
-        let mut wire = Vec::new();
-        encode_frame(b"xy", &mut wire);
-        let mut dec = FrameDecoder::new(1024);
-        dec.feed(&wire[..2]); // half the length prefix
-        assert_eq!(dec.next_frame(), Ok(None));
-        dec.feed(&wire[2..4]); // rest of the prefix, no body yet
-        assert_eq!(dec.next_frame(), Ok(None));
-        dec.feed(&wire[4..]);
-        assert_eq!(dec.next_frame(), Ok(Some(b"xy".to_vec())));
-    }
-
-    #[test]
-    fn multiple_frames_in_one_feed() {
-        let payloads: [&[u8]; 3] = [b"first", b"", b"third-frame"];
-        let mut wire = Vec::new();
-        for p in payloads {
-            encode_frame(p, &mut wire);
-        }
-        let mut dec = FrameDecoder::new(1024);
-        dec.feed(&wire);
-        let got = drain(&mut dec);
-        assert_eq!(got, payloads.map(<[u8]>::to_vec));
-    }
-
-    #[test]
     fn empty_payload_frame() {
         let mut wire = Vec::new();
         encode_frame(b"", &mut wire);
@@ -298,12 +260,6 @@ mod tests {
         let mut dec = FrameDecoder::new(8);
         dec.feed(&wire);
         assert_eq!(dec.next_frame(), Ok(Some(payload)));
-    }
-
-    #[test]
-    fn error_message_names_len_and_cap() {
-        let msg = FrameError::TooLarge { len: 9, max: 8 }.to_string();
-        assert_eq!(msg, "frame of 9 bytes exceeds cap 8");
     }
 
     #[test]

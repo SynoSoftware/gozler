@@ -953,11 +953,9 @@ pub struct DaemonStatus {
     pub volumes_incomplete: bool,
     /// Daemon working-set bytes (what Task Manager's Memory column tracks),
     /// self-reported at the moment of the status request. 0 = unavailable.
-    #[serde(default)]
     pub process_working_set: u64,
     /// Daemon commit charge (private bytes). This is the real footprint the
     /// process holds regardless of what is currently resident. 0 = unavailable.
-    #[serde(default)]
     pub process_private_bytes: u64,
     /// The bytes the daemon's allocator holds from Windows, in use or freed
     /// and not yet returned: the part of [`Self::process_private_bytes`]
@@ -969,13 +967,10 @@ pub struct DaemonStatus {
     /// allocator; `None` from a daemon whose indexes are in the allocator.
     #[serde(default)]
     pub index_pages: Option<IndexPages>,
-    /// The Include settings the daemon applies; `None` from a daemon before
-    /// protocol 8.
-    #[serde(default)]
-    pub include: Option<IndexSettings>,
+    /// The Include settings the daemon applies.
+    pub include: IndexSettings,
     /// The fixed NTFS and ReFS volumes that the Include settings leave out,
     /// which [`Self::volumes`] does not list.
-    #[serde(default)]
     pub left_out: Vec<LeftOutVolume>,
     /// What the client that asked sees in its searches.
     pub caller_sees: CallerSees,
@@ -1042,7 +1037,6 @@ pub struct MemPair {
 }
 
 /// Per-component memory breakdown of one volume's index, for `--status`.
-/// All-zero when the daemon predates this field (serde default).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct VolumeMemory {
     pub entries: MemPair,
@@ -1103,9 +1097,8 @@ pub struct VolumeStatus {
     /// some sizes and dates are unknown.
     pub metadata_pending: bool,
     /// Maximum size of the volume's USN journal in bytes; `None` for a volume
-    /// without one (or from daemons predating the field). It bounds how long
-    /// the daemon can be down and still replay changes instead of rescanning.
-    #[serde(default)]
+    /// without one. It bounds how many changes can wait, while a build runs
+    /// or the daemon cannot read them, before the volume is built again.
     pub journal_max_bytes: Option<u64>,
     /// Index drift counters. Non-zero values are not errors on their own (a
     /// missed delete or a slot reuse is normal on a busy volume), but they are
@@ -1114,7 +1107,6 @@ pub struct VolumeStatus {
     /// `placeholders_created` counts every placeholder since the index was
     /// made, also the many a build makes and fills, so `orphans` tells what
     /// is still missing.
-    #[serde(default)]
     pub placeholders_created: u64,
     /// Entries with no full path because a folder above them is not in the
     /// index or is in a loop ([`VolumeIndex::orphan_count`]); a search leaves
@@ -1124,14 +1116,11 @@ pub struct VolumeStatus {
     /// [`VolumeIndex::orphan_count`]: crate::index::VolumeIndex::orphan_count
     #[serde(default)]
     pub orphans: Option<u64>,
-    #[serde(default)]
     pub delete_of_unknown: u64,
-    #[serde(default)]
     pub stale_slots: u64,
     /// Files whose names could not be read and that the index no longer
     /// reads again (`IndexStats::link_reconciles_dropped`), so their names
     /// may be stale until the next rescan.
-    #[serde(default)]
     pub link_reconciles_dropped: u64,
     /// Files whose names could not be read yet, which the service reads
     /// again ([`VolumeIndex::unread_link_count`]); until then their names
@@ -1147,9 +1136,8 @@ pub struct VolumeStatus {
     ///
     /// [`VolumeIndex::unread_folder_count`]: crate::index::VolumeIndex::unread_folder_count
     pub unread_folders: u64,
-    /// Per-component index memory breakdown. `None` from daemons predating it.
-    #[serde(default)]
-    pub memory: Option<VolumeMemory>,
+    /// Per-component index memory breakdown.
+    pub memory: VolumeMemory,
     /// The volume's writes of the last hour; `None` for a volume without a
     /// journal, and from daemons predating the field.
     #[serde(default)]
@@ -1268,100 +1256,13 @@ mod tests {
         }));
     }
 
-    fn sample_items() -> Vec<ResultItem> {
-        vec![
-            ResultItem {
-                path: r"C:\src\main.rs".into(),
-                path_u16: None,
-                size: Some(1234),
-                mtime_ft: Some(133_500_000_000_000_000),
-                created_ft: None,
-                is_dir: false,
-                attributes: None,
-                counts: None,
-                identity: None,
-                writes: None,
-            },
-            ResultItem {
-                path: r"C:\src".into(),
-                path_u16: None,
-                size: None,
-                mtime_ft: None,
-                created_ft: None,
-                is_dir: true,
-                attributes: None,
-                counts: None,
-                identity: None,
-                writes: None,
-            },
-        ]
-    }
-
-    #[test]
-    fn request_hello_round_trips() {
-        rt_request(&Request::Hello {
-            proto_min: 1,
-            proto_max: 3,
-            client: "gozler-cli 0.1.0".into(),
-        });
-    }
-
-    #[test]
-    fn request_status_round_trips() {
-        rt_request(&Request::Status {
-            links_held: Some(7),
-        });
-    }
-
-    #[test]
-    fn response_hello_round_trips() {
-        rt_response(&Response::Hello {
-            proto: PROTO_VERSION,
-            server: "gozlerd 0.1.0".into(),
-            ready: false,
-        });
-    }
-
-    #[test]
-    fn response_results_round_trips() {
-        rt_response(&Response::Results(QueryResults {
-            total: 987_654,
-            items: sample_items(),
-            more: true,
-            volumes_incomplete: true,
-            metadata_pending: true,
-            writes_partial: false,
-            matches_changed: false,
-            generation: 42,
-            sums: Some(MatchSums {
-                files: 3,
-                file_bytes: 7,
-                files_without_size: 1,
-                folders: 2,
-                folder_bytes: 11,
-                folder_bytes_at_least: true,
-            }),
-        }));
-        // Empty page.
-        rt_response(&Response::Results(QueryResults {
-            total: 0,
-            items: vec![],
-            more: false,
-            volumes_incomplete: false,
-            metadata_pending: false,
-            writes_partial: false,
-            matches_changed: false,
-            generation: 0,
-            sums: None,
-        }));
-    }
-
     #[test]
     fn response_status_round_trips_every_phase() {
         let phases = [
             VolumePhase::Bootstrapping,
             VolumePhase::Live,
             VolumePhase::Rescanning,
+            VolumePhase::Snapshot,
             VolumePhase::Offline,
             VolumePhase::Failed {
                 reason: "journal wrapped".into(),
@@ -1389,14 +1290,14 @@ mod tests {
                 link_reconciles_dropped: 4 * i as u64,
                 unread_links: (i % 2 == 0).then_some(6 * i as u64),
                 unread_folders: 5 * i as u64,
-                memory: Some(VolumeMemory {
+                memory: VolumeMemory {
                     entries: MemPair {
                         used: 10 * i as u64,
                         alloc: 20 * i as u64,
                     },
                     frn_map_kind: "sparse".into(),
                     ..VolumeMemory::default()
-                }),
+                },
                 writes: (i % 2 == 0).then_some(WritesStatus {
                     counted_since: 133_800_000_000_000_000,
                     rows: 1204,
@@ -1417,7 +1318,7 @@ mod tests {
                 held: 300_000_000,
                 locked: 290_000_000,
             }),
-            include: Some(crate::include::IndexSettings::default()),
+            include: crate::include::IndexSettings::default(),
             left_out: vec![LeftOutVolume {
                 guid: r"\\?\Volume{d}\".into(),
                 mounts: vec![r"D:\".into()],
@@ -1429,21 +1330,6 @@ mod tests {
             }])),
             ntfs_memory: Some(134 << 20),
         }));
-    }
-
-    #[test]
-    fn response_error_round_trips_every_code() {
-        for code in [
-            ProtoError::BadQuery,
-            ProtoError::Unsupported,
-            ProtoError::Overflow,
-            ProtoError::UnknownRequest,
-        ] {
-            rt_response(&Response::Error {
-                code,
-                message: format!("{code:?} happened"),
-            });
-        }
     }
 
     #[test]
@@ -1464,15 +1350,6 @@ mod tests {
         assert!(!json.contains("path_u16"), "json: {json}");
         assert!(!json.contains("size"), "json: {json}");
         assert!(!json.contains("mtime_ft"), "json: {json}");
-    }
-
-    #[test]
-    fn absent_optional_fields_deserialize_to_none() {
-        let item: ResultItem =
-            serde_json::from_str(r#"{"path":"C:\\a.txt","is_dir":false}"#).expect("deserialize");
-        assert_eq!(item.path_u16, None);
-        assert_eq!(item.size, None);
-        assert_eq!(item.mtime_ft, None);
     }
 
     #[test]

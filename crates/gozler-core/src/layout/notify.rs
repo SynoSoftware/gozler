@@ -7,8 +7,7 @@
 //! `NextEntryOffset` is relative to the entry that holds it, and 0 ends the
 //! chain, as in a folder listing.
 
-use super::parse::{LayoutWalkError, follow_offset, read_bytes, read_struct};
-use crate::types::MAX_NAME_UTF16_BYTES;
+use super::parse::{LayoutWalkError, follow_offset, read_name, read_struct, utf16_units};
 use zerocopy::little_endian::U32;
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
@@ -66,32 +65,20 @@ pub fn walk_notify_buffer(buf: &[u8]) -> Result<Vec<Notified>, LayoutWalkError> 
     loop {
         let raw: RawNotify = read_struct(buf, entry_off, "FILE_NOTIFY_INFORMATION")?;
         let name_len = raw.file_name_length.get();
-        if name_len as usize > MAX_NAME_UTF16_BYTES {
-            return Err(LayoutWalkError::NameTooLong {
-                what: "FILE_NOTIFY_INFORMATION.FileName",
-                offset: entry_off,
-                len: name_len,
-                max: MAX_NAME_UTF16_BYTES as u32,
-            });
-        }
-        if !name_len.is_multiple_of(2) {
-            return Err(LayoutWalkError::OddUtf16Length {
-                what: "FILE_NOTIFY_INFORMATION.FileNameLength",
-                offset: entry_off,
-                len: name_len,
-            });
-        }
-        let name_bytes = read_bytes(
+        let name_bytes = read_name(
             buf,
-            entry_off + size_of::<RawNotify>(),
-            name_len as usize,
-            "FILE_NOTIFY_INFORMATION.FileName",
+            entry_off,
+            size_of::<RawNotify>(),
+            name_len,
+            (
+                "FILE_NOTIFY_INFORMATION.FileNameLength",
+                "FILE_NOTIFY_INFORMATION.FileName",
+            ),
         )?;
         if let Some(action) = NotifyAction::of(raw.action.get()) {
-            let (units, _) = name_bytes.as_chunks::<2>();
             changes.push(Notified {
                 action,
-                name: units.iter().map(|&unit| u16::from_le_bytes(unit)).collect(),
+                name: utf16_units(name_bytes),
             });
         }
         let next = raw.next_entry_offset.get();

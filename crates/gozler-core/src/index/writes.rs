@@ -154,7 +154,7 @@ impl Values {
 
 /// How far a table's values may be below the true ones, which a search
 /// reads once: an entry's values are the least each may be, and these give
-/// the most (rule 13).
+/// the most.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Low {
     /// The table counted for less than the hour, so no value has an upper
@@ -188,8 +188,9 @@ impl Low {
 
 /// A write that the size step settles: one for each record of a file with
 /// `USN_REASON_FILE_CREATE` or a data bit, with or without `CLOSE`, and one
-/// for each rename that rule 1 counts. It names its rows by key and file ID,
-/// never by an entry slot, because the settle takes several write holds.
+/// for each rename that replaced another file. It names its rows by key and
+/// file ID, never by an entry slot, because the settle takes several write
+/// holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PendingWrite {
     pub frn: Frn,
@@ -415,7 +416,7 @@ impl Writes {
     }
 
     /// Starts counting a new journal batch: no row is new to it, and the
-    /// lists of rule 1 are empty.
+    /// lists that pair a rename with a delete are empty.
     pub(crate) fn begin_batch(&mut self) {
         self.batch = self.batch.wrapping_add(1);
         self.full = false;
@@ -424,7 +425,7 @@ impl Writes {
     }
 
     /// Counts `rec`, a record that the Include rules keep, whose name has
-    /// the key `name` ([`name_keys`]), by rule 1: adds to `pending` what
+    /// the key `name` ([`name_keys`]): adds to `pending` what
     /// [`Self::add_writes`] and the size step settle for it.
     pub(crate) fn count(
         &mut self,
@@ -498,7 +499,7 @@ impl Writes {
     /// Counts a rename that replaced another file under its name: a write of
     /// the name in the rename's step, and nothing for the folder, because a
     /// rename moves no data. A rename whose record also wrote data counted
-    /// for the name already, and rule 1 counts a record once.
+    /// for the name already, and a record counts once.
     fn count_rename(&mut self, rename: Renamed, pending: &mut Vec<PendingWrite>) {
         if rename.counted {
             return;
@@ -583,12 +584,12 @@ impl Writes {
         }
     }
 
-    /// Adds the bytes of this batch's writes by rule 4, from the size of each
-    /// file: `sizes` answers the size the index holds before this batch's
-    /// size step and the size the step read, `None` for one that is unknown
-    /// or was not read. `pending` is sorted by file ID, each file's values in
-    /// the order of their records. A write whose bytes are unknown adds none
-    /// and marks its rows "at least", never the file's size as a bound.
+    /// Adds the bytes of this batch's writes, from the size of each file:
+    /// `sizes` answers the size the index holds before this batch's size step
+    /// and the size the step read, `None` for one that is unknown or was not
+    /// read. `pending` is sorted by file ID, each file's values in the order
+    /// of their records. A write whose bytes are unknown adds none and marks
+    /// its rows "at least", never the file's size as a bound.
     pub(crate) fn add_sizes(
         &mut self,
         pending: &[PendingWrite],
@@ -919,8 +920,8 @@ impl Writes {
 
     /// The values of entry `idx` of `index` as `seen_by` may read them;
     /// `None` when they are unknown: the table keeps nothing, or `idx` is a
-    /// folder that `seen_by` may not list (rule 11). An entry without a row,
-    /// or whose row counted another file (rule 2), had no write.
+    /// folder that `seen_by` may not list. An entry without a row, or whose
+    /// row counted another file, had no write.
     pub fn of_entry(&self, index: &VolumeIndex, idx: EntryIdx, seen_by: &SeenBy) -> Option<Values> {
         if !self.is_kept() {
             return None;
@@ -939,8 +940,8 @@ impl Writes {
     }
 }
 
-/// Puts `item` at the end of a list of rule 1, dropping its oldest item when
-/// the list is full, so it never grows.
+/// Puts `item` at the end of a list that pairs renames with deletes,
+/// dropping its oldest item when the list is full, so it never grows.
 fn push_within<T>(list: &mut Vec<T>, item: T) {
     if list.len() == PAIRS {
         list.remove(0);

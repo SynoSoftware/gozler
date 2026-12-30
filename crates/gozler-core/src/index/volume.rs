@@ -31,8 +31,8 @@ use super::repeats::RepeatEvents;
 use super::settle::{Batch, SharedIndex};
 use super::store::{
     Alloc, ChangeMark, ChangeTime, CompactedNames, ComponentBytes, Counts, EntryFlags, EntryTable,
-    FrnMap, Grow, IdWidth, LinkTargets, MTIME_UNKNOWN, NameId, NamePair, NameRanks, NameStore,
-    Pages, SIZE_UNKNOWN, TargetRef, moved, shrink_vec,
+    FrnMap, IdWidth, LinkTargets, MTIME_UNKNOWN, NameId, NamePair, NameRanks, NameStore, Pages,
+    SIZE_UNKNOWN, TargetRef, moved, shrink_vec,
 };
 use super::writes::{PendingWrite, Writes};
 use crate::alarm::Watched;
@@ -270,11 +270,7 @@ pub struct Room {
     /// placeholder for its folder.
     entries: usize,
     names: usize,
-    /// The names' bytes.
-    name_bytes: usize,
     folders: usize,
-    /// The highest record number among the records' files and folders.
-    highest: u64,
 }
 
 impl Room {
@@ -285,7 +281,7 @@ impl Room {
         for rec in records {
             let adds = rec.reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME) != 0;
             if adds && rec.reason & USN_REASON_FILE_DELETE == 0 {
-                room.add(rec.frn, rec.parent_frn, &rec.name, rec.is_dir());
+                room.add(rec.is_dir());
             }
         }
         room
@@ -296,101 +292,47 @@ impl Room {
     pub fn of_listed<'a>(files: impl IntoIterator<Item = &'a LayoutFile>) -> Room {
         let mut room = Room::default();
         for file in files {
-            if let Some(name) = file.names.first() {
-                room.add(file.frn, name.parent_frn, &name.name, file.is_dir());
+            if !file.names.is_empty() {
+                room.add(file.is_dir());
             }
         }
         room
     }
 
-    fn add(&mut self, frn: Frn, folder: Frn, name: &[u8], is_dir: bool) {
+    /// Counts one name, of a folder when `is_dir`.
+    fn add(&mut self, is_dir: bool) {
         if self.entries == 0 {
             // The one name every placeholder shares.
             self.names += 1;
-            self.name_bytes += PLACEHOLDER_NAME.len();
         }
         self.entries += 2;
         self.names += 1;
-        self.name_bytes += name.len();
         self.folders += usize::from(is_dir);
-        self.highest = self
-            .highest
-            .max(frn.record_number())
-            .max(folder.record_number());
     }
 }
 
-/// Grows each buffer of `index` that lacks the room `room` counts, one
-/// buffer at a time through [`SharedIndex::replace`]: each copy is made while
-/// searches keep reading, and only its swap holds the exclusive lock. The
-/// batch applied next then finds the room. What `room` did not count, the
-/// batch still grows in place, under the lock.
-///
-/// In [`Pages`] whose buffers grow in place, a buffer needs no copy, so only
-/// the hash tables, which grow by a rehash into a new table, are grown here.
+/// Grows each hash table of `index` that lacks the room `room` counts, one
+/// at a time through [`SharedIndex::replace`]: a hash table grows by a rehash
+/// into a new table, which is built while searches keep reading, and only
+/// its swap holds the exclusive lock. The batch applied next then finds the
+/// room. What `room` did not count, and every column, the batch grows under
+/// the lock, where a column of gozlerd's [`Pages`] grows in place.
 pub fn make_room(index: &impl SharedIndex, room: &Room) {
     if room.entries == 0 {
         return;
     }
-    let in_place = index.read(|i| i.pages.grows_in_place());
-    let names = Part {
-        index,
-        part: |i| &i.names,
-        part_mut: |i| &mut i.names,
-    };
-    if !in_place {
-        NameStore::grow_buffers(&names, room.names, room.name_bytes);
-    }
-    NameStore::grow_intern_table(&names, room.names);
-    let entries = Part {
-        index,
-        part: |i| &i.entries,
-        part_mut: |i| &mut i.entries,
-    };
-    if !in_place {
-        EntryTable::grow_buffers(&entries, room.entries, room.folders);
-    }
-    let whole = Part {
-        index,
-        part: |i| i,
-        part_mut: |i| i,
-    };
-    whole.buffer(
-        |i| match &i.by_frn {
-            FrnMap::Dense(_) if in_place => None,
-            map => map.grown(room.entries, room.highest, &i.entries),
-        },
-        |i| &mut i.by_frn,
+    index.replace(
+        |i| i.names.grown_intern_table(room.names),
+        |i, grown| i.names.install_intern_table(grown),
     );
-    whole.buffer(
+    index.replace(
+        |i| i.by_frn.grown(room.entries, &i.entries),
+        |i, grown| std::mem::replace(&mut i.by_frn, grown),
+    );
+    index.replace(
         |i| i.grown_scope_index(room.folders),
-        |i| &mut i.dir_children,
+        |i, grown| std::mem::replace(&mut i.dir_children, grown),
     );
-}
-
-/// One part of the index, `S`, reached through the lock of `index`, so its
-/// owner can list its buffers for [`make_room`] without knowing the lock.
-struct Part<'a, I, S> {
-    index: &'a I,
-    part: fn(&VolumeIndex) -> &S,
-    part_mut: fn(&mut VolumeIndex) -> &mut S,
-}
-
-impl<I: SharedIndex, S> Grow<S> for Part<'_, I, S> {
-    fn buffer<B>(
-        &self,
-        grown: impl FnOnce(&S) -> Option<B>,
-        get_mut: impl FnOnce(&mut S) -> &mut B,
-    ) {
-        let (part, part_mut) = (self.part, self.part_mut);
-        self.index.replace(
-            |index| grown(part(index)),
-            |index, mut new| {
-                std::mem::swap(get_mut(part_mut(index)), &mut new);
-                new
-            },
-        );
-    }
 }
 
 /// The chain-head entry for `frn` in `entries`, if present and not stale;
@@ -727,37 +669,23 @@ impl VolumeIndex {
         self.set_attributes(rec.frn, rec.attributes);
     }
 
-    /// Applies FILE_LAYOUT enrichment: sets size/mtime and attributes and
-    /// reconciles the file's hard-link names (dropping 8.3 DOS-only aliases).
-    pub fn enrich(&mut self, file: &LayoutFile) {
-        let is_dir = file.is_dir();
-
+    /// Applies FILE_LAYOUT enrichment to an entry the index holds: sets
+    /// size/mtime and attributes and adds the hard-link names it lacks
+    /// (dropping 8.3 DOS-only aliases). A file that gave no usable name has
+    /// no entry and is left out.
+    fn enrich(&mut self, file: &LayoutFile) {
+        if self.head_of(file.frn).is_none() {
+            return;
+        }
         // Enrichment is ADD-ONLY: it never tombstones or replaces an existing
         // entry. This is critical: the entry may be a directory that already
         // has children pointing at its EntryIdx, and tombstone + realloc here
         // would orphan those children under a reused slot.
-        if self.head_of(file.frn).is_none() {
-            // No entry of this FRN exists, so nothing of it is orphaned:
-            // build the chain from LAYOUT.
-            let desired: Vec<LinkTarget> = file
-                .names
-                .iter()
-                .filter(|n| !n.dos_only)
-                .map(|n| LinkTarget {
-                    parent: self.resolve_or_placeholder_parent(n.parent_frn),
-                    name: n.name.clone(),
-                })
-                .collect();
-            if desired.is_empty() {
-                return;
-            }
-            self.set_chain_links(file.frn, is_dir, &desired);
-        }
-
+        //
         // Add hard-link names ENUM did not report (files only: a directory
         // has exactly one link and its name is authoritative from ENUM/the
         // journal, so we never touch it here).
-        if !is_dir {
+        if !file.is_dir() {
             for n in file.names.iter().filter(|n| !n.dos_only) {
                 let parent_idx = self.resolve_or_placeholder_parent(n.parent_frn);
                 if !self.chain_has_link(file.frn, parent_idx, &n.name) {
@@ -778,7 +706,7 @@ impl VolumeIndex {
     /// Ingests one FILE_LAYOUT record, the bootstrap's first and usually only
     /// pass: its first name stands in for the ENUM record, which also fills a
     /// folder that an earlier child left as a placeholder, then
-    /// [`Self::enrich`] adds the other hard-link names, the size and the date.
+    /// `enrich` adds the other hard-link names, the size and the date.
     /// An ENUM record ingested later for the same file rewrites a single-name
     /// entry in place and leaves a hard-link chain as it is. The root folder's
     /// own record names itself as its parent, unlike any ENUM record; it only
@@ -1039,8 +967,8 @@ impl VolumeIndex {
         &mut self.alarms
     }
 
-    /// Adds the bytes of `writes` to [`Self::writes`] by rule 4, from the
-    /// size each file has in the index, before the caller stores the size it
+    /// Adds the bytes of `writes` to [`Self::writes`], from the size each
+    /// file has in the index, before the caller stores the size it
     /// `read`. A file in `walked`, sorted, has no size before: a walk of its
     /// folder stored the size it has now, so its bytes are unknown.
     /// [`Self::check_written`] then checks the rows against the limits.
@@ -2480,8 +2408,7 @@ impl VolumeIndex {
     /// entries that already match by (parent, name) so their EntryIdx, and
     /// thus any children pointing at them, survive. Only used by
     /// [`Self::reconcile_links`] (live `HARD_LINK_CHANGE`, always a file, which
-    /// has no children) and by the ENUM-missed branch of [`Self::enrich`]
-    /// (nothing exists yet to orphan).
+    /// has no children).
     fn set_chain_links(&mut self, frn: Frn, is_dir: bool, desired: &[LinkTarget]) {
         // Collect the current chain if it is really this FRN's; a chain of the
         // record's previous tenant is reclaimed before the map is overwritten.
@@ -2639,6 +2566,18 @@ impl VolumeIndex {
             repeats: self.repeats.memory(),
             frn_map_kind: self.by_frn.kind(),
         }
+    }
+
+    /// What each hash table that [`make_room`] grows can hold: a table that
+    /// rehashes changes its figure.
+    #[cfg(test)]
+    pub(crate) fn table_capacities(&self) -> [u64; 3] {
+        let memory = self.memory();
+        [
+            self.names.intern_capacity() as u64,
+            memory.frn_map.allocated,
+            memory.dir_children.allocated,
+        ]
     }
 
     /// Returns growth slack (column growth, hash-map overshoot) to the

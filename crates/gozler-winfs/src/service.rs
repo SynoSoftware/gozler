@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE,
-    ERROR_SERVICE_REQUEST_TIMEOUT,
+    ERROR_MORE_DATA, ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_NOT_ACTIVE, ERROR_SERVICE_REQUEST_TIMEOUT,
 };
 use windows_sys::Win32::System::Services::{
     CloseServiceHandle, ControlService, ENUM_SERVICE_STATUS_PROCESSW, EnumServicesStatusExW,
@@ -18,7 +18,7 @@ use windows_sys::Win32::System::Services::{
     SC_ENUM_PROCESS_INFO, SC_HANDLE, SC_MANAGER_CONNECT, SC_MANAGER_ENUMERATE_SERVICE,
     SERVICE_ACCEPT_STOP, SERVICE_ACTIVE, SERVICE_CONTROL_STOP, SERVICE_DISABLED,
     SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS, SERVICE_STOP,
-    SERVICE_STOPPED, SERVICE_WIN32,
+    SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32,
 };
 
 use crate::error::{WinError, last_error};
@@ -159,7 +159,11 @@ pub fn stop_service(name: &str, wait: Duration) -> Result<(), WinError> {
     // param.
     if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
         let error = last_error("ControlService (stop)");
-        if error.code != ERROR_SERVICE_NOT_ACTIVE {
+        // Windows fills `status` on this refusal too, and a service that is
+        // already stopping needs only the wait.
+        let stopping = error.code == ERROR_SERVICE_CANNOT_ACCEPT_CTRL
+            && status.dwCurrentState == SERVICE_STOP_PENDING;
+        if error.code != ERROR_SERVICE_NOT_ACTIVE && !stopping {
             return Err(error);
         }
     }

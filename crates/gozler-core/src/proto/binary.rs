@@ -193,19 +193,14 @@ pub struct ResultsPage {
 impl ResultsPage {
     /// Starts a page whose header carries these fields; [`Self::finish`]
     /// writes the rest. `rows_left`, the rows still to send, sizes the buffer.
-    pub fn new(generation: u64, metadata_pending: bool, rows_left: usize) -> Self {
-        Self::in_buffer(Vec::new(), generation, metadata_pending, rows_left)
+    pub fn new(metadata_pending: bool, rows_left: usize) -> Self {
+        Self::in_buffer(Vec::new(), metadata_pending, rows_left)
     }
 
     /// [`Self::new`], building the page in `buffer`, whose bytes it drops.
     /// [`Self::finish`] returns the frame in that buffer, so a sender of many
     /// pages can build each page in the buffer of one already sent.
-    pub fn in_buffer(
-        mut buffer: Vec<u8>,
-        generation: u64,
-        metadata_pending: bool,
-        rows_left: usize,
-    ) -> Self {
+    pub fn in_buffer(mut buffer: Vec<u8>, metadata_pending: bool, rows_left: usize) -> Self {
         // ~48 bytes per item covers a typical name and its fields without a
         // regrow mid-page.
         let rows = rows_left.min(PAGE_ROWS as usize);
@@ -218,7 +213,8 @@ impl ResultsPage {
         frame.push(RESP_TAG_RESULTS);
         let total_at = frame.len();
         frame.extend_from_slice(&0u64.to_le_bytes());
-        frame.extend_from_slice(&generation.to_le_bytes());
+        // The generation, which is always 0 and keeps its place in the layout.
+        frame.extend_from_slice(&0u64.to_le_bytes());
         let mut flags = 0u8;
         if metadata_pending {
             flags |= FLAG_METADATA_PENDING;
@@ -455,15 +451,10 @@ pub fn encode_page<V: IndexedVolume>(
     sent: &mut SentFolders,
     buffer: Vec<u8>,
 ) -> (Vec<u8>, bool) {
-    let mut page = ResultsPage::in_buffer(
-        buffer,
-        0, // generation: unused by the CLI, matches the prior wire
-        rows.metadata_pending(),
-        rows.rows_left(),
-    )
-    .with_writes_partial(rows.writes_partial())
-    .with_sums(rows.sums())
-    .with_identities(wants.contains(&Want::Identity));
+    let mut page = ResultsPage::in_buffer(buffer, rows.metadata_pending(), rows.rows_left())
+        .with_writes_partial(rows.writes_partial())
+        .with_sums(rows.sums())
+        .with_identities(wants.contains(&Want::Identity));
     let values = Values::of(wants);
     let more = rows.page(PAGE_ROWS as usize, |row, names| {
         page.push(values.item(row), names, sent)
@@ -495,7 +486,7 @@ pub fn encode_snapshot_page<V: IndexedVolume>(
     buffer: Vec<u8>,
 ) -> Result<(Vec<u8>, bool), ResultSnapshotGone> {
     let sums = rows.sums().filter(|_| wants.contains(&Want::Sums));
-    let mut page = ResultsPage::in_buffer(buffer, 0, rows.metadata_pending(), rows.rows_left())
+    let mut page = ResultsPage::in_buffer(buffer, rows.metadata_pending(), rows.rows_left())
         .with_writes_partial(rows.writes_partial())
         .with_matches_changed(rows.matches_changed())
         .with_sums(sums)
@@ -864,7 +855,12 @@ mod tests {
     fn mixed_items_round_trip() {
         let t = tree();
         let mut sent = SentFolders::default();
-        let mut page = ResultsPage::new(42, true, 3)
+        let writes = ItemWrites {
+            writes: 7,
+            written: 4096,
+            marks: Marks::AT_LEAST,
+        };
+        let mut page = ResultsPage::new(true, 3)
             .with_writes_partial(true)
             .with_matches_changed(true)
             .with_identities(true);
@@ -898,6 +894,7 @@ mod tests {
             PageItem {
                 size: Some(0),
                 mtime: Some(-1),
+                writes: Some(writes),
                 file_id: Frn::ntfs(7, 1),
                 ..item(t.c, "ünïcode 文件.txt".as_bytes())
             },
@@ -956,7 +953,7 @@ mod tests {
                         attributes: None,
                         counts: None,
                         identity: identity(C_VOLUME, Frn::ntfs(7, 1)),
-                        writes: None,
+                        writes: Some(writes),
                     },
                 ],
                 more: true,
@@ -964,7 +961,7 @@ mod tests {
                 metadata_pending: true,
                 writes_partial: true,
                 matches_changed: true,
-                generation: 42,
+                generation: 0,
                 sums: None,
             }]
         );
@@ -977,9 +974,9 @@ mod tests {
     fn a_later_page_names_the_folders_an_earlier_page_sent() {
         let t = tree();
         let mut sent = SentFolders::default();
-        let mut first = ResultsPage::new(0, false, 1);
+        let mut first = ResultsPage::new(false, 1);
         assert!(first.push(item(t.system32, b"a.dll"), &t.names, &mut sent));
-        let mut second = ResultsPage::new(0, false, 1);
+        let mut second = ResultsPage::new(false, 1);
         assert!(second.push(item(t.system32, b"b.dll"), &t.names, &mut sent));
         let end = |more| PageEnd {
             total: 2,
@@ -1003,7 +1000,7 @@ mod tests {
         let mut names = ResultNames::default();
         let root = names.push_folder(None, b"C:");
         let mut sent = SentFolders::default();
-        let mut page = ResultsPage::new(0, false, 1);
+        let mut page = ResultsPage::new(false, 1);
         assert!(page.push(
             PageItem {
                 size: Some(2),
@@ -1063,7 +1060,7 @@ mod tests {
         let mut names = ResultNames::default();
         let root = names.push_root(b"C:", &"v".repeat(MAX_VOLUME_LEN + 1));
         let mut sent = SentFolders::default();
-        let mut page = ResultsPage::new(0, false, 1).with_identities(true);
+        let mut page = ResultsPage::new(false, 1).with_identities(true);
         assert!(page.push(item(root, b"a"), &names, &mut sent));
         let frame = page.finish(last_page(1));
         assert_eq!(
@@ -1083,7 +1080,7 @@ mod tests {
         let mut names = ResultNames::default();
         let root = names.push_folder(None, b"C:");
         let mut sent = SentFolders::default();
-        let mut page = ResultsPage::new(0, false, 1);
+        let mut page = ResultsPage::new(false, 1);
         assert!(page.push(item(root, &name), &names, &mut sent));
         let mut full = b"C:\\".to_vec();
         full.extend_from_slice(&name);
@@ -1115,7 +1112,7 @@ mod tests {
         ) {
             let t = tree();
             let mut sent = SentFolders::default();
-            let mut page = ResultsPage::new(2, false, names.len()).with_identities(true);
+            let mut page = ResultsPage::new(false, names.len()).with_identities(true);
             for name in &names {
                 let full = PageItem {
                     size: Some(3),
@@ -1158,7 +1155,7 @@ mod tests {
         let t = tree();
         let page = |sums: Option<MatchSums>| {
             let mut sent = SentFolders::default();
-            let mut page = ResultsPage::new(0, false, 1).with_sums(sums);
+            let mut page = ResultsPage::new(false, 1).with_sums(sums);
             assert!(page.push(item(t.c, b"a"), &t.names, &mut sent));
             page.finish(last_page(1))
         };
@@ -1174,7 +1171,7 @@ mod tests {
     fn a_gone_row_keeps_its_place_and_carries_nothing() {
         let t = tree();
         let mut sent = SentFolders::default();
-        let mut page = ResultsPage::new(0, false, 3);
+        let mut page = ResultsPage::new(false, 3);
         assert!(page.push(item(t.c, b"a"), &t.names, &mut sent));
         assert!(page.push_gone());
         assert!(page.push(item(t.c, b"c"), &t.names, &mut sent));

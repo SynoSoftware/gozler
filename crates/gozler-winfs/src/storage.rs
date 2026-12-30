@@ -34,7 +34,7 @@ use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use crate::error::{WinError, last_error};
 use crate::file_id::FileHandle;
 use crate::ioctl::{ioctl_in_bytes, ioctl_in_place, ioctl_out};
-use crate::util::text_at;
+use crate::util::{nul, text_at};
 
 /// What a volume's storage says about itself. Each field is `None` when the
 /// storage does not answer its query, as a virtual or remote disk may not.
@@ -70,8 +70,7 @@ struct DiskExtents {
 /// Reads the storage under `volume`, a `\\?\Volume{GUID}` path without a
 /// trailing backslash. Fails only when the volume cannot be opened.
 pub fn volume_storage(volume: &[u16]) -> Result<VolumeStorage, WinError> {
-    let path: Vec<u16> = volume.iter().copied().chain(Some(0)).collect();
-    let handle = open(&path, 0, "CreateFileW (volume_storage)")?;
+    let handle = open(&nul(volume), 0, "CreateFileW (volume_storage)")?;
 
     let seek_penalty = seek_penalty(&handle);
 
@@ -128,8 +127,7 @@ const HOST_ANSWER_BYTES: usize = 4096;
 /// share, which has no such volume. Of a differencing disk, whose files can
 /// lie on several volumes, it is the first that Windows names.
 pub fn host_volume(volume: &[u16]) -> Option<Vec<u16>> {
-    let path: Vec<u16> = volume.iter().copied().chain(Some(0)).collect();
-    let handle = open(&path, 0, "CreateFileW (host_volume)").ok()?;
+    let handle = open(&nul(volume), 0, "CreateFileW (host_volume)").ok()?;
     // `u64`s align it for the pointers in the answer.
     let mut answer = [0u64; HOST_ANSWER_BYTES / size_of::<u64>()];
     let info = answer.as_mut_ptr().cast::<STORAGE_DEPENDENCY_INFO>();

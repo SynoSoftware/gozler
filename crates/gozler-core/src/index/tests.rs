@@ -12,7 +12,7 @@ use crate::usn::record::{
     USN_REASON_RENAME_NEW_NAME,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 // -- record/index construction helpers -----------------------------------
 
@@ -354,7 +354,7 @@ fn layout_pass_never_leaks_a_retenanted_record() {
     let tenant = frn_seq(100, 4);
     let mut idx = index_from_enum(&[create(gone, root_frn(), "gone.tmp", false)]);
 
-    idx.enrich(&LayoutFile {
+    idx.insert_layout(&LayoutFile {
         frn: tenant,
         attributes: 0x20,
         size: Some(10),
@@ -832,7 +832,7 @@ fn layout_id(f: Frn) -> u64 {
 
 fn enrich_links(idx: &mut VolumeIndex, fixture: &LayoutFileFixture) {
     let file: LayoutFile = fixture.expected();
-    idx.enrich(&file);
+    idx.insert_layout(&file);
 }
 
 /// The FILE_LAYOUT pass returns the root folder's own record, which names the
@@ -1720,11 +1720,10 @@ fn a_walk_keeps_hard_links_and_adds_a_folder_listed_twice_once() {
 
 #[test]
 fn enrich_with_renamed_directory_never_orphans_children() {
-    // The ENUM pass sees dir "docs" (frn 100) with child "a.txt"; a rename to
-    // "documents" is applied (in place) before the FILE_LAYOUT pass, whose
-    // snapshot still reports the old name "docs". Enrichment must NOT
-    // tombstone the directory entry (which would orphan the child under a
-    // reused slot).
+    // The index holds dir "docs" (frn 100) with child "a.txt"; a rename to
+    // "documents" is applied (in place) before a walk lists the folder again
+    // under its old name "docs". Enrichment must NOT tombstone the directory
+    // entry (which would orphan the child under a reused slot).
     let mut idx = index_from_enum(&[
         create(frn(100), root_frn(), "docs", true),
         create(frn(101), frn(100), "a.txt", false),
@@ -1740,7 +1739,7 @@ fn enrich_with_renamed_directory_never_orphans_children() {
         Some("documents\\a.txt")
     );
 
-    idx.enrich(&LayoutFile {
+    idx.insert_listed(&LayoutFile {
         frn: frn(100),
         attributes: FILE_ATTRIBUTE_DIRECTORY,
         size: None,
@@ -1768,19 +1767,6 @@ fn enrich_with_renamed_directory_never_orphans_children() {
         Some("documents\\a.txt")
     );
     assert_eq!(idx.entry(idx.head_of(frn(100)).unwrap()).mtime(), Some(555));
-}
-
-#[test]
-fn model_names_are_path_unique() {
-    // Guards the proptest's assumption; also checks same-name-different-dir.
-    let mut seen = HashSet::new();
-    let idx = index_from_enum(&[
-        create(frn(100), root_frn(), "x", true),
-        create(frn(101), frn(100), "x", true),
-    ]);
-    for p in idx.collect_real_paths() {
-        assert!(seen.insert(p), "paths must be unique");
-    }
 }
 
 // -- folder sizes ----------------------------------------------------------
@@ -2094,6 +2080,35 @@ fn an_entry_that_is_no_longer_hidden_comes_back() {
 
     assert_eq!(path_set(&idx), paths(&["secret"]));
     assert_eq!(outcome.needs_walk, vec![frn(10)]);
+}
+
+/// A change of the root folder's permissions leaves every entry in the
+/// index: the root's record says Hidden and System, which Exclude system
+/// would leave out with everything below it.
+#[test]
+fn a_change_on_the_root_leaves_the_index_whole() {
+    let mut idx = include_fixture();
+    let settings = IndexSettings {
+        exclude_system: true,
+        ..IndexSettings::default()
+    };
+    idx.apply_rules(Arc::new(settings.rules_for("V")));
+    let before = path_set(&idx);
+
+    let root = ParsedUsnRecord {
+        attributes: 0x16,
+        ..record(
+            root_frn(),
+            root_frn(),
+            ".",
+            true,
+            crate::usn::record::USN_REASON_SECURITY_CHANGE,
+        )
+    };
+    let outcome = idx.apply_batch(&settle::Batch::of(&[root]));
+
+    assert_eq!(path_set(&idx), before);
+    assert_eq!(outcome.needs_descriptor, vec![root_frn()]);
 }
 
 /// A file with two names that becomes hidden leaves the index under

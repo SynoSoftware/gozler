@@ -9,10 +9,15 @@
 //! mirrors.
 
 use core::ffi::c_void;
+use core::mem::zeroed;
 use core::ptr;
+use std::os::windows::io::AsRawHandle;
 
-use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
-use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, GetLastError, HANDLE};
+use windows_sys::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+
+use crate::error::{WinError, last_error};
+use crate::util::event;
 
 // --- CTL_CODE machinery (winioctl.h) -------------------------------------
 
@@ -226,26 +231,6 @@ pub(crate) fn ioctl_in<In>(handle: HANDLE, control_code: u32, input: &In) -> Res
     }
 }
 
-/// No input, a raw byte output buffer (e.g. `FSCTL_GET_REPARSE_POINT`).
-pub(crate) fn ioctl_out_bytes(
-    handle: HANDLE,
-    control_code: u32,
-    out: &mut [u8],
-) -> Result<u32, u32> {
-    // SAFETY: `out` is a live writable slice of `out.len()` bytes; there is
-    // no input; `handle` is caller-owned.
-    unsafe {
-        device_io_control(
-            handle,
-            control_code,
-            ptr::null(),
-            0,
-            out.as_mut_ptr().cast::<c_void>(),
-            out.len() as u32,
-        )
-    }
-}
-
 /// One byte buffer that holds the input and receives the output, as the
 /// protocol queries of `IOCTL_STORAGE_QUERY_PROPERTY` take it.
 pub(crate) fn ioctl_in_place(
@@ -275,6 +260,48 @@ pub(crate) fn ioctl_out<Out>(handle: HANDLE, control_code: u32, out: &mut Out) -
             ptr::from_mut(out).cast::<c_void>(),
             size_of::<Out>() as u32,
         )
+    }
+}
+
+/// Runs a control code on `handle` and waits for it, whether the handle is
+/// overlapped or not. The event's low bit keeps the completion out of any
+/// completion port that the handle is tied to.
+///
+/// # Safety
+/// As for [`device_io_control`].
+pub(crate) unsafe fn control(
+    handle: HANDLE,
+    code: u32,
+    input: *const c_void,
+    input_len: u32,
+    output: *mut c_void,
+    output_len: u32,
+    context: &'static str,
+) -> Result<u32, WinError> {
+    let event = event()?;
+    // SAFETY: `overlapped` and the caller's buffers outlive the call, which
+    // `GetOverlappedResult` waits for before they go out of scope.
+    unsafe {
+        let mut overlapped: OVERLAPPED = zeroed();
+        overlapped.hEvent = (event.as_raw_handle() as usize | 1) as HANDLE;
+        let mut bytes = 0u32;
+        let ok = DeviceIoControl(
+            handle,
+            code,
+            input,
+            input_len,
+            output,
+            output_len,
+            &mut bytes,
+            &mut overlapped,
+        );
+        if ok == 0 && GetLastError() != ERROR_IO_PENDING {
+            return Err(last_error(context));
+        }
+        if GetOverlappedResult(handle, &overlapped, &mut bytes, 1) == 0 {
+            return Err(last_error(context));
+        }
+        Ok(bytes)
     }
 }
 

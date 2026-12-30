@@ -54,8 +54,9 @@ pub fn mft_records(volume: &VolumeHandle) -> Result<u64, WinError> {
 pub struct VolumeInfo {
     /// `\\?\Volume{GUID}\` with the trailing backslash, exactly as returned.
     pub guid_path: String,
-    /// Mount points, e.g. `["C:\\"]`; may be empty (letterless volume).
-    pub mounts: Vec<String>,
+    /// Mount points, e.g. `["C:\\"]`; empty for a volume that has none, and
+    /// `None` when `GetVolumePathNamesForVolumeNameW` failed.
+    pub mounts: Option<Vec<String>>,
     /// `GetDriveType == DRIVE_FIXED`.
     pub is_fixed: bool,
     /// The filesystem name, such as `"NTFS"`; `None` when
@@ -136,8 +137,8 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
 }
 
 /// Resolves a volume's mount points (drive letters + mounted folders). The API
-/// returns a double-NUL-terminated `MULTI_SZ`; on any failure we return empty.
-fn query_mount_points(guid_ptr: *const u16) -> Vec<String> {
+/// returns a double-NUL-terminated `MULTI_SZ`; `None` when it fails.
+fn query_mount_points(guid_ptr: *const u16) -> Option<Vec<String>> {
     let mut buf = vec![0u16; 260];
     let mut needed: u32 = 0;
     // SAFETY: `guid_ptr` is NUL-terminated; `buf` is writable for its length;
@@ -148,7 +149,7 @@ fn query_mount_points(guid_ptr: *const u16) -> Vec<String> {
     if ok == 0 {
         // SAFETY: GetLastError has no preconditions.
         if unsafe { GetLastError() } != ERROR_MORE_DATA {
-            return Vec::new();
+            return None;
         }
         buf = vec![0u16; needed as usize];
         // SAFETY: as above, with the buffer grown to the required size.
@@ -161,10 +162,10 @@ fn query_mount_points(guid_ptr: *const u16) -> Vec<String> {
             )
         };
         if ok == 0 {
-            return Vec::new();
+            return None;
         }
     }
-    split_multi_sz(&buf)
+    Some(split_multi_sz(&buf))
 }
 
 /// Splits a `MULTI_SZ` (NUL-separated strings, terminated by an empty string).

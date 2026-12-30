@@ -31,12 +31,6 @@ use crate::wtf8;
 use zerocopy::little_endian::{I64, U32, U64};
 use zerocopy::{FromBytes, Immutable, KnownLayout, Unaligned};
 
-/// `QUERY_FILE_LAYOUT_RESTART`: reset the driver's internal enumeration
-/// cursor. The daemon sets this on the first ioctl of each full pass (and
-/// again after `STATUS_END_OF_FILE` to begin a new pass); it is deliberately
-/// not part of [`RECOMMENDED_LAYOUT_FLAGS`].
-pub const QUERY_FILE_LAYOUT_RESTART: u32 = 0x0000_0001;
-
 /// `QUERY_FILE_LAYOUT_INCLUDE_NAMES`: emit a `FILE_LAYOUT_NAME_ENTRY` chain
 /// per file (one entry per hard link, plus the 8.3 short name if distinct).
 pub const QUERY_FILE_LAYOUT_INCLUDE_NAMES: u32 = 0x0000_0002;
@@ -63,8 +57,7 @@ pub const QUERY_FILE_LAYOUT_INCLUDE_STREAMS_WITH_NO_CLUSTERS_ALLOCATED: u32 = 0x
 pub const QUERY_FILE_LAYOUT_SINGLE_INSTANCED: u32 = 0x0000_0001;
 
 /// The `QUERY_FILE_LAYOUT_INPUT.Flags` the daemon should pass so this parser
-/// sees everything it needs (`QUERY_FILE_LAYOUT_RESTART` is the caller's
-/// per-pass concern).
+/// sees everything it needs. `gozler-winfs` adds the flag that starts a pass.
 ///
 /// Why streams are included: file size does not live in
 /// `FILE_LAYOUT_INFO_ENTRY`. Its `BasicInformation` block carries only the
@@ -658,9 +651,15 @@ pub(super) fn read_name<'b>(
     read_bytes(buf, offset + fixed, len as usize, name_field)
 }
 
+/// The UTF-16 units of a name from [`read_name`].
+pub(super) fn utf16_units(name: &[u8]) -> Vec<u16> {
+    let (units, _) = name.as_chunks::<2>();
+    units.iter().map(|&unit| u16::from_le_bytes(unit)).collect()
+}
+
 /// Borrows `need` bytes at `offset`, distinguishing "offset itself is outside
 /// the buffer" from "starts inside but is cut short".
-pub(super) fn read_bytes<'b>(
+fn read_bytes<'b>(
     buf: &'b [u8],
     offset: usize,
     need: usize,
@@ -751,12 +750,6 @@ mod tests {
             INFO_ENTRY_LEGACY_LEN
         );
         assert_eq!(size_of::<RawStreamEntry>(), 48);
-    }
-
-    #[test]
-    fn recommended_flags_cover_names_streams_and_info() {
-        assert_eq!(RECOMMENDED_LAYOUT_FLAGS, 0x36);
-        assert_eq!(RECOMMENDED_LAYOUT_FLAGS & QUERY_FILE_LAYOUT_RESTART, 0);
     }
 
     #[test]

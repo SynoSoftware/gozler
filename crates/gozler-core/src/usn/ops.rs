@@ -133,24 +133,14 @@ mod tests {
         }
     }
 
-    /// A create carries no size or mtime, so it must be stat-dirty as well as an
-    /// upsert.
-    #[test]
-    fn create_emits_upsert_and_stat() {
-        let r = rec(USN_REASON_FILE_CREATE);
-        assert_eq!(
-            ops_for(&r).into_vec(),
-            vec![UsnOp::Upsert, UsnOp::StatDirty]
-        );
-    }
-
     /// Row 4 includes the CREATE bit because a file created and never written
     /// emits CREATE (plus CLOSE) and no DATA_* bit will ever follow.
     #[test]
     fn created_but_never_written_file_is_still_stat_dirty() {
         let r = rec(USN_REASON_FILE_CREATE | USN_REASON_CLOSE);
-        assert!(
-            ops_for(&r).contains(&UsnOp::StatDirty),
+        assert_eq!(
+            ops_for(&r).into_vec(),
+            vec![UsnOp::Upsert, UsnOp::StatDirty],
             "a create with no DATA_* bit must still schedule a stat, or the size stays unknown"
         );
     }

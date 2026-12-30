@@ -6,8 +6,7 @@ use core::ptr;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_UNTRUSTED_MOUNT_POINT, ERROR_WRITE_PROTECT, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    ERROR_UNTRUSTED_MOUNT_POINT, ERROR_WRITE_PROTECT, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CompareStringOrdinal};
 use windows_sys::Win32::Security::{
@@ -30,6 +29,7 @@ use crate::file_id::FileHandle;
 use crate::holders::program_path;
 use crate::links::final_path;
 use crate::pipe_client::random_u128;
+use crate::util::nul;
 
 /// `EnforceRedirectionTrust` of `PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY`.
 const ENFORCE: u32 = 1;
@@ -62,28 +62,24 @@ pub fn refuse_new_links() -> Result<(), WinError> {
 /// permissions.
 pub fn own_new_files() -> Result<(), WinError> {
     let token = open_current_process_token(TOKEN_QUERY | TOKEN_ADJUST_DEFAULT)?;
-    let set = token_user(token).and_then(|user| {
-        let owner = TOKEN_OWNER {
-            Owner: user.as_bytes().as_ptr().cast_mut().cast(),
-        };
-        // SAFETY: `token` is live, and `owner` points at `user`, which lives
-        // until the call has copied it.
-        let set = unsafe {
-            SetTokenInformation(
-                token,
-                TokenOwner,
-                ptr::from_ref(&owner).cast(),
-                size_of::<TOKEN_OWNER>() as u32,
-            )
-        };
-        if set == 0 {
-            return Err(last_error("SetTokenInformation"));
-        }
-        Ok(())
-    });
-    // SAFETY: `token` was opened above and is owned here; closed once.
-    unsafe { CloseHandle(token) };
-    set
+    let user = token_user(token.as_raw_handle())?;
+    let owner = TOKEN_OWNER {
+        Owner: user.as_bytes().as_ptr().cast_mut().cast(),
+    };
+    // SAFETY: `token` is live, and `owner` points at `user`, which lives
+    // until the call has copied it.
+    let set = unsafe {
+        SetTokenInformation(
+            token.as_raw_handle(),
+            TokenOwner,
+            ptr::from_ref(&owner).cast(),
+            size_of::<TOKEN_OWNER>() as u32,
+        )
+    };
+    if set == 0 {
+        return Err(last_error("SetTokenInformation"));
+    }
+    Ok(())
 }
 
 /// Whether the process that made the pipe, whose client end is `pipe`, runs
@@ -132,7 +128,7 @@ unsafe impl Sync for Held {}
 
 impl Held {
     fn open(path: &[u16], access: u32, disposition: u32, flags: u32) -> Result<Held, WinError> {
-        let path: Vec<u16> = path.iter().copied().chain(Some(0)).collect();
+        let path = nul(path);
         // SAFETY: `path` is NUL-terminated and outlives the call; no security
         // attributes and no template are supplied.
         let handle = unsafe {

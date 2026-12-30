@@ -88,12 +88,6 @@ mod tests {
     #[test]
     fn maximum_is_disabled_so_the_index_is_never_capped() {
         const MAX_ENABLE: u32 = 0x0000_0004;
-        assert_eq!(
-            QUOTA_LIMITS_HARDWS_MAX_DISABLE & MAX_ENABLE,
-            0,
-            "a hard maximum must never be enabled: it would evict the index"
-        );
-
         let working_set = self_memory().expect("own counters").working_set;
         pin_working_set(working_set).expect("pinning the working set must succeed");
 

@@ -23,7 +23,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
 };
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_NO_MORE_FILES,
-    ERROR_UNRECOGNIZED_VOLUME, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError,
+    ERROR_UNRECOGNIZED_VOLUME, HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE,
     STATUS_NOT_A_DIRECTORY, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -34,18 +34,19 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
     FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileAttributeTagInfo, FileBasicInfo,
+    FILE_STORAGE_INFO, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileAttributeTagInfo, FileBasicInfo,
     FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo, FileIdExtdDirectoryInfo,
-    FileIdInfo, FileStandardInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
-    VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
+    FileIdInfo, FileStandardInfo, FileStorageInfo, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, OPEN_EXISTING, SYNCHRONIZE,
+    SetFileInformationByHandle, VOLUME_NAME_DOS, VOLUME_NAME_GUID, VOLUME_NAME_NT,
 };
 
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use crate::error::{WinError, last_error};
+use crate::error::{WinError, last_error, status_error};
 use crate::file_id::FileHandle;
 use crate::links::final_path;
+use crate::util::nul;
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
@@ -186,7 +187,7 @@ fn open(path: &[u16], access: Access, reparse: Reparse, share: u32) -> Result<En
         path[1] = u16::from(b'?');
         return nt_open(&At::Path(&path), access, reparse, share);
     }
-    let path: Vec<u16> = path.iter().copied().chain(Some(0)).collect();
+    let path = nul(path);
     // Backup semantics also open folders.
     let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
     if reparse == Reparse::Open {
@@ -272,11 +273,7 @@ fn nt_open(at: &At<'_>, access: Access, reparse: Reparse, share: u32) -> Result<
             continue;
         }
         if status < 0 {
-            return Err(WinError {
-                // SAFETY: a pure status-code translation.
-                code: unsafe { RtlNtStatusToDosError(status) },
-                context: "NtOpenFile",
-            });
+            return Err(status_error(status, "NtOpenFile"));
         }
         return Ok(Entry(FileHandle(handle)));
     }
@@ -303,23 +300,7 @@ impl Entry {
     }
 
     pub fn attribute_tag(&self) -> Result<AttributeTag, WinError> {
-        // SAFETY: `info` is a plain struct the call fills, and its size is
-        // passed.
-        let info = unsafe {
-            let mut info: FILE_ATTRIBUTE_TAG_INFO = zeroed();
-            if GetFileInformationByHandleEx(
-                self.0.as_handle(),
-                FileAttributeTagInfo,
-                ptr::from_mut(&mut info).cast(),
-                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-            ) == 0
-            {
-                return Err(last_error(
-                    "GetFileInformationByHandleEx (FileAttributeTagInfo)",
-                ));
-            }
-            info
-        };
+        let info: FILE_ATTRIBUTE_TAG_INFO = info(self.0.as_handle())?;
         Ok(AttributeTag {
             attributes: info.FileAttributes,
             reparse_tag: info.ReparseTag,
@@ -335,20 +316,7 @@ impl Entry {
     }
 
     pub fn identity(&self) -> Result<FileIdentity, WinError> {
-        // SAFETY: as in `attribute_tag`.
-        let info = unsafe {
-            let mut info: FILE_ID_INFO = zeroed();
-            if GetFileInformationByHandleEx(
-                self.0.as_handle(),
-                FileIdInfo,
-                ptr::from_mut(&mut info).cast(),
-                size_of::<FILE_ID_INFO>() as u32,
-            ) == 0
-            {
-                return Err(last_error("GetFileInformationByHandleEx (FileIdInfo)"));
-            }
-            info
-        };
+        let info: FILE_ID_INFO = info(self.0.as_handle())?;
         Ok(FileIdentity {
             volume_serial: info.VolumeSerialNumber,
             file_id: u128::from_le_bytes(info.FileId.Identifier),
@@ -461,50 +429,20 @@ impl Entry {
 
     /// With the entry's attributes and how many names it has.
     fn basic_standard(&self) -> Result<(EntryStat, u32, u32), WinError> {
-        // SAFETY: as in `attribute_tag`, for each class's struct.
-        unsafe {
-            let mut basic: FILE_BASIC_INFO = zeroed();
-            if GetFileInformationByHandleEx(
-                self.0.as_handle(),
-                FileBasicInfo,
-                ptr::from_mut(&mut basic).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            ) == 0
-            {
-                return Err(last_error("GetFileInformationByHandleEx (FileBasicInfo)"));
-            }
-            let standard = self.standard_info()?;
-            let stat = EntryStat {
-                size: standard.EndOfFile.max(0).unsigned_abs(),
-                created: basic.CreationTime,
-                last_write: basic.LastWriteTime,
-            };
-            Ok((stat, basic.FileAttributes, standard.NumberOfLinks))
-        }
+        let basic: FILE_BASIC_INFO = info(self.0.as_handle())?;
+        let standard: FILE_STANDARD_INFO = info(self.0.as_handle())?;
+        let stat = EntryStat {
+            size: standard.EndOfFile.max(0).unsigned_abs(),
+            created: basic.CreationTime,
+            last_write: basic.LastWriteTime,
+        };
+        Ok((stat, basic.FileAttributes, standard.NumberOfLinks))
     }
 
     /// How many names the file has: more than one with another hard link.
     pub fn link_count(&self) -> Result<u32, WinError> {
-        Ok(self.standard_info()?.NumberOfLinks)
-    }
-
-    fn standard_info(&self) -> Result<FILE_STANDARD_INFO, WinError> {
-        // SAFETY: as in `attribute_tag`, for this class's struct.
-        unsafe {
-            let mut standard: FILE_STANDARD_INFO = zeroed();
-            if GetFileInformationByHandleEx(
-                self.0.as_handle(),
-                FileStandardInfo,
-                ptr::from_mut(&mut standard).cast(),
-                size_of::<FILE_STANDARD_INFO>() as u32,
-            ) == 0
-            {
-                return Err(last_error(
-                    "GetFileInformationByHandleEx (FileStandardInfo)",
-                ));
-            }
-            Ok(standard)
-        }
+        let standard: FILE_STANDARD_INFO = info(self.0.as_handle())?;
+        Ok(standard.NumberOfLinks)
     }
 
     /// The flags of the file system that holds the entry
@@ -591,20 +529,7 @@ impl Entry {
     /// clearing the attribute. The name leaves when the last handle to the
     /// entry closes. A delete that then fails leaves the attribute cleared.
     pub fn delete_classic(&self) -> Result<(), WinError> {
-        // SAFETY: as in `attribute_tag`.
-        let basic = unsafe {
-            let mut info: FILE_BASIC_INFO = zeroed();
-            if GetFileInformationByHandleEx(
-                self.0.as_handle(),
-                FileBasicInfo,
-                ptr::from_mut(&mut info).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            ) == 0
-            {
-                return Err(last_error("GetFileInformationByHandleEx (FileBasicInfo)"));
-            }
-            info
-        };
+        let basic: FILE_BASIC_INFO = info(self.0.as_handle())?;
         if basic.FileAttributes & FILE_ATTRIBUTE_READONLY != 0 {
             let attributes = basic.FileAttributes & !FILE_ATTRIBUTE_READONLY;
             // Zero times leave the times as they are, and zero attributes
@@ -644,6 +569,68 @@ impl Entry {
         }
         Ok(())
     }
+}
+
+/// A structure that [`info`] reads.
+///
+/// # Safety
+///
+/// `CLASS` is the class for which `GetFileInformationByHandleEx` fills this
+/// structure with a valid value.
+pub(crate) unsafe trait FileInfo: Default {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS;
+    /// Names the call in the error.
+    const CONTEXT: &'static str;
+}
+
+// SAFETY: the structure that Microsoft documents for the class.
+unsafe impl FileInfo for FILE_ATTRIBUTE_TAG_INFO {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileAttributeTagInfo;
+    const CONTEXT: &'static str = "GetFileInformationByHandleEx (FileAttributeTagInfo)";
+}
+
+// SAFETY: as above.
+unsafe impl FileInfo for FILE_BASIC_INFO {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileBasicInfo;
+    const CONTEXT: &'static str = "GetFileInformationByHandleEx (FileBasicInfo)";
+}
+
+// SAFETY: as above.
+unsafe impl FileInfo for FILE_ID_INFO {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileIdInfo;
+    const CONTEXT: &'static str = "GetFileInformationByHandleEx (FileIdInfo)";
+}
+
+// SAFETY: as above.
+unsafe impl FileInfo for FILE_STANDARD_INFO {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileStandardInfo;
+    const CONTEXT: &'static str = "GetFileInformationByHandleEx (FileStandardInfo)";
+}
+
+// SAFETY: as above.
+unsafe impl FileInfo for FILE_STORAGE_INFO {
+    const CLASS: FILE_INFO_BY_HANDLE_CLASS = FileStorageInfo;
+    const CONTEXT: &'static str = "GetFileInformationByHandleEx (FileStorageInfo)";
+}
+
+/// What Windows says about the open `file` in the class of `T`.
+#[inline]
+pub(crate) fn info<T: FileInfo>(file: HANDLE) -> Result<T, WinError> {
+    let mut info = T::default();
+    // SAFETY: `info` is live, its size is passed, and the class fills it with
+    // a valid value, as `FileInfo` requires.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file,
+            T::CLASS,
+            ptr::from_mut(&mut info).cast(),
+            size_of::<T>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error(T::CONTEXT));
+    }
+    Ok(info)
 }
 
 #[cfg(test)]

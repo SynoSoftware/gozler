@@ -41,6 +41,8 @@ pub(crate) fn read_rebuild() -> Option<String> {
 pub(crate) struct Include {
     applied: Mutex<Arc<IndexSettings>>,
     left_out: Mutex<Vec<LeftOutVolume>>,
+    /// Also held through each [`Self::reload`], so of two saves at the same
+    /// moment the settings read last are the ones applied.
     rebuild: Mutex<Rebuild>,
     /// Tells the supervisor that [`Self::applied`] changed or a rebuild was
     /// asked for.
@@ -96,6 +98,8 @@ impl Include {
     /// supervisor apply settings that differ from the applied ones and
     /// rebuild for a token it has not seen.
     pub(crate) fn reload(&self) {
+        let mut rebuild = self.rebuild.lock();
+        // Read before `applied` is locked, which each status reply waits for.
         let saved = read_saved();
         let changed = {
             let mut applied = self.applied.lock();
@@ -107,16 +111,13 @@ impl Include {
             changed
         };
         let token = read_rebuild();
-        let asked = {
-            let mut rebuild = self.rebuild.lock();
-            let asked = token.is_some() && token != rebuild.seen;
-            if asked {
-                tracing::info!("a rebuild of the index was asked for");
-                rebuild.seen = token;
-                rebuild.asked = true;
-            }
-            asked
-        };
+        let asked = token.is_some() && token != rebuild.seen;
+        if asked {
+            tracing::info!("a rebuild of the index was asked for");
+            rebuild.seen = token;
+            rebuild.asked = true;
+        }
+        drop(rebuild);
         if changed || asked {
             (self.wake)();
         }

@@ -4,10 +4,9 @@
 
 use core::ffi::c_void;
 use core::ptr;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID,
-};
+use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID};
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, GetTokenInformation, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
     SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY,
@@ -32,15 +31,13 @@ pub fn is_elevated() -> bool {
     // TOKEN_ELEVATION sized correctly; `ret_len` is a live out param.
     let ok = unsafe {
         GetTokenInformation(
-            token,
+            token.as_raw_handle(),
             TokenElevation,
             ptr::from_mut(&mut elevation).cast::<c_void>(),
             size_of::<TOKEN_ELEVATION>() as u32,
             &mut ret_len,
         )
     };
-    // SAFETY: `token` was opened above and is owned here; closed exactly once.
-    unsafe { CloseHandle(token) };
     ok != 0 && elevation.TokenIsElevated != 0
 }
 
@@ -68,24 +65,34 @@ pub fn enable_debug_privilege() -> Result<(), WinError> {
 /// token does not hold.
 fn enable(names: &[&str]) -> Result<(), WinError> {
     let token = open_current_process_token(TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)?;
-    let result = (names.iter()).try_for_each(|name| enable_privilege(token, name));
-    // SAFETY: this function owns the token and closes it once on every outcome.
-    unsafe { CloseHandle(token) };
-    result
+    (names.iter()).try_for_each(|name| enable_privilege(&token, name))
 }
 
-pub(crate) fn open_current_process_token(access: u32) -> Result<HANDLE, WinError> {
+pub(crate) fn open_current_process_token(access: u32) -> Result<OwnedHandle, WinError> {
+    // SAFETY: the pseudo-handle from GetCurrentProcess is always valid and
+    // is never closed.
+    let process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
+    open_process_token(process, access)
+}
+
+/// Opens the token of `process`, whose handle needs
+/// `PROCESS_QUERY_LIMITED_INFORMATION`, with `access`.
+pub(crate) fn open_process_token(
+    process: BorrowedHandle<'_>,
+    access: u32,
+) -> Result<OwnedHandle, WinError> {
     let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: GetCurrentProcess returns a valid pseudo-handle; `token` is a
-    // live out param written on success.
-    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) };
-    if ok == 0 {
+    // SAFETY: `process` is open for the call; `token` is a live out param
+    // written on success.
+    if unsafe { OpenProcessToken(process.as_raw_handle(), access, &mut token) } == 0 {
         return Err(last_error("OpenProcessToken"));
     }
-    Ok(token)
+    // SAFETY: the call succeeded, so `token` is a new handle that nothing
+    // else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
-pub(crate) fn enable_privilege(token: HANDLE, name: &str) -> Result<(), WinError> {
+pub(crate) fn enable_privilege(token: &OwnedHandle, name: &str) -> Result<(), WinError> {
     let wide = to_wide_nul(name);
     let mut luid = LUID {
         LowPart: 0,
@@ -109,7 +116,7 @@ pub(crate) fn enable_privilege(token: HANDLE, name: &str) -> Result<(), WinError
     // exactly one entry; no previous-state buffer is requested.
     let ok = unsafe {
         AdjustTokenPrivileges(
-            token,
+            token.as_raw_handle(),
             0,
             ptr::from_ref(&privileges),
             0,

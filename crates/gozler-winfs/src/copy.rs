@@ -30,10 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use crate::entry::{Access, Entry};
 use crate::error::{WinError, last_error};
 use crate::file_id::FileHandle;
-
-fn nul(path: &[u16]) -> Vec<u16> {
-    path.iter().copied().chain(Some(0)).collect()
-}
+use crate::util::nul;
 
 /// How `CopyFile2` treats the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

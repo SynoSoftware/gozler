@@ -37,28 +37,17 @@ pub(crate) type Buf<T> = allocator_api2::vec::Vec<T, Alloc>;
 #[derive(Clone, Copy)]
 pub struct Pages {
     alloc: Alloc,
-    /// A buffer grows in place, with no copy, so [`super::volume::make_room`]
-    /// makes no copy of it ahead of a batch.
-    in_place: bool,
 }
 
 impl Pages {
-    /// The heap, where a buffer grows by a copy.
-    pub const HEAP: Pages = Pages {
-        alloc: &Global,
-        in_place: false,
-    };
+    /// The heap, where a buffer can grow by a copy.
+    pub const HEAP: Pages = Pages { alloc: &Global };
 
-    /// Memory from `alloc`, whose buffers grow in place.
+    /// Memory from `alloc`, where a buffer has to grow in place: a journal
+    /// batch grows the columns under the write lock, and a copy there would
+    /// stall every search.
     pub const fn growing_in_place(alloc: Alloc) -> Pages {
-        Pages {
-            alloc,
-            in_place: true,
-        }
-    }
-
-    pub(crate) fn grows_in_place(self) -> bool {
-        self.in_place
+        Pages { alloc }
     }
 
     pub(crate) fn buf<T>(self) -> Buf<T> {
@@ -76,14 +65,12 @@ impl Pages {
 
 impl core::fmt::Debug for Pages {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Pages")
-            .field("in_place", &self.in_place)
-            .finish()
+        f.debug_struct("Pages").finish_non_exhaustive()
     }
 }
 
 /// The allocator `buf` takes its memory from, for a buffer made beside it,
-/// such as its grown copy.
+/// such as its shrunk copy.
 fn alloc_of<T>(buf: &Buf<T>) -> Alloc {
     *buf.allocator()
 }
@@ -243,35 +230,19 @@ fn grown_capacity(len: usize, additional: usize) -> usize {
     len + additional.max(len / 64 + 64)
 }
 
-/// Makes room for `additional` more elements in place, to
-/// [`grown_capacity`]. A journal batch normally finds the room made off the
-/// write lock ([`grown_vec`]), so this growth under the lock is the fallback
-/// for a batch that needs more than its [`super::volume::Room`] counted.
+/// Makes room for `additional` more elements, to [`grown_capacity`]. A
+/// journal batch grows its columns here, under the write lock, which is short
+/// because gozlerd's [`Pages`] grow in place.
 pub(crate) fn reserve_step<T>(v: &mut Buf<T>, additional: usize) {
     if v.capacity() - v.len() < additional {
         v.reserve_exact(grown_capacity(v.len(), additional) - v.len());
     }
 }
 
-/// A copy of `v` with room for `additional` more elements, at the capacity
-/// [`reserve_step`] would give it, made while searches keep reading.
-/// `None` when `v` has the room, or when the allocation fails: the batch then
-/// grows `v` in place, as it would without this copy.
-fn grown_vec<T: Copy>(v: &Buf<T>, additional: usize) -> Option<Buf<T>> {
-    if v.capacity() - v.len() >= additional {
-        return None;
-    }
-    let mut grown = Buf::new_in(alloc_of(v));
-    grown
-        .try_reserve_exact(grown_capacity(v.len(), additional))
-        .ok()?;
-    grown.extend_from_slice(v);
-    Some(grown)
-}
-
-/// [`grown_vec`] for a hash map: a new map with room for `additional` more
-/// keys, built at that size and filled from `m`, so the rehash that the map
-/// would do on its next insert runs while searches keep reading.
+/// A new map with room for `additional` more keys, built at that size and
+/// filled from `m`, so the rehash that the map would do on its next insert
+/// runs while searches keep reading. `None` when `m` has the room, or when
+/// the allocation fails: the batch then grows `m` itself.
 pub(crate) fn grown_map<K, V>(m: &FxHashMap<K, V>, additional: usize) -> Option<FxHashMap<K, V>>
 where
     K: Clone + Eq + core::hash::Hash,
@@ -284,20 +255,6 @@ where
     grown.try_reserve(m.len() + additional).ok()?;
     grown.extend(m.iter().map(|(k, v)| (k.clone(), v.clone())));
     Some(grown)
-}
-
-/// Grows the buffers of one part of the index, `S`, one buffer at a time,
-/// for `super::volume::make_room`. A trait, because each owner lists its
-/// buffers of many element types, and a closure cannot be generic over them.
-pub(crate) trait Grow<S> {
-    /// `grown` reads `S` while searches keep reading and returns a larger
-    /// copy of one buffer, or `None` when it has room; the copy then replaces
-    /// the buffer that `get_mut` names, under the exclusive lock.
-    fn buffer<B>(
-        &self,
-        grown: impl FnOnce(&S) -> Option<B>,
-        get_mut: impl FnOnce(&mut S) -> &mut B,
-    );
 }
 
 /// `push` that grows by [`reserve_step`].
@@ -809,28 +766,12 @@ impl NameStore {
         by_bytes.shrink_to_fit(|&id| hash_bytes(raw_bytes_in(pairs, raw, folded, id)));
     }
 
-    /// Makes room through `grow` for `names` new names of `bytes` bytes in
-    /// all, each buffer that lacks it in turn, as [`Self::intern`] would grow
-    /// them: each name with its length in the raw arena and its NUL in the
-    /// folded one. The intern table is [`Self::grow_intern_table`]'s.
-    pub(crate) fn grow_buffers(grow: &impl Grow<Self>, names: usize, bytes: usize) {
-        let raw = bytes + names * RAW_LEN_BYTES;
-        grow.buffer(|s| grown_vec(&s.raw, raw), |s| &mut s.raw);
-        grow.buffer(|s| grown_vec(&s.folded, bytes + names), |s| &mut s.folded);
-        grow.buffer(|s| grown_vec(&s.pairs, names), |s| &mut s.pairs);
-        grow.buffer(|s| grown_vec(&s.refcount, names), |s| &mut s.refcount);
-        grow.buffer(|s| grown_vec(&s.head, names), |s| &mut s.head);
-        grow.buffer(|s| grown_vec(&s.ranks.rank, names), |s| &mut s.ranks.rank);
-    }
-
-    /// Makes room through `grow` for `names` new names in the intern table.
-    pub(crate) fn grow_intern_table(grow: &impl Grow<Self>, names: usize) {
-        grow.buffer(|s| s.grown_intern_table(names), |s| &mut s.by_bytes);
-    }
-
     /// A new intern table with room for `names` more, filled from
     /// `by_bytes`, or `None` when it has the room or the allocation fails.
-    fn grown_intern_table(&self, names: usize) -> Option<hashbrown::HashTable<NameId, Alloc>> {
+    pub(crate) fn grown_intern_table(
+        &self,
+        names: usize,
+    ) -> Option<hashbrown::HashTable<NameId, Alloc>> {
         if self.by_bytes.capacity() - self.by_bytes.len() >= names {
             return None;
         }
@@ -841,6 +782,21 @@ impl NameStore {
             grown.insert_unique(hash(&id), id, hash);
         }
         Some(grown)
+    }
+
+    /// Installs a table of [`Self::grown_intern_table`] and returns the one
+    /// it replaced, for the caller to drop after its lock.
+    pub(crate) fn install_intern_table(
+        &mut self,
+        grown: hashbrown::HashTable<NameId, Alloc>,
+    ) -> hashbrown::HashTable<NameId, Alloc> {
+        core::mem::replace(&mut self.by_bytes, grown)
+    }
+
+    /// How many names the intern table holds before it rehashes.
+    #[cfg(test)]
+    pub(crate) fn intern_capacity(&self) -> usize {
+        self.by_bytes.capacity()
     }
 }
 
@@ -1081,14 +1037,6 @@ impl FrnColumn {
         match self {
             FrnColumn::Narrow(v) => compact_column(v, remap, live, |id| id),
             FrnColumn::Wide(v) => compact_column(v, remap, live, |id| id),
-        }
-    }
-
-    /// [`grown_vec`] of the column, of the same width.
-    fn grown(&self, additional: usize) -> Option<FrnColumn> {
-        match self {
-            FrnColumn::Narrow(v) => grown_vec(v, additional).map(FrnColumn::Narrow),
-            FrnColumn::Wide(v) => grown_vec(v, additional).map(FrnColumn::Wide),
         }
     }
 
@@ -1827,43 +1775,6 @@ impl EntryTable {
         shrink_vec(&mut self.free_folders);
         shrink_vec(&mut self.free);
     }
-
-    /// Makes room through `grow` for `entries` new entries, `folders` of
-    /// them folders, each column that lacks it in turn, as [`Self::alloc`]
-    /// would grow them. A new entry takes a free slot first, and a new
-    /// folder a free row, so only the entries and folders past those need
-    /// room.
-    pub(crate) fn grow_buffers(grow: &impl Grow<Self>, entries: usize, folders: usize) {
-        let slots = |t: &Self| entries.saturating_sub(t.free.len());
-        let rows = |t: &Self| folders.saturating_sub(t.free_folders.len());
-        grow.buffer(|t| t.frn.grown(slots(t)), |t| &mut t.frn);
-        grow.buffer(|t| grown_vec(&t.parent, slots(t)), |t| &mut t.parent);
-        grow.buffer(|t| grown_vec(&t.name_id, slots(t)), |t| &mut t.name_id);
-        grow.buffer(|t| grown_vec(&t.flags, slots(t)), |t| &mut t.flags);
-        grow.buffer(|t| grown_vec(&t.size, slots(t)), |t| &mut t.size);
-        grow.buffer(|t| grown_vec(&t.mtime, slots(t)), |t| &mut t.mtime);
-        grow.buffer(
-            |t| grown_vec(t.created.as_ref()?, slots(t)).map(Some),
-            |t| &mut t.created,
-        );
-        grow.buffer(
-            |t| grown_vec(&t.attributes, slots(t)),
-            |t| &mut t.attributes,
-        );
-        grow.buffer(|t| grown_vec(&t.next_link, slots(t)), |t| &mut t.next_link);
-        grow.buffer(|t| grown_vec(&t.next_same, slots(t)), |t| &mut t.next_same);
-        grow.buffer(|t| grown_vec(&t.prev_same, slots(t)), |t| &mut t.prev_same);
-        grow.buffer(
-            |t| grown_vec(&t.next_child, slots(t)),
-            |t| &mut t.next_child,
-        );
-        grow.buffer(
-            |t| grown_vec(&t.prev_child, slots(t)),
-            |t| &mut t.prev_child,
-        );
-        grow.buffer(|t| grown_vec(&t.folder, slots(t)), |t| &mut t.folder);
-        grow.buffer(|t| grown_vec(&t.folders, rows(t)), |t| &mut t.folders);
-    }
 }
 
 /// How many records past twice its length a dense [`FrnMap`] still grows to
@@ -1973,19 +1884,12 @@ impl FrnMap {
         }
     }
 
-    /// A larger copy of the map, with room for `keys` new keys, the highest
-    /// of record number `highest`, as [`Self::set`] would grow it; `None` when
-    /// the map has the room or the allocation fails. A record number that
-    /// [`Self::set`] would not store densely is left to it.
-    pub(crate) fn grown(&self, keys: usize, highest: u64, entries: &EntryTable) -> Option<FrnMap> {
+    /// A larger copy of the map, with room for `keys` new keys; `None` when
+    /// the map has the room, when the allocation fails, or for a dense map,
+    /// which [`Self::set`] grows in place.
+    pub(crate) fn grown(&self, keys: usize, entries: &EntryTable) -> Option<FrnMap> {
         match self {
-            FrnMap::Dense(v) => {
-                let record = usize::try_from(highest).ok()?;
-                if record < v.len() || !dense_reaches(v, highest) {
-                    return None;
-                }
-                grown_vec(v, record + 1 - v.len()).map(FrnMap::Dense)
-            }
+            FrnMap::Dense(_) => None,
             FrnMap::Sparse(m) => grown_map(m, keys).map(FrnMap::Sparse),
             FrnMap::Wide(m) => {
                 if m.capacity() - m.len() >= keys {

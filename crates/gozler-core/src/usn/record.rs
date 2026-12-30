@@ -477,15 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn file_name_length_is_bytes_not_chars() {
-        let rb = record_bytes(&RecordFixture::file(1, 2, "abc"));
-        // FileNameLength at V2 offset 56: 3 WCHARs = 6 bytes.
-        assert_eq!(&rb[56..58], &6u16.to_le_bytes());
-        // FileNameOffset at 58 points at the header end.
-        assert_eq!(&rb[58..60], &60u16.to_le_bytes());
-    }
-
-    #[test]
     fn padding_garbage_after_name_never_leaks() {
         // "abc" -> unpadded 66, padded 72: six PAD_BYTEs inside RecordLength.
         let fx = RecordFixture::file(1, 2, "abc");

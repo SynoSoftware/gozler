@@ -38,8 +38,8 @@
 //! can block on a slow disk, and a lock held across it would stall every
 //! search on the volume. Each step applies what it read in one short
 //! [`SharedIndex::write`]. Before the batch and the walk's names are applied,
-//! [`make_room`] grows the storage they need while searches keep reading, so
-//! that write does not copy a column.
+//! [`make_room`] grows the hash tables they need while searches keep reading,
+//! so that write does not rehash one.
 
 use std::collections::{HashSet, VecDeque};
 
@@ -52,6 +52,7 @@ use crate::types::Frn;
 use crate::usn::record::{
     FILE_ATTRIBUTE_REPARSE_POINT, ParsedUsnRecord, USN_REASON_CLOSE, USN_REASON_FILE_CREATE,
     USN_REASON_FILE_DELETE, USN_REASON_RENAME_NEW_NAME, USN_REASON_RENAME_OLD_NAME,
+    USN_REASON_REPARSE_POINT_CHANGE,
 };
 use rustc_hash::FxHashMap;
 
@@ -226,6 +227,11 @@ pub struct Settled {
     /// listed in them.
     pub missed_folders: usize,
     pub missed_entries: usize,
+    /// The folders whose reparse data the caller reads for
+    /// [`VolumeIndex::set_folder_link`]: those whose reparse point changed,
+    /// and the reparse points among the folders the index missed and the
+    /// folders listed in them.
+    pub link_folders: Vec<Frn>,
     /// As [`ApplyOutcome::wants_compact`].
     pub wants_compact: bool,
 }
@@ -340,6 +346,15 @@ pub fn settle_batch<R: VolumeReads>(
         anomalies,
         missed_folders: 0,
         missed_entries: 0,
+        link_folders: (batch.records.iter())
+            .filter(|rec| {
+                rec.is_dir()
+                    && (rec.reason & USN_REASON_REPARSE_POINT_CHANGE != 0
+                        || rec.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                            && needs_walk.binary_search(&rec.frn).is_ok())
+            })
+            .map(|rec| rec.frn)
+            .collect(),
         wants_compact: false,
     };
 
@@ -415,13 +430,20 @@ pub fn settle_batch<R: VolumeReads>(
             walked = listed.clone().map(|file| file.frn).collect();
             walked.sort_unstable();
         }
+        let mut link_folders: Vec<Frn> = (listed.clone())
+            .filter(|f| f.is_dir() && f.attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+            .map(|f| f.frn)
+            .collect();
         make_room(index, &Room::of_listed(listed));
         index.write(|i| {
             for event in &events {
                 event.apply(i);
             }
             i.recheck_listed(&needs_walk);
+            // Without those the Include rules leave out.
+            link_folders.retain(|&frn| i.head_of(frn).is_some());
         });
+        settled.link_folders.append(&mut link_folders);
         settled.missed_folders = needs_walk.len();
         settled.missed_entries = entries;
     }
@@ -479,6 +501,8 @@ pub fn settle_batch<R: VolumeReads>(
         return Ok(settled);
     }
 
+    settled.link_folders.sort_unstable();
+    settled.link_folders.dedup();
     settled.wants_compact = wants_compact;
     Ok(settled)
 }
@@ -716,9 +740,8 @@ pub struct OpenSizes(Vec<(writes::PendingWrite, FileStat)>);
 
 impl OpenSizes {
     /// Stores the sizes and dates in one short write, adds the bytes the
-    /// files grew by to the table of writes by rule 4, and checks them
-    /// against `limits` at `time`, a FILETIME. It counts no write: the
-    /// journal counts them.
+    /// files grew by to the table of writes, and checks them against `limits`
+    /// at `time`, a FILETIME. It counts no write: the journal counts them.
     pub fn add(self, index: &impl SharedIndex, limits: &Watched, time: i64) {
         if self.0.is_empty() {
             return;
@@ -778,7 +801,7 @@ mod tests {
     use crate::alarm::Watched;
     use crate::index::volume::{Room, make_room};
     use crate::index::writes::{Writes, Written};
-    use crate::index::{NTFS_ROOT_FRN, VolumeIndex};
+    use crate::index::{IdWidth, NTFS_ROOT_FRN, Pages, VolumeIndex};
     use crate::layout::{LayoutFile, LayoutName};
     use crate::types::Frn;
     use crate::usn::record::{
@@ -1112,6 +1135,32 @@ mod tests {
         assert_eq!(index.unread_folder_count(), 2, "Old and New, once each");
     }
 
+    /// A junction that comes into the index with a folder it missed, or as
+    /// that folder, writes no reparse change, so its target is read only when
+    /// the settle names it. Without it, a path through the junction finds
+    /// nothing until the next rebuild.
+    #[test]
+    fn a_junction_the_index_missed_has_its_target_read() {
+        let (folder, below, moved) = (id(100), id(101), id(102));
+        let index = index_of(&[]);
+        let mut reads = Fake::default();
+        let mut entry = listed(below, folder, "link", true);
+        entry.attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+        reads.listings.insert(folder, Ok(vec![entry]));
+        reads.listings.insert(moved, Ok(vec![]));
+        let mut junction = record(moved, ROOT, "moved", true, USN_REASON_RENAME_NEW_NAME);
+        junction.attributes |= FILE_ATTRIBUTE_REPARSE_POINT;
+        let records = [
+            record(folder, ROOT, "folder", true, USN_REASON_RENAME_NEW_NAME),
+            junction,
+        ];
+
+        let settled =
+            settle_batch(&index, &mut reads, Batch::of(&records), || false).expect("settles");
+
+        assert_eq!(settled.link_folders, [below, moved]);
+    }
+
     /// A missed folder that cannot be listed fails the settle, so the tail
     /// rescans. Treated like a gone folder, its contents would be lost for
     /// good, because the journal records no change to them.
@@ -1320,73 +1369,55 @@ mod tests {
         assert_eq!(counted, (1, Written::AtLeast(5 << 20)));
     }
 
-    /// After `make_room`, the batch grows no buffer under the write lock.
-    /// A buffer missing from an owner's list, or a `Room` that counts too
-    /// little, would grow it here, and the hold would copy it again. The
-    /// batch crosses every capacity: new folders, a parent the index lacks
-    /// (a placeholder), a record number past the dense FRN map's end, and
-    /// the dates created column.
+    /// After `make_room`, the batch rehashes no hash table under the write
+    /// lock. A table that `make_room` leaves out, or a `Room` that counts too
+    /// little, would grow it here, and every search would wait for the
+    /// rehash. The batch crosses the capacity of each table: 1,700 entries
+    /// nearly fill 2,048 buckets, and their 170 folders 256. It holds new
+    /// folders and a parent the index lacks (a placeholder). Narrow IDs give
+    /// the sparse file-ID map and wide ones the wide map.
     #[test]
-    fn a_batch_after_make_room_grows_no_buffer() {
-        let creates: Vec<_> = (100..1_100)
-            .map(|n| (id(n), ROOT, format!("old_{n}"), n % 10 == 0))
-            .collect();
-        let creates: Vec<_> = creates
-            .iter()
-            .map(|(frn, parent, name, is_dir)| (*frn, *parent, name.as_str(), *is_dir))
-            .collect();
-        let index = index_of(&creates);
-        {
-            let mut i = index.borrow_mut();
-            i.keep_created(true);
-            i.optimize_storage();
+    fn a_batch_after_make_room_grows_no_hash_table() {
+        for ids in [IdWidth::Narrow, IdWidth::Wide] {
+            let mut built = VolumeIndex::with_ids(ROOT, ids, Pages::HEAP);
+            for n in 100..1_800 {
+                let name = format!("old_{n}");
+                let folder = n % 10 == 0;
+                built.insert_enum(&record(id(n), ROOT, &name, folder, USN_REASON_FILE_CREATE));
+            }
+            let index = RefCell::new(built);
+            let mut batch: Vec<_> = (2_000..2_400)
+                .map(|n| {
+                    let name = format!("new_{n}");
+                    record(id(n), id(100), &name, n % 4 == 0, USN_REASON_FILE_CREATE)
+                })
+                .collect();
+            let orphan = record(
+                id(9_000),
+                id(8_000),
+                "orphan",
+                false,
+                USN_REASON_FILE_CREATE,
+            );
+            batch.push(orphan);
+            let capacities = || index.borrow().table_capacities();
+            let before = capacities();
+
+            make_room(&index, &Room::of(&batch));
+            let made = capacities();
+            index.borrow_mut().apply_batch(&Batch::of(&batch));
+
+            assert!(
+                made.iter().zip(&before).all(|(made, before)| made > before),
+                "{ids:?}: the batch needs room in every table: {before:?} -> {made:?}"
+            );
+            assert_eq!(capacities(), made, "{ids:?}: a table grew under the lock");
+            let i = index.borrow();
+            assert!(i.name_chains_match_rebuild());
+            assert!(i.child_chains_match_rebuild());
+            assert!(i.dir_index_matches_rebuild());
+            drop(i);
+            assert!(paths(&index).contains(r"old_100\new_2399"));
         }
-        // The accent makes the original-case bytes differ from the folded
-        // ones, so the raw arena needs room too.
-        let mut batch: Vec<_> = (2_000..2_400)
-            .map(|n| {
-                let name = format!("néw_{n}");
-                record(id(n), id(100), &name, n % 4 == 0, USN_REASON_FILE_CREATE)
-            })
-            .collect();
-        let orphan = record(
-            id(9_000),
-            id(8_000),
-            "orphan",
-            false,
-            USN_REASON_FILE_CREATE,
-        );
-        batch.push(orphan);
-        let allocated = |i: &VolumeIndex| {
-            let m = i.memory();
-            [
-                m.entries,
-                m.arena_raw,
-                m.arena_folded,
-                m.frn_map,
-                m.name_tables,
-                m.dir_children,
-            ]
-            .map(|component| component.allocated)
-        };
-        let before = allocated(&index.borrow());
-
-        make_room(&index, &Room::of(&batch));
-        let made = allocated(&index.borrow());
-        index.borrow_mut().apply_batch(&Batch::of(&batch));
-
-        let after = allocated(&index.borrow());
-        assert!(
-            made.iter().zip(&before).all(|(made, before)| made > before),
-            "the batch needs room in every part: {before:?} -> {made:?}"
-        );
-        assert_eq!(after, made, "the batch grew a buffer under the lock");
-        let i = index.borrow();
-        assert_eq!(i.memory().frn_map_kind, "dense");
-        assert!(i.name_chains_match_rebuild());
-        assert!(i.child_chains_match_rebuild());
-        assert!(i.dir_index_matches_rebuild());
-        drop(i);
-        assert!(paths(&index).contains(r"old_100\néw_2399"));
     }
 }

@@ -122,6 +122,13 @@ impl VolumeIndex {
     /// leaves the index when it is still there, as after a rename into a
     /// left-out folder or to a left-out name.
     pub(super) fn screen(&mut self, screening: &mut Screening, rec: &ParsedUsnRecord) -> Screen {
+        let head = self.head_of(rec.frn);
+        // The rules decide what is below the root. Its record names it as its
+        // own parent, with the name `.` and the attributes Hidden and System,
+        // so a verdict on it could empty the index.
+        if head == Some(self.root) {
+            return Screen::Apply;
+        }
         let Screening { rules, buf } = screening;
         let deleted = rec.reason & USN_REASON_FILE_DELETE != 0;
         let place = match self.head_of(rec.parent_frn) {
@@ -145,7 +152,6 @@ impl VolumeIndex {
                 buf,
             )
         });
-        let head = self.head_of(rec.frn);
         if verdict == Verdict::LeftOut {
             if rec.is_dir() {
                 if deleted {

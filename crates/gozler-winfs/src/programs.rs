@@ -3,24 +3,22 @@
 
 use core::ffi::c_void;
 use core::ptr;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_NAME_NORMALIZED, GetFileVersionInfoSizeW, GetFileVersionInfoW, VOLUME_NAME_DOS,
     VerQueryValueW,
 };
 use windows_sys::Win32::System::Threading::{
-    IsProcessCritical, OpenProcessToken, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    IsProcessCritical, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
 };
 
-use crate::caller::{Sid, account_name, token_user};
-use crate::elevation::open_current_process_token;
+use crate::caller::{account_name, token_user};
+use crate::elevation::{open_current_process_token, open_process_token};
 use crate::entry::{Access, Reparse, open_entry};
 use crate::error::{WinError, last_error};
 use crate::holders::program_path;
@@ -150,23 +148,11 @@ fn version_value(version: &[u64], query: &str) -> Option<Vec<u16>> {
 /// The account that `process` runs as, unless it is this process's own.
 fn other_user(process: u32) -> Option<String> {
     let process = open_process(process, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
-    let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: `process` is open, and `token` is a live out param.
-    if unsafe { OpenProcessToken(process.as_raw_handle(), TOKEN_QUERY, &mut token) } == 0 {
-        return None;
-    }
-    let user = close_after(token)?;
-    let own = close_after(open_current_process_token(TOKEN_QUERY).ok()?)?;
+    let token = open_process_token(process.as_handle(), TOKEN_QUERY).ok()?;
+    let own_token = open_current_process_token(TOKEN_QUERY).ok()?;
+    let user = token_user(token.as_raw_handle()).ok()?;
+    let own = token_user(own_token.as_raw_handle()).ok()?;
     (user != own).then(|| account_name(&user)).flatten()
-}
-
-/// The user of `token`, which it closes.
-fn close_after(token: HANDLE) -> Option<Sid> {
-    let user = token_user(token).ok();
-    // SAFETY: the caller hands over a token handle that it opened, and it is
-    // closed exactly once, here.
-    unsafe { CloseHandle(token) };
-    user
 }
 
 /// The exit code of a program that [`end_program`] ends. After File Explorer

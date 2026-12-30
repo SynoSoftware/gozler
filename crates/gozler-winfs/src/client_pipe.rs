@@ -23,10 +23,10 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE};
+use windows_sys::Win32::System::Threading::INFINITE;
 
 use crate::error::{WinError, last_error};
-use crate::util::to_wide_nul;
+use crate::util::{event, to_wide_nul};
 
 /// An open end of a named pipe: a client's, or the one that a [`Listener`]
 /// gives.
@@ -47,16 +47,6 @@ pub struct ClientPipe {
 // the thread that started it exits ends as aborted, which `read` returns as
 // an error; its buffer and OVERLAPPED live in boxes until `Drop` sees it end.
 unsafe impl Send for ClientPipe {}
-
-fn event() -> Result<OwnedHandle, WinError> {
-    // SAFETY: a manual-reset event with no name or security attributes.
-    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-    if event.is_null() {
-        return Err(last_error("CreateEventW"));
-    }
-    // SAFETY: a new handle that nothing else owns.
-    Ok(unsafe { OwnedHandle::from_raw_handle(event) })
-}
 
 /// Whether a failed read or write means that the server closed the pipe.
 fn closed(error: &WinError) -> bool {

@@ -19,7 +19,6 @@ use gozler_core::include::VolumeRules;
 use gozler_core::index::settle::{Batch, OpenFiles, prove_names, read_unread_links, settle_batch};
 use gozler_core::links::{ReparseTarget, parse_reparse_data};
 use gozler_core::types::Frn;
-use gozler_core::usn::ParsedUsnRecord;
 use gozler_core::usn::record::{
     USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND,
     USN_REASON_DATA_OVERWRITE, USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE,
@@ -519,7 +518,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                     for anomaly in &settled.anomalies {
                         tracing::debug!(volume = %state.mount_prefix(), ?anomaly, "index anomaly");
                     }
-                    refresh_folder_links(state, handle, &walk.records, stop);
+                    refresh_folder_links(state, handle, &settled.link_folders, stop);
                     if settled.missed_folders > 0 {
                         tracing::debug!(
                             volume = %state.mount_prefix(),
@@ -693,9 +692,15 @@ fn rescan(
     // The writes count from the cursor: the records before it are never read.
     let since = gozler_winfs::system_time();
 
-    // The rebuild stamps no pulse; `Busy` tells the supervisor that silence
-    // is legitimate.
-    let _busy = pulse.busy_scope();
+    // Asked before each read of the volume. It stamps `Busy`, so the
+    // supervisor cancels a read that hangs, not a build that takes long. A
+    // shutdown ends the build here instead of blocking
+    // `TailHandle::shutdown`'s join for the full read.
+    let busy = pulse.busy_scope();
+    let cancelled = || {
+        busy.stamp();
+        stop.load(Ordering::Relaxed)
+    };
     let building = state.begin_build();
     if building.is_first() {
         tracing::info!(volume = %state.mount_prefix(), "indexing volume");
@@ -703,8 +708,6 @@ fn rescan(
         tracing::warn!(volume = %state.mount_prefix(), ?reason, detail, "rebuilding index");
     }
 
-    // Pass the stop flag so a shutdown arriving mid-rebuild aborts promptly
-    // instead of blocking `TailHandle::shutdown`'s join for the full read.
     let rules = state.rules();
     let mut built = match bootstrap::build_index(
         handle,
@@ -712,7 +715,7 @@ fn rescan(
         state.filesystem,
         &rules,
         &journal,
-        Some(stop),
+        cancelled,
         |progress| building.report(progress),
     ) {
         Ok(Some(built)) => built,
@@ -727,7 +730,7 @@ fn rescan(
 
     // Before the index is shared, so no search sees it without its links.
     let reparse_folders = built.index.reparse_folders();
-    for (frn, target) in read_folder_links(state, handle, &reparse_folders, stop) {
+    for (frn, target) in read_folder_links(state, handle, &reparse_folders, cancelled) {
         if !built.index.set_folder_link(frn, target) {
             tracing::warn!(volume = %state.mount_prefix(), ?frn, "folder link not kept: the volume's link targets are full");
         }
@@ -775,14 +778,15 @@ fn rescan(
 /// Reads where each folder of `frns` leads, from its reparse data. A
 /// reparse point that is no folder link, a folder that is gone, and one
 /// whose data does not read or parse lead nowhere; the last two are logged.
+/// `cancelled` is asked before each folder.
 fn read_folder_links(
     state: &VolumeState,
     handle: &VolumeHandle,
     frns: &[Frn],
-    stop: &AtomicBool,
+    cancelled: impl Fn() -> bool,
 ) -> Vec<(Frn, Option<ReparseTarget>)> {
     frns.iter()
-        .take_while(|_| !stop.load(Ordering::Relaxed))
+        .take_while(|_| !cancelled())
         .map(|&frn| {
             let target = match gozler_winfs::read_reparse_point(handle, frn.0) {
                 Ok(Some(data)) => parse_reparse_data(&data).unwrap_or_else(|error| {
@@ -800,29 +804,22 @@ fn read_folder_links(
         .collect()
 }
 
-/// Renames rebuild their paths from the index; only a reparse change needs
-/// another disk read of the target.
+/// Reads again where each folder of `frns` leads, those a settled batch names
+/// ([`Settled::link_folders`]). A folder that only moved is not one of them:
+/// its path is rebuilt from the index.
+///
+/// [`Settled::link_folders`]: gozler_core::index::settle::Settled::link_folders
 fn refresh_folder_links(
     state: &VolumeState,
     handle: &VolumeHandle,
-    records: &[ParsedUsnRecord],
+    frns: &[Frn],
     stop: &AtomicBool,
 ) {
-    let changed: Vec<Frn> = {
-        let mut changed: Vec<Frn> = records
-            .iter()
-            .filter(|rec| rec.is_dir() && rec.reason & USN_REASON_REPARSE_POINT_CHANGE != 0)
-            .map(|rec| rec.frn)
-            .collect();
-        changed.sort_unstable();
-        changed.dedup();
-        changed
-    };
-    if changed.is_empty() {
+    if frns.is_empty() {
         return;
     }
     // Read without the index lock: each read is a blocking open.
-    let targets = read_folder_links(state, handle, &changed, stop);
+    let targets = read_folder_links(state, handle, frns, || stop.load(Ordering::Relaxed));
     let mut index = state.index_mut();
     for (frn, target) in targets {
         if !index.set_folder_link(frn, target) {

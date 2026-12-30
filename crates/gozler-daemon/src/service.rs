@@ -15,7 +15,7 @@ use std::ffi::OsString;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use gozler_core::proto::SERVICE_NAME;
@@ -32,6 +32,7 @@ use windows_service::service_control_handler::{
 use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
+use crate::supervisor::SUPERVISOR_JOIN_WAIT;
 use crate::{access, run, server};
 
 const DISPLAY_NAME: &str = "Gozler file index";
@@ -44,6 +45,13 @@ const PENDING_HEARTBEAT: Duration = Duration::from_secs(2);
 /// The wait hint of every pending report: two heartbeats, so one late report
 /// never reads as a hang.
 const PENDING_WAIT_HINT: Duration = Duration::from_secs(4);
+
+/// How long `uninstall` waits for the service to stop: the limits of the two
+/// steps of a stop, the pipe server and then the supervisor, with 5 s to
+/// spare.
+const STOPPED_WAIT: Duration = server::STOP_WAIT
+    .saturating_add(SUPERVISOR_JOIN_WAIT)
+    .saturating_add(Duration::from_secs(5));
 
 // Win32 error codes we treat as non-fatal for idempotent install/uninstall.
 const ERROR_SERVICE_EXISTS: i32 = 1073;
@@ -166,15 +174,20 @@ pub(crate) fn uninstall() -> Result<()> {
 
     // Stop first so the record is deleted immediately rather than being marked
     // for deletion until the process exits.
-    if let Ok(status) = service.query_status()
-        && status.current_state != ServiceState::Stopped
-    {
-        let _ = service.stop();
-        wait_for_stopped(&service);
-    }
+    let stopped = match service.query_status() {
+        Ok(status) if status.current_state != ServiceState::Stopped => {
+            let _ = service.stop();
+            wait_for_stopped(&service)
+        }
+        _ => true,
+    };
 
     service.delete().context("deleting the gozler service")?;
-    println!("gozler service stopped and removed.");
+    if stopped {
+        println!("gozler service stopped and removed.");
+    } else {
+        println!("gozler service removed. It is still stopping.");
+    }
     Ok(())
 }
 
@@ -263,13 +276,15 @@ fn start_if_stopped(service: &windows_service::service::Service) -> Result<()> {
     }
 }
 
-/// Polls until the service reports `Stopped` or a short deadline elapses.
-fn wait_for_stopped(service: &windows_service::service::Service) {
-    for _ in 0..50 {
+/// Polls until the service reports `Stopped`, for at most [`STOPPED_WAIT`],
+/// and answers whether it did.
+fn wait_for_stopped(service: &windows_service::service::Service) -> bool {
+    let deadline = Instant::now() + STOPPED_WAIT;
+    loop {
         match service.query_status() {
-            Ok(s) if s.current_state == ServiceState::Stopped => return,
-            Ok(_) => std::thread::sleep(Duration::from_millis(200)),
-            Err(_) => return,
+            Ok(s) if s.current_state == ServiceState::Stopped => return true,
+            Ok(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(200)),
+            _ => return false,
         }
     }
 }

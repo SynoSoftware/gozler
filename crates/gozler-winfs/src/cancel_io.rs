@@ -6,7 +6,9 @@
 //! another thread, making it return `ERROR_OPERATION_ABORTED`, and the
 //! caller's normal retry path takes over.
 
-use windows_sys::Win32::Foundation::{CloseHandle, DUPLICATE_SAME_ACCESS, ERROR_NOT_FOUND, HANDLE};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, ERROR_NOT_FOUND, HANDLE};
 use windows_sys::Win32::System::IO::CancelSynchronousIo;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetCurrentThreadId,
@@ -15,28 +17,12 @@ use windows_sys::Win32::System::Threading::{
 use crate::error::{WinError, last_error};
 
 /// A real (non-pseudo) handle to a thread, held so a supervisor can cancel
-/// that thread's blocked synchronous I/O. Closes the handle on drop.
+/// that thread's blocked synchronous I/O.
 #[derive(Debug)]
 pub struct ThreadIoHandle {
-    handle: HANDLE,
+    handle: OwnedHandle,
     /// The owning thread's id, for log lines.
     pub thread_id: u32,
-}
-
-// SAFETY: a duplicated thread handle is a kernel object reference; using it
-// from another thread (the watchdog) is its entire purpose, and Windows
-// permits handle use across threads.
-unsafe impl Send for ThreadIoHandle {}
-// SAFETY: the only operations are CancelSynchronousIo and CloseHandle-on-drop;
-// both are safe against concurrent use of the same handle value, so shared
-// references across threads are sound.
-unsafe impl Sync for ThreadIoHandle {}
-
-impl Drop for ThreadIoHandle {
-    fn drop(&mut self) {
-        // SAFETY: `handle` is a real handle owned by this struct, closed once.
-        unsafe { CloseHandle(self.handle) };
-    }
 }
 
 /// Duplicates a REAL handle to the CALLING thread (the pseudo-handle from
@@ -46,7 +32,8 @@ pub fn current_thread_io_handle() -> Result<ThreadIoHandle, WinError> {
     // SAFETY: plain FFI; the pseudo-handles are valid by definition, and the
     // out-param is a live stack slot. DUPLICATE_SAME_ACCESS on a
     // GetCurrentThread pseudo-handle yields THREAD_ALL_ACCESS, which covers
-    // the THREAD_TERMINATE right CancelSynchronousIo requires.
+    // the THREAD_TERMINATE right CancelSynchronousIo requires. After a
+    // success `real` is a new handle that nothing else owns.
     unsafe {
         let mut real: HANDLE = core::ptr::null_mut();
         let ok = windows_sys::Win32::Foundation::DuplicateHandle(
@@ -62,7 +49,7 @@ pub fn current_thread_io_handle() -> Result<ThreadIoHandle, WinError> {
             return Err(last_error("DuplicateHandle(GetCurrentThread)"));
         }
         Ok(ThreadIoHandle {
-            handle: real,
+            handle: OwnedHandle::from_raw_handle(real),
             thread_id: GetCurrentThreadId(),
         })
     }
@@ -74,7 +61,7 @@ pub fn current_thread_io_handle() -> Result<ThreadIoHandle, WinError> {
 /// in a cancellable wait (nothing to do, not an error).
 pub fn cancel_synchronous_io(thread: &ThreadIoHandle) -> Result<bool, WinError> {
     // SAFETY: plain FFI on a live duplicated thread handle.
-    if unsafe { CancelSynchronousIo(thread.handle) } != 0 {
+    if unsafe { CancelSynchronousIo(thread.handle.as_raw_handle()) } != 0 {
         return Ok(true);
     }
     let error = last_error("CancelSynchronousIo");
@@ -97,7 +84,7 @@ mod tests {
     /// supervisor performs on a stuck FSCTL_READ_USN_JOURNAL.
     #[test]
     fn cancels_a_blocked_synchronous_read() {
-        use windows_sys::Win32::Foundation::{ERROR_OPERATION_ABORTED, GetLastError};
+        use windows_sys::Win32::Foundation::{CloseHandle, ERROR_OPERATION_ABORTED, GetLastError};
         use windows_sys::Win32::Storage::FileSystem::ReadFile;
         use windows_sys::Win32::System::Pipes::CreatePipe;
 

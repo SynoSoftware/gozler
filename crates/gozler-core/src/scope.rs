@@ -213,7 +213,7 @@ mod tests {
             link_reconciles_dropped: 0,
             unread_links: None,
             unread_folders: 0,
-            memory: None,
+            memory: Default::default(),
             writes: None,
         }
     }

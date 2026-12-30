@@ -1,11 +1,10 @@
 //! Emptying the standby list, so a measured copy reads from the disk and not
 //! from memory. It needs an elevated token.
 
-use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Security::TOKEN_ADJUST_PRIVILEGES;
 
 use crate::elevation::{enable_privilege, open_current_process_token};
-use crate::error::WinError;
+use crate::error::{WinError, status_error};
 
 /// `SYSTEM_INFORMATION_CLASS::SystemMemoryListInformation`.
 const SYSTEM_MEMORY_LIST_INFORMATION: i32 = 80;
@@ -21,10 +20,7 @@ unsafe extern "system" {
 /// any file comes from the disk. Enables `SeProfileSingleProcessPrivilege`.
 pub fn empty_standby_list() -> Result<(), WinError> {
     let token = open_current_process_token(TOKEN_ADJUST_PRIVILEGES)?;
-    let enabled = enable_privilege(token, "SeProfileSingleProcessPrivilege");
-    // SAFETY: `token` is owned here and closed exactly once.
-    unsafe { CloseHandle(token) };
-    enabled?;
+    enable_privilege(&token, "SeProfileSingleProcessPrivilege")?;
     let command = MEMORY_PURGE_STANDBY_LIST;
     // SAFETY: the class takes one 4-byte command, which `command` holds for
     // the call.
@@ -36,10 +32,10 @@ pub fn empty_standby_list() -> Result<(), WinError> {
         )
     };
     if status < 0 {
-        return Err(WinError {
-            code: status as u32,
-            context: "NtSetSystemInformation (purge the standby list)",
-        });
+        return Err(status_error(
+            status,
+            "NtSetSystemInformation (purge the standby list)",
+        ));
     }
     Ok(())
 }

@@ -478,7 +478,6 @@ dependencies = [
  "clap",
  "gozler-core",
  "gozler-winfs",
- "jiff",
  "libmimalloc-sys",
  "mimalloc",
  "parking_lot",

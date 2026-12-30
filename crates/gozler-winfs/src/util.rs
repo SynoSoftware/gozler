@@ -1,12 +1,36 @@
-//! Small UTF-16 <-> Rust string helpers for the Win32 boundary.
+//! Small helpers for the Win32 boundary: UTF-16 <-> Rust strings, and the
+//! event of an overlapped call.
 //!
 //! NTFS names are handled as bytes by `gozler-core`, so lossy decoding here
 //! only touches short, well-formed system strings (volume GUID paths,
 //! filesystem names, mount points).
 
+use core::ptr;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+use windows_sys::Win32::System::Threading::CreateEventW;
+
+use crate::error::{WinError, last_error};
+
+/// A new manual-reset event, not set, for an overlapped call or a signal.
+pub(crate) fn event() -> Result<OwnedHandle, WinError> {
+    // SAFETY: a manual-reset event with no name or security attributes.
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        return Err(last_error("CreateEventW"));
+    }
+    // SAFETY: a new handle that nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event) })
+}
+
 /// Encodes `s` as a NUL-terminated UTF-16 buffer for a `PCWSTR`.
 pub(crate) fn to_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(core::iter::once(0)).collect()
+}
+
+/// `path`, which has no NUL, with the NUL that a `PCWSTR` ends with.
+pub(crate) fn nul(path: &[u16]) -> Vec<u16> {
+    path.iter().copied().chain(Some(0)).collect()
 }
 
 /// Decodes a wide buffer up to its first NUL into a `String` (lossy).

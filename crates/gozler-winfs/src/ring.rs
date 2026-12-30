@@ -12,6 +12,7 @@
 use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
 use core::ptr;
+use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
@@ -23,25 +24,27 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
     FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STORAGE_INFO,
-    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileEndOfFileInfo, FileStorageInfo,
-    FileStreamInfo, GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
-    OPEN_EXISTING, ReOpenFile, ReadFile, SYNCHRONIZE, WriteFile,
+    FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, FileEndOfFileInfo, FileStreamInfo,
+    GetDiskFreeSpaceW, GetFileInformationByHandleEx, GetVolumeInformationByHandleW, OPEN_EXISTING,
+    ReOpenFile, ReadFile, SYNCHRONIZE, WriteFile,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_BASIC_INFO, FileBasicInfo};
 use windows_sys::Win32::System::IO::{
-    CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetOverlappedResult,
-    GetQueuedCompletionStatus, OVERLAPPED, PostQueuedCompletionStatus,
+    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus, OVERLAPPED,
+    PostQueuedCompletionStatus,
 };
 use windows_sys::Win32::System::Ioctl::{
     DUPLICATE_EXTENTS_DATA, FILE_ALLOCATED_RANGE_BUFFER, FILE_SET_SPARSE_BUFFER,
     FSCTL_DUPLICATE_EXTENTS_TO_FILE, FSCTL_QUERY_ALLOCATED_RANGES, FSCTL_SET_SPARSE,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE};
+use windows_sys::Win32::System::Threading::INFINITE;
 
-use crate::entry::Entry;
+use crate::entry::{Entry, info};
 use crate::error::{WinError, last_error};
 use crate::file_id::FileHandle;
+use crate::ioctl::control;
 use crate::pages::{map_pages, unmap_pages};
+use crate::util::{event, from_wide_nul, nul};
 
 /// How the ring opens a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +76,7 @@ fn create(
     disposition: u32,
     flags: u32,
 ) -> Result<Entry, WinError> {
-    let path: Vec<u16> = path.iter().copied().chain(Some(0)).collect();
+    let path = nul(path);
     // SAFETY: `path` is NUL-terminated and outlives the call; no security
     // attributes and no template are supplied.
     let handle = unsafe {
@@ -184,7 +187,7 @@ impl Drop for AlignedBuffer {
 /// The bytes in a cluster of the volume whose root is `root`, such as
 /// `\\?\Volume{...}\`, with its trailing backslash and without a NUL.
 pub fn cluster_size(root: &[u16]) -> Result<u32, WinError> {
-    let root: Vec<u16> = root.iter().copied().chain(Some(0)).collect();
+    let root = nul(root);
     let (mut sectors, mut bytes, mut free, mut total) = (0u32, 0u32, 0u32, 0u32);
     // SAFETY: `root` is NUL-terminated; the out-params are live locals.
     let ok = unsafe {
@@ -212,68 +215,11 @@ pub struct BasicInfo {
     pub attributes: u32,
 }
 
-/// Runs a control code on `handle` and waits for it, whether the handle is
-/// overlapped or not. The event's low bit keeps the completion out of any
-/// completion port that the handle is tied to.
-fn control(
-    handle: HANDLE,
-    code: u32,
-    input: *const c_void,
-    input_len: u32,
-    output: *mut c_void,
-    output_len: u32,
-    context: &'static str,
-) -> Result<u32, WinError> {
-    // SAFETY: a manual-reset event with no name or security attributes.
-    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-    if event.is_null() {
-        return Err(last_error("CreateEventW"));
-    }
-    let event = FileHandle(event);
-    // SAFETY: `overlapped` and the caller's buffers outlive the call, which
-    // `GetOverlappedResult` waits for before they go out of scope.
-    unsafe {
-        let mut overlapped: OVERLAPPED = zeroed();
-        overlapped.hEvent = (event.as_handle() as usize | 1) as HANDLE;
-        let mut bytes = 0u32;
-        let ok = DeviceIoControl(
-            handle,
-            code,
-            input,
-            input_len,
-            output,
-            output_len,
-            &mut bytes,
-            &mut overlapped,
-        );
-        if ok == 0 && GetLastError() != ERROR_IO_PENDING {
-            return Err(last_error(context));
-        }
-        if GetOverlappedResult(handle, &overlapped, &mut bytes, 1) == 0 {
-            return Err(last_error(context));
-        }
-        Ok(bytes)
-    }
-}
-
 impl Entry {
     /// The alignment of an unbuffered read or write: the volume's physical
     /// sector size, or its logical one when that is larger.
     pub fn sector_size(&self) -> Result<u32, WinError> {
-        // SAFETY: as in `attribute_tag`.
-        let info = unsafe {
-            let mut info: FILE_STORAGE_INFO = zeroed();
-            if GetFileInformationByHandleEx(
-                self.0.as_handle(),
-                FileStorageInfo,
-                ptr::from_mut(&mut info).cast(),
-                size_of::<FILE_STORAGE_INFO>() as u32,
-            ) == 0
-            {
-                return Err(last_error("GetFileInformationByHandleEx (FileStorageInfo)"));
-            }
-            info
-        };
+        let info: FILE_STORAGE_INFO = info(self.0.as_handle())?;
         Ok(info
             .PhysicalBytesPerSectorForPerformance
             .max(info.LogicalBytesPerSector))
@@ -300,28 +246,11 @@ impl Entry {
         if ok == 0 {
             return Err(last_error("GetVolumeInformationByHandleW"));
         }
-        let len = name
-            .iter()
-            .position(|&unit| unit == 0)
-            .unwrap_or(name.len());
-        Ok(String::from_utf16_lossy(&name[..len]))
+        Ok(from_wide_nul(&name))
     }
 
     pub fn basic_info(&self) -> Result<BasicInfo, WinError> {
-        // SAFETY: as in `attribute_tag`.
-        let info = unsafe {
-            let mut info: FILE_BASIC_INFO = zeroed();
-            if GetFileInformationByHandleEx(
-                self.0.as_handle(),
-                FileBasicInfo,
-                ptr::from_mut(&mut info).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            ) == 0
-            {
-                return Err(last_error("GetFileInformationByHandleEx (FileBasicInfo)"));
-            }
-            info
-        };
+        let info: FILE_BASIC_INFO = info(self.0.as_handle())?;
         Ok(BasicInfo {
             creation: info.CreationTime,
             last_access: info.LastAccessTime,
@@ -362,12 +291,7 @@ impl Entry {
     /// its length are aligned to the sector size. The event's low bit keeps
     /// the completion out of any completion port that the handle is tied to.
     pub fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, WinError> {
-        // SAFETY: a manual-reset event with no name or security attributes.
-        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
-        if event.is_null() {
-            return Err(last_error("CreateEventW"));
-        }
-        let event = FileHandle(event);
+        let event = event()?;
         let handle = self.0.as_handle();
         // SAFETY: `buf` and `overlapped` outlive the read, which
         // `GetOverlappedResult` waits for before they go out of scope.
@@ -375,7 +299,7 @@ impl Entry {
             let mut overlapped: OVERLAPPED = zeroed();
             overlapped.Anonymous.Anonymous.Offset = offset as u32;
             overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-            overlapped.hEvent = (event.as_handle() as usize | 1) as HANDLE;
+            overlapped.hEvent = (event.as_raw_handle() as usize | 1) as HANDLE;
             let len = buf.len().min(u32::MAX as usize) as u32;
             let ok = ReadFile(
                 handle,
@@ -402,6 +326,15 @@ impl Entry {
             }
             Ok(read as usize)
         }
+    }
+
+    /// Asks Windows to end every read and write in flight on this handle, of
+    /// any thread. Each then fails with `ERROR_OPERATION_ABORTED`, unless it
+    /// ended before.
+    pub fn cancel_io(&self) {
+        // SAFETY: the handle is live, and without an OVERLAPPED the call only
+        // reads the handle.
+        unsafe { CancelIoEx(self.0.as_handle(), ptr::null()) };
     }
 
     /// Writes `bytes` at the start of a file that was just created without
@@ -472,15 +405,18 @@ impl Entry {
     /// Marks the file sparse, or clears the mark (`FSCTL_SET_SPARSE`).
     pub fn set_sparse(&self, sparse: bool) -> Result<(), WinError> {
         let input = FILE_SET_SPARSE_BUFFER { SetSparse: sparse };
-        control(
-            self.0.as_handle(),
-            FSCTL_SET_SPARSE,
-            ptr::from_ref(&input).cast(),
-            size_of::<FILE_SET_SPARSE_BUFFER>() as u32,
-            ptr::null_mut(),
-            0,
-            "FSCTL_SET_SPARSE",
-        )
+        // SAFETY: `input` is live for the size passed; there is no output.
+        unsafe {
+            control(
+                self.0.as_handle(),
+                FSCTL_SET_SPARSE,
+                ptr::from_ref(&input).cast(),
+                size_of::<FILE_SET_SPARSE_BUFFER>() as u32,
+                ptr::null_mut(),
+                0,
+                "FSCTL_SET_SPARSE",
+            )
+        }
         .map(drop)
     }
 
@@ -496,15 +432,19 @@ impl Entry {
                 FileOffset: from as i64,
                 Length: (size - from) as i64,
             };
-            let answered = control(
-                self.0.as_handle(),
-                FSCTL_QUERY_ALLOCATED_RANGES,
-                ptr::from_ref(&query).cast(),
-                size_of::<FILE_ALLOCATED_RANGE_BUFFER>() as u32,
-                page.as_mut_ptr().cast(),
-                size_of_val(&page) as u32,
-                "FSCTL_QUERY_ALLOCATED_RANGES",
-            );
+            // SAFETY: `query` and `page` are live for the sizes passed, and any
+            // bytes are valid for the integers of `page`.
+            let answered = unsafe {
+                control(
+                    self.0.as_handle(),
+                    FSCTL_QUERY_ALLOCATED_RANGES,
+                    ptr::from_ref(&query).cast(),
+                    size_of::<FILE_ALLOCATED_RANGE_BUFFER>() as u32,
+                    page.as_mut_ptr().cast(),
+                    size_of_val(&page) as u32,
+                    "FSCTL_QUERY_ALLOCATED_RANGES",
+                )
+            };
             let (bytes, more) = match answered {
                 Ok(bytes) => (bytes, false),
                 Err(error) if error.code == ERROR_MORE_DATA => (size_of_val(&page) as u32, true),
@@ -537,15 +477,18 @@ impl Entry {
             TargetFileOffset: offset as i64,
             ByteCount: len as i64,
         };
-        control(
-            self.0.as_handle(),
-            FSCTL_DUPLICATE_EXTENTS_TO_FILE,
-            ptr::from_ref(&data).cast(),
-            size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
-            ptr::null_mut(),
-            0,
-            "FSCTL_DUPLICATE_EXTENTS_TO_FILE",
-        )
+        // SAFETY: `data` is live for the size passed; there is no output.
+        unsafe {
+            control(
+                self.0.as_handle(),
+                FSCTL_DUPLICATE_EXTENTS_TO_FILE,
+                ptr::from_ref(&data).cast(),
+                size_of::<DUPLICATE_EXTENTS_DATA>() as u32,
+                ptr::null_mut(),
+                0,
+                "FSCTL_DUPLICATE_EXTENTS_TO_FILE",
+            )
+        }
         .map(drop)
     }
 
@@ -679,6 +622,12 @@ impl<'a> BackupWriter<'a> {
         };
         if ok == 0 {
             return Err(last_error("BackupWrite"));
+        }
+        if written as usize != bytes.len() {
+            return Err(WinError {
+                code: ERROR_WRITE_FAULT,
+                context: "BackupWrite",
+            });
         }
         Ok(())
     }
@@ -935,14 +884,15 @@ impl IoRing {
         }
     }
 
-    /// Writes synchronously to a file opened without `overlapped`.
+    /// Writes synchronously to a file opened without `overlapped`; returns
+    /// the bytes written, which can be fewer than `len`.
     pub fn write_sync(
         &mut self,
         file: &Entry,
         offset: u64,
         at: usize,
         len: usize,
-    ) -> Result<(), WinError> {
+    ) -> Result<usize, WinError> {
         let data = self.range(at, len);
         // SAFETY: as in `read_sync`.
         unsafe {
@@ -960,8 +910,8 @@ impl IoRing {
             {
                 return Err(last_error("WriteFile"));
             }
+            Ok(written as usize)
         }
-        Ok(())
     }
 
     /// Waits up to `timeout_ms` for an operation to end or for a waker;

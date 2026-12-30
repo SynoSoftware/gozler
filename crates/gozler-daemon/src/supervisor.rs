@@ -20,9 +20,10 @@
 //!   read (a spinning-down HDD can pend one `FSCTL_READ_USN_JOURNAL` IRP
 //!   forever), so its I/O is cancelled and the tail's ordinary retry path
 //!   takes over;
-//! - **busy** (a full MFT rebuild) is legitimate silence and is left alone,
-//!   up to a far larger bound of its own, because a rebuild blocks in the
-//!   same kind of syscall and can wedge the same way;
+//! - **busy** (building the index) is left alone while its steps go on. A
+//!   step may take far longer than a journal read, but not without a bound,
+//!   because a build blocks in the same kind of syscall and can wedge the
+//!   same way;
 //! - **retired** means the thread exited (journal permanently lost, rescan
 //!   budget spent, or a panic) and is revived on a bounded budget: the
 //!   volume is reopened by GUID and a fresh tail spawned whose first act is
@@ -68,11 +69,12 @@ const SCAN_INTERVAL: Duration = Duration::from_secs(30);
 /// backoff could be shot mid-nap; a test pins that coupling.
 const BEAT_STALL: Duration = Duration::from_secs(300);
 
-/// How long `Busy` (a full MFT rebuild) may run before it too is presumed
-/// wedged. Rebuilds block in the same synchronous ioctls as journal reads
-/// and can wedge the same way, so exempting them forever would leave a wedge
-/// unrescuable whenever it struck mid-rescan. Generous: a healthy rebuild
-/// takes minutes on a huge slow disk.
+/// How long one step of a build may take before the tail is presumed wedged
+/// too. Builds block in the same synchronous ioctls as journal reads and can
+/// wedge the same way, so exempting them forever would leave a wedge
+/// unrescuable whenever it struck mid-rescan. It bounds the time since the
+/// last `Busy` stamp, not the build, which can take hours on a huge slow
+/// disk. Generous, because the steps that only compute stamp nothing.
 const BUSY_STALL: Duration = Duration::from_secs(30 * 60);
 
 /// Revival attempts a tail gets before the supervisor stops trying. The
@@ -455,11 +457,12 @@ impl Fleet {
     /// Include settings: starts indexing each fixed NTFS and ReFS volume that
     /// is not indexed and that the settings do not leave out, and removes
     /// each indexed volume that is no longer listed or that the settings
-    /// leave out. A volume being removed, or removed after the listing
-    /// began, is not found.
+    /// leave out. A volume that moved to another drive letter or mount folder
+    /// ([`moved`]) is removed and found again under its new one. A volume
+    /// being removed, or removed after the listing began, is not found.
     ///
     /// A listed volume that now classifies differently stays: a filesystem
-    /// query that fails once must not cost a full rebuild.
+    /// or mount query that fails once must not cost a full rebuild.
     fn reconcile(&mut self, enumerated: Vec<VolumeInfo>, taken: Instant) {
         self.removed.retain(|(_, at)| *at > taken);
         let settings = self.include.applied();
@@ -470,12 +473,19 @@ impl Fleet {
             if self.signals.stopping() {
                 return;
             }
-            if !enumerated.iter().any(|e| e.guid_path == indexed.guid) {
+            let Some(listed) = enumerated.iter().find(|e| e.guid_path == indexed.guid) else {
                 self.remove(&indexed.guid, "volume is gone; no longer indexed");
-            } else if settings.rules_for(&indexed.guid).leaves_out_volume() {
+                continue;
+            };
+            if settings.rules_for(&indexed.guid).leaves_out_volume() {
                 self.remove(
                     &indexed.guid,
                     "the Include settings leave the volume out; no longer indexed",
+                );
+            } else if moved(&indexed.mounts, listed.mounts.as_deref()) {
+                self.remove(
+                    &indexed.guid,
+                    "the volume's drive letter or mount folder changed; no longer indexed under the old one",
                 );
             }
         }
@@ -500,7 +510,7 @@ impl Fleet {
                 Ok(_) if rules.leaves_out_volume() => {
                     left_out.push(LeftOutVolume {
                         guid: vol.guid_path.clone(),
-                        mounts: vol.mounts.clone(),
+                        mounts: vol.mounts.clone().unwrap_or_default(),
                     });
                     self.skip(vol, "the Include settings leave it out");
                 }
@@ -508,7 +518,7 @@ impl Fleet {
                     self.skipped.remove(&vol.guid_path);
                     let state = Arc::new(VolumeState::new(
                         vol.guid_path.clone(),
-                        vol.mounts.clone(),
+                        vol.mounts.clone().unwrap_or_default(),
                         filesystem,
                         Arc::new(rules),
                     ));
@@ -814,6 +824,24 @@ impl Fleet {
     }
 }
 
+/// Whether a volume indexed with the mounts `indexed` is to be indexed again,
+/// because its mounts are now `listed`: the mount its paths print with is
+/// gone, or it has a drive letter it did not have. `None`, when Windows did
+/// not give the mounts, says nothing.
+///
+/// Another mount folder that comes or goes costs no rebuild, because a program
+/// can mount a volume in a folder for a moment, and a search reaches it
+/// through the folder link on the volume that holds the folder.
+fn moved(indexed: &[String], listed: Option<&[String]>) -> bool {
+    let Some(listed) = listed else {
+        return false;
+    };
+    // `X:\`; a mount folder is longer.
+    let is_letter = |mount: &str| mount.len() == 3;
+    indexed.first().is_some_and(|first| !listed.contains(first))
+        || (listed.iter()).any(|mount| is_letter(mount) && !indexed.contains(mount))
+}
+
 /// Unregisters removal notifications off the supervision thread:
 /// unregistering waits for the callbacks in flight, and one may be waiting on
 /// this thread to answer it (see [`StopFlag::post`]). Should no thread start,
@@ -930,7 +958,7 @@ const RELEASE_MAX: Duration = PENDING_DRAIN_WAIT
 /// [`Fleet::reconcile`]), so its legitimate worst case is the step under way,
 /// one release, then [`Fleet::stop_all`]: two [`RELEASE_MAX`], here with
 /// 3.5 s to spare, 20 s in all. A test pins the coupling.
-const SUPERVISOR_JOIN_WAIT: Duration = RELEASE_MAX
+pub(crate) const SUPERVISOR_JOIN_WAIT: Duration = RELEASE_MAX
     .saturating_mul(2)
     .saturating_add(Duration::from_millis(3_500));
 
@@ -1527,7 +1555,7 @@ mod tests {
         );
         let listed = |guid: &str, is_fixed, filesystem: Option<&str>| VolumeInfo {
             guid_path: guid.into(),
-            mounts: Vec::new(),
+            mounts: None,
             is_fixed,
             filesystem: filesystem.map(Into::into),
         };
@@ -1545,6 +1573,44 @@ mod tests {
 
         fleet.reconcile(Vec::new(), Instant::now());
         assert!(guids().is_empty(), "a volume that is gone leaves the index");
+    }
+
+    /// Each full path prints with the mount the volume had when it was
+    /// indexed, so a drive that gets another letter must be indexed again, or
+    /// its results open nothing until the service restarts. A listing that
+    /// could not read the mounts, and a mount folder that comes and goes,
+    /// must cost no rebuild.
+    #[test]
+    fn a_volume_with_a_new_drive_letter_is_indexed_again() {
+        let disk = r"\\?\Volume{55555555-0000-0000-0000-000000000000}\";
+        let volumes = Arc::new(VolumeRegistry::default());
+        let mut fleet = Fleet::new(
+            volumes.clone(),
+            Arc::new(Include::new(
+                IndexSettings::default(),
+                None,
+                Box::new(|| {}),
+            )),
+            stop_flag(),
+        );
+        let mut mounts_after = |mounts: Option<&[&str]>| {
+            let listed = VolumeInfo {
+                guid_path: disk.into(),
+                mounts: mounts.map(|mounts| mounts.iter().map(|m| m.to_string()).collect()),
+                is_fixed: true,
+                filesystem: Some("NTFS".into()),
+            };
+            fleet.reconcile(vec![listed], Instant::now());
+            (volumes.current().iter())
+                .map(|v| v.mounts.clone())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(mounts_after(Some(&[r"E:\"])), [[r"E:\"]]);
+        assert_eq!(mounts_after(None), [[r"E:\"]]);
+        assert_eq!(mounts_after(Some(&[r"E:\", r"C:\mnt\"])), [[r"E:\"]]);
+        assert_eq!(mounts_after(Some(&[r"F:\"])), [[r"F:\"]]);
+        assert!(mounts_after(Some(&[])).is_empty());
     }
 
     fn stop_flag() -> Arc<StopFlag> {
@@ -1571,7 +1637,7 @@ mod tests {
         );
         let listing = vec![VolumeInfo {
             guid_path: disk.into(),
-            mounts: vec![r"X:\".into()],
+            mounts: Some(vec![r"X:\".into()]),
             is_fixed: true,
             filesystem: Some("NTFS".into()),
         }];
@@ -1630,7 +1696,7 @@ mod tests {
         );
         fleet.enumerated = vec![VolumeInfo {
             guid_path: snapshot.into(),
-            mounts: vec![r"S:\".into()],
+            mounts: Some(vec![r"S:\".into()]),
             is_fixed: true,
             filesystem: Some("NTFS".into()),
         }];

@@ -123,7 +123,8 @@ pub(crate) struct Indexed {
     pub metadata_pending: bool,
     /// Maximum size of the volume's USN journal as of the build, `None`
     /// without a journal. Surfaced by `--status` because the journal's size
-    /// bounds how long a downtime can be replayed instead of rescanned.
+    /// bounds how many changes can wait, while a build runs or the tail is
+    /// held up, before the volume is built again.
     pub journal_max_bytes: Option<u64>,
     /// A finished build made this index, so the volume's next build is a
     /// rebuild. Only the empty index of a volume never indexed lacks it.
@@ -336,14 +337,6 @@ impl VolumeState {
     /// The Include rules that a build of the volume applies.
     pub(crate) fn rules(&self) -> Arc<VolumeRules> {
         self.rules.lock().rules.clone()
-    }
-
-    /// Whether the index leaves out no entry of the volume for the Include
-    /// settings. New rules that it does not apply yet may keep an entry that
-    /// it left out, so until then the answer is no.
-    pub(crate) fn keeps_everything(&self) -> bool {
-        let slot = self.rules.lock();
-        slot.next != Owed::Rules && slot.rules.keeps_everything()
     }
 
     /// Gives the volume new Include rules, which its tail applies at its next

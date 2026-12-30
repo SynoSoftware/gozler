@@ -199,26 +199,30 @@ impl IndexSettings {
         choices
     }
 
+    /// The choice of the volume whose GUID path is `volume`. A volume without
+    /// one gets the check box that [`Self::include_new_drives`] gives it now,
+    /// so the drive keeps it when the person turns that off.
+    fn drive_mut(&mut self, volume: &str) -> &mut DriveChoice {
+        let at = (self.drives.iter())
+            .position(|d| d.volume.eq_ignore_ascii_case(volume))
+            .unwrap_or_else(|| {
+                self.drives.push(DriveChoice {
+                    volume: volume.to_owned(),
+                    name: String::new(),
+                    indexed: self.include_new_drives,
+                    folders: Vec::new(),
+                });
+                self.drives.len() - 1
+            });
+        &mut self.drives[at]
+    }
+
     /// Gives each of `drives`, a GUID path and the drive's name as shown,
-    /// an entry with that name. A drive without one gets the check box that
-    /// [`Self::include_new_drives`] gives it now, so the drive keeps it when
-    /// the person turns that off.
+    /// a choice with that name.
     #[must_use]
     pub fn with_drives(mut self, drives: &[(String, String)]) -> Self {
         for (volume, name) in drives {
-            match self
-                .drives
-                .iter_mut()
-                .find(|d| d.volume.eq_ignore_ascii_case(volume))
-            {
-                Some(drive) => drive.name.clone_from(name),
-                None => self.drives.push(DriveChoice {
-                    volume: volume.clone(),
-                    name: name.clone(),
-                    indexed: self.include_new_drives,
-                    folders: Vec::new(),
-                }),
-            }
+            self.drive_mut(volume).name.clone_from(name);
         }
         self
     }
@@ -253,23 +257,7 @@ impl IndexSettings {
         let above = parts
             .split_last()
             .map(|(_, above)| self.choice_tree(volume).indexed_at(above));
-        let new_drive = self.include_new_drives;
-        let drive = match self
-            .drives
-            .iter()
-            .position(|d| d.volume.eq_ignore_ascii_case(volume))
-        {
-            Some(at) => &mut self.drives[at],
-            None => {
-                self.drives.push(DriveChoice {
-                    volume: volume.to_owned(),
-                    name: String::new(),
-                    indexed: new_drive,
-                    folders: Vec::new(),
-                });
-                self.drives.last_mut().expect("the drive was just pushed")
-            }
-        };
+        let drive = self.drive_mut(volume);
         drive
             .folders
             .retain(|f| !folded_parts(&f.path).starts_with(&parts));

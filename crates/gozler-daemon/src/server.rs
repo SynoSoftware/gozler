@@ -110,6 +110,12 @@ const MAX_SCOPES: usize = 64;
 /// longer for its first turn than a waiting thread does for its wake.
 const BLOCKING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long [`run`] waits, once it stops serving, for the blocking tasks
+/// still running. A search ends within it, because its connection's end stops
+/// it. A read of a disk that does not answer can take any time, and is left
+/// to the end of the process.
+pub(crate) const STOP_WAIT: Duration = Duration::from_secs(2);
+
 /// Runs the pipe server until stopped. Blocks on a tokio runtime.
 ///
 /// Stops on either Ctrl+C (console mode) or `shutdown` flipping to `true` (the
@@ -133,7 +139,21 @@ pub(crate) fn run(
         snapshots: ResultSnapshots::new(),
         links: LinkTable::default(),
     });
-    rt.block_on(accept_loop(shared, security, shutdown))
+    let served = rt.block_on(accept_loop(shared, security, shutdown));
+    // Dropping the runtime instead would wait for every blocking task,
+    // however long it takes.
+    rt.shutdown_timeout(STOP_WAIT);
+    served
+}
+
+/// Stops a request's search when dropped. The connection's task holds it, so
+/// the search also stops when the runtime shuts down and drops that task.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// What every connection shares, for as long as the server runs.
@@ -440,8 +460,8 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
             let vols = shared.volumes.current();
             let shared = shared.clone();
             let user = user.clone();
-            let stop = Arc::new(AtomicBool::new(false));
-            let stopped = stop.clone();
+            let stopped = Arc::new(AtomicBool::new(false));
+            let stop = StopOnDrop(stopped.clone());
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(QUERY_PAGE_BACKLOG);
             let encoder = tokio::task::spawn_blocking(move || {
                 let timing = Timing::start(received, kind(&decoded));
@@ -505,7 +525,7 @@ async fn handle_connection(server: &mut NamedPipeServer, shared: Arc<Shared>) ->
             }
             // Stops a search still scanning, and closing the channel stops a
             // still-encoding task at its next emit.
-            stop.store(true, Ordering::Relaxed);
+            drop(stop);
             drop(rx);
             let unidentified = encoder.await.context("request task panicked")?;
             // The request's buffers are free now; mimalloc returns them once
@@ -1197,7 +1217,7 @@ fn build_status(
                 link_reconciles_dropped: stats.link_reconciles_dropped,
                 unread_links: Some(index.unread_link_count() as u64),
                 unread_folders: read.unread_folders(),
-                memory: Some(VolumeMemory {
+                memory: VolumeMemory {
                     entries: pair(mem.entries),
                     arena_raw: pair(mem.arena_raw),
                     arena_folded: pair(mem.arena_folded),
@@ -1208,7 +1228,7 @@ fn build_status(
                     writes: Some(pair(mem.writes)),
                     repeats: Some(pair(mem.repeats)),
                     frn_map_kind: mem.frn_map_kind.to_string(),
-                }),
+                },
                 writes: index.writes().status(),
             }
         })
@@ -1222,7 +1242,7 @@ fn build_status(
         allocator_committed: crate::run::allocator_committed(),
         result_snapshots_bytes: snapshots.bytes(Instant::now()),
         index_pages: Some(index_pages()),
-        include: Some((*include.applied()).clone()),
+        include: (*include.applied()).clone(),
         left_out: include.left_out(),
         caller_sees,
         links: None,
@@ -1403,10 +1423,6 @@ impl gozler_core::query::IndexedVolume for VolumeState {
 
     fn mounts(&self) -> VolumeMounts<'_> {
         self.mounted()
-    }
-
-    fn keeps_everything(&self) -> bool {
-        VolumeState::keeps_everything(self)
     }
 }
 
@@ -2271,7 +2287,7 @@ mod tests {
         use gozler_core::layout::{LayoutFile, LayoutName};
         let mut index = VolumeIndex::new(NTFS_ROOT_FRN);
         for (frn, size) in [(100, u64::MAX - 1), (101, 2)] {
-            index.enrich(&LayoutFile {
+            index.insert_layout(&LayoutFile {
                 frn: Frn(frn),
                 attributes: 0x20,
                 size: Some(size),
@@ -2301,7 +2317,7 @@ mod tests {
         use gozler_core::layout::{LayoutFile, LayoutName};
         use gozler_core::query::MatchSums;
         let mut index = windows_index();
-        index.enrich(&LayoutFile {
+        index.insert_layout(&LayoutFile {
             frn: Frn(102),
             attributes: 0x20,
             size: Some(5),
@@ -2958,7 +2974,7 @@ mod tests {
             (202, &[(102, "QX7ZV")][..], 30),
             (203, &[(101, "link.qx7zv"), (102, "link.qx7zv")][..], 10),
         ] {
-            index.enrich(&LayoutFile {
+            index.insert_layout(&LayoutFile {
                 frn: Frn(frn),
                 attributes: 0x20,
                 size: Some(size),

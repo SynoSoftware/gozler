@@ -11,7 +11,7 @@
 //! the only end marker.
 
 use super::parse::{
-    LayoutFile, LayoutName, LayoutWalkError, follow_offset, read_name, read_struct,
+    LayoutFile, LayoutName, LayoutWalkError, follow_offset, read_name, read_struct, utf16_units,
 };
 use crate::types::Frn;
 use crate::usn::record::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
@@ -173,8 +173,7 @@ pub fn walk_full_listing_buffer(buf: &[u8]) -> Result<Vec<FolderEntry>, LayoutWa
                 "FILE_FULL_DIR_INFO.FileName",
             ),
         )?;
-        let (units, _) = name_bytes.as_chunks::<2>();
-        let name: Vec<u16> = units.iter().map(|&unit| u16::from_le_bytes(unit)).collect();
+        let name = utf16_units(name_bytes);
         if name != [u16::from(b'.')] && name != [u16::from(b'.'); 2] {
             let attributes = raw.file_attributes.get();
             let is_reparse_point = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
