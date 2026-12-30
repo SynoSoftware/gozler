@@ -79,9 +79,8 @@ pub struct ResultSnapshot {
     /// For a search over several volumes, which volume each row is on.
     order: Option<MergedOrder>,
     total: u64,
-    volumes_incomplete: bool,
-    metadata_pending: bool,
-    writes_partial: bool,
+    /// What the volumes said when it was made.
+    coverage: Coverage,
     sums: Option<MatchSums>,
     /// The search's scope folders that their volume's index did not hold,
     /// real folders ([`Self::missing_found`]).
@@ -211,16 +210,16 @@ impl<V: IndexedVolume> ResultRows<V> {
             Some(order) => order.tags.len() as u64,
             None => self.reply.total(),
         };
-        let volumes_incomplete = self.volumes_incomplete();
-        let metadata_pending = self.metadata_pending();
-        let writes_partial = self.writes_partial();
+        let coverage = Coverage {
+            // Also when an index changed while the merge read the rows.
+            volumes_incomplete: self.volumes_incomplete(),
+            ..self.coverage
+        };
         let answers: Vec<VolumeRows> = self.reply.volumes.into_iter().map(|v| v.answer).collect();
         let snapshot = ResultSnapshot {
             total,
             order,
-            volumes_incomplete,
-            metadata_pending,
-            writes_partial,
+            coverage,
             sums: self.sums,
             missing: self.missing,
             slots: answers
@@ -283,18 +282,18 @@ impl ResultSnapshot {
     /// Whether a volume searched was not complete, as
     /// [`ResultRows::volumes_incomplete`] said when it was made.
     pub fn volumes_incomplete(&self) -> bool {
-        self.volumes_incomplete
+        self.coverage.volumes_incomplete
     }
 
     /// Whether some sizes and dates were unknown when it was made.
     pub fn metadata_pending(&self) -> bool {
-        self.metadata_pending
+        self.coverage.metadata_pending
     }
 
     /// Whether the writes covered only part of the last hour when it was
     /// made.
     pub fn writes_partial(&self) -> bool {
-        self.writes_partial
+        self.coverage.writes_partial
     }
 
     /// Every match's sums, when the search asked for them.
@@ -384,11 +383,7 @@ impl ResultSnapshot {
             volumes,
             reply: Reply::new(answers, 0, None),
             sums: self.sums,
-            coverage: Coverage {
-                volumes_incomplete: self.volumes_incomplete,
-                metadata_pending: self.metadata_pending,
-                writes_partial: self.writes_partial,
-            },
+            coverage: self.coverage,
             folders_left_out: super::FoldersLeftOut::default(),
             missing: self.missing.clone(),
         })
@@ -440,8 +435,8 @@ impl ResultSnapshot {
         let Some(sort) = self.sort() else {
             return Ok(None);
         };
-        if self.volumes_incomplete
-            || self.metadata_pending
+        if self.coverage.volumes_incomplete
+            || self.coverage.metadata_pending
             || matches!(sort.key, SortKey::Writes | SortKey::Written)
         {
             return Ok(None);
@@ -636,9 +631,11 @@ impl ResultSnapshot {
             answers,
             slots,
             order,
-            volumes_incomplete: false,
-            metadata_pending: false,
-            writes_partial,
+            coverage: Coverage {
+                volumes_incomplete: false,
+                metadata_pending: false,
+                writes_partial,
+            },
             sums: Some(sums),
             missing: self.missing.clone(),
         }))
@@ -759,15 +756,15 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
     }
 
     pub fn volumes_incomplete(&self) -> bool {
-        self.snapshot.volumes_incomplete
+        self.snapshot.volumes_incomplete()
     }
 
     pub fn metadata_pending(&self) -> bool {
-        self.snapshot.metadata_pending
+        self.snapshot.metadata_pending()
     }
 
     pub fn writes_partial(&self) -> bool {
-        self.snapshot.writes_partial
+        self.snapshot.writes_partial()
     }
 
     /// Every match's sums, when the search asked for them.
@@ -921,24 +918,7 @@ impl<V: IndexedVolume> SnapshotRows<'_, V> {
                 ),
             };
             let found = match folder {
-                Some(folder) => {
-                    let (idx, file_id) = row;
-                    let entry = index.entry(idx);
-                    SnapshotRow::Row(RowView {
-                        folder,
-                        name: entry.name(),
-                        is_dir: entry.is_dir(),
-                        size: entry.size(),
-                        mtime: entry.mtime(),
-                        created: entry.created(),
-                        attributes: entry.attributes(),
-                        counts: entry.counts(),
-                        file_id,
-                        index,
-                        idx,
-                        seen_by,
-                    })
-                }
+                Some(folder) => SnapshotRow::Row(RowView::of(index, seen_by, folder, row)),
                 None => SnapshotRow::Gone,
             };
             if !push(found, &self.names) {

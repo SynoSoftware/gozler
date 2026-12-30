@@ -131,7 +131,9 @@ results does not mean that it was deleted.
 Code 2 takes precedence over code 10. Check `more` as well when the answer
 may be incomplete. `metadata_pending` can also accompany code 0 when the
 query does not filter or total the missing metadata; the rows are present,
-but their sizes and dates may be unknown.
+but their sizes and dates may be unknown. A list that the limit cut after a
+sort by size or date modified exits 2 instead, because unknown values sort
+last, so the rows shown may be the wrong ones.
 
 ```text
 gozler --json --status

@@ -4,7 +4,7 @@
 //! out after `|`, a regular expression after `<`, and after `>` the masks
 //! of the names that go with a matched name, such as `*.jpg>*.cr2`. A
 //! wildcard matches a whole name without regard to case, as a search's
-//! name wildcard does.
+//! name wildcard does, but tells accents apart, which a search ignores.
 
 use super::wildcard::{CodePointBuf, Wildcard};
 use crate::fold::{fold, fold_into};

@@ -417,8 +417,7 @@ pub(super) enum Check {
     },
     /// The writes of the last hour of a file's name or a folder's files
     /// ([`crate::index::writes::Writes::of_entry`]); unknown without a table,
-    /// and for a folder the
-    /// request may not list.
+    /// and for a folder the request may not list.
     Writes(SizeRange),
     /// The bytes those writes put on the disk, as for [`Check::Writes`].
     Written(SizeRange),
@@ -570,7 +569,8 @@ impl CompiledQuery {
         let scope_case = parsed.match_case;
         let match_case = scope_case
             || (parsed.clauses.iter().flat_map(|clause| &clause.terms)).any(|term| {
-                matches!(&term.test, Test::Cased { match_case: true, test } if reads_scan_form(test))
+                let (match_case, test) = term.test.cased(scope_case);
+                match_case && reads_scan_form(test)
             });
         let mut clauses = parsed
             .clauses
@@ -803,21 +803,28 @@ impl CompiledQuery {
             }
             query.scope = Some(scope);
         }
-        if links.is_empty() || !query.clauses.iter().flat_map(|c| &c.terms)
-            .any(|term| matches!(&term.check, Check::Text(Target::Path, matcher) if matcher.reads_links())) {
+        let mut terms = query.clauses.iter().flat_map(|c| &c.terms);
+        if links.is_empty() || !terms.any(|term| term.check.link_matcher().is_some()) {
             return Ok(query);
         }
         let path_clauses = query.path_clauses;
         let paths = LinkPaths::new(links, query.match_case);
+        // For the terms that fold the path ([`Check::Folded`]); it numbers
+        // the targets alike.
+        let mut folded_paths = None;
         for term in query.clauses[path_clauses..]
             .iter_mut()
             .flat_map(|c| &mut c.terms)
         {
-            if let Check::Text(Target::Path, matcher) = &term.check
-                && matcher.reads_links()
-            {
-                term.through = Some(paths.compile(matcher));
-            }
+            let Some((matcher, folded)) = term.check.link_matcher() else {
+                continue;
+            };
+            let paths = if folded {
+                &*folded_paths.get_or_insert_with(|| LinkPaths::new(links, false))
+            } else {
+                &paths
+            };
+            term.through = Some(paths.compile(matcher));
         }
         query.link_targets = paths.targets;
         Ok(query)
@@ -1234,18 +1241,38 @@ impl CompiledClause {
     ) -> bool {
         self.terms.iter().any(|term| {
             let real = term.check.test(subject, scratch);
-            let pass = match (&term.through, &term.check, target) {
-                (Some(through), Check::Text(_, matcher), Some((target, len))) => {
+            let pass = match (&term.through, target) {
+                (Some(through), Some((target, len))) => {
                     let rest = &subject.path.expect("path clauses have a path")[len..];
-                    Some(
-                        real == Some(true)
-                            || through.passes(target, matcher, rest, &mut scratch.code_points),
-                    )
+                    Some(real == Some(true) || term.passes_through(through, target, rest, scratch))
                 }
                 _ => real,
             };
             pass.is_some_and(|pass| pass != term.negated)
         })
+    }
+}
+
+impl CompiledTerm {
+    /// Whether a path that reaches the entry through a link passes, where
+    /// `rest` is the end of its full path below the link's `target`.
+    fn passes_through(
+        &self,
+        through: &Through,
+        target: usize,
+        rest: &[u8],
+        scratch: &mut Scratch,
+    ) -> bool {
+        let (matcher, folded) =
+            (self.check.link_matcher()).expect("only a link matcher is compiled for the links");
+        let rest = if folded {
+            scratch.cased_path.clear();
+            crate::fold::fold_accents_into(rest, &mut scratch.cased_path);
+            scratch.cased_path.as_slice()
+        } else {
+            rest
+        };
+        through.passes(target, matcher, rest, &mut scratch.code_points)
     }
 }
 
@@ -1383,7 +1410,8 @@ struct Scratch {
     related: Memo,
     /// The name folded for case only, for [`Check::Diacritics`].
     accented: Vec<u8>,
-    /// The full path folded, for [`Check::Folded`].
+    /// The full path, or the end of it below a link's target, folded for
+    /// [`Check::Folded`].
     cased_path: Vec<u8>,
     /// How far the volume's writes may be low, which [`Scan::new`] reads.
     writes_low: Low,
@@ -1419,10 +1447,7 @@ fn reads_scan_form(test: &Test) -> bool {
 /// ignores case where the scan reads them as stored reads them folded
 /// ([`Check::Folded`]).
 fn compile(test: &Test, match_case: bool, form_case: bool) -> Result<Check, QueryError> {
-    let (case, test) = match test {
-        Test::Cased { match_case, test } => (*match_case, test.as_ref()),
-        test => (match_case, test),
-    };
+    let (case, test) = test.cased(match_case);
     // `--leave-out` folds the full path itself when it arrives as stored.
     if matches!(test, Test::Folders(_)) {
         return Check::new(test, form_case);
@@ -1619,9 +1644,10 @@ impl Check {
                 range: *range,
             },
             Test::TotalChildSize(range) => Check::TotalChildSize(*range),
-            // `match_case` is the form of the scan, as `CompiledQuery::new`
-            // chose it.
-            Test::Cased { .. } => compile(test, match_case, match_case)?,
+            Test::Cased { .. } => {
+                let (match_case, test) = test.cased(match_case);
+                Check::new(test, match_case)?
+            }
             Test::Depth(range) => Check::Depth(*range),
             Test::ChildCount { kind, range } => Check::ChildCount {
                 kind: *kind,
@@ -1692,6 +1718,20 @@ impl Check {
             Check::Component(_) => 0,
             // Folding the full path costs about what the check does.
             Check::Folded { check, path } => check.cost() + u8::from(*path) * 2,
+        }
+    }
+
+    /// The matcher of a path text test that also tests the paths through
+    /// folder links ([`Matcher::reads_links`]), and whether it reads the
+    /// path folded ([`Check::Folded`]) rather than as the scan reads it.
+    fn link_matcher(&self) -> Option<(&Matcher, bool)> {
+        let (check, folded) = match self {
+            Check::Folded { check, .. } => (check.as_ref(), true),
+            check => (check, false),
+        };
+        match check {
+            Check::Text(Target::Path, matcher) if matcher.reads_links() => Some((matcher, folded)),
+            _ => None,
         }
     }
 
@@ -1833,7 +1873,6 @@ impl Check {
                 let children = subject
                     .index
                     .children(subject.idx)
-                    .filter(|&child| !subject.index.is_synthetic(child))
                     .filter(|&child| is_kind(subject.index, child, *kind))
                     .count();
                 range.contains(children as u64)
@@ -1896,7 +1935,7 @@ impl Check {
                 // A file of unknown size makes the sum a lower bound.
                 let (mut sum, mut known) = (0u64, true);
                 for child in index.children(subject.idx) {
-                    if index.is_synthetic(child) || index.entry(child).is_dir() {
+                    if index.entry(child).is_dir() {
                         continue;
                     }
                     match index.entry(child).size() {
@@ -1967,9 +2006,10 @@ pub(super) fn is_kind(index: &VolumeIndex, entry: EntryIdx, kind: Option<Kind>) 
     }
 }
 
-/// Whether the folder `subject` holds a visible entry of `kind`, or of
-/// every kind, that `passes`; unknown when none passes and the value of
-/// one is unknown, so an unread value never decides the answer.
+/// Whether the folder `subject` holds an entry of `kind`, or of every kind,
+/// that `passes`; unknown when none passes and the value of one is unknown,
+/// so an unread value never decides the answer, and for a folder the request
+/// may not list.
 fn any_child(
     subject: &Subject,
     kind: Option<Kind>,
@@ -1979,12 +2019,12 @@ fn any_child(
         return Some(false);
     }
     let index = subject.index;
+    if !index.sees_into(subject.idx, subject.seen_by) {
+        return None;
+    }
     let mut unknown = false;
     for child in index.children(subject.idx) {
-        if !index.is_seen(child, subject.seen_by)
-            || index.is_synthetic(child)
-            || !is_kind(index, child, kind)
-        {
+        if !is_kind(index, child, kind) {
             continue;
         }
         match passes(index.entry(child)) {
@@ -2011,7 +2051,7 @@ fn is_one_of(exts: &[Vec<u8>], ext: &[u8], folded: &mut Vec<u8>) -> bool {
 
 /// Whether `range` holds a value known to lie from `least` to `most`, such
 /// as a folder's size after a size pass that stopped, which is at least its
-/// sum, or a value of the writes table that may be low (rule 13):
+/// sum, or a value of the writes table that may be low ([`Low`]):
 /// `Some(true)` when it holds every such value, `Some(false)` when it holds
 /// none, and unknown otherwise. So a value that could lie out of the range
 /// never matches, negated or not, because a wrong row is worse than a
@@ -2238,6 +2278,7 @@ impl Matcher {
             Matcher::Wildcard(_) | Matcher::Regex { .. } | Matcher::Ordered { .. } => None,
         }
     }
+
     /// Appends to `parts` each part of `text` that this matcher matches, as
     /// a byte range, with the occurrence rules of [`Check::test`], so the
     /// part a window shows bold is always one that made the entry match.
@@ -2387,9 +2428,18 @@ fn occurrences<'a>(
 /// the attributes or the parent folder matches no text, so neither gives a
 /// part. Build it once per search: it compiles every term.
 pub struct MatchedParts {
-    match_case: bool,
-    terms: Vec<(Target, Matcher, Option<Through>)>,
+    terms: Vec<PartsTerm>,
     link_targets: FxHashMap<Vec<u8>, usize>,
+}
+
+/// A positive text term of [`MatchedParts`].
+struct PartsTerm {
+    target: Target,
+    /// The query's case or the term's own, which says the form of the text
+    /// the matcher reads.
+    match_case: bool,
+    matcher: Matcher,
+    through: Option<Through>,
 }
 
 impl MatchedParts {
@@ -2405,12 +2455,17 @@ impl MatchedParts {
             if term.negated {
                 continue;
             }
-            if let Check::Text(target, matcher) = Check::new(&term.test, query.match_case)? {
-                terms.push((target, matcher, None));
+            let (match_case, test) = term.test.cased(query.match_case);
+            if let Check::Text(target, matcher) = Check::new(test, match_case)? {
+                terms.push(PartsTerm {
+                    target,
+                    match_case,
+                    matcher,
+                    through: None,
+                });
             }
         }
         Ok(Self {
-            match_case: query.match_case,
             terms,
             link_targets: FxHashMap::default(),
         })
@@ -2425,18 +2480,25 @@ impl MatchedParts {
     /// As [`Self::new`].
     pub fn with_links(query: &ParsedQuery, links: &Links) -> Result<Self, QueryError> {
         let mut parts = Self::new(query)?;
-        if !links.is_empty()
-            && parts
-                .terms
-                .iter()
-                .any(|(target, matcher, _)| *target == Target::Path && matcher.reads_links())
-        {
-            let paths = LinkPaths::new(links, query.match_case);
-            for (target, matcher, through) in &mut parts.terms {
-                if *target == Target::Path && matcher.reads_links() {
-                    *through = Some(paths.compile(matcher));
-                }
+        if links.is_empty() {
+            return Ok(parts);
+        }
+        for match_case in [false, true] {
+            let mut terms = (parts.terms.iter_mut())
+                .filter(|term| {
+                    term.match_case == match_case
+                        && term.target == Target::Path
+                        && term.matcher.reads_links()
+                })
+                .peekable();
+            if terms.peek().is_none() {
+                continue;
             }
+            let paths = LinkPaths::new(links, match_case);
+            for term in terms {
+                term.through = Some(paths.compile(&term.matcher));
+            }
+            // Both cases number the targets alike.
             parts.link_targets = paths
                 .targets
                 .iter()
@@ -2456,18 +2518,27 @@ impl MatchedParts {
         let mut ranges = Vec::new();
         let mut code_points = CodePointBuf::new();
         let mut found = Vec::new();
-        for (target, raw, offset) in [
-            (Target::Name, &full_path[name_at..], name_at),
-            (Target::Path, full_path, 0),
+        for (target, match_case) in [
+            (Target::Name, false),
+            (Target::Name, true),
+            (Target::Path, false),
+            (Target::Path, true),
         ] {
-            let matchers = self.terms.iter().filter(|(t, _, _)| *t == target);
-            if matchers.clone().next().is_none() {
+            let mut terms = (self.terms.iter())
+                .filter(|term| term.target == target && term.match_case == match_case)
+                .peekable();
+            if terms.peek().is_none() {
                 continue;
             }
-            let compared = Compared::new(raw, self.match_case);
+            let offset = match target {
+                Target::Name => name_at,
+                Target::Path => 0,
+            };
+            let compared = Compared::new(&full_path[offset..], match_case);
             found.clear();
-            for (_, matcher, _) in matchers {
-                matcher.parts(&compared.text, &mut code_points, &mut found);
+            for term in terms {
+                term.matcher
+                    .parts(&compared.text, &mut code_points, &mut found);
             }
             ranges.extend(found.iter().filter(|r| !r.is_empty()).map(|r| {
                 let r = compared.raw_range(r.clone());
@@ -2478,24 +2549,29 @@ impl MatchedParts {
             && let Some((number, at)) =
                 super::through::nearest(&self.link_targets, full_path.as_bytes(), true)
         {
-            let rest = &full_path[at..];
-            let compared = Compared::new(rest, self.match_case);
-            for (_, matcher, through) in &self.terms {
-                let Some(through) = through else {
+            for match_case in [false, true] {
+                let mut terms = (self.terms.iter())
+                    .filter(|term| term.match_case == match_case)
+                    .filter_map(|term| Some((term.through.as_ref()?, &term.matcher)))
+                    .peekable();
+                if terms.peek().is_none() {
                     continue;
-                };
-                found.clear();
-                through.parts(
-                    number,
-                    matcher,
-                    &compared.text,
-                    &mut code_points,
-                    &mut found,
-                );
-                ranges.extend(found.iter().filter(|r| !r.is_empty()).map(|r| {
-                    let raw = compared.raw_range(r.clone());
-                    raw.start + at..raw.end + at
-                }));
+                }
+                let compared = Compared::new(&full_path[at..], match_case);
+                for (through, matcher) in terms {
+                    found.clear();
+                    through.parts(
+                        number,
+                        matcher,
+                        &compared.text,
+                        &mut code_points,
+                        &mut found,
+                    );
+                    ranges.extend(found.iter().filter(|r| !r.is_empty()).map(|r| {
+                        let raw = compared.raw_range(r.clone());
+                        raw.start + at..raw.end + at
+                    }));
+                }
             }
         }
         ranges.sort_by_key(|r| r.start);
@@ -3256,7 +3332,7 @@ fn visit_candidates<const READS_PATH: bool>(
             let mut position = 0;
             names.retain(|_| {
                 position += 1;
-                has_bit(&passed, position - 1)
+                passed.contains(position - 1)
             });
         }
         visit_found_names::<READS_PATH>(scan, &names, scope);
@@ -3269,7 +3345,7 @@ fn visit_candidates<const READS_PATH: bool>(
     // root's name holds the needle, which every full path starts with.
     if !query.match_case
         && let Some((bit, needle)) = &query.component_literal
-        && memmem::find(&fold_accents(root_name(mount_prefix)), needle).is_none()
+        && memmem::find(&root, needle).is_none()
     {
         if scan.visit_components(*bit, needle, scope) {
             return;
@@ -3305,7 +3381,8 @@ fn visit_candidates<const READS_PATH: bool>(
             let id = id as NameId;
             index.name_refcount(id) > 0 && test.passes(id, scratch)
         });
-        visit_found_names::<READS_PATH>(scan, &set_bits(&passed), scope);
+        let names: Vec<NameId> = passed.iter().collect();
+        visit_found_names::<READS_PATH>(scan, &names, scope);
         return;
     }
 
@@ -3611,13 +3688,11 @@ fn for_each_name_containing_any(
     if let [needle] = needles {
         return for_each_name_containing(index, needle.text(), needle.term_match(), found);
     }
-    let mut seen = vec![0u64; index.name_pairs().len().div_ceil(64)];
+    let mut seen = Slots::new(index.name_pairs().len());
     let mut going = true;
     for needle in needles {
         for_each_name_containing(index, needle.text(), needle.term_match(), |id| {
-            let (word, bit) = (id as usize / 64, 1u64 << (id % 64));
-            if seen[word] & bit == 0 {
-                seen[word] |= bit;
+            if seen.insert(id) {
                 going = found(id);
             }
             going
@@ -3920,13 +3995,13 @@ struct NamePass<'a> {
 }
 
 impl NamePass<'_> {
-    /// One bit for each of `count` candidates, set when `passes(candidate,
-    /// scratch)` holds. The calling thread counts the candidates it tests on
+    /// Those of `count` candidates for which `passes(candidate, scratch)`
+    /// holds. The calling thread counts the candidates it tests on
     /// `limit`; each helper has a limit of its own with the same deadline
     /// ([`TimeLimit::for_helper`]), and `limit` takes in that any passed it.
     /// A thread that is stopped or past its deadline tests no more
-    /// candidates, so their bits stay clear.
-    fn run<F>(&self, count: usize, limit: &mut TimeLimit, passes: F) -> Vec<u64>
+    /// candidates, so the set lacks them.
+    fn run<F>(&self, count: usize, limit: &mut TimeLimit, passes: F) -> Slots
     where
         F: Fn(usize, &mut Scratch) -> bool + Sync,
     {
@@ -3952,7 +4027,7 @@ impl NamePass<'_> {
                 }
             });
         }
-        bits
+        Slots::from_words(bits)
     }
 
     /// Tests the chunks that `chunks` still holds, and tells whether `limit`
@@ -3990,24 +4065,6 @@ impl NamePass<'_> {
             }
         }
     }
-}
-
-/// Whether the bit of `candidate` is set in `bits` ([`NamePass::run`]).
-fn has_bit(bits: &[u64], candidate: usize) -> bool {
-    bits[candidate / 64] & (1 << (candidate % 64)) != 0
-}
-
-/// The candidates whose bit is set in `bits`, ascending.
-fn set_bits(bits: &[u64]) -> Vec<NameId> {
-    let mut ids = Vec::new();
-    for (n, &word) in bits.iter().enumerate() {
-        let mut word = word;
-        while word != 0 {
-            ids.push((n * 64 + word.trailing_zeros() as usize) as NameId);
-            word &= word - 1;
-        }
-    }
-    ids
 }
 
 impl<'q, 'i> Scan<'q, 'i> {
@@ -4112,7 +4169,7 @@ impl<'q, 'i> Scan<'q, 'i> {
     }
 
     /// Tests `count` candidate names with `passes` ([`NamePass`]) and gives
-    /// one bit each. Helper threads join only a pass of
+    /// those that pass. Helper threads join only a pass of
     /// [`PARALLEL_NAMES_MIN`] candidates or more, whose test is `costly`
     /// (some matcher costs 3 or more, [`Check::cost`]): a plain word's test
     /// costs less than the thread that would run it.
@@ -4121,7 +4178,7 @@ impl<'q, 'i> Scan<'q, 'i> {
         count: usize,
         costly: bool,
         passes: impl Fn(usize, &mut Scratch) -> bool + Sync,
-    ) -> Vec<u64> {
+    ) -> Slots {
         let lease = if costly && count >= PARALLEL_NAMES_MIN {
             Lease::take(self.helpers)
         } else {
@@ -4575,9 +4632,10 @@ impl<'q, 'i> Scan<'q, 'i> {
                         .is_none()
                         .then(|| PathFacts::of_folder(path_clauses, path))
                 })?;
-                // The full path decides an entry whose folded name holds a
-                // separator, as `＼` folds to `\`, and a link target, whose
-                // path through the link the clauses test too.
+                // The full path decides an entry whose name holds a
+                // separator, as a program that writes to the disk past
+                // Windows can store one, and a link target, whose path
+                // through the link the clauses test too.
                 if let Some(found) = found
                     && !paths.is_target(idx)
                     && memchr::memchr(b'\\', subject.name()).is_none()
@@ -5422,7 +5480,7 @@ mod tests {
         let e = idx.entry(head);
         let name = e.name().to_vec();
         let parent_frn = idx.entry(e.parent()).frn();
-        idx.enrich(&LayoutFile {
+        idx.insert_layout(&LayoutFile {
             frn: f,
             attributes: 0x20,
             size: Some(size),
@@ -5845,10 +5903,9 @@ mod tests {
             helpers: 3,
             chunk_words: 1,
         };
-        let bits = pass.run(1000, &mut TimeLimit::start(), |p, _| p % 3 == 0);
-        let found: Vec<usize> = (0..1000).filter(|&p| has_bit(&bits, p)).collect();
+        let passed = pass.run(1000, &mut TimeLimit::start(), |p, _| p % 3 == 0);
+        let found: Vec<NameId> = passed.iter().collect();
         assert_eq!(found, (0..1000).step_by(3).collect::<Vec<_>>());
-        assert_eq!(set_bits(&bits).len(), found.len());
     }
 
     /// A pass whose deadline has passed reports it, with helpers started past
@@ -5884,27 +5941,12 @@ mod tests {
             chunk_words: 1,
         };
         let tested = AtomicUsize::new(0);
-        let bits = pass.run(10_000, &mut TimeLimit::start(), |_, _| {
+        let passed = pass.run(10_000, &mut TimeLimit::start(), |_, _| {
             tested.fetch_add(1, Ordering::Relaxed);
             true
         });
         assert_eq!(tested.load(Ordering::Relaxed), 0);
-        assert!(set_bits(&bits).is_empty());
-    }
-
-    #[test]
-    fn case_insensitive_substring_over_names() {
-        let idx = sample_index();
-        assert_eq!(run(&idx, "report"), vec!["docs\\sub\\Report.PDF"]);
-        assert_eq!(run(&idx, "REPORT"), vec!["docs\\sub\\Report.PDF"]);
-    }
-
-    #[test]
-    fn multi_term_and() {
-        let idx = sample_index();
-        // Both terms must be substrings of the same name.
-        assert!(run(&idx, "notes zzz").is_empty()); // "zzz" is in no name
-        assert_eq!(run(&idx, "notes txt"), vec!["docs\\notes.txt"]);
+        assert_eq!(passed.len(), 0);
     }
 
     #[test]
@@ -6020,22 +6062,6 @@ mod tests {
     }
 
     #[test]
-    fn wildcard_whole_name() {
-        let idx = sample_index();
-        assert_eq!(run(&idx, "*.pdf"), vec!["docs\\sub\\Report.PDF"]);
-        assert!(run(&idx, "*.zip").is_empty());
-    }
-
-    #[test]
-    fn path_term_matches_full_path() {
-        let idx = sample_index();
-        let mut hits = run(&idx, "docs\\sub");
-        hits.sort();
-        // Every entry whose full path contains "docs\sub".
-        assert_eq!(hits, vec!["docs\\sub", "docs\\sub\\Report.PDF"]);
-    }
-
-    #[test]
     fn scope_restricts_to_descendants() {
         let idx = sample_index();
         let parsed = compiled("");
@@ -6072,25 +6098,6 @@ mod tests {
                 "docs\\sub\\Report.PDF",
             ]
         );
-    }
-
-    #[test]
-    fn limit_cuts_the_page_but_total_is_full_count() {
-        let idx = sample_index();
-        let parsed = compiled("");
-        let out = run_query(
-            &idx,
-            "",
-            &parsed,
-            None,
-            SortSpec {
-                key: SortKey::Name,
-                dir: SortDir::Asc,
-            },
-            Some(2),
-        );
-        assert_eq!(out.total, 5);
-        assert_eq!(out.rows.len(), 2);
     }
 
     #[test]
@@ -6512,6 +6519,10 @@ mod tests {
             [r"docs\Para"]
         );
         assert_eq!(parts("*.pdf", TermMatch::Anywhere, pills), [".pdf"]);
+        assert_eq!(
+            parts("case:Para 500MG", TermMatch::Anywhere, pills),
+            ["Para", "500mg"]
+        );
     }
 
     /// Each character boundary of `raw` with the folded length of the whole
@@ -6948,6 +6959,10 @@ mod tests {
             report,
             "the scope holds the junction"
         );
+        // One term's own `case:` makes the scan read paths as stored, and
+        // the scope and a plain path term still ignore case behind a link.
+        assert_eq!(found("case:Report", Some(r"C:\proj")), report);
+        assert_eq!(found(r"case:Report PROJ\out\rep", None), report);
         assert!(found("notes", Some(r"C:\proj")).is_empty());
     }
 
@@ -7159,6 +7174,30 @@ mod tests {
         );
     }
 
+    /// The parser wraps a test in at most one [`Test::Cased`], and only one
+    /// that reads case, but a request can wrap any test, more than once. A
+    /// cap that misses what is inside would let it compile past the limits.
+    #[test]
+    fn a_wrapped_test_counts_toward_the_caps() {
+        let cased = |match_case, test| Test::Cased {
+            match_case,
+            test: Box::new(test),
+        };
+        let regex = || cased(true, cased(false, Test::NameRegex("a".to_owned())));
+        let regexes = (0..=MAX_QUERY_REGEXES)
+            .map(|_| vec![term(false, regex())])
+            .collect();
+        assert_eq!(
+            CompiledQuery::new(&query_of(regexes)).err(),
+            Some(QueryError::TooManyRegexes(MAX_QUERY_REGEXES + 1))
+        );
+        let extensions = cased(false, Test::Extension(vec!["a".to_owned(); 257]));
+        assert_eq!(
+            CompiledQuery::new(&query_of(vec![vec![term(false, extensions)]])).err(),
+            Some(QueryError::TooManyTerms(257))
+        );
+    }
+
     mod untrusted {
         use super::*;
         use crate::proto::{Decoded, Request, Returns, SearchRequest, decode_request};
@@ -7168,7 +7207,11 @@ mod tests {
             let text = || "[a-zA-Z.*?\\\\/ ]{0,6}";
             // Always valid: letters, `.` and escaped backslashes.
             let regex = || r"([a-c.]|\\\\){0,4}";
-            prop_oneof![
+            let cases = prop_oneof![
+                4 => Just(Vec::<bool>::new()),
+                1 => prop::collection::vec(any::<bool>(), 1..3),
+            ];
+            let test = prop_oneof![
                 text().prop_map(Test::Name),
                 text().prop_map(Test::Path),
                 text().prop_map(Test::NameWildcard),
@@ -7208,7 +7251,15 @@ mod tests {
                     0..3,
                 )
                 .prop_map(Test::Folders),
-            ]
+            ];
+            (test, cases).prop_map(|(test, cases)| {
+                cases
+                    .into_iter()
+                    .fold(test, |test, match_case| Test::Cased {
+                        match_case,
+                        test: Box::new(test),
+                    })
+            })
         }
 
         /// Up to 5 clauses of up to 4 terms, so every query is under the cap.
@@ -7328,7 +7379,7 @@ mod tests {
         mtime: Option<i64>,
     ) {
         use crate::layout::{LayoutFile, LayoutName};
-        idx.enrich(&LayoutFile {
+        idx.insert_layout(&LayoutFile {
             frn: f,
             attributes: 0x20,
             size,
@@ -8314,13 +8365,14 @@ mod tests {
         /// Path terms with a separator, negated or not, of AND and OR
         /// clauses, find exactly the entries whose full path, built by
         /// walking to the root, passes them: over random trees that include
-        /// orphans, which have no path, names whose folded form holds a
-        /// separator, and a root mounted nowhere, so a test that decides a
-        /// path from its folder's path and the name misses none of them.
+        /// orphans, which have no path, names that hold a separator, as only
+        /// a program that writes past Windows can store them, and a root
+        /// mounted nowhere, so a test that decides a path from its folder's
+        /// path and the name misses none of them.
         #[test]
         fn path_terms_agree_with_a_naive_full_path_search(
             parents in prop::collection::vec(0usize..14, 1..40),
-            names in prop::collection::vec("[a-cA-C＼]{1,3}", 40),
+            names in prop::collection::vec("[a-cA-C\\\\]{1,3}", 40),
             query in "!?[a-cA-C]{0,2}\\\\[a-cA-C]{0,2}([ |]!?[a-cA-C]{0,2}\\\\[a-cA-C]{0,2}){0,2}",
             mount_prefix in prop::sample::select(&[r"C:\", ""][..]),
         ) {

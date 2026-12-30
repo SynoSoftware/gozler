@@ -61,80 +61,69 @@ pub fn help(screen: HelpScreen, color: bool, columns: Option<usize>) -> String {
             columns.map_or(LINE_WIDTH, |width| width.saturating_sub(1).max(1))
         }
     };
-    let mut out = String::new();
+    let mut out = Writer {
+        text: String::new(),
+        color,
+        line_width,
+    };
     let title = format!("{CLI_PROGRAM} {}", version());
     if screen != HelpScreen::Quick {
-        wrap_usage(
-            &mut out,
-            0,
-            &title,
-            Usage::Styled(ColorToken::Strong),
-            color,
-            line_width,
-        );
-        wrap(
-            &mut out,
-            0,
-            "Instant file search for Windows NTFS and ReFS",
-            0,
-            color,
-            line_width,
-        );
+        out.wrap_usage(0, &title, Usage::Styled(ColorToken::Strong));
+        out.wrap(0, "Instant file search for Windows NTFS and ReFS", 0);
     } else {
-        paint(&mut out, ColorToken::Strong, &title, color);
-        out.push_str(" - Instant file search for Windows NTFS and ReFS\n");
+        paint(&mut out.text, ColorToken::Strong, &title, color);
+        out.text
+            .push_str(" - Instant file search for Windows NTFS and ReFS\n");
     }
     if screen != HelpScreen::Diff {
-        out.push_str("Usage: ");
-        wrap_usage(
-            &mut out,
+        out.text.push_str("Usage: ");
+        out.wrap_usage(
             7,
             &format!("{CLI_PROGRAM} [options] [search terms]"),
             Usage::Command,
-            color,
-            line_width,
         );
     }
     match screen {
         HelpScreen::Quick => {
-            out.push('\n');
+            out.text.push('\n');
             let examples: Vec<Entry> = EXAMPLES
                 .iter()
                 .map(|example| command(example.command_line(), example.text))
                 .collect();
-            render(&mut out, &examples, color, line_width);
-            out.push('\n');
-            wrap(&mut out, 0, QUICK_QUOTING, 0, color, line_width);
-            quick_exit_codes(&mut out, color);
-            out.push_str("For every option, search function and exit code, run ");
+            out.render(&examples);
+            out.text.push('\n');
+            out.wrap(0, QUICK_QUOTING, 0);
+            quick_exit_codes(&mut out.text, color);
+            out.text
+                .push_str("For every option, search function and exit code, run ");
             syntax(
-                &mut out,
+                &mut out.text,
                 &format!("{CLI_PROGRAM} --help"),
                 Usage::Command,
                 color,
             );
-            out.push_str(".\n");
+            out.text.push_str(".\n");
         }
         HelpScreen::Full => {
-            out.push_str("\n  ");
-            wrap(&mut out, 2, INTRO, 2, color, line_width);
+            out.text.push_str("\n  ");
+            out.wrap(2, INTRO, 2);
             for section in full_sections() {
-                render_section(&mut out, &section, color, line_width);
+                out.render_section(&section);
             }
-            render_notes(&mut out, Reader::CommandLine, color, line_width);
-            render_section(&mut out, &exit_codes(&ExitCode::ALL), color, line_width);
+            out.render_notes(Reader::CommandLine);
+            out.render_section(&exit_codes(&ExitCode::ALL));
         }
         HelpScreen::Diff => {
-            out.push('\n');
-            wrap(&mut out, 0, DIFF_INTRO, 0, color, line_width);
+            out.text.push('\n');
+            out.wrap(0, DIFF_INTRO, 0);
             for departure in DEPARTURES {
-                render_departure(&mut out, departure, color, line_width);
+                out.render_departure(departure);
             }
         }
     }
     // A blank line before the shell's next prompt.
-    out.push('\n');
-    out
+    out.text.push('\n');
+    out.text
 }
 
 /// When to quote a term for the shell, which the examples show.
@@ -239,38 +228,17 @@ const DEPARTURES: &[Departure] = &[
         gozler: "The folders without docs in their names",
         others: "Everything 1.5: every file and folder except those folders; \
                  `!folder:docs` gives that",
-        why: "Every type function reads `!` this way: `file:!docs` and `audio:!live` \n              stay within their type",
+        why: "Every type function reads `!` this way: `file:!docs` and `audio:!live` \
+              stay within their type",
     },
     Departure {
         typed: "dm:lastweek",
         gozler: "The previous calendar week",
         others: "Everything 1.5: the last 7 days; `dm:<7days` gives that",
-        why: "`lastmonth` and `lastyear` are calendar periods too, so `lastweek` reads \n              the same way",
+        why: "`lastmonth` and `lastyear` are calendar periods too, so `lastweek` reads \
+              the same way",
     },
 ];
-
-/// Writes a departure: its command line, then what gozler does, what the
-/// others do and why, each on lines of its own.
-fn render_departure(out: &mut String, departure: &Departure, color: bool, line_width: usize) {
-    out.push_str("\n  ");
-    let command = format!("{CLI_PROGRAM} {}", departure.typed);
-    wrap_usage(
-        out,
-        2,
-        command.trim_end(),
-        Usage::Command,
-        color,
-        line_width,
-    );
-    for line in [
-        format!("{CLI_PROGRAM}: {}", departure.gozler),
-        departure.others.to_owned(),
-        format!("Why: {}", departure.why),
-    ] {
-        out.push_str("      ");
-        wrap(out, 6, &line, 6, color, line_width);
-    }
-}
 
 /// Writes the exit codes a script checks after a search that ran, in short;
 /// the full reference gives each one's whole meaning.
@@ -417,7 +385,7 @@ enum Reader {
 
 /// The notes, each topic under its own title, so a reader finds a rule by
 /// its topic. Results and exit codes come last, beside the exit codes.
-/// `{service}` stands for [`SERVICE_PROGRAM`], which [`render_notes`] writes.
+/// `{service}` stands for [`SERVICE_PROGRAM`], which [`Writer::render_notes`] writes.
 const NOTES: &[(&str, &[(Reader, &str)])] = &[
     (
         "Notes on the command line:",
@@ -638,20 +606,24 @@ pub fn search_syntax() -> String {
                 .map(|query| entry(query.to_string(), example.text))
         })
         .collect();
-    let mut out = String::new();
+    let mut out = Writer {
+        text: String::new(),
+        color: false,
+        line_width: LINE_WIDTH,
+    };
     for section in [
         section("Examples:", examples),
         search_terms("Search terms:"),
         search_functions(),
         attribute_letters("Attribute letters:"),
     ] {
-        render_section(&mut out, &section, false, LINE_WIDTH);
+        out.render_section(&section);
     }
-    render_notes(&mut out, Reader::SearchBox, false, LINE_WIDTH);
+    out.render_notes(Reader::SearchBox);
     // Each section starts with a blank line, which the first one does not
     // need.
-    out.remove(0);
-    out
+    out.text.remove(0);
+    out.text
 }
 
 /// The full reference's sections above its notes and exit codes.
@@ -797,110 +769,154 @@ fn switch_usage(spelling: &Spelling) -> (String, Vec<String>) {
 /// 80-column console.
 pub(crate) const LINE_WIDTH: usize = 79;
 
-/// Writes the section's title and its entries, after a blank line.
-fn render_section(out: &mut String, section: &Section, color: bool, line_width: usize) {
-    out.push('\n');
-    wrap_usage(
-        out,
-        0,
-        section.title,
-        Usage::Styled(ColorToken::Strong),
-        color,
-        line_width,
-    );
-    render(out, &section.entries, color, line_width);
+/// Text for a console: what is written so far, whether to color it and the
+/// width its lines wrap to.
+pub(crate) struct Writer {
+    pub(crate) text: String,
+    pub(crate) color: bool,
+    pub(crate) line_width: usize,
 }
 
-/// Writes the notes for `reader` and for both helps, each topic that has
-/// any after a blank line and its title.
-fn render_notes(out: &mut String, reader: Reader, color: bool, line_width: usize) {
-    for &(title, notes) in NOTES {
-        let notes: Vec<String> = notes
-            .iter()
-            .filter(|(note_reader, _)| [reader, Reader::Both].contains(note_reader))
-            .map(|&(_, note)| note.replace("{service}", SERVICE_PROGRAM))
-            .collect();
-        if notes.is_empty() {
-            continue;
-        }
-        out.push('\n');
-        wrap_usage(
-            out,
-            0,
-            title,
-            Usage::Styled(ColorToken::Strong),
-            color,
-            line_width,
-        );
-        for note in notes {
-            out.push_str("  - ");
-            wrap(out, 4, &note, 4, color, line_width);
+impl Writer {
+    /// Writes the section's title and its entries, after a blank line.
+    fn render_section(&mut self, section: &Section) {
+        self.text.push('\n');
+        self.wrap_usage(0, section.title, Usage::Styled(ColorToken::Strong));
+        self.render(&section.entries);
+    }
+
+    /// Writes the notes for `reader` and for both helps, each topic that has
+    /// any after a blank line and its title.
+    fn render_notes(&mut self, reader: Reader) {
+        for &(title, notes) in NOTES {
+            let notes: Vec<String> = notes
+                .iter()
+                .filter(|(note_reader, _)| [reader, Reader::Both].contains(note_reader))
+                .map(|&(_, note)| note.replace("{service}", SERVICE_PROGRAM))
+                .collect();
+            if notes.is_empty() {
+                continue;
+            }
+            self.text.push('\n');
+            self.wrap_usage(0, title, Usage::Styled(ColorToken::Strong));
+            for note in notes {
+                self.text.push_str("  - ");
+                self.wrap(4, &note, 4);
+            }
         }
     }
-}
 
-/// Uses one description column for the whole section, stacking every row
-/// when the longest usage would leave less than 24 columns for descriptions.
-/// A stacked description is indented below its usage, so the usages stand
-/// out when the reader scans the section. A row's other names follow its
-/// description on a line of their own.
-fn render(out: &mut String, entries: &[Entry], color: bool, line_width: usize) {
-    let width = entries.iter().map(|e| e.usage.len()).max().unwrap_or(0) + 2;
-    let longest = entries
-        .iter()
-        .flat_map(|entry| {
-            let aliases = entry.aliases.iter().map(|alias| alias.len() + 1);
-            entry.text.split(' ').map(word_width).chain(aliases)
-        })
-        .max()
-        .unwrap_or(0);
-    let stacked = 2 + width + longest.max(24) > line_width;
-    let indent = if stacked { 6 } else { 2 + width };
-    for entry in entries {
-        out.push_str("  ");
-        if stacked {
-            wrap_usage(out, 2, &entry.usage, entry.usage_kind, color, line_width);
-            out.push_str(&" ".repeat(indent));
-        } else {
-            syntax(out, &entry.usage, entry.usage_kind, color);
-            out.push_str(&" ".repeat(width - entry.usage.len()));
+    /// Writes a departure: its command line, then what gozler does, what the
+    /// others do and why, each on lines of its own.
+    fn render_departure(&mut self, departure: &Departure) {
+        self.text.push_str("\n  ");
+        let command = format!("{CLI_PROGRAM} {}", departure.typed);
+        self.wrap_usage(2, command.trim_end(), Usage::Command);
+        for line in [
+            format!("{CLI_PROGRAM}: {}", departure.gozler),
+            departure.others.to_owned(),
+            format!("Why: {}", departure.why),
+        ] {
+            self.text.push_str("      ");
+            self.wrap(6, &line, 6);
         }
-        let mut description = String::new();
-        wrap(
-            &mut description,
-            indent,
-            entry.text,
-            indent,
-            false,
-            line_width,
-        );
-        if !entry.aliases.is_empty() {
-            description.push_str(&" ".repeat(indent));
-            let aliases = format!("Other names: {}", entry.aliases.join(", "));
-            wrap(
-                &mut description,
-                indent,
-                &aliases,
-                indent,
-                false,
-                line_width,
+    }
+
+    /// Uses one description column for the whole section, stacking every row
+    /// when the longest usage would leave less than 24 columns for
+    /// descriptions. A stacked description is indented below its usage, so
+    /// the usages stand out when the reader scans the section. A row's other
+    /// names follow its description on a line of their own.
+    fn render(&mut self, entries: &[Entry]) {
+        let width = entries.iter().map(|e| e.usage.len()).max().unwrap_or(0) + 2;
+        let longest = entries
+            .iter()
+            .flat_map(|entry| {
+                let aliases = entry.aliases.iter().map(|alias| alias.len() + 1);
+                entry.text.split(' ').map(word_width).chain(aliases)
+            })
+            .max()
+            .unwrap_or(0);
+        let stacked = 2 + width + longest.max(24) > self.line_width;
+        let indent = if stacked { 6 } else { 2 + width };
+        for entry in entries {
+            self.text.push_str("  ");
+            if stacked {
+                self.wrap_usage(2, &entry.usage, entry.usage_kind);
+                self.text.push_str(&" ".repeat(indent));
+            } else {
+                syntax(&mut self.text, &entry.usage, entry.usage_kind, self.color);
+                self.text.push_str(&" ".repeat(width - entry.usage.len()));
+            }
+            let mut description = self.plain();
+            description.wrap(indent, entry.text, indent);
+            if !entry.aliases.is_empty() {
+                description.text.push_str(&" ".repeat(indent));
+                let aliases = format!("Other names: {}", entry.aliases.join(", "));
+                description.wrap(indent, &aliases, indent);
+            }
+            paint(
+                &mut self.text,
+                ColorToken::Muted,
+                &description.text,
+                self.color,
             );
         }
-        paint(out, ColorToken::Muted, &description, color);
     }
-}
 
-fn wrap_usage(
-    out: &mut String,
-    column: usize,
-    text: &str,
-    usage: Usage,
-    color: bool,
-    line_width: usize,
-) {
-    let mut wrapped = String::new();
-    wrap(&mut wrapped, column, text, column, false, line_width);
-    syntax(out, &wrapped, usage, color);
+    /// An empty writer of the same width without color.
+    fn plain(&self) -> Writer {
+        Writer {
+            text: String::new(),
+            color: false,
+            line_width: self.line_width,
+        }
+    }
+
+    fn wrap_usage(&mut self, column: usize, text: &str, usage: Usage) {
+        let mut wrapped = self.plain();
+        wrapped.wrap(column, text, column);
+        syntax(&mut self.text, &wrapped.text, usage, self.color);
+    }
+
+    /// Appends `text` word-wrapped to the line width, starting at `column` of
+    /// the current line, with every line after the first indented by `indent`
+    /// spaces.
+    ///
+    /// Text between backticks is text the reader types, such as `` `-n` ``:
+    /// the backticks are dropped, and the text is colored when the writer
+    /// colors.
+    pub(crate) fn wrap(&mut self, column: usize, text: &str, indent: usize) {
+        let mut column = column;
+        let mut at_line_start = true;
+        let mut typed = false;
+        for word in text.split(' ') {
+            let width = word_width(word);
+            if !at_line_start && column + 1 + width > self.line_width {
+                self.text.push('\n');
+                self.text.push_str(&" ".repeat(indent));
+                column = indent;
+                at_line_start = true;
+            }
+            if !at_line_start {
+                self.text.push(' ');
+                column += 1;
+            }
+            for (i, part) in word.split('`').enumerate() {
+                if i > 0 {
+                    typed = !typed;
+                }
+                if typed {
+                    syntax(&mut self.text, part, Usage::Command, self.color);
+                } else {
+                    self.text.push_str(part);
+                }
+            }
+            column += width;
+            at_line_start = false;
+        }
+        self.text.push('\n');
+    }
 }
 
 fn syntax(out: &mut String, text: &str, usage: Usage, color: bool) {
@@ -973,50 +989,6 @@ fn syntax(out: &mut String, text: &str, usage: Usage, color: bool) {
 
 fn word_width(word: &str) -> usize {
     word.chars().filter(|&c| c != '`').count()
-}
-
-/// Appends `text` word-wrapped to `line_width`, starting at `column` of the
-/// current line, with every line after the first indented by `indent` spaces.
-///
-/// Text between backticks is text the reader types, such as `` `-n` ``: the
-/// backticks are dropped, and the text is colored when `color` is set.
-pub(crate) fn wrap(
-    out: &mut String,
-    column: usize,
-    text: &str,
-    indent: usize,
-    color: bool,
-    line_width: usize,
-) {
-    let mut column = column;
-    let mut at_line_start = true;
-    let mut typed = false;
-    for word in text.split(' ') {
-        let width = word_width(word);
-        if !at_line_start && column + 1 + width > line_width {
-            out.push('\n');
-            out.push_str(&" ".repeat(indent));
-            column = indent;
-            at_line_start = true;
-        }
-        if !at_line_start {
-            out.push(' ');
-            column += 1;
-        }
-        for (i, part) in word.split('`').enumerate() {
-            if i > 0 {
-                typed = !typed;
-            }
-            if typed {
-                syntax(out, part, Usage::Command, color);
-            } else {
-                out.push_str(part);
-            }
-        }
-        column += width;
-        at_line_start = false;
-    }
-    out.push('\n');
 }
 
 #[cfg(test)]
@@ -1294,16 +1266,22 @@ mod tests {
             command("gozler report".into(), "Find reports"),
             command("gozler -export-csv out.csv ext:cs".into(), "Save C# files"),
         ];
-        let mut wide = String::new();
-        render(&mut wide, &entries, false, 119);
+        let rendered = |line_width| {
+            let mut out = Writer {
+                text: String::new(),
+                color: false,
+                line_width,
+            };
+            out.render(&entries);
+            out.text
+        };
+        let wide = rendered(119);
         let lines: Vec<_> = wide.lines().collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].find("Find"), lines[1].find("Save"));
 
-        let mut narrow = String::new();
-        render(&mut narrow, &entries, false, 50);
         assert_eq!(
-            narrow,
+            rendered(50),
             "  gozler report\n      Find reports\n  gozler -export-csv out.csv ext:cs\n      Save C# files\n"
         );
     }

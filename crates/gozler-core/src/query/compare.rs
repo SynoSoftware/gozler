@@ -390,10 +390,9 @@ impl<V: IndexedVolume> Comparison<'_, V> {
     /// batch.
     fn select(&mut self, request: &CompareRequest) {
         let volume = self.from.volume;
-        let keeps_everything = volume.keeps_everything();
         let held = volume.read();
-        self.current &= keeps_everything && held.complete;
         let index: &VolumeIndex = &held.index;
+        self.current &= index.include_rules().is_none() && held.complete;
         let seen_by = self.from.seen_by(index);
         let mut name = Vec::new();
         for (entry, number) in request.entries.iter().zip(0u32..) {
@@ -415,10 +414,9 @@ impl<V: IndexedVolume> Comparison<'_, V> {
     /// at once.
     fn list(&mut self) {
         let volume = self.from.volume;
-        let keeps_everything = volume.keeps_everything();
         let held = volume.read();
-        self.current &= keeps_everything && held.complete;
         let index: &VolumeIndex = &held.index;
+        self.current &= index.include_rules().is_none() && held.complete;
         let seen_by = self.from.seen_by(index);
         let mut listed = 0;
         while listed < HOLD_ENTRIES
@@ -463,16 +461,15 @@ impl<V: IndexedVolume> Comparison<'_, V> {
         };
         let places = self.batch.places();
         let volume = into.volume;
-        let keeps_everything = volume.keeps_everything();
         let held = volume.read();
+        let index: &VolumeIndex = &held.index;
         self.current &= held.complete;
-        let absent = if keeps_everything && held.complete {
+        let absent = if index.include_rules().is_none() && held.complete {
             Met::Nothing
         } else {
             Met::Unknown
         };
         let mut met = vec![absent; self.batch.wanted.len()];
-        let index: &VolumeIndex = &held.index;
         let seen_by = into.seen_by(index);
         let mut name = Vec::new();
         for (number, lookup) in self.batch.lookups.iter().enumerate() {
@@ -528,6 +525,7 @@ fn shows(index: &VolumeIndex, head: EntryIdx, seen_by: &SeenBy) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::include::IndexSettings;
     use crate::index::NTFS_ROOT_FRN;
     use crate::links::ReparseTarget;
     use crate::proto::CompareEntry;
@@ -538,6 +536,7 @@ mod tests {
         USN_REASON_FILE_CREATE,
     };
     use std::cell::Cell;
+    use std::sync::Arc;
 
     const SOURCE: &str = r"\\?\Volume{a}\";
     const TARGET: &str = r"\\?\Volume{b}\";
@@ -553,7 +552,6 @@ mod tests {
         index: VolumeIndex,
         guid: &'static str,
         complete: bool,
-        keeps_everything: bool,
         holds: &'a Cell<u32>,
     }
 
@@ -595,10 +593,6 @@ mod tests {
                 guid: self.guid,
             }
         }
-
-        fn keeps_everything(&self) -> bool {
-            self.keeps_everything
-        }
     }
 
     impl<'a> Volume<'a> {
@@ -607,7 +601,6 @@ mod tests {
                 index: VolumeIndex::new(NTFS_ROOT_FRN),
                 guid,
                 complete: true,
-                keeps_everything: true,
                 holds,
             }
         }
@@ -830,9 +823,16 @@ mod tests {
         both[0].file(12, frn(10), "in.jpg", (3, 50));
         let asked = request(&[(10, "photos")]);
 
-        both[1].keeps_everything = false;
+        let exclude = |names: &str| {
+            let settings = IndexSettings {
+                excluded_names: names.into(),
+                ..IndexSettings::default()
+            };
+            Arc::new(settings.rules_for(TARGET))
+        };
+        both[1].index.apply_rules(exclude("*.tmp"));
         assert!(unknown(&both, &asked), "Include settings leave names out");
-        both[1].keeps_everything = true;
+        both[1].index.apply_rules(exclude(""));
         both[1].complete = false;
         assert!(!unknown(&both, &asked), "the destination is rescanned");
         both[1].complete = true;

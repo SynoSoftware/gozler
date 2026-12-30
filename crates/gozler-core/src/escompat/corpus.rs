@@ -961,7 +961,7 @@ fn index(mount: &str, entries: &'static [Entry]) -> VolumeIndex {
                 }
             })
             .collect();
-        index.enrich(&LayoutFile {
+        index.insert_layout(&LayoutFile {
             frn,
             attributes,
             size,
@@ -1163,7 +1163,8 @@ fn a_total_counts_and_adds_up_every_row_of_the_same_query() {
             };
             search(&plan).expect("parses")
         };
-        let rows: Vec<_> = answer(&volumes, &search(&["-n", "all"]))
+        // The rows carry their sizes only for a Size column.
+        let rows: Vec<_> = answer(&volumes, &search(&["-size", "-n", "all"]))
             .expect("answers")
             .into_iter()
             .flat_map(|frame| match frame {
@@ -1225,7 +1226,8 @@ fn a_size_or_date_query_on_a_volume_with_unknown_sizes_exits_2() {
     };
     let volumes = [unknown_sizes, volume(r"D:\", D_DRIVE)];
     let warning = "results may be incomplete: some sizes and dates on a volume in scope are \
-                   unknown, so size and date tests and size totals leave those files out";
+                   unknown, so size and date tests and size totals leave those files out, and a \
+                   cut list sorted by size or date may miss them";
     let outcome = |args: &[&str]| match print(&volumes, args) {
         Printed::Paths { warnings, exit, .. } => (warnings, exit),
         other => panic!("{args:?}: {other:?}"),

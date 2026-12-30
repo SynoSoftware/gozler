@@ -2,7 +2,7 @@
 
 use super::columns::write_columns;
 use super::table::grouped;
-use crate::escompat::{LINE_WIDTH, wrap};
+use crate::escompat::{LINE_WIDTH, Writer};
 use crate::output::filetime::filetime_to_unix_ms;
 use crate::proto::{DaemonStatus, VolumeStatus};
 use crate::types::{IndexProgress, VolumePhase};
@@ -33,10 +33,15 @@ pub fn write_status(s: &DaemonStatus, tz: &TimeZone, out: &mut impl Write) -> io
             writeln!(out, "\n{}", v.mounted().display_prefix())?;
         }
         for (label, text) in notes {
-            let mut line = format!("  {label:<14}");
-            let column = line.len();
-            wrap(&mut line, column, &text, column, false, LINE_WIDTH);
-            out.write_all(line.as_bytes())?;
+            let label = format!("  {label:<14}");
+            let column = label.len();
+            let mut line = Writer {
+                text: label,
+                color: false,
+                line_width: LINE_WIDTH,
+            };
+            line.wrap(column, &text, column);
+            out.write_all(line.text.as_bytes())?;
         }
     }
     if s.process_private_bytes > 0 {
@@ -88,18 +93,15 @@ fn volume_row(v: &VolumeStatus, tz: &TimeZone) -> [String; 6] {
             Some(IndexProgress::Scanning { entries, .. } | IndexProgress::Preparing { entries }),
         ) => (grouped(entries), none()),
         (VolumePhase::Bootstrapping, None) => (none(), none()),
-        _ => (
-            grouped(v.entries),
-            (v.memory.as_ref()).map_or_else(none, |m| column_bytes(m.total().alloc)),
-        ),
+        _ => (grouped(v.entries), column_bytes(v.memory.total().alloc)),
     };
     [
         v.mounted().display_prefix().to_owned(),
         state,
         entries,
         memory,
-        // The journal's size is the replay horizon: everything older than
-        // what it holds costs a full rescan on restart.
+        // When the changes made during a build, or while the service cannot
+        // read them, outgrow the journal, the volume is built again.
         (v.journal_max_bytes).map_or_else(none, |max| format!("{} MiB", max / (1024 * 1024))),
         (v.writes).map_or_else(none, |writes| minute(writes.counted_since, tz)),
     ]
@@ -204,10 +206,7 @@ fn write_memory(s: &DaemonStatus, out: &mut impl Write) -> io::Result<()> {
             (pages.held, locked, 0)
         }
         None => {
-            let indexes: u64 = (s.volumes.iter())
-                .filter_map(|v| v.memory.as_ref())
-                .map(|m| m.total().alloc)
-                .sum();
+            let indexes: u64 = (s.volumes.iter()).map(|v| v.memory.total().alloc).sum();
             (indexes, String::new(), indexes)
         }
     };
@@ -294,7 +293,7 @@ mod tests {
             link_reconciles_dropped: 0,
             unread_links: None,
             unread_folders: 0,
-            memory: None,
+            memory: VolumeMemory::default(),
             writes: None,
         }
     }
@@ -310,7 +309,6 @@ mod tests {
                         entries: 1_346_173,
                         percent: Some(54),
                     }),
-                    memory: Some(VolumeMemory::default()),
                     ..volume(r"C:\", VolumePhase::Bootstrapping, 2)
                 },
                 VolumeStatus {
@@ -318,13 +316,13 @@ mod tests {
                     orphans: Some(3),
                     stale_slots: 166,
                     delete_of_unknown: 1_229,
-                    memory: Some(VolumeMemory {
+                    memory: VolumeMemory {
                         entries: MemPair {
                             used: 34_600_000,
                             alloc: 39_200_000,
                         },
                         ..VolumeMemory::default()
-                    }),
+                    },
                     writes: Some(WritesStatus {
                         counted_since: unix_ms_to_filetime(1_797_634_260_000),
                         rows: 13,
@@ -351,7 +349,7 @@ mod tests {
                 held: 175_900_000,
                 locked: 175_900_000,
             }),
-            include: None,
+            include: Default::default(),
             left_out: Vec::new(),
             caller_sees: CallerSees::EveryFile,
             links: None,
@@ -366,7 +364,7 @@ mod tests {
 Volume  State           Entries  Index memory  Journal  Writes counted since
 C:\     indexing 54%  1,346,173             -        -  -
 V:\     live            335,561       39.2 MB   64 MiB  2026-12-18 22:51
-X:\     failed                0             -        -  -
+X:\     failed                0          0 B         -  -
 
 V:\
   Paths         3 entries with no full path, below a folder the index does not

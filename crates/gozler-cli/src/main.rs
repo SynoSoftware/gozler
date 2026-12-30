@@ -109,7 +109,7 @@ use win::{execute, overview};
 
 #[cfg(windows)]
 mod win {
-    use super::failure::{Failure, output};
+    use super::failure::{Failure, output, to_stderr};
     use super::overview::{Index, Service, render};
     use gozler_client::{CancelToken, Client, ClientError, folder_is_missing};
     use gozler_core::escompat::{
@@ -121,6 +121,7 @@ mod win {
     use gozler_core::proto::{DaemonStatus, PIPE_NAME, ProtoError, typed_parts};
     use gozler_core::query::QueryStart;
     use gozler_core::scope::Coverage;
+    use gozler_core::types::VolumePhase;
     use gozler_core::winpath::is_drive_relative;
     use std::io::Write;
     use std::time::{Duration, Instant};
@@ -156,13 +157,8 @@ mod win {
             count: Some(Count::TotalSize),
             ..EsPlan::default()
         };
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday
-                .wrapping_add(gozler_winfs::first_day_of_week()),
-            now: jiff::Timestamp::now(),
-            time_zone: gozler_winfs::local_time_zone(),
-        };
-        let request = build_search(&plan, &working_dir()?, &start).map_err(Failure::Query)?;
+        let request =
+            build_search(&plan, &working_dir()?, &query_start()).map_err(Failure::Query)?;
         // The empty search has no part to skip.
         let (totals, _) = connection.totals(request)?;
         Ok(Index {
@@ -172,10 +168,31 @@ mod win {
                 .iter()
                 .filter(|v| v.phase.is_complete())
                 .count(),
+            building: status
+                .volumes
+                .iter()
+                .filter(|v| {
+                    matches!(
+                        v.phase,
+                        VolumePhase::Bootstrapping | VolumePhase::Rescanning
+                    )
+                })
+                .count(),
             entries: status.volumes.iter().map(|v| v.entries).sum(),
             size: totals.size,
             some_sizes_unknown: totals.metadata_pending,
         })
+    }
+
+    /// What a search resolves its relative dates against: now, in the local
+    /// time zone, with the week that Windows starts.
+    fn query_start() -> QueryStart {
+        QueryStart {
+            week_start: jiff::civil::Weekday::Monday
+                .wrapping_add(gozler_winfs::first_day_of_week()),
+            now: jiff::Timestamp::now(),
+            time_zone: gozler_winfs::local_time_zone(),
+        }
     }
 
     /// Connects to the running daemon, and checks that the elevated daemon
@@ -205,12 +222,7 @@ mod win {
 
     fn search(mut plan: EsPlan) -> Result<ExitCode, Failure> {
         resolve_drive_relative(&mut plan)?;
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday
-                .wrapping_add(gozler_winfs::first_day_of_week()),
-            now: jiff::Timestamp::now(),
-            time_zone: gozler_winfs::local_time_zone(),
-        };
+        let start = query_start();
         let cwd = working_dir()?;
         // Of several scope folders, one that does not exist is named in a
         // warning, and gozlerd leaves it out; a single one, or every one, is
@@ -224,7 +236,7 @@ mod win {
                 Failure::MissingFolder(_) | Failure::Client(ClientError::Refused { .. })
             ) {
                 for folder in &folders_missing {
-                    eprintln!("{CLI_PROGRAM}: {folder} does not exist");
+                    to_stderr(format_args!("{CLI_PROGRAM}: {folder} does not exist\n"));
                 }
             }
         })
@@ -246,18 +258,19 @@ mod win {
             return Err(Failure::MissingFolder(folder.to_string()));
         }
 
-        // Create the export file up front (es semantics): a later daemon-unreachable
-        // failure then leaves the observable artifact, a 0-byte file + exit 8.
-        // A count prints the count, never results, so it writes none.
-        let export_file = match &plan.export {
-            Some(path) if plan.count.is_none() => Some(std::fs::File::create(path).map_err(
-                |error| Failure::ExportCreate {
-                    path: path.clone(),
-                    error,
-                },
-            )?),
-            _ => None,
-        };
+        // A path that cannot be written is refused before the search. The
+        // file is emptied only when rows arrive, so a search that fails
+        // keeps the last export. A count writes no file.
+        if let Some(path) = &plan.export
+            && plan.count.is_none()
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .map_err(|error| export_failure(path, error))?;
+        }
 
         let mut connection = connect(plan.insecure_no_server_check)?;
         if let Some(timeout) = plan.timeout {
@@ -308,34 +321,56 @@ mod win {
             let written = writeln!(out, "{value}").and_then(|()| out.flush());
             output(written, "stdout")?;
         } else {
-            let out: Box<dyn Write> = match export_file {
-                Some(file) => Box::new(file),
-                // StdoutLock is a LineWriter (it flushes on every newline), so
-                // wrap it in a BufWriter to batch a large result set into a few
-                // writes.
-                None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
-            };
             let destination = plan.export.as_deref().unwrap_or("stdout");
-            let time_zone = start.time_zone.clone();
-            let mut format = plan.result_format();
-            if let ResultFormat::Table(options) = &mut format {
-                options.line_width = super::console_width();
-            }
-            let mut writer = ResultWriter::new(format, time_zone, out);
+            let mut writer = None;
             let left_out = connection
                 .query(request, |page| {
                     answer.add_page(&page);
+                    let writer = match &mut writer {
+                        Some(writer) => writer,
+                        None => writer.insert(result_writer(&plan, start.time_zone.clone())?),
+                    };
                     output(writer.page(page), destination)
                 })
                 .map_err(typed)?;
             answer.skipped = typed_parts(&query, &left_out.skipped);
             answer.folders_left_out = left_out.folders;
+            let writer = writer.expect("a query that succeeds hands over at least one page");
             output(writer.finish(), destination)?;
         }
         for warning in answer.warnings() {
-            eprintln!("{CLI_PROGRAM}: warning: {warning}");
+            to_stderr(format_args!("{CLI_PROGRAM}: warning: {warning}\n"));
         }
         Ok(answer.exit_code(plan.no_result_error))
+    }
+
+    /// The writer of the rows of `plan`, to stdout or to its export file,
+    /// which this empties.
+    fn result_writer(
+        plan: &EsPlan,
+        time_zone: jiff::tz::TimeZone,
+    ) -> Result<ResultWriter<Box<dyn Write>>, Failure> {
+        let out: Box<dyn Write> = match &plan.export {
+            Some(path) => {
+                Box::new(std::fs::File::create(path).map_err(|error| export_failure(path, error))?)
+            }
+            // StdoutLock is a LineWriter (it flushes on every newline), so
+            // wrap it in a BufWriter to batch a large result set into a few
+            // writes.
+            None => Box::new(std::io::BufWriter::new(std::io::stdout().lock())),
+        };
+        let mut format = plan.result_format();
+        if let ResultFormat::Table(options) = &mut format {
+            options.line_width = super::console_width();
+        }
+        Ok(ResultWriter::new(format, time_zone, out))
+    }
+
+    fn export_failure(path: &str, error: std::io::Error) -> Failure {
+        Failure::ExportCreate {
+            path: path.to_string(),
+            error,
+        }
     }
 
     /// The working directory, which a relative `-path` or path term is below.
@@ -416,7 +451,7 @@ mod win {
         output(written.and_then(|()| out.flush()), "stdout")?;
         let warnings = status_warnings(&status);
         for warning in &warnings {
-            eprintln!("{CLI_PROGRAM}: warning: {warning}");
+            to_stderr(format_args!("{CLI_PROGRAM}: warning: {warning}\n"));
         }
         Ok(if warnings.is_empty() {
             ExitCode::Complete
@@ -464,7 +499,7 @@ mod win {
                 link_reconciles_dropped: 0,
                 unread_links: None,
                 unread_folders: 0,
-                memory: None,
+                memory: Default::default(),
                 writes: None,
             }
         }
@@ -483,7 +518,7 @@ mod win {
                     allocator_committed: 0,
                     result_snapshots_bytes: 0,
                     index_pages: None,
-                    include: None,
+                    include: Default::default(),
                     left_out: Vec::new(),
                     caller_sees: CallerSees::EveryFile,
                     links: None,

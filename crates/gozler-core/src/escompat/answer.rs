@@ -33,6 +33,8 @@ pub struct Answer {
     pub reads_size_or_date: bool,
     /// The rows show sizes, in a Size column or JSON, or are sorted by size.
     pub shows_sizes: bool,
+    /// The rows are sorted by size or date modified.
+    pub sorts_by_size_or_date: bool,
     /// The size and date pass failed or stopped on a volume in scope, so
     /// some sizes and dates are unknown.
     pub metadata_pending: bool,
@@ -58,8 +60,9 @@ impl Answer {
             reads_size_or_date: query.tests_size_or_date() || plan.count == Some(Count::TotalSize),
             shows_sizes: plan.count.is_none()
                 && (plan.columns.contains(&EsColumn::Size)
-                    || matches!(plan.result_format(), ResultFormat::Json { .. })
+                    || plan.result_format() == ResultFormat::Json
                     || plan.sort.key == SortKey::Size),
+            sorts_by_size_or_date: matches!(plan.sort.key, SortKey::Size | SortKey::DateModified),
             metadata_pending: false,
             tests_writes: query.tests_writes(),
             writes_partial: false,
@@ -113,7 +116,11 @@ impl Answer {
         if self.volumes_incomplete {
             warnings.push(Warning::Incomplete);
         }
-        if leaves_matches_out(self.metadata_pending, self.reads_size_or_date) {
+        // Unknown values sort last, so the rows of a cut list may be the
+        // wrong ones.
+        let reads =
+            self.reads_size_or_date || (self.sorts_by_size_or_date && self.shown < self.total);
+        if leaves_matches_out(self.metadata_pending, reads) {
             warnings.push(Warning::SizesOrDatesUnknown);
         } else if self.metadata_pending && self.shows_sizes {
             warnings.push(Warning::SizesShort);
@@ -170,8 +177,8 @@ pub enum Warning {
     /// A volume in scope is not ready (indexing, rescanning, offline or
     /// failed), or the search on it stopped at its time limit.
     Incomplete,
-    /// The query tests or totals sizes or dates, and some of them on a volume
-    /// in scope are unknown.
+    /// The query tests or totals sizes or dates, or the limit cut a list
+    /// sorted by one, and some of them on a volume in scope are unknown.
     SizesOrDatesUnknown,
     /// The rows show sizes, and some of them on a volume in scope are
     /// unknown, so a folder's size counts only the files whose size is
@@ -222,7 +229,8 @@ impl fmt::Display for Warning {
             ),
             Warning::SizesOrDatesUnknown => f.write_str(
                 "results may be incomplete: some sizes and dates on a volume in scope are \
-                 unknown, so size and date tests and size totals leave those files out",
+                 unknown, so size and date tests and size totals leave those files out, and a \
+                 cut list sorted by size or date may miss them",
             ),
             Warning::WritesPartial => f.write_str(
                 "results may be incomplete: the writes of a volume in scope cover only part of \
@@ -259,6 +267,7 @@ mod tests {
             volumes_incomplete,
             reads_size_or_date: false,
             shows_sizes: false,
+            sorts_by_size_or_date: false,
             metadata_pending: false,
             tests_writes: false,
             writes_partial: false,

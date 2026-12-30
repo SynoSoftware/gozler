@@ -25,6 +25,15 @@ const READ_DEADLINE: Duration = Duration::from_secs(30);
 /// wakes the wait at once.
 const CANCEL_CHECK: Duration = Duration::from_millis(5);
 
+/// The failure for `reply`, which is not an answer to the request that `to`
+/// names: the daemon's refusal with its reason, or a reply out of place.
+fn unexpected(reply: Response, to: &str) -> ClientError {
+    match reply {
+        Response::Error { code, message } => ClientError::Refused { code, message },
+        _ => ClientError::Communication(format!("unexpected reply to {to}")),
+    }
+}
+
 /// How often the wait for a held request checks the cancel token. Nobody
 /// waits for a cancelled held request, so its wait only has to end, and the
 /// longer interval lets the thread that holds it sleep while the window idles.
@@ -188,9 +197,7 @@ impl Client {
                 code: ProtoError::Unsupported,
                 ..
             } => Err(ClientError::TooOld),
-            _ => Err(ClientError::Communication(
-                "unexpected reply to hello".into(),
-            )),
+            reply => Err(unexpected(reply, "hello")),
         }
     }
 
@@ -206,9 +213,7 @@ impl Client {
         self.send(&Request::Status { links_held })?;
         match self.next_response()? {
             Response::Status(status) => Ok(status),
-            _ => Err(ClientError::Communication(
-                "unexpected reply to status".into(),
-            )),
+            reply => Err(unexpected(reply, "status")),
         }
     }
 
@@ -257,15 +262,7 @@ impl Client {
                         return Ok(left_out);
                     }
                 }
-                Response::Error { code, message } => {
-                    return Err(ClientError::Refused { code, message }.into());
-                }
-                _ => {
-                    return Err(ClientError::Communication(
-                        "unexpected reply from the service".into(),
-                    )
-                    .into());
-                }
+                reply => return Err(unexpected(reply, "a search").into()),
             }
         }
     }
@@ -286,14 +283,7 @@ impl Client {
                 Response::Skipped { parts } => left_out.skipped = parts,
                 Response::FoldersLeftOut(folders) => left_out.folders = folders,
                 Response::Totals(totals) => return Ok((totals, left_out)),
-                Response::Error { code, message } => {
-                    return Err(ClientError::Refused { code, message });
-                }
-                _ => {
-                    return Err(ClientError::Communication(
-                        "unexpected reply from the service".into(),
-                    ));
-                }
+                reply => return Err(unexpected(reply, "a search")),
             }
         }
     }
@@ -304,10 +294,7 @@ impl Client {
         self.send(&Request::SettingsSaved)?;
         match self.next_response()? {
             Response::SettingsApplied => Ok(()),
-            Response::Error { code, message } => Err(ClientError::Refused { code, message }),
-            _ => Err(ClientError::Communication(
-                "unexpected reply to settings saved".into(),
-            )),
+            reply => Err(unexpected(reply, "settings saved")),
         }
     }
 
@@ -316,10 +303,7 @@ impl Client {
         self.send(&Request::CountIncluded(settings))?;
         match self.next_response()? {
             Response::IncludedCount { entries } => Ok(entries),
-            Response::Error { code, message } => Err(ClientError::Refused { code, message }),
-            _ => Err(ClientError::Communication(
-                "unexpected reply to count included".into(),
-            )),
+            reply => Err(unexpected(reply, "count included")),
         }
     }
 
@@ -333,10 +317,7 @@ impl Client {
         self.send(&Request::DiskHealth)?;
         match self.next_response()? {
             Response::DiskHealth { disks } => Ok(disks),
-            Response::Error { code, message } => Err(ClientError::Refused { code, message }),
-            _ => Err(ClientError::Communication(
-                "unexpected reply to disk health".into(),
-            )),
+            reply => Err(unexpected(reply, "disk health")),
         }
     }
 
@@ -351,10 +332,7 @@ impl Client {
         self.send(&Request::Holders(HoldersRequest { paths }))?;
         match self.next_response()? {
             Response::Holders(holders) => Ok(holders),
-            Response::Error { code, message } => Err(ClientError::Refused { code, message }),
-            _ => Err(ClientError::Communication(
-                "unexpected reply to holders".into(),
-            )),
+            reply => Err(unexpected(reply, "holders")),
         }
     }
 
@@ -399,14 +377,7 @@ impl Client {
                 Response::Compared { entries } if entries.len() == part.len() => {
                     compared.extend(entries);
                 }
-                Response::Error { code, message } => {
-                    return Err(ClientError::Refused { code, message });
-                }
-                _ => {
-                    return Err(ClientError::Communication(
-                        "unexpected reply to compare".into(),
-                    ));
-                }
+                reply => return Err(unexpected(reply, "compare")),
             }
         }
         Ok(compared)
@@ -435,14 +406,7 @@ impl Client {
                         return Ok(());
                     }
                 }
-                Response::Error { code, message } => {
-                    return Err(ClientError::Refused { code, message });
-                }
-                _ => {
-                    return Err(ClientError::Communication(
-                        "unexpected reply to tree".into(),
-                    ));
-                }
+                reply => return Err(unexpected(reply, "tree")),
             }
         }
     }
@@ -462,10 +426,7 @@ impl Client {
         self.send(&Request::Wear(request))?;
         match self.held_response()? {
             Response::Wear(reply) => Ok(reply),
-            Response::Error { code, message } => Err(ClientError::Refused { code, message }),
-            _ => Err(ClientError::Communication(
-                "unexpected reply to wear".into(),
-            )),
+            reply => Err(unexpected(reply, "wear")),
         }
     }
 
@@ -680,7 +641,7 @@ mod tests {
             };
             gozler_core::proto::encode_response_frame(&hello, &mut replies);
             for _ in 0..50 {
-                replies.extend(ResultsPage::new(0, false, 0).finish(PageEnd {
+                replies.extend(ResultsPage::new(false, 0).finish(PageEnd {
                     total: 50,
                     more: true,
                     volumes_incomplete: false,

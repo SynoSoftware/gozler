@@ -24,12 +24,18 @@ pub fn build_search(
     working_dir: &str,
     query_start: &QueryStart,
 ) -> Result<SearchRequest, QueryError> {
-    let json = matches!(plan.result_format(), ResultFormat::Json { .. });
-    // Always fetch the size and date; output decides what to show. JSON
-    // includes creation dates; table metadata follows its columns.
-    let mut wants = vec![Want::Size, Want::DateModified];
-    if plan.columns.contains(&EsColumn::DateCreated) || json {
-        wants.push(Want::DateCreated);
+    let json = plan.result_format() == ResultFormat::Json;
+    // A field of a row travels only when the output shows it: JSON shows the
+    // size and both dates, a table its columns.
+    let mut wants = Vec::new();
+    for (column, want) in [
+        (EsColumn::Size, Want::Size),
+        (EsColumn::DateModified, Want::DateModified),
+        (EsColumn::DateCreated, Want::DateCreated),
+    ] {
+        if json || plan.columns.contains(&column) {
+            wants.push(want);
+        }
     }
     if plan.columns.contains(&EsColumn::Attributes) {
         wants.push(Want::Attributes);

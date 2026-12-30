@@ -448,7 +448,33 @@ pub struct RowView<'a> {
     seen_by: &'a SeenBy,
 }
 
-impl RowView<'_> {
+impl<'a> RowView<'a> {
+    /// The row of the entry `idx` of `index`, whose file ID is `file_id`, in
+    /// `folder`, for a request that reads as `seen_by`.
+    #[inline]
+    fn of(
+        index: &'a VolumeIndex,
+        seen_by: &'a SeenBy,
+        folder: FolderId,
+        (idx, file_id): (EntryIdx, Frn),
+    ) -> Self {
+        let entry = index.entry(idx);
+        Self {
+            folder,
+            name: entry.name(),
+            is_dir: entry.is_dir(),
+            size: entry.size(),
+            mtime: entry.mtime(),
+            created: entry.created(),
+            attributes: entry.attributes(),
+            counts: entry.counts(),
+            file_id,
+            index,
+            idx,
+            seen_by,
+        }
+    }
+
     /// The row's writes of the last hour as its request may read them.
     pub fn writes(&self) -> Option<Values> {
         self.index
@@ -691,23 +717,8 @@ impl Reply {
                 volume.next += 1;
                 continue;
             }
-            let (idx, file_id) =
-                (volume.row(volume.next)).expect("find_head found the row in the copy");
-            let entry = index.entry(idx);
-            let row = RowView {
-                folder,
-                name: entry.name(),
-                is_dir: entry.is_dir(),
-                size: entry.size(),
-                mtime: entry.mtime(),
-                created: entry.created(),
-                attributes: entry.attributes(),
-                counts: entry.counts(),
-                file_id,
-                index,
-                idx,
-                seen_by: &volume.seen_by,
-            };
+            let at = (volume.row(volume.next)).expect("find_head found the row in the copy");
+            let row = RowView::of(index, &volume.seen_by, folder, at);
             if !push(v, volume.next, row, &self.names) {
                 volume.head = Some(folder);
                 return true;
@@ -1095,12 +1106,6 @@ pub trait IndexedVolume {
     /// Where the volume is mounted: a scope reaches the volume by it, and its
     /// rows print with its [`VolumeMounts::display_prefix`].
     fn mounts(&self) -> VolumeMounts<'_>;
-
-    /// Whether the Include settings keep every entry of the volume, so a name
-    /// that a complete index lacks is not on the volume either.
-    fn keeps_everything(&self) -> bool {
-        true
-    }
 }
 
 /// A shared volume reads as the volume it points to, so a search can own the
@@ -1117,10 +1122,6 @@ impl<T: IndexedVolume + ?Sized> IndexedVolume for Arc<T> {
 
     fn mounts(&self) -> VolumeMounts<'_> {
         (**self).mounts()
-    }
-
-    fn keeps_everything(&self) -> bool {
-        (**self).keeps_everything()
     }
 }
 
@@ -1522,13 +1523,8 @@ pub fn search_totals<V: IndexedVolume>(
         not_indexed,
         not_in_index,
     };
-    Ok(SearchTotals {
-        totals,
-        volumes_incomplete: coverage.volumes_incomplete,
-        metadata_pending: coverage.metadata_pending,
-        writes_partial: coverage.writes_partial,
-        folders_left_out: FoldersLeftOut::of(linked.as_deref(), &left_out),
-    })
+    let folders_left_out = FoldersLeftOut::of(linked.as_deref(), &left_out);
+    Ok(coverage.of_totals(totals, folders_left_out))
 }
 
 /// The totals of every entry below the folders `scope` reaches, and of each
@@ -1605,13 +1601,8 @@ fn stored_totals<V: IndexedVolume>(
         not_indexed,
         not_in_index,
     };
-    Ok(Some(SearchTotals {
-        totals,
-        volumes_incomplete: coverage.volumes_incomplete,
-        metadata_pending: coverage.metadata_pending,
-        writes_partial: coverage.writes_partial,
-        folders_left_out: FoldersLeftOut::of(Some(scope), &left_out),
-    }))
+    let folders_left_out = FoldersLeftOut::of(Some(scope), &left_out);
+    Ok(Some(coverage.of_totals(totals, folders_left_out)))
 }
 
 /// What the volumes a search reached said about its answer, read once, at
@@ -1626,6 +1617,19 @@ struct Coverage {
     metadata_pending: bool,
     /// The writes of a volume searched cover only part of the last hour.
     writes_partial: bool,
+}
+
+impl Coverage {
+    /// The answer of a search for totals whose volumes said this.
+    fn of_totals(self, totals: Totals, folders_left_out: FoldersLeftOut) -> SearchTotals {
+        SearchTotals {
+            totals,
+            volumes_incomplete: self.volumes_incomplete,
+            metadata_pending: self.metadata_pending,
+            writes_partial: self.writes_partial,
+            folders_left_out,
+        }
+    }
 }
 
 /// What a search reads of one volume: the scope folders on it, and whether
@@ -2800,7 +2804,7 @@ mod tests {
             name: b"link.bin".to_vec(),
             dos_only: false,
         };
-        index.enrich(&LayoutFile {
+        index.insert_layout(&LayoutFile {
             frn: frn(204),
             attributes: 0x20,
             size: Some(11),

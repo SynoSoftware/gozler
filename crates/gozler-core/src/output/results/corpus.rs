@@ -382,24 +382,24 @@ fn every_row_prints_what_it_recorded() {
     );
 }
 
-/// `more` says whether `-n` left matches out, from the total and the limit
-/// alone: a row the daemon dropped from the pages does not make it true.
+/// `more` says whether `total` counts more matches than the pages carried,
+/// as the exit code does.
 #[test]
-fn json_more_says_whether_the_limit_left_matches_out() {
-    for (args, total, more) in [
-        (&["--json", "-n", "5"][..], 9, true),
-        (&["--json", "-n", "9"], 9, false),
-        (&["--json", "-n", "0"], 1, true),
-        (&["--json", "-n", "all"], 9, false),
-        // The default limit is 20, and the daemon dropped rows.
-        (&["--json"], 9, false),
+fn json_more_says_whether_matches_were_left_out() {
+    let mut cut = results();
+    cut.total = 9;
+    let mut no_rows = results();
+    no_rows.items.clear();
+    for (pages, more) in [
+        (vec![results()], false),
+        (two_pages(), false),
+        (vec![cut], true),
+        // `-n 0` with matches.
+        (vec![no_rows], true),
     ] {
-        for mut pages in [vec![results()], two_pages()] {
-            pages.last_mut().expect("a final page").total = total;
-            let json: serde_json::Value =
-                serde_json::from_str(&print(args, pages)).expect("the writer emits JSON");
-            assert_eq!(json["more"], more, "{args:?}, total {total}");
-        }
+        let json: serde_json::Value =
+            serde_json::from_str(&print(&["--json"], pages)).expect("the writer emits JSON");
+        assert_eq!(json["more"], more);
     }
 }
 
@@ -433,7 +433,7 @@ fn json_dates_preserve_filetimes_and_use_the_requested_time_zone() {
     page.items[0].created_ft = Some(134367140960000000);
     let mut bytes = Vec::new();
     let mut writer = ResultWriter::new(
-        super::ResultFormat::Json { limit: None },
+        super::ResultFormat::Json,
         jiff::tz::TimeZone::posix("EST5").expect("a fixed time zone"),
         &mut bytes,
     );

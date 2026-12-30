@@ -47,8 +47,8 @@ fn missing_option_value_exits_4() {
     );
 }
 
-/// es exit code 5. The export file is created up front, so an uncreatable path
-/// fails before `Client::connect` and needs no daemon.
+/// es exit code 5. The export path is opened before the search, so an
+/// uncreatable one fails before `Client::connect` and needs no daemon.
 ///
 /// Windows-only: on other targets `execute` short-circuits to exit 8 without
 /// ever reading `-export-csv`, so this would fail on the CI ubuntu leg.

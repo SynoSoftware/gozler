@@ -21,7 +21,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use gozler_core::index::settle::{Batch, SharedIndex};
 use gozler_core::index::volume::{Room, make_room};
 use gozler_core::index::writes::Writes;
-use gozler_core::index::{NTFS_ROOT_FRN, VolumeIndex};
+use gozler_core::index::{IdWidth, NTFS_ROOT_FRN, Pages, VolumeIndex};
 use gozler_core::links::{FolderLink, Links};
 use gozler_core::proto::{CompareEntry, CompareRequest, Destination};
 use gozler_core::query::{
@@ -829,10 +829,10 @@ impl TreeBuilder {
 /// `Default User` and profiles that are several folders deep, with files in
 /// each deepest folder. `C:\Users` holds so much of the volume that a path
 /// term's candidate walk below it gives up without a depth bound. Returns
-/// the index and how many folders `C:\Users` holds.
-fn build_system_volume() -> (VolumeIndex, u64) {
+/// the index, in `pages`, and how many folders `C:\Users` holds.
+fn build_system_volume(pages: Pages) -> (VolumeIndex, u64) {
     let mut volume = TreeBuilder {
-        idx: VolumeIndex::new(NTFS_ROOT_FRN),
+        idx: VolumeIndex::with_ids(NTFS_ROOT_FRN, IdWidth::Narrow, pages),
         next: 1000,
     };
     let windows = volume.folder(NTFS_ROOT_FRN, "Windows");
@@ -862,7 +862,7 @@ fn bench_folder_tree(c: &mut Criterion<measure::Measure>) {
     if !measure::selected("folder_tree_2.6M", &GROUPS) {
         return;
     }
-    let (idx, folders_in_users) = build_system_volume();
+    let (idx, folders_in_users) = build_system_volume(Pages::HEAP);
     eprintln!("built system volume: {} live entries", idx.len());
     let scope = r"C:\Users";
     let all_users = Links::new(vec![FolderLink {
@@ -911,7 +911,7 @@ fn bench_repeats(c: &mut Criterion<measure::Measure>) {
     if !measure::selected("repeats_2.6M", &GROUPS) {
         return;
     }
-    let (idx, _) = build_system_volume();
+    let (idx, _) = build_system_volume(Pages::HEAP);
     let mut group = c.benchmark_group("repeats_2.6M");
     group.sample_size(10);
     // `folder:` alone is the scan that the two others pay for too.
@@ -987,14 +987,22 @@ fn bench_journal_batch(c: &mut Criterion<measure::Measure>) {
     group.finish();
 }
 
+/// The pages of gozlerd's indexes, whose columns grow in place under the
+/// lock. Heap pages would copy them there and measure what gozlerd never
+/// does.
+#[cfg(windows)]
+const SERVICE_PAGES: Pages = Pages::growing_in_place(&gozler_winfs::LockedPages);
+#[cfg(not(windows))]
+const SERVICE_PAGES: Pages = Pages::HEAP;
+
 /// The longest write lock a journal batch holds when it grows the index's
 /// storage, measured in matched pairs over the same batches: "in lock" grows
-/// the buffers in the batch's hold, as `apply_batch` alone does, and "room"
-/// runs `make_room` first, as `settle_batch` does. Each batch also reports
-/// how far the commit charge rose above where it started. Runs only when the
-/// filter names `growth`, because it builds a volume of 2.6 million entries
-/// for each run and prints its own table: three pairs, then one pair with
-/// three threads searching the volume, which reports how long a search
+/// the hash tables in the batch's hold, as `apply_batch` alone does, and
+/// "room" runs `make_room` first, as `settle_batch` does. Each batch also
+/// reports how far the commit charge rose above where it started. Runs only
+/// when the filter names `growth`, because it builds a volume of 2.6 million
+/// entries for each run and prints its own table: three pairs, then one pair
+/// with three threads searching the volume, which reports how long a search
 /// waits for the lock.
 fn bench_growth_hold(_: &mut Criterion<measure::Measure>) {
     // A list of the cases names `growth` too, and measures nothing.
@@ -1018,7 +1026,7 @@ fn bench_growth_hold(_: &mut Criterion<measure::Measure>) {
 fn growth_run(run: usize, room: bool, readers: u64, commit: &CommitPeak) {
     const BATCH: u64 = 5_000;
     const BATCHES: u64 = 24;
-    let (mut idx, _) = build_system_volume();
+    let (mut idx, _) = build_system_volume(SERVICE_PAGES);
     idx.optimize_storage();
     let entries = idx.len();
     let first = entries as u64 + 1_100;

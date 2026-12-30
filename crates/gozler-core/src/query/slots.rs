@@ -1,10 +1,11 @@
 //! A set of entry slots of one index, one bit each: the matches a search
 //! counts, the entries a path walk visited, and the rows of a result
-//! snapshot.
+//! snapshot. It also holds the names a scan found, by their name ids, and
+//! the candidates a name pass kept, by their positions.
 
 use crate::types::EntryIdx;
 
-/// A set of entry slots, one bit each.
+/// A set of entry slots, or of other numbers below a count, one bit each.
 #[derive(Clone, Default)]
 pub(crate) struct Slots(Vec<u64>);
 
@@ -13,6 +14,12 @@ impl Slots {
     /// ([`VolumeIndex::slot_count`](crate::index::VolumeIndex::slot_count)).
     pub(crate) fn new(count: usize) -> Self {
         Self(vec![0; count.div_ceil(64)])
+    }
+
+    /// The set whose bits are `words`: slot `n` is bit `n % 64` of word
+    /// `n / 64`.
+    pub(crate) fn from_words(words: Vec<u64>) -> Self {
+        Self(words)
     }
 
     /// Makes room for the slots of an index of `count` slots.
@@ -42,6 +49,7 @@ impl Slots {
 
     /// Whether `idx` is in the set; `false` for a slot the index made after
     /// the set.
+    #[inline]
     pub(crate) fn contains(&self, idx: EntryIdx) -> bool {
         self.0
             .get(idx as usize / 64)

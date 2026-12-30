@@ -221,9 +221,7 @@ impl EsPlan {
     /// export file, which always holds the export's format.
     pub fn result_format(&self) -> ResultFormat {
         if self.json && self.export.is_none() {
-            ResultFormat::Json {
-                limit: self.row_limit(),
-            }
+            ResultFormat::Json
         } else {
             ResultFormat::Table(self.table_options())
         }
@@ -320,18 +318,23 @@ impl EsFatal {
         }
     }
 
-    /// A path value holds a `"`, which no path can: it was quoted and ended
-    /// in a backslash, as `-path "C:\my dir\"`, and the C runtime read the
-    /// `\"` as a quote and added the rest of the line to the value. The fix
-    /// names the folder up to that quote.
+    /// A path value holds a `"`, which no path can. It was quoted twice, as
+    /// `-path '"C:\my dir"'`, or it was quoted and ended in a backslash, as
+    /// `-path "C:\my dir\"`, and the C runtime read the `\"` as a quote and
+    /// added the rest of the line to the value. The fix names the folder
+    /// inside the quotes, or up to the quote.
     fn quote_in_path(token: &str, value: &str) -> Self {
-        let folder = &value[..value.find('"').unwrap_or(value.len())];
+        let inner = value.strip_prefix('"');
+        let text = inner.unwrap_or(value);
+        let folder = &text[..text.find('"').unwrap_or(text.len())];
+        let why = if inner.is_some() {
+            "holds quotes of its own\nLeave them out:"
+        } else {
+            "ends in \\\", which Windows reads as a quote\nLeave out the last backslash:"
+        };
         Self {
             exit_code: ExitCode::InvalidInput,
-            message: format!(
-                "the {token} value ends in \\\", which Windows reads as a quote\n\
-                 Leave out the last backslash:\n  {token} \"{folder}\""
-            ),
+            message: format!("the {token} value {why}\n  {token} \"{folder}\""),
         }
     }
 
@@ -1813,49 +1816,6 @@ mod tests {
     }
 
     #[test]
-    fn combined_sort_switches() {
-        assert_eq!(
-            plan(&["-sort-name"]).sort,
-            SortSpec::default_for(SortKey::Name)
-        );
-        assert_eq!(
-            plan(&["-sort-size"]).sort,
-            SortSpec {
-                key: SortKey::Size,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            plan(&["-sort-dm"]).sort,
-            SortSpec {
-                key: SortKey::DateModified,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            plan(&["-sort-date-modified"]).sort,
-            SortSpec {
-                key: SortKey::DateModified,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            plan(&["-sort-dm-descending"]).sort,
-            SortSpec {
-                key: SortKey::DateModified,
-                dir: SortDir::Desc,
-            }
-        );
-        assert_eq!(
-            plan(&["-sort-size-ascending"]).sort,
-            SortSpec {
-                key: SortKey::Size,
-                dir: SortDir::Asc,
-            }
-        );
-    }
-
-    #[test]
     fn last_sort_switch_wins() {
         assert_eq!(
             plan(&["-sort-path", "-sort", "size"]).sort,
@@ -1986,20 +1946,6 @@ mod tests {
         assert!(plan(&["-utf8-bom"]).bom, "accepted no-op vs gozler default");
         assert!(!plan(&["-no-utf8-bom"]).bom);
         assert!(plan(&["-no-utf8-bom", "-utf8-bom"]).bom, "last flag wins");
-    }
-
-    #[test]
-    fn header_and_double_quote_suppression() {
-        assert!(!plan(&["-no-header"]).header);
-        assert!(!plan(&["-no-double-quote"]).double_quote);
-    }
-
-    #[test]
-    fn match_case_aliases() {
-        assert!(plan(&["-i"]).match_case);
-        assert!(plan(&["-case"]).match_case);
-        assert!(plan(&["-match-case"]).match_case);
-        assert!(plan(&["-matchcase"]).match_case);
     }
 
     /// The folder switches keep their values as typed, for

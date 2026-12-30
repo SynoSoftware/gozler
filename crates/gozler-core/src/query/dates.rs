@@ -11,9 +11,8 @@
 //! `>7days` older. A range `lower..upper` runs from the start of `lower` to
 //! the end of `upper`.
 //!
-//! The client resolves with its own clock and time zone, and the daemon's
-//! text path with its own, so the bounds travel as UTC and the daemon never
-//! needs the client's time zone.
+//! The client resolves with its own clock and time zone, and the bounds
+//! travel as UTC, so the daemon never needs the client's time zone.
 
 use super::parse::{Malformed, QueryError};
 use crate::output::unix_ms_to_filetime;

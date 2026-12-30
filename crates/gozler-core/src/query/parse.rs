@@ -392,8 +392,7 @@ impl Test {
             Test::Ordered { terms, .. } => terms.join(" "),
             Test::Extension(extensions) => function(Function::Ext) + &extensions.join(";"),
             Test::Size(_) => function(Function::Size),
-            Test::Kind(Kind::File) => function(Function::File),
-            Test::Kind(Kind::Folder) => function(Function::Folder),
+            Test::Kind(kind) => function(Function::Kind(*kind)),
             Test::DateModified(_) => function(Function::Date(DateField::Modified)),
             Test::DateCreated(_) => function(Function::Date(DateField::Created)),
             Test::DateChanged(_) => function(Function::Date(DateField::Changed)),
@@ -437,12 +436,23 @@ impl Test {
         }
     }
 
+    /// Whether the test matches case, and the test itself: a term's own
+    /// `case:` or `nocase:` decides, or else `query_case`, the query's. The
+    /// parser writes at most one [`Test::Cased`] around a test, but a request
+    /// can nest them; the outermost wins, as it does in a query's text.
+    pub(crate) fn cased(&self, query_case: bool) -> (bool, &Test) {
+        let mut own = None;
+        let mut inner = self;
+        while let Test::Cased { match_case, test } = inner {
+            own = own.or(Some(*match_case));
+            inner = test.as_ref();
+        }
+        (own.unwrap_or(query_case), inner)
+    }
+
     /// The test without a term's own `case:` or `nocase:` around it.
     pub(crate) fn uncased(&self) -> &Test {
-        match self {
-            Test::Cased { test, .. } => test,
-            test => test,
-        }
+        self.cased(false).1
     }
 
     /// Whether the test compares text, so a term's own `case:` or `nocase:`
@@ -507,30 +517,30 @@ impl ParsedQuery {
     pub fn plain_words(&self) -> usize {
         self.clauses
             .iter()
-            .map(|clause| match clause.terms.as_slice() {
-                [
+            .map(|clause| {
+                let [
                     Term {
                         negated: false,
-                        test: Test::Ordered { terms, .. },
+                        test,
                     },
-                ] => terms.len(),
-                [
-                    Term {
-                        negated: false,
-                        test:
-                            Test::Name(_)
-                            | Test::Path(_)
-                            | Test::NameWildcard(_)
-                            | Test::PathWildcard(_)
-                            | Test::NameWholeWord(_)
-                            | Test::PathWholeWord(_)
-                            | Test::NameWordStart(_)
-                            | Test::PathWordStart(_)
-                            | Test::NameStart(_)
-                            | Test::PathStart(_),
-                    },
-                ] => 1,
-                _ => 0,
+                ] = clause.terms.as_slice()
+                else {
+                    return 0;
+                };
+                match test.uncased() {
+                    Test::Ordered { terms, .. } => terms.len(),
+                    Test::Name(_)
+                    | Test::Path(_)
+                    | Test::NameWildcard(_)
+                    | Test::PathWildcard(_)
+                    | Test::NameWholeWord(_)
+                    | Test::PathWholeWord(_)
+                    | Test::NameWordStart(_)
+                    | Test::PathWordStart(_)
+                    | Test::NameStart(_)
+                    | Test::PathStart(_) => 1,
+                    _ => 0,
+                }
             })
             .sum()
     }
@@ -698,8 +708,7 @@ enum Function {
     WholeName,
     Regex,
     Attributes,
-    File,
-    Folder,
+    Kind(Kind),
     /// Handled by [`case_directive`] before the other functions; a `case:`
     /// value it does not accept is searched as text.
     Case,
@@ -877,7 +886,9 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         function: Function::Ancestor,
         example: r"C:\repo",
         help: "The files and folders at any depth below this folder, which `;` separates \
-               from more folders; a relative folder starts from the current folder",
+               from more folders; a relative folder starts from the current folder; with \
+               `*` or `?`, below every folder whose whole full path matches, so \
+               `ancestor:*node_modules` finds everything in each node_modules folder",
     },
     SearchFunction {
         names: &["ancestor-name", "ancestorname"],
@@ -1243,13 +1254,13 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
     },
     SearchFunction {
         names: &["file"],
-        function: Function::File,
+        function: Function::Kind(Kind::File),
         example: "",
         help: "Files only; `file:report` finds the files that also match report",
     },
     SearchFunction {
         names: &["folder", "dir"],
-        function: Function::Folder,
+        function: Function::Kind(Kind::Folder),
         example: "",
         help: "Folders only; `folder:docs` finds the folders that also match docs, and \
                `folder:!docs` the folders that do not; see `gozler --diff`",
@@ -1300,9 +1311,8 @@ pub struct ParseOptions<'a> {
     /// words, as `ww:` values match, and the window passes its match mode.
     pub term_match: TermMatch,
     /// The absolute folder that a path term starting with `.\` or `..\`, and
-    /// a relative `parent:` folder, are below. `None` refuses them with
-    /// [`QueryError::RelativePath`]: the daemon parses a protocol 1 query
-    /// without the client's working directory.
+    /// a relative `parent:` folder, are below. `None`, as from the window,
+    /// refuses them with [`QueryError::RelativePath`].
     pub working_dir: Option<&'a str>,
     /// What `dm:` values resolve against. `None` refuses them with
     /// [`QueryError::NoQueryStart`].
@@ -1497,7 +1507,7 @@ fn compile_groups(groups: &[Vec<Item>], options: &ParseOptions) -> Result<Vec<Cl
 }
 
 pub(super) fn term_count(term: &Term) -> usize {
-    match &term.test {
+    match term.test.uncased() {
         Test::Extension(values) | Test::Ordered { terms: values, .. } => values.len().max(1),
         _ => 1,
     }
@@ -1819,21 +1829,10 @@ fn bare_operand(word: &Word, options: &ParseOptions, mods: Mods) -> Result<Opera
                     Operand::Text(Test::Attributes(attributes))
                 });
             }
-            Some(Function::File) => {
+            Some(Function::Kind(kind)) => {
                 let (negated, value) = own_not(value);
                 let test = text_test(value, false, &value_options, value_match)?;
-                return Ok(Operand::Kind(
-                    Kind::File,
-                    test.map(|test| Term { negated, test }),
-                ));
-            }
-            Some(Function::Folder) => {
-                let (negated, value) = own_not(value);
-                let test = text_test(value, false, &value_options, value_match)?;
-                return Ok(Operand::Kind(
-                    Kind::Folder,
-                    test.map(|test| Term { negated, test }),
-                ));
+                return Ok(Operand::Kind(kind, test.map(|test| Term { negated, test })));
             }
             Some(Function::Type(extensions)) => {
                 let (negated, value) = own_not(value);
@@ -1901,6 +1900,10 @@ fn bare_operand(word: &Word, options: &ParseOptions, mods: Mods) -> Result<Opera
                     .split(';')
                     .filter(|folder| !folder.is_empty())
                     .map(|folder| {
+                        if has_wildcard(folder) {
+                            let pattern = folder_pattern(folder, options.working_dir)?;
+                            return Ok(Test::PathWildcard(format!(r"{pattern}\*")));
+                        }
                         let folder = parent_folder(folder, options.working_dir)?;
                         Ok(Test::PathStart(format!(
                             "{}\\",
@@ -1990,40 +1993,49 @@ fn modified_text(
     let on = |modifier: Option<bool>| modifier == Some(true);
     let (start, end) = (on(mods.word_start), on(mods.word_end));
     let (punct, space) = (on(mods.skip_punct), on(mods.skip_space));
-    if !(punct || space || (end && !start)) {
-        let term_match = if mods.word_start.is_none() && mods.word_end.is_none() {
-            if is_path {
-                options.term_match.beyond_name_terms()
-            } else {
-                options.term_match
-            }
-        } else if start && end {
-            TermMatch::WholeWords
-        } else if start {
-            TermMatch::WordStart
+    let term_match = if mods.word_start.is_none() && mods.word_end.is_none() {
+        if is_path {
+            options.term_match.beyond_name_terms()
         } else {
-            TermMatch::Anywhere
-        };
+            options.term_match
+        }
+    } else if start && end {
+        TermMatch::WholeWords
+    } else if start {
+        TermMatch::WordStart
+    } else {
+        TermMatch::Anywhere
+    };
+    if !(punct || space || (end && !start)) {
         return Ok(text_of(text, full_path, Form::Text(term_match)));
     }
+    // A separator is never skipped, so a path keeps its folders. It is
+    // written `\x5C`, because `\\` makes a regular expression test the full
+    // path ([`regex_test`]).
     let gap = match (punct, space) {
-        (true, true) => r"[^\p{L}\p{N}]*",
-        (true, false) => r"[^\p{L}\p{N}\s]*",
+        (true, true) => r"[^\p{L}\p{N}\x5C]*",
+        (true, false) => r"[^\p{L}\p{N}\s\x5C]*",
         (false, true) => r"\s*",
         (false, false) => "",
     };
-    // A separator is never skipped, so a path keeps its folders.
     let skipped = |c: char| {
         (punct && !c.is_alphanumeric() && !c.is_whitespace() && c != '\\')
             || (space && c.is_whitespace())
     };
     let mut kept = text.chars().filter(|&c| !skipped(c)).peekable();
-    if kept.peek().is_none() {
+    let Some(&first) = kept.peek() else {
         return Ok(None);
-    }
+    };
     let mut pattern = String::new();
-    if start {
-        pattern.push_str(r"(?:\A|[^\p{L}\p{N}])");
+    match term_match {
+        TermMatch::NameStart => pattern.push_str(r"\A"),
+        // In the query's own word-start mode, a text that starts with no
+        // letter or digit starts its own word, as `Check::new` reads it.
+        TermMatch::WordStart if !start && !first.is_alphanumeric() => {}
+        TermMatch::WordStart | TermMatch::WholeWords => {
+            pattern.push_str(r"(?:\A|[^\p{L}\p{N}])");
+        }
+        TermMatch::Anywhere => {}
     }
     for (at, c) in kept.enumerate() {
         if at > 0 {
@@ -2031,7 +2043,7 @@ fn modified_text(
         }
         pattern.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
     }
-    if end {
+    if end || term_match == TermMatch::WholeWords {
         pattern.push_str(r"(?:\z|[^\p{L}\p{N}])");
     }
     Ok(regex_test(&pattern, full_path))
@@ -2334,21 +2346,28 @@ fn parent_folder(value: &str, working_dir: Option<&str>) -> Result<String, Query
     }
 }
 
+/// The pattern of the full paths of folders that a `parent:` or `ancestor:`
+/// value with `*` or `?` writes, without a trailing separator. A pattern that
+/// does not start with a wildcard is a folder, so a relative one starts from
+/// the working directory.
+fn folder_pattern(value: &str, working_dir: Option<&str>) -> Result<String, QueryError> {
+    let pattern = value.replace('/', r"\");
+    let pattern = pattern.trim_end_matches('\\');
+    if pattern.starts_with(['*', '?']) {
+        Ok(pattern.to_owned())
+    } else {
+        parent_folder(pattern, working_dir)
+    }
+}
+
 /// A `parent:` value with `*` or `?`: the files and folders directly in
 /// each folder whose whole full path the pattern matches, by gozler's
 /// wildcard rules, where `*` matches any run of characters, separators
-/// included. A pattern that does not start with a wildcard is a folder, so a
-/// relative one starts from the working directory. As in the jyzgo fork of
-/// goz, a regular expression tests the full path: no wildcard can say that
-/// the name after the folder holds no separator.
+/// included. As in the jyzgo fork of goz, a regular expression tests the
+/// full path: no wildcard can say that the name after the folder holds no
+/// separator.
 fn parent_pattern(value: &str, working_dir: Option<&str>) -> Result<Test, QueryError> {
-    let pattern = value.replace('/', r"\");
-    let pattern = pattern.trim_end_matches('\\');
-    let pattern = if pattern.starts_with(['*', '?']) {
-        pattern.to_owned()
-    } else {
-        parent_folder(pattern, working_dir)?
-    };
+    let pattern = folder_pattern(value, working_dir)?;
     let mut expression = String::from(r"\A");
     for c in pattern.chars() {
         match c {
@@ -2491,10 +2510,12 @@ fn modifier_named(name: &str) -> Option<(Mod, bool)> {
 
 /// The modifiers at the start of `word`, and where the rest of it starts.
 /// A `::` before a name names the same modifier or function, as it does in
-/// Everything, where it passes over a macro of that name.
+/// Everything, where it passes over a macro of that name. The `?` of a
+/// `?mod:` is read only before a modifier; any other `?` is a wildcard.
 fn modifiers(word: &Word) -> (Mods, usize) {
     let mut mods = Mods::default();
-    let mut start = 0;
+    let global = word.quote_at != Some(0) && word.text.starts_with('?');
+    let mut start = usize::from(global);
     loop {
         let rest = &word.text[start..];
         let skipped = if rest.starts_with("::") { 2 } else { 0 };
@@ -2521,6 +2542,9 @@ fn modifiers(word: &Word) -> (Mods, usize) {
             }
         }
     }
+    if global && mods.is_empty() {
+        return (mods, 0);
+    }
     (mods, start)
 }
 
@@ -2536,26 +2560,15 @@ fn with_global_modifiers(lexemes: Vec<Lexeme>) -> Vec<Lexeme> {
                 Lexeme::Word(word) => word,
                 other => return Some(other),
             };
-            if word.quote_at != Some(0)
-                && let Some(text) = word.text.strip_prefix('?')
-            {
-                let after = Word {
-                    text: text.to_owned(),
-                    quote_at: word.quote_at.map(|at| at - 1),
-                    global: Mods::default(),
-                };
-                let (mods, start) = modifiers(&after);
-                if !mods.is_empty() {
-                    global = mods.over(global);
-                    if start == after.text.len() && after.quote_at.is_none() {
-                        return None;
-                    }
-                    word = Word {
-                        text: after.text[start..].to_owned(),
-                        quote_at: after.quote_at.map(|at| at - start),
-                        global: Mods::default(),
-                    };
+            if word.text.starts_with('?') {
+                let (mods, start) = modifiers(&word);
+                global = mods.over(global);
+                if start > 0 && start == word.text.len() && word.quote_at.is_none() {
+                    return None;
                 }
+                // Cut off, so that they do not apply to this term twice.
+                word.text.drain(..start);
+                word.quote_at = word.quote_at.map(|at| at - start);
             }
             word.global = global;
             Some(Lexeme::Word(word))
@@ -2679,8 +2692,7 @@ fn lex(input: &str) -> Result<Vec<Lexeme>, QueryError> {
                         && matches!(
                             function_named(name),
                             Some(
-                                Function::File
-                                    | Function::Folder
+                                Function::Kind(_)
                                     | Function::Type(_)
                                     | Function::Size
                                     | Function::Date(_)
@@ -2836,7 +2848,8 @@ fn parse_range(value: &str, number: impl Fn(&str) -> Option<u64>) -> Option<Size
         } else {
             number(hi)?
         };
-        return Some(SizeRange { min, max });
+        // A reversed range would find nothing and look like a valid answer.
+        return (min <= max).then_some(SizeRange { min, max });
     }
 
     // Comparison operators. Order matters: two-char ops before their one-char
@@ -3280,8 +3293,8 @@ mod tests {
     /// A path term that starts with `.\` or `..\`, and a `parent:` folder
     /// that is not absolute, are below the working directory; a path term
     /// keeps its trailing separator, which limits it to what is below the
-    /// folder. Without a working directory, as on the daemon's text path,
-    /// each is refused, never searched as text that matches nothing.
+    /// folder. Without a working directory, as in the window, each is
+    /// refused, never searched as text that matches nothing.
     #[test]
     fn a_relative_path_is_below_the_working_directory() {
         let in_src = ParseOptions {
@@ -3662,13 +3675,22 @@ mod tests {
         );
         assert_eq!(
             tests("nopunc:a.b"),
-            [Test::NameRegex(r"a[^\p{L}\p{N}\s]*b".into())]
+            [Test::NameRegex(r"a[^\p{L}\p{N}\s\x5C]*b".into())]
+        );
+        // The gap holds no separator, so `a\b\c` does not match.
+        assert_eq!(
+            tests(r"nopunc:nows:ab\c"),
+            [Test::PathRegex(
+                r"a[^\p{L}\p{N}\x5C]*b[^\p{L}\p{N}\x5C]*\\[^\p{L}\p{N}\x5C]*c".into()
+            )]
         );
         assert_eq!(tests("nowildcards:a*b"), [name("a*b")]);
         assert_eq!(
             tests("metric:size:<2kb"),
             [Test::Size(SizeRange { min: 0, max: 1999 })]
         );
+        assert_eq!(tests("?metric:size:<1mb"), tests("metric:size:<1mb"));
+        assert_eq!(tests("?nocase:regex:a|b"), tests("nocase:regex:a|b"));
         assert_eq!(tests("::size:1kb"), tests("size:1kb"));
     }
 
@@ -3681,9 +3703,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_query_has_no_text_constraints() {
-        assert!(q("").is_text_empty());
-        assert!(q("   ").is_text_empty());
+    fn an_empty_query_matches_every_entry() {
+        assert!(q("").clauses.is_empty());
+        assert!(q("   ").clauses.is_empty());
     }
 
     mod arbitrary {
@@ -3748,10 +3770,10 @@ mod tests {
         }
 
         proptest! {
-            /// The daemon parses the query text of a protocol 1 request, so
-            /// any text can arrive, and a panic would fail the query instead
-            /// of reporting it. The query start is the earliest and the
-            /// latest one jiff holds, so date arithmetic leaves its range.
+            /// A person can type any text in the window and on the command
+            /// line, and a panic would end the program instead of naming the
+            /// mistake. The query start is the earliest and the latest one
+            /// jiff holds, so date arithmetic leaves its range.
             #[test]
             fn arbitrary_text_errors_instead_of_panicking(
                 input in arb_query(),

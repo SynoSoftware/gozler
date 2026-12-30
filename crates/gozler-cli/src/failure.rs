@@ -79,7 +79,7 @@ impl Failure {
 
     /// Writes the failure to stderr, with what to do next where that helps.
     pub(crate) fn report(&self) {
-        eprint!("{}", self.message());
+        to_stderr(format_args!("{}", self.message()));
     }
 
     /// The lines [`Self::report`] writes.
@@ -195,6 +195,12 @@ pub(crate) fn repair_lines(repair: &Repair) -> (&'static str, Vec<String>) {
         .commands()
         .unwrap_or_else(|| vec![RELEASES.to_string()]);
     (how, lines)
+}
+
+/// Writes to stderr, and ignores a failure: `eprint!` panics on a closed
+/// pipe, which would replace the run's exit code.
+pub(crate) fn to_stderr(text: std::fmt::Arguments<'_>) {
+    let _ = io::Write::write_fmt(&mut io::stderr(), text);
 }
 
 /// Propagates an output error so a closed reader stops the query too;

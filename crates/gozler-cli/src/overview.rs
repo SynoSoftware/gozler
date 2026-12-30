@@ -15,6 +15,9 @@ use gozler_client::NotRunning;
 pub(crate) struct Index {
     pub(crate) volumes: usize,
     pub(crate) ready: usize,
+    /// The volumes that are being indexed. One that is neither ready nor
+    /// building is offline or failed, which waiting does not end.
+    pub(crate) building: usize,
     pub(crate) entries: u64,
     /// The total size of the files whose size is known.
     pub(crate) size: u64,
@@ -52,16 +55,26 @@ pub(crate) fn render(service: &Service, color: bool) -> String {
         Service::Running(index) => {
             let found = format!("{} files and folders", grouped(index.entries));
             if index.ready < index.volumes {
-                out.paint(ColorToken::Warning, "Indexing");
+                let (state, ready, so_far) = if index.building > 0 {
+                    ("Indexing", "", " so far")
+                } else {
+                    ("Incomplete", " ready", "")
+                };
+                out.paint(ColorToken::Warning, state);
                 let volumes = if index.volumes == 1 {
                     "volume"
                 } else {
                     "volumes"
                 };
                 out.text.push_str(&format!(
-                    " · {} of {} {volumes} · {found} so far\n",
+                    " · {} of {} {volumes}{ready} · {found}{so_far}\n",
                     index.ready, index.volumes
                 ));
+                if index.building == 0 {
+                    out.label("Details");
+                    out.paint(ColorToken::Primary, &format!("{CLI_PROGRAM} --status"));
+                    out.text.push_str("  shows which volumes stopped\n");
+                }
             } else {
                 out.paint(ColorToken::Success, "Running");
                 let mut size = bytes(index.size);

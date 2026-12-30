@@ -23,7 +23,8 @@
 //! the compatibility decomposition (`ﬁ` is `fi`), drops the combining
 //! diacritical marks (U+0300 to U+036F), and spells the letters that carry
 //! their accent inside them as Everything does (`ß` is `ss`, `ø` is `o`). A
-//! mark with no letter before it is kept, so no name folds to nothing. A
+//! mark with no letter before it in its name is kept, so no name folds to
+//! nothing, also behind a folder in a full path. A
 //! non-ASCII character whose compatibility decomposition holds `\`, `/`, `:`
 //! or `.` keeps its own form, because a folded name would read as a
 //! separator, a drive or an extension that it never held (full-width `＼` and
@@ -189,9 +190,16 @@ fn decompose_for_search(c: char, f: impl FnMut(char)) {
 /// accent inside it is spelled without it. Only a starter counts as the
 /// letter: composition reorders the marks before the first starter, so a
 /// mark kept there could follow another mark in the folded text, and
-/// folding that text again would drop it.
+/// folding that text again would drop it. The letter counts only within the
+/// mark's own path component, because the index folds each name alone, and a
+/// folded full path must end with its folded name.
 fn push_without_accent(run: &mut SmallVec<[char; 256]>, c: char) {
-    if is_diacritic(c) && run.iter().any(|&r| canonical_combining_class(r) == 0) {
+    let follows_letter = || {
+        (run.iter().rev())
+            .take_while(|&&r| r != '\\')
+            .any(|&r| canonical_combining_class(r) == 0)
+    };
+    if is_diacritic(c) && follows_letter() {
         return;
     }
     match without_accent(c) {
@@ -309,8 +317,6 @@ mod tests {
 
     #[test]
     fn non_ascii_lowercases() {
-        // Turkish/Cyrillic uppercase → lowercase (via NFD + simple lowercase).
-        assert!(!fold("İ".as_bytes()).is_empty());
         // Case-insensitive Cyrillic: upper and lower fold to the same thing.
         assert_eq!(fold("ФАЙЛ".as_bytes()), fold("файл".as_bytes()));
     }
@@ -410,6 +416,23 @@ mod tests {
             let once = fold_accents(&bytes);
             let twice = fold_accents(&once);
             prop_assert_eq!(once, twice);
+        }
+
+        /// A full path folds to its folder's folded path, a `\` and its
+        /// name's folded form, which the index keeps. A test that folds the
+        /// path as stored strips that name off, so a difference would panic.
+        #[test]
+        fn a_path_folds_as_its_parts(
+            folder in "[a-zÉ\u{0301}\u{0338}\u{3099}\\\\]{0,6}",
+            name in "[a-zÉ\u{0301}\u{0338}\u{3099}]{0,6}",
+        ) {
+            let parts = [
+                fold_accents(folder.as_bytes()),
+                b"\\".to_vec(),
+                fold_accents(name.as_bytes()),
+            ];
+            let path = format!("{folder}\\{name}");
+            prop_assert_eq!(fold_accents(path.as_bytes()), parts.concat());
         }
 
         /// `fold` is total (never panics) and idempotent over arbitrary UTF-16

@@ -16,8 +16,10 @@ pub enum ExitCode {
     /// A volume in scope is not ready (indexing, rescanning, offline or
     /// failed), the search on a volume stopped at its time limit, one of
     /// several `-path` folders was left out, or the
-    /// query tests or totals sizes or dates on a volume whose
-    /// size and date pass failed or stopped, so the answer may be incomplete;
+    /// query tests or totals sizes or dates, or the limit cut a list sorted
+    /// by one, on a volume whose size and date pass failed or stopped, or it
+    /// tests writes where they cover only part of the last hour, so the
+    /// answer may be incomplete;
     /// the results that exist are printed. For `--status`, any volume that is
     /// not ready or whose size and date pass failed or stopped.
     Incomplete = 2,
@@ -84,10 +86,7 @@ impl ExitCode {
         match self {
             ExitCode::Complete => "Complete results, including no matches",
             ExitCode::Internal => "Internal error",
-            ExitCode::Incomplete => {
-                "Results may be incomplete: a volume is not ready or lacks sizes and dates, \
-                 or the service skipped part of the query"
-            }
+            ExitCode::Incomplete => "Results may be incomplete; the warning says why",
             ExitCode::Untrusted => "The pipe server is not the trusted service",
             ExitCode::InvalidInput => "Invalid input: a missing or bad value, or a bad query",
             ExitCode::OutputFailed => "Could not write the output or the export file",
