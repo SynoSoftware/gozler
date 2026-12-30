@@ -103,7 +103,7 @@ StartService=Starting the {#AppName} service...
 ServiceFailed=The search service couldn't be started.
 CleanupCaption=Keep or remove other programs
 CleanupDescription={#AppName} works with or without these programs.
-CleanupText=For each program you select, Setup deletes its files and removes its folder from PATH. Other files in that folder stay.
+CleanupText=For each program you select, Setup deletes its program files. A folder that then holds nothing else is removed, also from PATH.
 CleanGoz=Remove goz from %1
 CleanOldGozler=Remove the other copy of {#AppName} from %1
 CleaningUp=Finishing installation...
@@ -194,6 +194,8 @@ var
   SavedSignIn, SavedRunning, SavedAlerts, SavedShortcut: Boolean;
   Upgrade: Boolean;
   SettingsLoaded: Boolean;
+  // Setup stopped the running service and has not started one since.
+  ServiceStopped: Boolean;
   // One label for each line, so the lines have the checkbox list's gaps.
   StandardSummary: array of TNewStaticText;
   // The line above the visibility checkbox, which is not one of the settings
@@ -818,18 +820,53 @@ begin
   Result := CleanupPage.Values[Found[I].Item];
 end;
 
-// Removes a hand install from Folder: its folder from both PATHs, because a
-// hand install may use either, then the files its zip holds, then the folder
-// when nothing else is left in it.
-procedure RemoveHandInstall(const Folder, Client, Daemon: String);
+// Whether Folder holds nothing but the documents of a hand install's zip.
+function HoldsOnlyDocuments(const Folder: String): Boolean;
+var
+  FindRec: TFindRec;
+  Name: String;
 begin
-  RemoveFolderFromPath(HKLM, EnvironmentKey, Folder);
-  RemoveFolderFromPath(HKCU, 'Environment', Folder);
-  DeleteFile(Folder + '\' + Client);
-  DeleteFile(Folder + '\' + Daemon);
+  Result := FindFirst(Folder + '\*', FindRec);
+  if not Result then exit;
+  try
+    repeat
+      Name := Lowercase(FindRec.Name);
+      if (Name <> '.') and (Name <> '..') and (Name <> 'license') and
+        (Name <> 'license-mit') and (Name <> 'readme.md') then
+        Result := False;
+    until not FindNext(FindRec);
+  finally
+    FindClose(FindRec);
+  end;
+end;
+
+// Removes the hand install in Found[I]: the programs its zip holds, then the
+// folder with the zip's documents. A folder that holds anything else is
+// shared with other programs, whose documents these can be and who can need
+// the PATH, so it stays as it is. A hand install may use either PATH.
+procedure RemoveHandInstall(const I: Integer);
+var
+  Folder: String;
+begin
+  Folder := Found[I].Folder;
+  if Found[I].IsGoz then
+  begin
+    DeleteFile(Folder + '\goz.exe');
+    DeleteFile(Folder + '\gozd.exe');
+  end
+  else
+  begin
+    DeleteFile(Folder + '\gozler.exe');
+    DeleteFile(Folder + '\gozlerd.exe');
+    DeleteFile(Folder + '\gozler-ui.exe');
+  end;
+  if not HoldsOnlyDocuments(Folder) then exit;
   DeleteFile(Folder + '\LICENSE');
+  DeleteFile(Folder + '\LICENSE-MIT');
   DeleteFile(Folder + '\README.md');
   RemoveDir(Folder);
+  RemoveFolderFromPath(HKLM, EnvironmentKey, Folder);
+  RemoveFolderFromPath(HKCU, 'Environment', Folder);
 end;
 
 // Removes the goz in Found[I]. When its service runs from there, goz's own
@@ -849,7 +886,7 @@ begin
     end;
     DelTree(ExpandConstant('{commonappdata}\goz'), True, True, True);
   end;
-  RemoveHandInstall(Found[I].Folder, 'goz.exe', 'gozd.exe');
+  RemoveHandInstall(I);
 end;
 
 // Gives an existing Folder the case of its name in Folder, such as Gozler for
@@ -1128,8 +1165,11 @@ begin
   // The running daemon locks gozlerd.exe, and "gozlerd install" does not
   // restart a service that already runs, so stop it before the files change.
   // net.exe waits for the stop; its error when nothing runs is expected.
-  Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE,
-    ewWaitUntilTerminated, Code);
+  // After Back and Install the service is already stopped, and the error then
+  // must not clear what the first stop recorded.
+  if Exec(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}', '', SW_HIDE,
+    ewWaitUntilTerminated, Code) and (Code = 0) then
+    ServiceStopped := True;
   Log(Format('net stop {#ServiceName}: code=%d', [Code]));
   // The stopped service no longer holds its log open.
   MatchFolderCase(ExpandConstant('{app}'));
@@ -1164,6 +1204,7 @@ begin
       Parameters := Parameters + ' --see-every-file "' + SignedInUser + '"'
     else
       Parameters := Parameters + ' --see-every-file none';
+  ServiceStopped := False;
   if not Exec(ExpandConstant('{app}\gozlerd.exe'), Parameters, '', SW_HIDE,
     ewWaitUntilTerminated, Code) or (Code <> 0) then
   begin
@@ -1181,7 +1222,18 @@ begin
       if Found[I].IsGoz then
         RemoveGoz(I)
       else
-        RemoveHandInstall(Found[I].Folder, 'gozler.exe', 'gozlerd.exe');
+        RemoveHandInstall(I);
+end;
+
+// Runs whenever Setup ends, also after Cancel while it copies the files.
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+begin
+  if not ServiceStopped then exit;
+  Exec(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}', '', SW_HIDE,
+    ewWaitUntilTerminated, Code);
+  Log(Format('net start {#ServiceName}: code=%d', [Code]));
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
