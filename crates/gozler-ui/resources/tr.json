@@ -1490,7 +1490,7 @@
     "load_title": "Adları dosyadan yükle",
     "all_files": "Tüm dosyalar (*.*)",
     "regex_title": "Normal ifadeler",
-    "regex_text": "Ara\n  .         herhangi bir karakter\n  *         önceki karakter, istenen sayıda\n  +         önceki karakter, bir veya daha çok kez\n  ?         önceki karakter veya hiçbiri\n  [abc]     a, b ve c'den biri\n  [a-z]     a ile z arasından biri\n  \\d        bir rakam\n  \\s        bir boşluk\n  ^         adın başı\n  $         adın sonu\n  (…)       Değiştir'in ekleyebileceği bir grup\n\nDeğiştir\n  $1 - $9   bir grubun metni\n  ${name}   (?P<name>…) grubunun metni\n  \\U, \\L    sonraki grup BÜYÜK veya küçük harfle\n  \\F        sonraki grup, ilk harfi büyük\n  \\n        sonraki grup olduğu gibi\n\nÇevreye bakma ve geri başvurular çalışmaz.",
+    "regex_text": "Ara\n  .         herhangi bir karakter\n  *         önceki karakter, istenen sayıda\n  +         önceki karakter, bir veya daha çok kez\n  ?         önceki karakter veya hiçbiri\n  [abc]     a, b ve c'den biri\n  [a-z]     a ile z arasından biri\n  \\d        bir rakam\n  \\s        bir boşluk\n  ^         adın başı\n  $         adın sonu\n  (…)       Değiştir'in ekleyebileceği bir grup\n\nDeğiştir\n  $1 - $9   bir grubun metni\n  ${name}   (?P<name>…) grubunun metni\n  \\U, \\L    grubun hemen önünde: BÜYÜK veya küçük harf\n  \\F        grubun hemen önünde: ilk harf büyük\n  \\n        grubun hemen önünde: olduğu gibi\n\nÇevreye bakma ve geri başvurular çalışmaz.",
     "result_list_title": "Sonuç listesi",
     "range_full_path": "Tam yol, uzantısıyla",
     "more_count": "Öğe sayısı",

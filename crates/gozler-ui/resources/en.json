@@ -1490,7 +1490,7 @@
     "load_title": "Load names from file",
     "all_files": "All files (*.*)",
     "regex_title": "Regular expressions",
-    "regex_text": "Search for\n  .          any character\n  *          the character before it, any number of times\n  +          the character before it, once or more\n  ?          the character before it, or none\n  [abc]      one of a, b and c\n  [a-z]      one of a to z\n  \\d         a digit\n  \\s         a space\n  ^          the start of the name\n  $          the end of the name\n  (…)        a group, which Replace with can insert\n\nReplace with\n  $1 to $9   the text of a group\n  ${name}    the text of the group (?P<name>…)\n  \\U, \\L     the next group in UPPERCASE or lowercase\n  \\F         the next group with a capital first letter\n  \\n         the next group as it is\n\nLook-around and backreferences don't work.",
+    "regex_text": "Search for\n  .          any character\n  *          the character before it, any number of times\n  +          the character before it, once or more\n  ?          the character before it, or none\n  [abc]      one of a, b and c\n  [a-z]      one of a to z\n  \\d         a digit\n  \\s         a space\n  ^          the start of the name\n  $          the end of the name\n  (…)        a group, which Replace with can insert\n\nReplace with\n  $1 to $9   the text of a group\n  ${name}    the text of the group (?P<name>…)\n  \\U, \\L     directly before a group: UPPERCASE or lowercase\n  \\F         directly before a group: a capital first letter\n  \\n         directly before a group: as it is\n\nLook-around and backreferences don't work.",
     "result_list_title": "Result list",
     "range_full_path": "Full path, with the extension",
     "more_count": "Number of entries",

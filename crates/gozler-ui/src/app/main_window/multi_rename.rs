@@ -8,7 +8,7 @@ mod asks;
 
 use super::MainWindow;
 use crate::app::file_operations::FileOperations;
-use crate::core::captions::{DialogCaptions, DialogItem, Guard, Question, QuestionBody};
+use crate::core::captions::{BoxButton, DialogCaptions, DialogItem, Guard, Question, QuestionBody};
 use crate::core::commands::{Key, Keystroke, Mark, MenuNode};
 use crate::core::fetch::List;
 use crate::core::glyph::Glyph;
@@ -71,22 +71,28 @@ pub(super) struct Session {
     fields: Fields,
     /// The batches that run, whose renames Undo waits for.
     running: Vec<OperationId>,
-    /// The renames of the last batches, newest first.
-    batches: VecDeque<Vec<Renamed>>,
+    /// What the last batches did, newest first.
+    batches: VecDeque<(OperationId, Arc<gozler_fileops::Outcome>)>,
 }
 
 impl Session {
     /// Keeps the renames of the running batch `id`, which ended with
     /// `outcome`; a batch that renamed nothing is not kept.
-    fn ended(&mut self, id: OperationId, outcome: &gozler_fileops::Outcome) {
+    fn ended(&mut self, id: OperationId, outcome: &Arc<gozler_fileops::Outcome>) {
         let Some(at) = self.running.iter().position(|running| *running == id) else {
             return;
         };
         self.running.swap_remove(at);
         if !outcome.renamed.is_empty() {
-            self.batches.push_front(outcome.renamed.clone());
+            self.batches.push_front((id, Arc::clone(outcome)));
             self.batches.truncate(UNDO_BATCHES);
         }
+    }
+
+    /// Takes the batch `id`, if it is still kept.
+    fn take(&mut self, id: OperationId) -> Option<Arc<gozler_fileops::Outcome>> {
+        let at = self.batches.iter().position(|(kept, _)| *kept == id)?;
+        self.batches.remove(at).map(|(_, outcome)| outcome)
     }
 }
 
@@ -189,10 +195,7 @@ impl MainWindow {
             dpi: Cell::new(hwnd.dpi()),
             status_width: Cell::new(Px(0)),
         };
-        let captions = DialogCaptions::new(DialogId::MultiRename, &state.strings);
-        if let Err(error) = dialog::run_modal(hwnd, DialogId::MultiRename, &captions, &state) {
-            self.log_error(format!("Multi-Rename did not open: {error}"));
-        }
+        self.open_dialog(hwnd, DialogId::MultiRename, &state);
         let MultiRename {
             kept, state: shown, ..
         } = state;
@@ -208,7 +211,7 @@ impl MainWindow {
             self.model.borrow_mut().set_multi_rename(kept);
             self.note_saved_state(hwnd);
         }
-        let items = shown.rows.len();
+        let items = shown.list.rows().len();
         let mut retired = Retirement::default();
         retired.push(shown, items);
         self.created().work.borrow_mut().retire(retired);
@@ -282,14 +285,15 @@ struct MultiRename<'a> {
 /// What the dialog shows.
 struct Shown {
     fields: Fields,
-    rows: Arc<Vec<Row>>,
-    /// Each row's new name, as the list shows it.
-    outcomes: Vec<Outcome>,
+    list: multi_rename::List,
     names: Names,
     /// The names come from Edit names, not from the fields.
     edited: bool,
     dates: Dates,
+    /// The column that the list is sorted by, and whether descending.
     sorted: Option<(Column, bool)>,
+    /// The sort that the work owner computes, which `sorted` then holds.
+    sorting: Option<(Column, bool)>,
     batch: Option<Batch>,
     /// What the status line says about the batch that ended last, until
     /// the person changes something.
@@ -306,8 +310,9 @@ struct Shown {
     clipboard: ClipboardText,
     /// The step that the fields name: 1, and one more for each Next step.
     step: usize,
-    /// Result list's lines: what the batch that ended last did.
-    results: Vec<String>,
+    /// What the batch that ended last did, which Result list lists; `None`
+    /// when it renamed nothing and nothing failed.
+    results: Option<Arc<gozler_fileops::Outcome>>,
     /// Why Load names from file… could not read the chosen file, until a
     /// field changes.
     load_failed: Option<String>,
@@ -320,12 +325,12 @@ impl Shown {
     fn new(rows: Vec<Row>, opened: Timestamp) -> Shown {
         Shown {
             fields: Fields::default(),
-            rows: Arc::new(rows),
-            outcomes: Vec::new(),
+            list: multi_rename::List::new(rows),
             names: Names::Updating(Instant::now()),
             edited: false,
             dates: Dates::Unread,
             sorted: None,
+            sorting: None,
             batch: None,
             finished: None,
             given: Vec::new(),
@@ -334,7 +339,7 @@ impl Shown {
             changed: opened,
             clipboard: ClipboardText::Unread,
             step: 1,
-            results: Vec::new(),
+            results: None,
             load_failed: None,
             loaded: None,
         }
@@ -342,11 +347,11 @@ impl Shown {
 
     /// Whether the names shown belong to what the dialog shows now.
     fn current(&self) -> bool {
-        matches!(self.names, Names::Current) && self.outcomes.len() == self.rows.len()
+        matches!(self.names, Names::Current)
     }
 
     fn can_rename(&self) -> bool {
-        self.batch.is_none() && self.current() && Counts::of(&self.outcomes).renamed > 0
+        self.batch.is_none() && self.current() && Counts::of(self.list.outcomes()).renamed > 0
     }
 
     /// Whether Start! and Next step show enabled: as [`Self::can_rename`]
@@ -354,11 +359,10 @@ impl Shown {
     /// than [`work::SLOW`], so a quick computation never dims them; `rename`
     /// and `next_step` refuse them meanwhile.
     fn shows_rename(&self) -> bool {
-        let waiting = matches!(self.names, Names::Updating(since) if since.elapsed() < work::SLOW)
-            && self.outcomes.len() == self.rows.len();
+        let waiting = matches!(self.names, Names::Updating(since) if since.elapsed() < work::SLOW);
         self.batch.is_none()
             && (self.current() || waiting)
-            && Counts::of(&self.outcomes).renamed > 0
+            && Counts::of(self.list.outcomes()).renamed > 0
     }
 
     /// Whether the person can sort, move and remove rows: not while a batch
@@ -368,17 +372,67 @@ impl Shown {
         self.batch.is_none() && !matches!(self.dates, Dates::Reading(_))
     }
 
+    /// Keeps, for each of the `submitted` rows that `listed` names, the name
+    /// it was to get and Windows' error.
+    fn keep_failures(&mut self, submitted: &[usize], listed: &[Listed]) {
+        let rows = self.list.rows();
+        let by_path: HashMap<&[u16], usize> = (submitted.iter())
+            .map(|&index| (rows[index].entry.path.as_slice(), index))
+            .collect();
+        let failures: Vec<(usize, Failed)> = (listed.iter())
+            .filter_map(|listed| {
+                let error = failure(listed)?;
+                let path: Vec<u16> = listed.path.as_os_str().encode_wide().collect();
+                let &index = by_path.get(path.as_slice())?;
+                let name = self.list.name(index).to_owned();
+                Some((index, Failed { name, error }))
+            })
+            .collect();
+        drop(by_path);
+        let rows = self.list.rows_mut();
+        for (index, failed) in failures {
+            rows[index].failed = Some(failed);
+        }
+    }
+
+    /// Undo's batch gave the entries that `reversed` renamed the names they
+    /// had, as `renamed` says; the others keep the names they got.
+    fn undone(&mut self, reversed: &[Renamed], renamed: &[Renamed]) {
+        let places: HashMap<&str, usize> = (self.given.iter().enumerate())
+            .map(|(place, (_, path))| (path.as_str(), place))
+            .collect();
+        let back: Vec<(usize, String)> = (renamed.iter())
+            .filter_map(|each| {
+                // The request holds the last rename first. The paths of
+                // `renamed` can differ from the ones given, below a folder
+                // that this batch renamed too.
+                let given = &reversed.iter().nth_back(each.entry)?.to;
+                let &place = places.get(&*given.to_string_lossy())?;
+                Some((place, each.to.to_string_lossy().into_owned()))
+            })
+            .collect();
+        drop(places);
+        for (place, path) in back {
+            self.given[place].1 = path;
+        }
+    }
+
     /// What the panel of `follow` selects after the dialog closes: the new
-    /// names that are in its folder.
+    /// names that are in its folder. `None` keeps its selection, also while
+    /// Undo runs, because `given` still holds the names it takes back.
     fn following(&self, follow: &Follow) -> Option<Following> {
         let mut given = self.given.clone();
-        if let Some(batch) = self.batch.as_ref().filter(|batch| !batch.undo) {
-            for &index in &batch.submitted {
-                let row = &self.rows[index];
-                if let Some(name) = self.outcomes[index].renames() {
-                    given.push((row.entry.path.clone(), row.folder() + name));
+        match self.batch.as_ref().map(|batch| &batch.renames) {
+            Some(Renames::Rows(submitted)) => {
+                for &index in submitted {
+                    let row = &self.list.rows()[index];
+                    if let Some(name) = self.list.outcomes()[index].renames() {
+                        given.push((row.entry.path.clone(), row.folder() + name));
+                    }
                 }
             }
+            Some(Renames::Back(_)) => return None,
+            None => {}
         }
         let in_folder = |path: &str| {
             panel::same_folder(&gozler_core::winpath::parent_of(path), &follow.folder)
@@ -435,20 +489,27 @@ enum ClipboardText {
 /// Dates taken, which are read once, the first time a mask uses `[T4]`.
 enum Dates {
     Unread,
-    /// The dates of the first rows, in the rows' order.
+    /// The dates of the first rows, in the rows' order. The names wait for
+    /// them: a rule that reads no dates stops the read, so no batch takes
+    /// rows from the list meanwhile.
     Reading(Vec<Option<i64>>),
     Read,
 }
 
 struct Batch {
     id: OperationId,
-    /// Undo's batch, whose entries are not the list's rows.
-    undo: bool,
+    renames: Renames,
     /// The entries of its request.
     entries: u64,
-    /// The index of each row the batch renames, in the request's order.
-    submitted: Vec<usize>,
     started: Instant,
+}
+
+/// What a batch renames.
+enum Renames {
+    /// The rows at these indexes, in the request's order.
+    Rows(Vec<usize>),
+    /// Undo: back what an earlier batch renamed, the last rename first.
+    Back(Arc<gozler_fileops::Outcome>),
 }
 
 struct Finished {
@@ -460,7 +521,8 @@ struct Finished {
 /// The work owner's tasks, which deliver to the dialog.
 struct Work {
     delivery: OpenWaker,
-    names: Task<Naming, Vec<Outcome>>,
+    names: Task<Naming, Option<Vec<Outcome>>>,
+    sort: Task<Sorting, Vec<usize>>,
     dates: Task<Vec<Vec<u16>>, Vec<Option<i64>>>,
     clipboard: Task<(), Option<String>>,
     file: Task<PathBuf, (PathBuf, std::io::Result<String>)>,
@@ -480,7 +542,18 @@ struct Naming {
     clipboard: Option<Arc<str>>,
 }
 
-fn name_rows(naming: Naming, _cancel: &CancelToken) -> Vec<Outcome> {
+/// What a sort's order is computed from.
+struct Sorting {
+    list: multi_rename::List,
+    column: Column,
+    descending: bool,
+}
+
+fn sort_rows(sorting: Sorting, _cancel: &CancelToken) -> Vec<usize> {
+    sorting.list.sorted(sorting.column, sorting.descending)
+}
+
+fn name_rows(naming: Naming, cancel: &CancelToken) -> Option<Vec<Outcome>> {
     let source = match &naming.rule {
         Some(rule) => Source::Rule(rule),
         None => Source::Edited,
@@ -493,7 +566,8 @@ fn name_rows(naming: Naming, _cancel: &CancelToken) -> Vec<Outcome> {
         variables: &naming.variables,
         clipboard: naming.clipboard.as_deref(),
     };
-    multi_rename::preview(&naming.rows, &source, naming.known.as_deref(), &context)
+    let cancelled = || cancel.is_cancelled();
+    source.preview(&naming.rows, naming.known.as_deref(), &context, &cancelled)
 }
 
 fn read_dates(paths: Vec<Vec<u16>>, _worker: &OffThread, cancel: &CancelToken) -> Vec<Option<i64>> {
@@ -776,10 +850,28 @@ impl MultiRename<'_> {
         }
     }
 
+    /// The rule changed: a failed row is named again too.
+    fn rule_changed(&self, dialog: Hwnd) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.list.rows().iter().any(|row| row.failed.is_some()) {
+                for row in state.list.rows_mut() {
+                    row.failed = None;
+                }
+            }
+        }
+        self.changed(dialog);
+    }
+
     /// Something the names depend on changed: the names are computed again
-    /// once the control holds its new value, and a failed row is named
-    /// again.
+    /// once the control holds its new value.
     fn changed(&self, dialog: Hwnd) {
+        self.outdate();
+        dialog.set_timer(UPDATE, 1);
+    }
+
+    /// The names shown no longer belong to the fields and the rows.
+    fn outdate(&self) {
         {
             let mut state = self.state.borrow_mut();
             state.finished = None;
@@ -788,17 +880,20 @@ impl MultiRename<'_> {
             state.names.outdate();
             state.clipboard = ClipboardText::Unread;
             state.load_failed = None;
-            if state.rows.iter().any(|row| row.failed.is_some()) {
-                for row in Arc::make_mut(&mut state.rows) {
-                    row.failed = None;
-                }
-            }
         }
         if let Some(work) = self.work.borrow_mut().as_mut() {
             // Names computed before the change no longer fit the rows.
             work.names.cancel();
         }
-        dialog.set_timer(UPDATE, 1);
+    }
+
+    /// Leaves the list in the order it has, because something that reads
+    /// or changes its rows by their place starts.
+    fn cancel_sort(&self) {
+        self.state.borrow_mut().sorting = None;
+        if let Some(work) = self.work.borrow_mut().as_mut() {
+            work.sort.cancel();
+        }
     }
 
     /// Computes the names from what the dialog shows now.
@@ -829,10 +924,22 @@ impl MultiRename<'_> {
             }
         };
         let reads_dates = rule.as_ref().is_some_and(Rule::reads_date_taken);
-        let unread = matches!(self.state.borrow().dates, Dates::Unread);
+        let (unread, reading) = {
+            let state = self.state.borrow();
+            (
+                matches!(state.dates, Dates::Unread),
+                matches!(state.dates, Dates::Reading(_)),
+            )
+        };
         if reads_dates && unread {
+            self.cancel_sort();
             self.state.borrow_mut().dates = Dates::Reading(Vec::new());
             self.read_more_dates();
+        } else if !reads_dates && reading {
+            self.state.borrow_mut().dates = Dates::Unread;
+            if let Some(work) = self.work.borrow_mut().as_mut() {
+                work.dates.cancel();
+            }
         }
         // The program that owns the clipboard can make a read wait, so the
         // work owner reads it, and the names wait for it.
@@ -853,7 +960,7 @@ impl MultiRename<'_> {
         if !waits {
             let state = self.state.borrow();
             let naming = Naming {
-                rows: Arc::clone(&state.rows),
+                rows: state.list.shared_rows(),
                 rule,
                 known: self.known.clone(),
                 zone: self.zone.clone(),
@@ -909,7 +1016,7 @@ impl MultiRename<'_> {
             let Dates::Reading(read) = &state.dates else {
                 return;
             };
-            (state.rows[read.len()..].iter())
+            (state.list.rows()[read.len()..].iter())
                 .take(DATES_CHUNK)
                 .map(|row| row.entry.path.clone())
                 .collect()
@@ -921,31 +1028,37 @@ impl MultiRename<'_> {
 
     /// Takes what the work owner delivered.
     fn deliver(&self, dialog: Hwnd) {
-        let (names, dates, clipboard, file, retired) = {
+        let (names, order, dates, clipboard, file, retired) = {
             let mut work = self.work.borrow_mut();
             let Some(work) = work.as_mut() else {
                 return;
             };
             work.delivery.woken();
             let names = work.names.take();
+            let order = work.sort.take();
             let dates = work.dates.take();
             let clipboard = work.clipboard.take();
             let file = work.file.take();
             let mut retired = work.names.take_retired();
+            retired.append(work.sort.take_retired());
             retired.append(work.dates.take_retired());
             retired.append(work.clipboard.take_retired());
             retired.append(work.file.take_retired());
-            (names, dates, clipboard, file, retired)
+            (names, order, dates, clipboard, file, retired)
         };
         if !retired.is_empty() {
             self.main.created().work.borrow_mut().retire(retired);
         }
-        if let Some((_, outcomes)) = names {
+        if let Some((_, Some(outcomes))) = names {
             let mut state = self.state.borrow_mut();
-            if outcomes.len() == state.rows.len() && matches!(state.names, Names::Updating(_)) {
-                state.outcomes = outcomes;
+            if matches!(state.names, Names::Updating(_)) {
+                state.list.set_outcomes(outcomes);
                 state.names = Names::Current;
             }
+        }
+        // After the names, which belong to the order before the sort.
+        if let Some((_, order)) = order {
+            self.sorted(dialog, &order);
         }
         if let Some((_, dates)) = dates {
             self.dates_read(dialog, dates);
@@ -977,7 +1090,7 @@ impl MultiRename<'_> {
     fn dates_read(&self, dialog: Hwnd, dates: Vec<Option<i64>>) {
         let done = {
             let mut state = self.state.borrow_mut();
-            let total = state.rows.len();
+            let total = state.list.rows().len();
             let Dates::Reading(read) = &mut state.dates else {
                 return;
             };
@@ -986,7 +1099,7 @@ impl MultiRename<'_> {
                 false
             } else {
                 let read = std::mem::take(read);
-                for (row, taken) in Arc::make_mut(&mut state.rows).iter_mut().zip(read) {
+                for (row, taken) in state.list.rows_mut().iter_mut().zip(read) {
                     row.taken = taken;
                 }
                 state.dates = Dates::Read;
@@ -1008,13 +1121,13 @@ impl MultiRename<'_> {
         let (count, status, can_rename, ran, edited, can_edit, results) = {
             let state = self.state.borrow();
             (
-                state.rows.len() as u64,
+                state.list.rows().len() as u64,
                 self.status(&state),
                 state.shows_rename(),
                 state.batch.as_ref().map(|batch| batch.started.elapsed()),
                 state.edited,
                 state.can_edit_list(),
-                !state.results.is_empty(),
+                state.results.is_some(),
             )
         };
         if let Some(list) = self.list.get() {
@@ -1041,6 +1154,7 @@ impl MultiRename<'_> {
             (C::MultiRenameSaved.id(), !running),
             (C::MultiRenameList.id(), !running),
             (C::MultiRenameNames.id(), !running && count > 0 && can_edit),
+            (C::MultiRenameRegexHelp.id(), !running),
             // The names Next step takes are the ones shown.
             (C::MultiRenameNextStep.id(), can_rename),
             (C::MultiRenameUndo.id(), undo),
@@ -1051,12 +1165,20 @@ impl MultiRename<'_> {
                 control.set_enabled(enabled);
             }
         }
-        // A disabled control keeps the focus but takes no key.
-        if running
-            && Hwnd::focused().is_some_and(|focused| !focused.is_enabled())
-            && let Some(close) = dialog::item(dialog, DialogItem::Cancel.id())
-        {
-            close.focus();
+        // A disabled control keeps the focus but takes no key. In a combo
+        // box, the edit inside it has the focus.
+        let stuck = Hwnd::focused()
+            .filter(|&focused| dialog.is_parent_of(focused))
+            .is_some_and(|focused| {
+                let parent = focused.parent();
+                !focused.is_enabled() || (parent != dialog && !parent.is_enabled())
+            });
+        let works = match running {
+            true => dialog::item(dialog, DialogItem::Cancel.id()),
+            false => self.list.get().map(|list| list.hwnd()),
+        };
+        if stuck && let Some(control) = works {
+            control.focus();
         }
     }
 
@@ -1105,7 +1227,7 @@ impl MultiRename<'_> {
                 "multi_rename.reading_dates",
                 &[
                     &numbers.integer(read.len() as u64),
-                    &numbers.integer(state.rows.len() as u64),
+                    &numbers.integer(state.list.rows().len() as u64),
                 ],
             );
         }
@@ -1121,7 +1243,7 @@ impl MultiRename<'_> {
             }
             return parts.join(" ");
         }
-        let earlier = quiet && state.outcomes.len() == state.rows.len();
+        let earlier = quiet && state.list.is_named();
         if !state.current() && !earlier {
             return if quiet {
                 String::new()
@@ -1129,7 +1251,7 @@ impl MultiRename<'_> {
                 self.strings.text("multi_rename.updating").to_owned()
             };
         }
-        let counts = Counts::of(&state.outcomes);
+        let counts = Counts::of(state.list.outcomes());
         let renamed = numbers.integer(counts.renamed as u64);
         let mut parts: Vec<String> = state.load_failed.iter().cloned().collect();
         if state.step > 1 {
@@ -1175,12 +1297,13 @@ impl MultiRename<'_> {
                 };
                 self.strings.format("multi_rename.not_valid", &[&reason])
             }
-            Outcome::Failed(failed) => {
-                let reason =
-                    win::error_text(&std::io::Error::from_raw_os_error(failed.error as i32));
-                self.strings.format("multi_rename.failed", &[&reason])
-            }
+            Outcome::Failed(failed) => self.failed_text(failed.error),
         })
+    }
+
+    /// What a failure with Windows' `error` says.
+    fn failed_text(&self, error: u32) -> String {
+        (self.strings).format("multi_rename.failed", &[&win::code_text(error)])
     }
 
     /// Rename: one batch with the rows that get a new name, in the list's
@@ -1193,7 +1316,8 @@ impl MultiRename<'_> {
             }
             let mut entries = Vec::new();
             let mut submitted = Vec::new();
-            for (index, (row, outcome)) in state.rows.iter().zip(&state.outcomes).enumerate() {
+            let rows = state.list.rows().iter().zip(state.list.outcomes());
+            for (index, (row, outcome)) in rows.enumerate() {
                 if let Some(name) = outcome.renames() {
                     let path = PathBuf::from(OsString::from_wide(&row.entry.path));
                     entries.push(Rename::new(path, PathBuf::from(name)));
@@ -1215,9 +1339,8 @@ impl MultiRename<'_> {
             dialog,
             Batch {
                 id,
-                undo: false,
                 entries: submitted.len() as u64,
-                submitted,
+                renames: Renames::Rows(submitted),
                 started: Instant::now(),
             },
         );
@@ -1229,9 +1352,10 @@ impl MultiRename<'_> {
         {
             let mut state = self.state.borrow_mut();
             state.finished = None;
-            state.last = (!batch.undo).then_some(batch.id).or(state.last);
+            state.last = Some(batch.id);
             state.batch = Some(batch);
         }
+        self.cancel_sort();
         dialog.set_timer(POLL, 200);
         self.show(dialog);
     }
@@ -1263,84 +1387,81 @@ impl MultiRename<'_> {
         };
         self.operations.request_refresh();
         match self.main.batch_outcome(id) {
-            Some(outcome) => self.batch_ended(dialog, &outcome.renamed, &outcome.listed),
+            Some(outcome) => self.batch_ended(dialog, Some(&outcome)),
             // A batch that left the queue without an outcome ends with
             // nothing known of it.
             None if !self.operations.is_pending(id) && self.operations.operation(id).is_none() => {
-                self.batch_ended(dialog, &[], &[]);
+                self.batch_ended(dialog, None);
             }
             None => self.show(dialog),
         }
     }
 
-    /// The batch ended with `renamed` and the failures `listed`: the
-    /// renamed rows leave the list, and each failed row stays with its new
-    /// name and Windows' reason, so Rename tries it again.
-    fn batch_ended(&self, dialog: Hwnd, renamed: &[Renamed], listed: &[Listed]) {
+    /// The batch ended with `outcome`, if it is known: the renamed rows
+    /// leave the list, and each failed row stays with its new name and
+    /// Windows' reason, so Rename tries it again.
+    fn batch_ended(&self, dialog: Hwnd, outcome: Option<&Arc<gozler_fileops::Outcome>>) {
         dialog.kill_timer(POLL);
-        {
+        let (renamed, listed): (&[Renamed], &[Listed]) = match outcome {
+            Some(outcome) => (outcome.renamed.as_slice(), outcome.listed.as_slice()),
+            None => (&[], &[]),
+        };
+        let any_failed = listed.iter().any(|listed| failure(listed).is_some());
+        let undo = {
             let mut state = self.state.borrow_mut();
             let state = &mut *state;
             let Some(batch) = state.batch.take() else {
                 return;
             };
-            if !batch.undo {
-                let mut gone = vec![false; state.rows.len()];
-                for each in renamed {
-                    if let Some(&index) = batch.submitted.get(each.entry) {
-                        gone[index] = true;
-                        let to = each.to.to_string_lossy().into_owned();
-                        state.given.push((state.rows[index].entry.path.clone(), to));
+            let undo = match &batch.renames {
+                Renames::Rows(submitted) => {
+                    let mut keep = vec![true; state.list.rows().len()];
+                    for each in renamed {
+                        if let Some(&index) = submitted.get(each.entry) {
+                            keep[index] = false;
+                            let from = state.list.rows()[index].entry.path.clone();
+                            let to = each.to.to_string_lossy().into_owned();
+                            state.given.push((from, to));
+                        }
                     }
+                    if any_failed {
+                        state.keep_failures(submitted, listed);
+                    }
+                    state.list.keep(&keep);
+                    // Start! ends the steps; a failed row keeps its new name.
+                    for row in state.list.rows_mut() {
+                        row.step = None;
+                    }
+                    state.step = 1;
+                    false
                 }
-                let by_path: HashMap<&[u16], usize> = (batch.submitted.iter())
-                    .map(|&index| (state.rows[index].entry.path.as_slice(), index))
-                    .collect();
-                let failures: Vec<(usize, Failed)> = (listed.iter())
-                    .filter_map(|listed| {
-                        let Reason::Failed(error) = listed.reason else {
-                            return None;
-                        };
-                        let path: Vec<u16> = listed.path.as_os_str().encode_wide().collect();
-                        let &index = by_path.get(path.as_slice())?;
-                        let name = state.outcomes[index].name(&state.rows[index]).to_owned();
-                        Some((index, Failed { name, error }))
-                    })
-                    .collect();
-                drop(by_path);
-                let rows = Arc::make_mut(&mut state.rows);
-                for (index, failed) in failures {
-                    rows[index].failed = Some(failed);
+                Renames::Back(reversed) => {
+                    state.undone(&reversed.renamed, renamed);
+                    true
                 }
-                let mut keep = gone.iter().map(|gone| !gone);
-                rows.retain(|_| keep.next().unwrap_or(true));
-                let mut keep = gone.iter().map(|gone| !gone);
-                state.outcomes.retain(|_| keep.next().unwrap_or(true));
-                // Start! ends the steps; a failed row keeps its new name.
-                for row in rows.iter_mut() {
-                    row.step = None;
-                }
-                state.step = 1;
-            }
+            };
             state.finished = Some(Finished {
-                undo: batch.undo,
+                undo,
                 done: renamed.len(),
                 failed: listed.len(),
             });
-            state.results = (renamed.iter())
-                .map(|each| format!("{} → {}", each.from.display(), each.to.display()))
-                .chain(listed.iter().filter_map(|listed| {
-                    let Reason::Failed(error) = listed.reason else {
-                        return None;
-                    };
-                    let reason = win::error_text(&std::io::Error::from_raw_os_error(error as i32));
-                    let failed = self.strings.format("multi_rename.failed", &[&reason]);
-                    Some(format!("{}: {failed}", listed.path.display()))
-                }))
-                .collect();
+            state.results = outcome
+                .filter(|_| any_failed || !renamed.is_empty())
+                .cloned();
+            undo
+        };
+        // The list keeps its selection by row number, and other rows have
+        // the numbers of the rows that left.
+        if !undo && let Some(list) = self.list.get() {
+            list.deselect_all();
         }
         self.update(dialog);
-        if let Some(name) = dialog::item(dialog, C::MultiRenameName.id()) {
+        // Focusing the box would bring this dialog in front of another
+        // window that has the focus, such as a Viewer.
+        if Hwnd::focused().is_none_or(|focused| dialog.is_parent_of(focused))
+            && let Some(name) = dialog::item(dialog, C::MultiRenameName.id())
+            && name.is_enabled()
+        {
             name.focus();
         }
     }
@@ -1348,9 +1469,9 @@ impl MultiRename<'_> {
     /// Undo: asks, then renames the entries of the last batch back.
     fn undo(&self, dialog: Hwnd) {
         self.main.keep_ended_renames();
-        let question = {
+        let (last, question) = {
             let session = self.main.multi_rename.borrow();
-            let Some(batch) = session.batches.front() else {
+            let Some((last, outcome)) = session.batches.front() else {
                 return;
             };
             let name = |path: &std::path::Path| {
@@ -1359,7 +1480,7 @@ impl MultiRename<'_> {
                     .to_string_lossy()
                     .into_owned()
             };
-            let instruction = match batch.as_slice() {
+            let instruction = match outcome.renamed.as_slice() {
                 [one] => self.strings.format(
                     "multi_rename.undo_entry",
                     &[&name(&one.from), &name(&one.to)],
@@ -1369,25 +1490,27 @@ impl MultiRename<'_> {
                     &[&self.numbers.integer(all.len() as u64)],
                 ),
             };
-            Question {
+            let question = Question {
                 title: self.strings.text("multi_rename.undo_title").to_owned(),
                 instruction,
                 body: QuestionBody::Text(self.strings.text("multi_rename.undo_note").to_owned()),
                 footer: None,
-                confirm: self.strings.text("multi_rename.undo_button").to_owned(),
-                cancel: self.strings.text("button.cancel").to_owned(),
+                confirm: BoxButton::new(&self.strings, "multi_rename.undo_button"),
+                cancel: BoxButton::new(&self.strings, "button.cancel"),
                 guard: Guard::None,
-                elevates: false,
-            }
+            };
+            (*last, question)
         };
         if !dialog::ask(dialog, &question) {
             return;
         }
-        let Some(batch) = self.main.multi_rename.borrow_mut().batches.pop_front() else {
+        // A batch of an earlier dialog can end while the question shows,
+        // and is then the newest.
+        let Some(outcome) = self.main.multi_rename.borrow_mut().take(last) else {
             return;
         };
         let request = Request::Rename {
-            entries: multi_rename::undo(&batch),
+            entries: multi_rename::undo(&outcome.renamed),
             in_use: InUse::Fail,
         };
         if let Some(id) = self.main.start_operation(request, None) {
@@ -1395,9 +1518,8 @@ impl MultiRename<'_> {
                 dialog,
                 Batch {
                     id,
-                    undo: true,
-                    entries: batch.len() as u64,
-                    submitted: Vec::new(),
+                    entries: outcome.renamed.len() as u64,
+                    renames: Renames::Back(outcome),
                     started: Instant::now(),
                 },
             );
@@ -1419,7 +1541,7 @@ impl MultiRename<'_> {
         let text = {
             let state = self.state.borrow();
             let focused = self.list.get().and_then(|list| list.focused()).unwrap_or(0);
-            let Some(row) = state.rows.get(focused as usize) else {
+            let Some(row) = state.list.rows().get(focused as usize) else {
                 return;
             };
             row.range_text(letter)
@@ -1572,18 +1694,24 @@ impl MultiRename<'_> {
     }
 
     /// Edit names: the person types or pastes the new names, which start as
-    /// `text`, a file's lines, or as the names the list shows.
+    /// `text`, a file's lines, or as the names the list shows. While those
+    /// are computed again, it does nothing, as Start! does.
     fn edit_names(&self, dialog: Hwnd, text: Option<String>) {
         let (text, rows) = {
             let state = self.state.borrow();
-            let text = text.unwrap_or_else(|| {
-                let names: Vec<&str> = (state.rows.iter().zip(&state.outcomes))
-                    .map(|(row, outcome)| outcome.name(row))
-                    .collect();
-                names.join("\r\n")
-            });
-            (text, state.rows.len())
+            let rows = state.list.rows().len();
+            let text = match text {
+                Some(text) => text,
+                None if matches!(state.names, Names::Updating(_)) => return,
+                None => {
+                    let names: Vec<&str> = (0..rows).map(|index| state.list.name(index)).collect();
+                    names.join("\r\n")
+                }
+            };
+            (text, rows)
         };
+        // Each line belongs to the row at its place.
+        self.cancel_sort();
         let edit = EditNames::new(&self.strings, &self.numbers, text, rows);
         let captions = DialogCaptions::new(DialogId::EditNames, &self.strings);
         let ended = dialog::run_modal(dialog, DialogId::EditNames, &captions, &edit);
@@ -1592,12 +1720,12 @@ impl MultiRename<'_> {
         };
         {
             let mut state = self.state.borrow_mut();
-            for (row, name) in Arc::make_mut(&mut state.rows).iter_mut().zip(names) {
+            for (row, name) in state.list.rows_mut().iter_mut().zip(names) {
                 row.edited = Some(name);
             }
             state.edited = true;
         }
-        self.changed(dialog);
+        self.rule_changed(dialog);
     }
 
     /// Next step (`F5`): the masks read the names shown, and the fields go
@@ -1609,11 +1737,7 @@ impl MultiRename<'_> {
             if !state.can_rename() {
                 return;
             }
-            let state = &mut *state;
-            multi_rename::next_step(
-                Arc::make_mut(&mut state.rows).as_mut_slice(),
-                &state.outcomes,
-            );
+            state.list.next_step();
             state.step += 1;
         }
         self.apply(dialog, None, Fields::default());
@@ -1623,16 +1747,25 @@ impl MultiRename<'_> {
     /// expression on.
     fn regex_help(&self, dialog: Hwnd) {
         let help = RegularExpressions::new(self.strings.text("multi_rename.regex_text"));
-        let captions = DialogCaptions::new(DialogId::RegularExpressions, &self.strings);
-        let _ = dialog::run_modal(dialog, DialogId::RegularExpressions, &captions, &help);
+        (self.main).open_dialog(dialog, DialogId::RegularExpressions, &help);
     }
 
     /// Result list: what the batch that ended last did, one entry a line.
     fn result_list(&self, dialog: Hwnd) {
-        let text = self.state.borrow().results.join("\r\n");
-        let list = ResultList::new(text, self.main, self.window);
-        let captions = DialogCaptions::new(DialogId::ResultList, &self.strings);
-        let _ = dialog::run_modal(dialog, DialogId::ResultList, &captions, &list);
+        let Some(outcome) = self.state.borrow().results.clone() else {
+            return;
+        };
+        let mut reasons: HashMap<u32, String> = HashMap::new();
+        let mut lines: Vec<String> = (outcome.renamed.iter())
+            .map(|each| format!("{} → {}", each.from.display(), each.to.display()))
+            .collect();
+        lines.extend(outcome.listed.iter().filter_map(|listed| {
+            let error = failure(listed)?;
+            let reason = (reasons.entry(error)).or_insert_with(|| self.failed_text(error));
+            Some(format!("{}: {reason}", listed.path.display()))
+        }));
+        let list = ResultList::new(lines.join("\r\n"), self.main, self.window);
+        (self.main).open_dialog(dialog, DialogId::ResultList, &list);
     }
 
     /// A drag of the row `row`: the row follows the mouse through the list,
@@ -1644,6 +1777,7 @@ impl MultiRename<'_> {
         if !self.state.borrow().can_edit_list() {
             return;
         }
+        self.cancel_sort();
         let mut at = row as usize;
         let mut moved = false;
         list.follow_row_drag(|over| {
@@ -1711,7 +1845,7 @@ impl MultiRename<'_> {
         }
         Self::show_fields(dialog, &fields);
         self.show_saved(dialog);
-        self.changed(dialog);
+        self.rule_changed(dialog);
     }
 
     /// Save…: keeps the fields under a name.
@@ -1735,10 +1869,9 @@ impl MultiRename<'_> {
                         .format("multi_rename.replace_question", &[&name]),
                     body: QuestionBody::Text(String::new()),
                     footer: None,
-                    confirm: self.strings.text("multi_rename.replace_button").to_owned(),
-                    cancel: self.strings.text("button.cancel").to_owned(),
+                    confirm: BoxButton::new(&self.strings, "multi_rename.replace_button"),
+                    cancel: BoxButton::new(&self.strings, "button.cancel"),
                     guard: Guard::None,
-                    elevates: false,
                 };
                 dialog::ask(dialog, &question)
             };
@@ -1768,10 +1901,9 @@ impl MultiRename<'_> {
                     .format("multi_rename.delete_question", &[&name]),
                 body: QuestionBody::Text(String::new()),
                 footer: None,
-                confirm: self.strings.text("multi_rename.delete_button").to_owned(),
-                cancel: self.strings.text("button.cancel").to_owned(),
+                confirm: BoxButton::new(&self.strings, "multi_rename.delete_button"),
+                cancel: BoxButton::new(&self.strings, "button.cancel"),
                 guard: Guard::None,
-                elevates: false,
             };
             if dialog::ask(dialog, &question) {
                 self.kept
@@ -1785,28 +1917,77 @@ impl MultiRename<'_> {
     }
 
     /// Sorts the list by the column at `index`; again reverses the order.
-    fn sort(&self, index: usize) {
+    fn sort(&self, dialog: Hwnd, index: usize) {
         let Some(&column) = COLUMNS.get(index) else {
             return;
         };
-        let descending = {
+        let sorting = {
             let mut state = self.state.borrow_mut();
             if !state.can_edit_list() {
                 return;
             }
-            let descending = state.sorted == Some((column, false));
-            let order = multi_rename::sorted(&state.rows, &state.outcomes, column, descending);
-            let rows = Arc::make_mut(&mut state.rows);
-            *rows = in_order(std::mem::take(rows), &order);
-            if state.outcomes.len() == order.len() {
-                state.outcomes = in_order(std::mem::take(&mut state.outcomes), &order);
+            let last = state.sorting.or(state.sorted);
+            let descending = last == Some((column, false));
+            state.sorting = Some((column, descending));
+            Sorting {
+                list: state.list.clone(),
+                column,
+                descending,
             }
-            state.sorted = Some((column, descending));
-            descending
         };
-        if let Some(list) = self.list.get() {
-            list.show_sort(COLUMNS.len(), Some((index, !descending)));
+        if let Some(work) = self.work.borrow_mut().as_mut() {
+            work.sort.replace(sorting);
         }
+        // A short list's order is ready at once.
+        self.deliver(dialog);
+    }
+
+    /// Puts the rows in `order`, which the sort asked for last gave. The
+    /// selection and the focus stay on their rows, which the list keeps by
+    /// number only.
+    fn sorted(&self, dialog: Hwnd, order: &[usize]) {
+        let Some(&list) = self.list.get() else {
+            return;
+        };
+        let all = list.selected_count() == order.len() as u64;
+        let selected = match all {
+            true => Vec::new(),
+            false => selected_rows(list),
+        };
+        let focused = list.focused();
+        let (column, descending) = {
+            let mut state = self.state.borrow_mut();
+            let Some(sorted) = state.sorting.take() else {
+                return;
+            };
+            state.list.reorder(order);
+            state.sorted = Some(sorted);
+            sorted
+        };
+        let mut places = vec![0; order.len()];
+        for (place, &row) in order.iter().enumerate() {
+            places[row] = place as u64;
+        }
+        if !all {
+            // In the list's order, so that the control adds each at the end
+            // of its selection instead of moving the ones after it.
+            let mut selected: Vec<u64> = selected.iter().map(|&row| places[row]).collect();
+            selected.sort_unstable();
+            list.deselect_all();
+            for row in selected {
+                list.select(row, true);
+            }
+        }
+        if let Some(row) = focused {
+            let place = Some(places[row as usize]);
+            list.focus_in_place(place);
+            list.set_selection_mark(place);
+        }
+        let sorted = COLUMNS.iter().position(|each| *each == column);
+        list.show_sort(COLUMNS.len(), sorted.map(|index| (index, !descending)));
+        // The counter follows the list's order.
+        self.outdate();
+        self.update(dialog);
     }
 
     /// Moves the row at `from` to `to`, where it then shows focused and
@@ -1818,17 +1999,11 @@ impl MultiRename<'_> {
         };
         {
             let mut state = self.state.borrow_mut();
-            let count = state.rows.len();
+            let count = state.list.rows().len();
             if !state.can_edit_list() || from >= count || to >= count {
                 return false;
             }
-            let rows = Arc::make_mut(&mut state.rows);
-            let row = rows.remove(from);
-            rows.insert(to, row);
-            if state.outcomes.len() == count {
-                let outcome = state.outcomes.remove(from);
-                state.outcomes.insert(to, outcome);
-            }
+            state.list.move_row(from, to);
             state.sorted = None;
             // The counter follows the list's order, so the names shown no
             // longer fit; a drag computes them again when it ends.
@@ -1837,23 +2012,20 @@ impl MultiRename<'_> {
         if let Some(work) = self.work.borrow_mut().as_mut() {
             work.names.cancel();
         }
+        self.cancel_sort();
         list.show_sort(COLUMNS.len(), None);
         list.select_only(Some(to as u64));
         list.ensure_visible(to as u64);
         true
     }
 
-    /// Removes the selected rows from the list.
-    fn remove_rows(&self) {
-        let Some(list) = self.list.get() else {
+    /// Removes the selected rows from the list, whose other rows then get
+    /// their names again.
+    fn remove_rows(&self, dialog: Hwnd) {
+        let Some(&list) = self.list.get() else {
             return;
         };
-        let mut selected = Vec::new();
-        let mut after = None;
-        while let Some(row) = list.next_selected(after) {
-            selected.push(row as usize);
-            after = Some(row);
-        }
+        let selected = selected_rows(list);
         let Some(&first) = selected.first() else {
             return;
         };
@@ -1862,23 +2034,20 @@ impl MultiRename<'_> {
             if !state.can_edit_list() {
                 return;
             }
-            let mut removed = vec![false; state.rows.len()];
+            let mut keep = vec![true; state.list.rows().len()];
             for &row in &selected {
-                removed[row] = true;
+                keep[row] = false;
             }
-            let mut keep = removed.iter().map(|removed| !removed);
-            Arc::make_mut(&mut state.rows).retain(|_| keep.next().unwrap_or(true));
-            if state.outcomes.len() == removed.len() {
-                let mut keep = removed.iter().map(|removed| !removed);
-                state.outcomes.retain(|_| keep.next().unwrap_or(true));
-            }
-            state.rows.len()
+            state.list.keep(&keep);
+            state.list.rows().len()
         };
+        self.cancel_sort();
         list.deselect_all();
         list.set_count(left as u64);
         if left > 0 {
             list.select_only(Some(first.min(left - 1) as u64));
         }
+        self.changed(dialog);
     }
 
     /// The list's context menu: Remove from list.
@@ -1897,8 +2066,7 @@ impl MultiRename<'_> {
         }];
         let enabled = list.selected_count() > 0 && self.state.borrow().can_edit_list();
         if Menu::track_popup(dialog, &items, point, &[(1, enabled, false)], None) == Some(1) {
-            self.remove_rows();
-            self.changed(dialog);
+            self.remove_rows(dialog);
         }
     }
 
@@ -1940,8 +2108,7 @@ impl MultiRename<'_> {
                 shift: false,
             } if in_list => {
                 if !batch {
-                    self.remove_rows();
-                    self.changed(dialog);
+                    self.remove_rows(dialog);
                 }
                 true
             }
@@ -2004,12 +2171,23 @@ impl MultiRename<'_> {
     }
 }
 
-/// `items` with the item at `order[0]` first, then `order[1]`.
-fn in_order<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
-    let mut items: Vec<Option<T>> = items.into_iter().map(Some).collect();
-    (order.iter())
-        .map(|&index| items[index].take().expect("the order names each item once"))
-        .collect()
+/// The selected rows of `list`, from the top.
+fn selected_rows(list: ListView) -> Vec<usize> {
+    let mut selected = Vec::new();
+    let mut after = None;
+    while let Some(row) = list.next_selected(after) {
+        selected.push(row as usize);
+        after = Some(row);
+    }
+    selected
+}
+
+/// Windows' error, when `listed` is an entry whose rename failed.
+fn failure(listed: &Listed) -> Option<u32> {
+    match listed.reason {
+        Reason::Failed(error) => Some(error),
+        _ => None,
+    }
 }
 
 /// The history of the box `id`.
@@ -2040,6 +2218,12 @@ impl DialogProc for MultiRename<'_> {
                 Replacement::Cancel,
                 |naming: &Naming| naming.rows.len(),
                 name_rows,
+            ),
+            sort: Task::pass(
+                delivery.clone(),
+                Replacement::Cancel,
+                |sorting: &Sorting| sorting.list.rows().len(),
+                sort_rows,
             ),
             dates: Task::new(delivery.clone(), Replacement::Cancel, read_dates),
             clipboard: Task::new(delivery.clone(), Replacement::Cancel, read_clipboard),
@@ -2216,7 +2400,7 @@ impl DialogProc for MultiRename<'_> {
                         self.pick_range(dialog, target, letter);
                     }
                     // A check box.
-                    None => self.changed(dialog),
+                    None => self.rule_changed(dialog),
                 }
                 true
             }
@@ -2239,13 +2423,12 @@ impl DialogProc for MultiRename<'_> {
             }
             DialogMessage::Edited { id } if id == C::MultiRenameList.id() => false,
             DialogMessage::Edited { .. } | DialogMessage::Picked { .. } => {
-                self.changed(dialog);
+                self.rule_changed(dialog);
                 true
             }
             DialogMessage::Key { target, keystroke } => self.key(dialog, target, keystroke),
             DialogMessage::ColumnClicked { id, column } if id == C::MultiRenameList.id() => {
-                self.sort(column);
-                self.changed(dialog);
+                self.sort(dialog, column);
                 true
             }
             DialogMessage::ContextMenu { target, at }
@@ -2288,9 +2471,9 @@ impl DialogProc for MultiRename<'_> {
         }
         let state = self.state.borrow();
         let index = usize::try_from(row).ok()?;
-        let entry = state.rows.get(index)?;
+        let entry = state.list.rows().get(index)?;
         // While new names are computed, the list shows the earlier ones.
-        let outcome = state.outcomes.get(index);
+        let outcome = state.list.outcomes().get(index);
         Some(match COLUMNS.get(column)? {
             Column::OldName => entry.name.clone(),
             Column::Extension => entry.extension().to_owned(),
@@ -2314,7 +2497,7 @@ impl DialogProc for MultiRename<'_> {
         if id != C::MultiRenameList.id() {
             return None;
         }
-        match self.state.borrow().outcomes.get(row)? {
+        match self.state.borrow().list.outcomes().get(row)? {
             failed @ Outcome::Failed(_) => self.reason(failed),
             _ => None,
         }
@@ -2459,10 +2642,12 @@ impl DialogProc for MultiRename<'_> {
         if let Some(mut work) = self.work.borrow_mut().take() {
             work.delivery.close();
             work.names.cancel();
+            work.sort.cancel();
             work.dates.cancel();
             work.clipboard.cancel();
             work.file.cancel();
             let mut retired = work.names.close_delivery();
+            retired.append(work.sort.close_delivery());
             retired.append(work.dates.close_delivery());
             retired.append(work.clipboard.close_delivery());
             retired.append(work.file.close_delivery());

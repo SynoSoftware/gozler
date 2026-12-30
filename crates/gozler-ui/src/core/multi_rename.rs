@@ -27,9 +27,9 @@ use std::sync::Arc;
 
 /// The words that English title rules keep lowercase, except as a name's
 /// first or last word.
-const SMALL_WORDS: [&str; 19] = [
+const SMALL_WORDS: [&str; 20] = [
     "a", "an", "the", "at", "by", "for", "in", "of", "on", "to", "from", "up", "and", "as", "but",
-    "or", "nor", "yet", "so",
+    "or", "nor", "yet", "so", "vs",
 ];
 
 /// The longest name Windows takes, in UTF-16 units.
@@ -450,16 +450,153 @@ pub(crate) fn names_text(bytes: &[u8]) -> String {
     }
 }
 
-/// Next step: each row's new name becomes the name the masks read, so the
-/// fields' next rule applies to the result of this one. A row without a
-/// new name keeps the name it has; the names that Edit names gave belong
-/// to this step.
-pub(crate) fn next_step(rows: &mut [Row], outcomes: &[Outcome]) {
-    for (row, outcome) in rows.iter_mut().zip(outcomes) {
-        let name = outcome.name(row);
-        row.step = (name != row.name).then(|| name.to_owned());
-        row.edited = None;
+/// The rows of the dialog's list with what each gets, which every change of
+/// their order moves together. A clone shares both.
+#[derive(Clone, Debug)]
+pub(crate) struct List {
+    rows: Arc<Vec<Row>>,
+    /// One for each row, or none before the first names.
+    outcomes: Arc<Vec<Outcome>>,
+}
+
+impl List {
+    pub(crate) fn new(rows: Vec<Row>) -> List {
+        List {
+            rows: Arc::new(rows),
+            outcomes: Arc::default(),
+        }
     }
+
+    pub(crate) fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    /// The rows for a task, which copies none of them.
+    pub(crate) fn shared_rows(&self) -> Arc<Vec<Row>> {
+        Arc::clone(&self.rows)
+    }
+
+    /// The rows, to change what they hold but not their order. It copies
+    /// them while a task still shares them.
+    pub(crate) fn rows_mut(&mut self) -> &mut [Row] {
+        Arc::make_mut(&mut self.rows).as_mut_slice()
+    }
+
+    /// What each row gets; empty before the first names.
+    pub(crate) fn outcomes(&self) -> &[Outcome] {
+        &self.outcomes
+    }
+
+    /// Whether each row has its outcome.
+    pub(crate) fn is_named(&self) -> bool {
+        self.outcomes.len() == self.rows.len()
+    }
+
+    /// Takes the outcomes that [`Source::preview`] made of these rows.
+    ///
+    /// # Panics
+    ///
+    /// When they are not one for each row: a caller that changes the rows
+    /// cancels the names computed from the earlier ones.
+    pub(crate) fn set_outcomes(&mut self, outcomes: Vec<Outcome>) {
+        assert_eq!(outcomes.len(), self.rows.len(), "one outcome for each row");
+        self.outcomes = Arc::new(outcomes);
+    }
+
+    /// The name that the row at `index` shows as its new one: its own name
+    /// before the first names.
+    pub(crate) fn name(&self, index: usize) -> &str {
+        let row = &self.rows[index];
+        (self.outcomes.get(index)).map_or(row.name.as_str(), |outcome| outcome.name(row))
+    }
+
+    /// Puts the row at `order[0]` first, then the one at `order[1]`.
+    /// `order` names each row once, as [`Self::sorted`] does.
+    pub(crate) fn reorder(&mut self, order: &[usize]) {
+        in_order(&mut self.rows, order);
+        if !self.outcomes.is_empty() {
+            in_order(&mut self.outcomes, order);
+        }
+    }
+
+    /// Moves the row at `from` to `to`.
+    pub(crate) fn move_row(&mut self, from: usize, to: usize) {
+        let rows = Arc::make_mut(&mut self.rows);
+        let row = rows.remove(from);
+        rows.insert(to, row);
+        if !self.outcomes.is_empty() {
+            let outcomes = Arc::make_mut(&mut self.outcomes);
+            let outcome = outcomes.remove(from);
+            outcomes.insert(to, outcome);
+        }
+    }
+
+    /// Keeps the rows whose place in `keep` holds `true`.
+    pub(crate) fn keep(&mut self, keep: &[bool]) {
+        let mut kept = keep.iter();
+        Arc::make_mut(&mut self.rows).retain(|_| kept.next() == Some(&true));
+        let mut kept = keep.iter();
+        Arc::make_mut(&mut self.outcomes).retain(|_| kept.next() == Some(&true));
+    }
+
+    /// Next step: each row's new name becomes the name the masks read, so
+    /// the fields' next rule applies to the result of this one. A row
+    /// without a new name keeps the name it has; the names that Edit names
+    /// gave belong to this step.
+    pub(crate) fn next_step(&mut self) {
+        let rows = Arc::make_mut(&mut self.rows);
+        for (row, outcome) in rows.iter_mut().zip(self.outcomes.iter()) {
+            let name = outcome.name(row);
+            row.step = (name != row.name).then(|| name.to_owned());
+            row.edited = None;
+        }
+    }
+
+    /// The order of the rows by `column`, as the index of the row that goes
+    /// first, then the next. Rows that compare equal keep their order, so a
+    /// second column's sort stays inside the first's.
+    pub(crate) fn sorted(&self, column: Column, descending: bool) -> Vec<usize> {
+        let rows = self.rows();
+        let folded = |text: &str| fold(&text.encode_utf16().collect::<Vec<u16>>());
+        let keys: Vec<Vec<u16>> = match column {
+            Column::NewName => (0..rows.len())
+                .map(|index| folded(self.name(index)))
+                .collect(),
+            Column::Extension => rows.iter().map(|row| folded(row.extension())).collect(),
+            _ => Vec::new(),
+        };
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| {
+            let (one, other) = (&rows[a], &rows[b]);
+            let ordering = match column {
+                Column::OldName => one.name_key.cmp(&other.name_key),
+                Column::Extension => {
+                    (keys[a].cmp(&keys[b])).then_with(|| one.name_key.cmp(&other.name_key))
+                }
+                Column::NewName => keys[a].cmp(&keys[b]),
+                Column::Size => one.entry.size.cmp(&other.entry.size),
+                Column::Modified => one.entry.modified.cmp(&other.entry.modified),
+                Column::Location => (one.folder_key.cmp(&other.folder_key))
+                    .then_with(|| one.name_key.cmp(&other.name_key)),
+            };
+            match descending {
+                true => ordering.reverse(),
+                false => ordering,
+            }
+        });
+        order
+    }
+}
+
+fn in_order<T: Clone>(items: &mut Arc<Vec<T>>, order: &[usize]) {
+    let mut old: Vec<Option<T>> = Arc::unwrap_or_clone(std::mem::take(items))
+        .into_iter()
+        .map(Some)
+        .collect();
+    let ordered = (order.iter())
+        .map(|&index| old[index].take().expect("the order names each row once"))
+        .collect();
+    *items = Arc::new(ordered);
 }
 
 /// What makes the names: the fields, or Edit names.
@@ -593,52 +730,59 @@ impl Counts {
     }
 }
 
-/// Each row's new name, in the list's order.
-pub(crate) fn preview(
-    rows: &[Row],
-    source: &Source<'_>,
-    known: Option<&Known>,
-    context: &Context<'_>,
-) -> Vec<Outcome> {
-    let count = rows.len() as u64;
-    let mut outcomes: Vec<Outcome> = rows
-        .iter()
-        .enumerate()
-        .map(|(index, row)| {
-            if let Some(failed) = &row.failed {
-                return Outcome::Failed(failed.clone());
+impl Source<'_> {
+    /// What each of `rows` gets, in the list's order; `None` once
+    /// `cancelled` says so.
+    pub(crate) fn preview(
+        &self,
+        rows: &[Row],
+        known: Option<&Known>,
+        context: &Context<'_>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<Vec<Outcome>> {
+        let count = rows.len() as u64;
+        let mut outcomes = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if cancelled() {
+                return None;
             }
-            let made = match source {
-                Source::Rule(rule) => rule.make(row, index as u64, count, context),
-                Source::Edited => Ok(row.edited.clone().unwrap_or_else(|| row.name.clone())),
-            };
-            // A row that this step cannot name keeps the earlier steps'
-            // name, which passed these checks then.
-            let made = match (made, &row.step) {
-                (Ok(made), _) => made,
-                (Err(_), Some(step)) => step.clone(),
-                (Err(Missing::Taken), None) => return Outcome::Kept(Problem::NoDateTaken),
-                (Err(Missing::Modified), None) => return Outcome::Kept(Problem::NoDateModified),
-                (Err(Missing::Clipboard), None) => {
-                    return Outcome::Kept(Problem::NoClipboardText);
-                }
-            };
-            let name = match (checked(&made, || row.folders().1), &row.step) {
-                (Err(_), Some(step)) => checked(step, || row.folders().1),
-                (name, _) => name,
-            };
-            match name {
-                Err(invalid) => Outcome::Kept(Problem::Invalid(invalid)),
-                Ok(name) if name == row.name => Outcome::NoChange,
-                Ok(name) => Outcome::New {
-                    name,
-                    numbered: false,
-                },
-            }
-        })
-        .collect();
-    number(rows, &mut outcomes, known);
-    outcomes
+            outcomes.push(self.outcome(row, index as u64, count, context));
+        }
+        number(rows, &mut outcomes, known, cancelled)?;
+        Some(outcomes)
+    }
+
+    /// What the row at `index` of a list of `rows` gets before numbering.
+    fn outcome(&self, row: &Row, index: u64, rows: u64, context: &Context<'_>) -> Outcome {
+        if let Some(failed) = &row.failed {
+            return Outcome::Failed(failed.clone());
+        }
+        let made = match self {
+            Source::Rule(rule) => rule.make(row, index, rows, context),
+            Source::Edited => Ok(row.edited.clone().unwrap_or_else(|| row.name.clone())),
+        };
+        // A row that this step cannot name keeps the earlier steps'
+        // name, which passed these checks then.
+        let made = match (made, &row.step) {
+            (Ok(made), _) => made,
+            (Err(_), Some(step)) => step.clone(),
+            (Err(Missing::Taken), None) => return Outcome::Kept(Problem::NoDateTaken),
+            (Err(Missing::Modified), None) => return Outcome::Kept(Problem::NoDateModified),
+            (Err(Missing::Clipboard), None) => return Outcome::Kept(Problem::NoClipboardText),
+        };
+        let name = match (checked(&made, || row.folders().1), &row.step) {
+            (Err(_), Some(step)) => checked(step, || row.folders().1),
+            (name, _) => name,
+        };
+        match name {
+            Err(invalid) => Outcome::Kept(Problem::Invalid(invalid)),
+            Ok(name) if name == row.name => Outcome::NoChange,
+            Ok(name) => Outcome::New {
+                name,
+                numbered: false,
+            },
+        }
+    }
 }
 
 /// A new name with the checks of "Names the person types" applied to each
@@ -697,8 +841,14 @@ type Key = (Arc<[u16]>, Box<[u16]>);
 /// Numbers each new name that is in use, with Keep both's numbering: by an
 /// earlier row's new name, by a row that keeps its name, or by an entry of
 /// the folder `known`. A name that a renamed row gives up is free, so a
-/// swap and a change of case are not numbered.
-fn number(rows: &[Row], outcomes: &mut [Outcome], known: Option<&Known>) {
+/// swap and a change of case are not numbered, and a row whose own name is
+/// the first free one keeps it. `None` once `cancelled` says so.
+fn number(
+    rows: &[Row],
+    outcomes: &mut [Outcome],
+    known: Option<&Known>,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<()> {
     let old = |row: &Row| (Arc::clone(&row.folder_key), row.name_key.clone());
     let mut given_up = HashSet::new();
     let mut held = HashSet::new();
@@ -722,7 +872,14 @@ fn number(rows: &[Row], outcomes: &mut [Outcome], known: Option<&Known>) {
             claimed.insert(target(row, &failed.name));
         }
     }
+    // The next number to try for a name in use, by whether the row is a
+    // folder, whose number goes elsewhere. A name in use stays in use, so
+    // many rows of one name try no number twice.
+    let mut numbers: HashMap<(Key, bool), u32> = HashMap::new();
     for (row, outcome) in rows.iter().zip(outcomes.iter_mut()) {
+        if cancelled() {
+            return None;
+        }
         let Outcome::New { name, numbered } = outcome else {
             continue;
         };
@@ -736,20 +893,27 @@ fn number(rows: &[Row], outcomes: &mut [Outcome], known: Option<&Known>) {
             None => ("", name.as_str()),
         };
         let last: Vec<u16> = last.encode_utf16().collect();
-        for number in 2u32.. {
+        let number = numbers.entry((key, row.entry.is_folder)).or_insert(2);
+        let candidate = loop {
             let candidate = format!(
                 "{folders}{}",
-                String::from_utf16_lossy(&numbered_name(&last, row.entry.is_folder, number))
+                String::from_utf16_lossy(&numbered_name(&last, row.entry.is_folder, *number))
             );
+            *number += 1;
             let key = target(row, &candidate);
             if !in_use(&key, &claimed) {
                 claimed.insert(key);
-                *name = candidate;
-                *numbered = true;
-                break;
+                break candidate;
             }
+        };
+        if candidate == row.name {
+            *outcome = Outcome::NoChange;
+        } else {
+            *name = candidate;
+            *numbered = true;
         }
     }
+    Some(())
 }
 
 /// The folder and the name that `name`, relative to `row`'s folder,
@@ -804,51 +968,6 @@ pub(crate) enum Column {
     Size,
     Modified,
     Location,
-}
-
-/// The order of `rows` by `column`, as the index of the row that goes
-/// first, then the next. `outcomes` are the rows' new names. Rows that
-/// compare equal keep their order, so a second column's sort stays inside
-/// the first's.
-pub(crate) fn sorted(
-    rows: &[Row],
-    outcomes: &[Outcome],
-    column: Column,
-    descending: bool,
-) -> Vec<usize> {
-    let folded = |text: &str| fold(&text.encode_utf16().collect::<Vec<u16>>());
-    let keys: Vec<Vec<u16>> = match column {
-        Column::NewName => (rows.iter().enumerate())
-            .map(|(index, row)| {
-                let name = outcomes
-                    .get(index)
-                    .map_or(row.name.as_str(), |outcome| outcome.name(row));
-                folded(name)
-            })
-            .collect(),
-        Column::Extension => rows.iter().map(|row| folded(row.extension())).collect(),
-        _ => Vec::new(),
-    };
-    let mut order: Vec<usize> = (0..rows.len()).collect();
-    order.sort_by(|&a, &b| {
-        let (one, other) = (&rows[a], &rows[b]);
-        let ordering = match column {
-            Column::OldName => one.name_key.cmp(&other.name_key),
-            Column::Extension => {
-                (keys[a].cmp(&keys[b])).then_with(|| one.name_key.cmp(&other.name_key))
-            }
-            Column::NewName => keys[a].cmp(&keys[b]),
-            Column::Size => one.entry.size.cmp(&other.entry.size),
-            Column::Modified => one.entry.modified.cmp(&other.entry.modified),
-            Column::Location => (one.folder_key.cmp(&other.folder_key))
-                .then_with(|| one.name_key.cmp(&other.name_key)),
-        };
-        match descending {
-            true => ordering.reverse(),
-            false => ordering,
-        }
-    });
-    order
 }
 
 /// How the Range dialog writes a range, as its three check boxes choose,
@@ -1023,25 +1142,36 @@ pub(super) fn first_letter_upper(text: &str) -> String {
 
 /// `text` with each character in the case `case_at` gives for its byte
 /// offset. A word starts at the start of the text or after a character
-/// that is not a letter or a digit, as gozler's search reads words.
+/// that is not a letter or a digit, as gozler's search reads words. Each
+/// name between two `\` has a first letter and a first and a last word of
+/// its own.
 fn cased(text: &str, case_at: impl Fn(usize) -> Case) -> String {
+    // Where each word starts and ends, and whether a title keeps it
+    // lowercase.
     let mut words: Vec<(usize, usize, bool)> = Vec::new();
+    let mut first_word = 0;
     let mut start = None;
     for (at, c) in text
         .char_indices()
-        .chain(std::iter::once((text.len(), ' ')))
+        .chain(std::iter::once((text.len(), '\\')))
     {
         match (c.is_alphanumeric(), start) {
             (true, None) => start = Some(at),
             (false, Some(from)) => {
                 let word = text[from..at].to_lowercase();
-                words.push((from, at, SMALL_WORDS.contains(&word.as_str())));
+                let small = words.len() > first_word && SMALL_WORDS.contains(&word.as_str());
+                words.push((from, at, small));
                 start = None;
             }
             _ => {}
         }
+        if c == '\\' {
+            if let Some((_, _, small)) = words[first_word..].last_mut() {
+                *small = false;
+            }
+            first_word = words.len();
+        }
     }
-    let last = words.len().saturating_sub(1);
     let mut out = String::with_capacity(text.len());
     let mut word = 0;
     let mut letter_seen = false;
@@ -1051,7 +1181,8 @@ fn cased(text: &str, case_at: impl Fn(usize) -> Case) -> String {
         }
         let place = words.get(word).filter(|&&(from, _, _)| from <= at);
         let starts = place.is_some_and(|&(from, _, _)| from == at);
-        let small = place.is_some_and(|&(_, _, small)| small) && word != 0 && word != last;
+        let small = place.is_some_and(|&(_, _, small)| small);
+        letter_seen &= c != '\\';
         let upper = match case_at(at) {
             Case::Unchanged => {
                 out.push(c);
@@ -1105,19 +1236,17 @@ mod tests {
     ) -> Vec<Outcome> {
         let rule = Rule::new(fields).expect("the fields read");
         let variables = HashMap::from([("TEMP".to_owned(), r"c:\temp".to_owned())]);
-        preview(
-            rows,
-            &Source::Rule(&rule),
-            known,
-            &Context {
-                zone: &TimeZone::UTC,
-                formats: &English,
-                opened: "2026-01-02T03:04:05Z".parse().unwrap(),
-                changed: "2026-06-07T08:09:10Z".parse().unwrap(),
-                variables: &variables,
-                clipboard,
-            },
-        )
+        let context = Context {
+            zone: &TimeZone::UTC,
+            formats: &English,
+            opened: "2026-01-02T03:04:05Z".parse().unwrap(),
+            changed: "2026-06-07T08:09:10Z".parse().unwrap(),
+            variables: &variables,
+            clipboard,
+        };
+        Source::Rule(&rule)
+            .preview(rows, known, &context, &|| false)
+            .expect("nothing cancels it")
     }
 
     fn new(name: &str) -> Outcome {
@@ -1567,20 +1696,20 @@ mod tests {
     /// disk; a row the second rule cannot name keeps the first's name.
     #[test]
     fn a_second_step_reads_the_first_steps_names() {
-        let mut list = rows(&[r"C:\a\photo.jpg", r"C:\a\clip.mp4"]);
+        let mut list = List::new(rows(&[r"C:\a\photo.jpg", r"C:\a\clip.mp4"]));
         let rule = |name: &str| Fields {
             name: name.into(),
             ..Fields::default()
         };
-        let first = names(&list, &rule(r"sorted\[N]-[C]"), None);
-        next_step(&mut list, &first);
-        let second = names(&list, &rule("[U][N]"), None);
+        list.set_outcomes(names(list.rows(), &rule(r"sorted\[N]-[C]"), None));
+        list.next_step();
+        let second = names(list.rows(), &rule("[U][N]"), None);
         assert_eq!(
             second,
             [new(r"sorted\PHOTO-1.jpg"), new(r"sorted\CLIP-2.mp4")]
         );
         // No row has a date taken.
-        let third = names(&list, &rule("[T4][Y]"), None);
+        let third = names(list.rows(), &rule("[T4][Y]"), None);
         assert_eq!(
             third,
             [new(r"sorted\photo-1.jpg"), new(r"sorted\clip-2.mp4")]
@@ -1604,6 +1733,40 @@ mod tests {
     #[test]
     fn a_sort_by_extension_keeps_the_names_in_order() {
         let list = rows(&[r"C:\a\b.txt", r"C:\a\z.JPG", r"C:\a\a.txt", r"C:\a\d.v1\"]);
-        assert_eq!(sorted(&list, &[], Column::Extension, false), [3, 1, 2, 0]);
+        let order = List::new(list).sorted(Column::Extension, false);
+        assert_eq!(order, [3, 1, 2, 0]);
+    }
+
+    /// Start! gives each row the outcome at its place, so a change that
+    /// moved only the rows would give a file the name of another one.
+    #[test]
+    fn each_row_keeps_its_outcome_when_the_list_changes() {
+        let mut list = List::new(rows(&[r"C:\a\a", r"C:\a\b", r"C:\a\c", r"C:\a\d"]));
+        let fields = Fields {
+            name: "[N][C]".into(),
+            ..Fields::default()
+        };
+        list.set_outcomes(names(list.rows(), &fields, None));
+        let shown = |list: &List| -> Vec<(String, String)> {
+            (list.rows().iter().enumerate())
+                .map(|(index, row)| (row.name.clone(), list.name(index).to_owned()))
+                .collect()
+        };
+        let named = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            (pairs.iter())
+                .map(|&(old, new)| (old.to_owned(), new.to_owned()))
+                .collect()
+        };
+        list.reorder(&[3, 1, 0, 2]);
+        assert_eq!(
+            shown(&list),
+            named(&[("d", "d4"), ("b", "b2"), ("a", "a1"), ("c", "c3")])
+        );
+        list.move_row(0, 2);
+        list.keep(&[true, false, true, true]);
+        assert_eq!(
+            shown(&list),
+            named(&[("b", "b2"), ("d", "d4"), ("c", "c3")])
+        );
     }
 }

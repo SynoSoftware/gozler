@@ -150,7 +150,8 @@ fn reason(error: &regex::Error) -> String {
 }
 
 /// Replace with's parts: `$1` to `$9`, `${name}`, `$$` for `$`, and `\U`,
-/// `\L`, `\F` or `\n` before a group for that group's case.
+/// `\L`, `\F` or `\n` directly before a group for that group's case. Any
+/// other `\` is itself, so a folder such as `\New` keeps its letter.
 fn tokens(replace: &str) -> Vec<Token> {
     let mut tokens = Vec::new();
     let mut text = String::new();
@@ -159,15 +160,17 @@ fn tokens(replace: &str) -> Vec<Token> {
     while let Some(c) = chars.next() {
         match c {
             '\\' => {
-                let next = chars.peek().copied();
-                let named = match next {
+                let mut ahead = chars.clone();
+                let named = match ahead.next() {
                     Some('U') => Some(Case::Upper),
                     Some('L') => Some(Case::Lower),
                     Some('F') => Some(Case::FirstLetter),
                     Some('n') => Some(Case::Unchanged),
                     _ => None,
                 };
-                match named {
+                let before_group =
+                    ahead.next() == Some('$') && matches!(ahead.next(), Some('1'..='9' | '{'));
+                match named.filter(|_| before_group) {
                     Some(named) => {
                         case = named;
                         chars.next();

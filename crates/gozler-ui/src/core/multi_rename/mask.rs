@@ -2,7 +2,7 @@
 //! brackets, read once for every key the person types and then evaluated
 //! for each row (DESIGN.md: Multi-Rename, "The mask").
 
-use super::{Case, Context, Counter, Digits};
+use super::{Case, Context, Counter, Digits, LONGEST_NAME};
 use crate::core::text::Numbers;
 use gozler_core::output::filetime_to_unix_ms;
 use jiff::{Span, Timestamp, Zoned};
@@ -319,10 +319,12 @@ pub(super) struct Row<'a> {
     pub(super) context: &'a Context<'a>,
 }
 
-/// The clipboard's text as a name can hold it.
+/// The clipboard's text as a name can hold it. A copied Excel cell ends in
+/// a line end, which is no part of the name.
 fn clipboard_text(text: &str) -> String {
-    text.chars()
-        .map(|c| if "*?:|\"<>".contains(c) { '_' } else { c })
+    let refused = |c: char| c.is_control() || "*?:|\"<>".contains(c);
+    (text.trim_end_matches(['\r', '\n']).chars())
+        .map(|c| if refused(c) { '_' } else { c })
         .collect()
 }
 
@@ -505,9 +507,12 @@ fn slice(text: &str, from: i64, to: i64) -> String {
         .collect()
 }
 
+/// `text` filled from the left to `width`, but to no more than makes a name
+/// too long, because a mistyped width can be any number.
 fn padded(text: String, pad: Option<char>, width: Option<usize>) -> String {
     match (pad, width) {
         (Some(pad), Some(width)) => {
+            let width = width.min(LONGEST_NAME + 1);
             let missing = width.saturating_sub(text.chars().count());
             std::iter::repeat_n(pad, missing)
                 .chain(text.chars())
