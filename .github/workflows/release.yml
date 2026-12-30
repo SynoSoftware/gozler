@@ -3,6 +3,10 @@ name: Release
 # Fires only when a version tag is pushed (e.g. `git tag v0.1.1 && git push
 # --tags`). It guards that the tag matches Cargo.toml, then builds the Windows
 # binaries and publishes them as a GitHub Release.
+#
+# Every Gozler window downloads and trusts what this builds, so the only action
+# here is GitHub's own checkout. An action from another repository could change
+# under its tag and put another program into the setup.
 on:
   push:
     tags:
@@ -41,8 +45,9 @@ jobs:
       contents: write # required to create the release and upload assets
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2 # after the toolchain: keyed off the rustc version
+      - name: Update Rust
+        shell: pwsh
+        run: rustup toolchain install stable --profile minimal
 
       # Builds the release binaries, pairs gozler-ui.exe with gozlerd.exe
       # (installer/Pair.ps1), and builds target/installer/gozler-<version>-x64-Setup.exe.
@@ -78,11 +83,14 @@ jobs:
             README.md
 
       - name: Publish release
-        uses: softprops/action-gh-release@v3
-        with:
-          name: Gozler ${{ steps.setup.outputs.version }}
-          body_path: ${{ steps.setup.outputs.notes }}
-          generate_release_notes: ${{ steps.setup.outputs.notes == '' }}
-          files: |
-            dist/*.zip
-            target/installer/gozler-${{ steps.setup.outputs.version }}-x64-Setup.exe
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          VERSION: ${{ steps.setup.outputs.version }}
+          NOTES: ${{ steps.setup.outputs.notes }}
+        run: |
+          $notes = @(if ($env:NOTES) { '--notes-file', $env:NOTES } else { '--generate-notes' })
+          gh release create $env:RELEASE_TAG --verify-tag --title "Gozler $env:VERSION" @notes `
+            "dist/gozler-$env:RELEASE_TAG-windows-x86_64.zip" `
+            "target/installer/gozler-$env:VERSION-x64-Setup.exe"
