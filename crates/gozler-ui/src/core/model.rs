@@ -21,7 +21,9 @@ use super::layout::column_sizing::NewRows;
 use super::layout::{Dip, Panes};
 use super::open::{TOTAL_COMMANDER_SEARCH, newest_total_commander};
 use super::operations::{OperationSteps, QueueStep, Source};
-use super::panel::{LookIn, PanelColumn, PanelFollow, Panels, Side, TakenRows, View, drive_root};
+use super::panel::{
+    LookIn, PanelColumn, PanelFollow, Panels, Side, TakenRows, View, drive_root, header_sort,
+};
 use super::query::{self, Filters, LocationItem, Matching};
 use super::results::{
     CHUNK_ROWS, Fix, Held, Incomplete, ListButton, ListMessage, RefreshKind, Remap, Remapped,
@@ -131,12 +133,7 @@ pub(crate) struct Model {
     status_asked: Option<Generation>,
     /// The Use Total Commander link's search in flight.
     program_asked: Option<Generation>,
-    /// Settings > Index's count in flight.
-    include_count_asked: Option<Generation>,
-    /// Settings > Index's count for the current edit, once it arrived:
-    /// the entries the index would keep, or why the service could not
-    /// count them.
-    included_count: Option<Result<u64, DaemonFailure>>,
+    include_count: IncludeCount,
     /// The notice that the Include settings are saved, in flight.
     settings_saved_asked: Option<Generation>,
     settings_page: Option<SettingsPage>,
@@ -177,12 +174,26 @@ enum LatestRelease {
     },
 }
 
+/// Settings > Index's count of the entries that the index keeps under the
+/// settings the page shows.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum IncludeCount {
+    /// Not asked for yet, because the person may still change the settings.
+    Waiting,
+    Asked(Generation),
+    /// The person stopped it.
+    Cancelled,
+    /// The entries, or why the service could not count them.
+    Arrived(Result<u64, DaemonFailure>),
+}
+
 /// What new taken entries change in the lists ([`Model::set_taken`]).
 #[derive(Debug, PartialEq)]
 pub(crate) struct TakenShown {
     pub(crate) panels: [TakenRows; 2],
-    /// Search's selection lost files, which its status line counts.
-    pub(crate) search_lost: bool,
+    /// Search had selected files, whose details show again, because some may
+    /// be taken.
+    pub(crate) search_selected: bool,
     /// The rows Search's list unhighlights.
     pub(crate) search_deselect: Deselect,
 }
@@ -368,8 +379,7 @@ impl Model {
             failure: None,
             status_asked: None,
             program_asked: None,
-            include_count_asked: None,
-            included_count: None,
+            include_count: IncludeCount::Waiting,
             settings_saved_asked: None,
             settings_page: None,
             newer_release: None,
@@ -398,12 +408,8 @@ impl Model {
         self.elevated
     }
 
-    pub(crate) fn inspect_age(&mut self) -> Accepted {
-        let timer = self.inspector.refresh(&self.search.list);
-        Accepted {
-            touched: Areas::NONE,
-            effects: vec![Effect::Age(timer)],
-        }
+    pub(crate) fn inspect_age(&mut self) -> AgeTimer {
+        self.inspector.refresh(&self.search.list)
     }
 
     pub(crate) fn awaits(&self, purpose: Purpose, generation: Generation) -> bool {
@@ -416,7 +422,7 @@ impl Model {
                 .is_some_and(|shown| shown.selection.asked() == Some(generation)),
             Purpose::Status => self.status_asked == Some(generation),
             Purpose::Program => self.program_asked == Some(generation),
-            Purpose::IncludeCount => self.include_count_asked == Some(generation),
+            Purpose::IncludeCount => self.include_count == IncludeCount::Asked(generation),
             Purpose::SettingsSaved => self.settings_saved_asked == Some(generation),
             Purpose::Export => {
                 matches!(self.export, Export::Running { generation: asked, .. } if asked == generation)
@@ -485,16 +491,8 @@ impl Model {
             }
         }
         masks.truncate(MASK_HISTORY);
-        let changed = masks != self.settings.window.masks;
         self.settings.window.masks = masks;
-        Accepted {
-            touched: Areas::NONE,
-            effects: if changed {
-                vec![Effect::NoteSavedState]
-            } else {
-                Vec::new()
-            },
-        }
+        Accepted::default()
     }
 
     /// The folders that the Copy and Move dialog lists, newest first.
@@ -518,10 +516,7 @@ impl Model {
     /// Lists the folders `gone` no more, which `Shift+Delete` took out.
     pub(crate) fn forget_destinations(&mut self, gone: &[String]) -> Accepted {
         (self.settings.window.destinations).retain(|folder| !gone.contains(folder));
-        Accepted {
-            touched: Areas::NONE,
-            effects: vec![Effect::NoteSavedState],
-        }
+        Accepted::default()
     }
 
     pub(crate) fn favorites(&self) -> &Favorites {
@@ -530,17 +525,14 @@ impl Model {
 
     pub(crate) fn save_favorites(&mut self, favorites: Favorites) -> Accepted {
         self.settings.window.favorites = favorites;
-        Accepted {
-            touched: Areas::NONE,
-            effects: vec![Effect::NoteSavedState],
-        }
+        Accepted::default()
     }
 
     pub(crate) fn set_destination_folder(&mut self, folder: String) -> Accepted {
         self.settings.window.destination_folder = Some(folder);
         Accepted {
             touched: Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-            effects: vec![Effect::InspectAge, Effect::Polling, Effect::NoteSavedState],
+            effects: Vec::new(),
         }
     }
 
@@ -618,9 +610,6 @@ impl Model {
                             rows: Deselect::Nothing,
                         },
                         Effect::ListPasses,
-                        Effect::InspectAge,
-                        Effect::Polling,
-                        Effect::NoteSavedState,
                     ],
                 };
             }
@@ -653,12 +642,9 @@ impl Model {
     /// once it draws them again.
     pub(crate) fn set_taken(&mut self, taken: Arc<Taken>, focused: [Option<u64>; 2]) -> TakenShown {
         let mut panels = self.panels.set_taken(taken, focused);
-        let mut search_changed = false;
+        let search_selected = self.search.list.selection.files().is_some();
         let mut search_deselect = self.search.list.deselect();
         for list in List::ALL {
-            let changed = self
-                .list(list)
-                .is_some_and(|shown| shown.selection.files().is_some());
             let filtered = if self.refilter_selection(list) {
                 self.inline_filter(list)
             } else {
@@ -681,7 +667,6 @@ impl Model {
                     .map_or(Deselect::Nothing, SearchList::deselect),
             };
             if list == List::Search {
-                search_changed = changed;
                 search_deselect = deselect;
             }
             if let List::Panel(side) = list
@@ -692,7 +677,7 @@ impl Model {
         }
         TakenShown {
             panels,
-            search_lost: search_changed,
+            search_selected,
             search_deselect,
         }
     }
@@ -790,7 +775,7 @@ impl Model {
         };
         Accepted {
             touched: Areas::NONE,
-            effects: vec![Effect::Theme, Effect::NoteSavedState],
+            effects: vec![Effect::Theme],
         }
     }
 
@@ -801,31 +786,13 @@ impl Model {
         let theme_changed = choices.theme != self.choices().theme;
         let key_bar_changed = choices.show_key_bar != self.choices().show_key_bar;
         self.settings.choices = choices;
-        {
-            let mut accepted = Accepted {
-                touched: Areas::TITLE
-                    | Areas::SEARCH
-                    | Areas::INSPECTOR
-                    | Areas::STATUS
-                    | Areas::LEFT_PANEL
-                    | Areas::RIGHT_PANEL
-                    | Areas::KEY_BAR,
-                effects: vec![Effect::Menu, Effect::Tray, Effect::InspectAge],
-            };
-
-            accepted
-                .effects
-                .extend(search_again.then(|| Effect::SearchAgain(vec![List::Search])));
-            accepted
-                .effects
-                .extend(theme_changed.then_some(Effect::Theme));
-            accepted
-                .effects
-                .extend(key_bar_changed.then_some(Effect::Layout));
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        let mut effects = vec![Effect::Menu, Effect::Tray];
+        effects.extend(search_again.then(|| Effect::SearchAgain(vec![List::Search])));
+        effects.extend(theme_changed.then_some(Effect::Theme));
+        effects.extend(key_bar_changed.then_some(Effect::Layout));
+        Accepted {
+            touched: Areas::OUTSIDE_FILTERS,
+            effects,
         }
     }
 
@@ -842,12 +809,7 @@ impl Model {
         self.operation_text_changed();
         Accepted {
             touched: Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-            effects: vec![
-                Effect::InspectAge,
-                Effect::ListPasses,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
+            effects: vec![Effect::ListPasses],
         }
     }
 
@@ -893,9 +855,6 @@ impl Model {
                 Effect::PreparePanel(Side::Left),
                 Effect::PreparePanel(Side::Right),
                 Effect::ReadMemory,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
             ],
         }
     }
@@ -910,12 +869,7 @@ impl Model {
         self.latest_release = LatestRelease::Known { older };
         Accepted {
             touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-            effects: vec![
-                Effect::PostSettings,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
+            effects: vec![Effect::PostSettings],
         }
     }
 
@@ -998,8 +952,7 @@ impl Model {
     /// entries the index keeps under `settings` (DESIGN.md: The Index page).
     pub(crate) fn count_included(&mut self, settings: IndexSettings) -> Fetch {
         let generation = self.generation();
-        self.include_count_asked = Some(generation);
-        self.included_count = None;
+        self.include_count = IncludeCount::Asked(generation);
         Fetch {
             generation,
             ask: Ask::CountIncluded(settings),
@@ -1010,26 +963,39 @@ impl Model {
     /// and the one that arrived are of other settings, so the page shows no
     /// count until the next one arrives (DESIGN.md: The Index page).
     pub(crate) fn forget_included_count(&mut self) -> Accepted {
-        self.included_count = None;
-        {
-            let mut accepted = Accepted::default();
-            accepted.effects.extend(
-                self.include_count_asked
-                    .take()
-                    .map(|_| Effect::Cancel(Purpose::IncludeCount)),
-            );
-            accepted
+        self.end_included_count(IncludeCount::Waiting)
+    }
+
+    /// The person stopped the count in flight. One that arrived meanwhile
+    /// stays.
+    pub(crate) fn cancel_included_count(&mut self) -> Accepted {
+        match self.include_count {
+            IncludeCount::Asked(_) => self.end_included_count(IncludeCount::Cancelled),
+            _ => Accepted::default(),
         }
     }
 
-    /// Settings > Index's count of the settings it shows, once it arrived.
-    pub(crate) fn included_count(&self) -> Option<&Result<u64, DaemonFailure>> {
-        self.included_count.as_ref()
+    fn end_included_count(&mut self, next: IncludeCount) -> Accepted {
+        let mut accepted = Accepted::default();
+        if let IncludeCount::Asked(_) = std::mem::replace(&mut self.include_count, next) {
+            accepted.effects.push(Effect::Cancel(Purpose::IncludeCount));
+        }
+        accepted
     }
 
-    /// An administrator saved the Include settings: the service reads and
-    /// applies them.
-    pub(crate) fn settings_saved(&mut self) -> Fetch {
+    /// Settings > Index's count of the settings it shows.
+    pub(crate) fn included_count(&self) -> &IncludeCount {
+        &self.include_count
+    }
+
+    /// An administrator saved the service's settings, which the service reads
+    /// and applies. The held status takes the Include settings `saved`, because
+    /// a service that does not run sends no newer one, and Settings would offer
+    /// the old ones again.
+    pub(crate) fn settings_saved(&mut self, saved: Option<IndexSettings>) -> Fetch {
+        if let (Some(status), Some(saved)) = (&mut self.status, saved) {
+            status.include = saved;
+        }
         let generation = self.generation();
         self.settings_saved_asked = Some(generation);
         Fetch {
@@ -1267,15 +1233,20 @@ impl Model {
 
     /// What the latest status says about the volume of the active panel's
     /// folder: none when no volume holds it, so gozlerd does not index it.
-    /// `None` for a search panel, whose search's coverage shows instead.
+    /// `None` for a search panel, whose search's coverage shows instead, and
+    /// while the folder's real path is not known.
     pub(crate) fn panel_coverage(&self) -> Option<Coverage<'_>> {
         self.status.as_ref()?;
         let side = self.panels.active();
-        let panel = self.panels.panel(side);
-        matches!(panel.view(), View::Folder)
-            .then(|| Coverage::of(self.volumes(), self.panel_folder(side), true))
+        if !matches!(self.panels.panel(side).view(), View::Folder) {
+            return None;
+        }
+        let folder = self.panel_folder(side)?;
+        Some(Coverage::of(self.volumes(), Some(folder), true))
     }
 
+    /// The real path of the folder of the panel on `side`; `None` until a
+    /// worker followed the folder links to it.
     fn panel_folder(&self, side: Side) -> Option<&str> {
         let folder = self.panels.panel(side).folder();
         if self.links.is_empty() {
@@ -1431,15 +1402,11 @@ impl Model {
 
     /// The person chose a sort; the search runs again (DESIGN.md: C20).
     pub(crate) fn sort_by(&mut self, sort: SortSpec) -> Accepted {
-        let previous = self.sort();
-        if previous != sort {
+        if self.sort() != sort {
             self.search_revision += 1;
-        }
-        if previous.key != sort.key {
-            self.settings.window.sort.key = sort.key;
-        }
-        if previous.dir != sort.dir {
-            self.settings.window.sort.dir = sort.dir;
+            // Key and direction together, because the shown key can be a
+            // temporary search's.
+            self.settings.window.sort = sort;
         }
         if let Some(search) = &mut self.temporary_search {
             search.sort = sort;
@@ -1465,14 +1432,14 @@ impl Model {
         if previous.kind != filters.kind {
             saved.kind = filters.kind;
         }
-        if previous.location != filters.location {
+        if (&previous.location, previous.only_directly)
+            != (&filters.location, filters.only_directly)
+        {
             saved.location.clone_from(&filters.location);
+            saved.only_directly = filters.only_directly;
         }
         if previous.chosen_folders != filters.chosen_folders {
             saved.chosen_folders.clone_from(&filters.chosen_folders);
-        }
-        if previous.only_directly != filters.only_directly {
-            saved.only_directly = filters.only_directly;
         }
         if previous.date != filters.date {
             saved.date = filters.date;
@@ -1492,12 +1459,7 @@ impl Model {
     fn search_preferences_changed(touched: Areas) -> Accepted {
         Accepted {
             touched: touched | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-            effects: vec![
-                Effect::InspectAge,
-                Effect::SearchAgain(vec![List::Search]),
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
+            effects: vec![Effect::SearchAgain(vec![List::Search])],
         }
     }
 
@@ -1551,23 +1513,12 @@ impl Model {
         if old != mode {
             effects.extend([Effect::Menu, Effect::SwitchPanels]);
         }
-        effects.extend([
-            Effect::HomeFocus,
-            Effect::InspectAge,
-            Effect::Polling,
-            Effect::NoteSavedState,
-        ]);
+        effects.push(Effect::HomeFocus);
         if covered {
             effects.push(Effect::ListPasses);
         }
         Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
+            touched: Areas::OUTSIDE_FILTERS,
             effects,
         }
     }
@@ -1581,10 +1532,7 @@ impl Model {
     pub(crate) fn toggle_auto_fit(&mut self) -> Accepted {
         let window = &mut self.settings.window;
         window.auto_fit = !window.auto_fit;
-        Accepted {
-            touched: Areas::NONE,
-            effects: vec![Effect::NoteSavedState],
-        }
+        Accepted::default()
     }
 
     /// Shows or hides the filter pane (DESIGN.md: C13).
@@ -1592,20 +1540,8 @@ impl Model {
         let window = &mut self.settings.window;
         window.filter_pane = !window.filter_pane;
         Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::PaneFocus,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
+            touched: Areas::OUTSIDE_FILTERS,
+            effects: vec![Effect::Layout, Effect::PaneFocus],
         }
     }
 
@@ -1615,20 +1551,8 @@ impl Model {
         let window = &mut self.settings.window;
         window.inspector = !window.inspector;
         let mut accepted = Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::PaneFocus,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
+            touched: Areas::OUTSIDE_FILTERS,
+            effects: vec![Effect::Layout, Effect::PaneFocus],
         };
         self.search_again_for_needs(before, &mut accepted);
         accepted
@@ -1638,19 +1562,8 @@ impl Model {
     /// hides or shows again.
     pub(crate) fn page_turned(&self) -> Accepted {
         Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::PaneFocus,
-                Effect::InspectAge,
-                Effect::Polling,
-            ],
+            touched: Areas::OUTSIDE_FILTERS,
+            effects: vec![Effect::Layout, Effect::PaneFocus],
         }
     }
 
@@ -1663,20 +1576,8 @@ impl Model {
         }
         window.inspector_height = height;
         Accepted {
-            touched: Areas::TITLE
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::STATUS
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
-            effects: vec![
-                Effect::Layout,
-                Effect::PaneFocus,
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
-            ],
+            touched: Areas::OUTSIDE_FILTERS,
+            effects: vec![Effect::Layout, Effect::PaneFocus],
         }
     }
 
@@ -1693,12 +1594,7 @@ impl Model {
                 (self.settings.window.columns).retain(|saved| saved.column != column);
                 Accepted {
                     touched: Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                    effects: vec![
-                        Effect::HideColumn { index, column },
-                        Effect::InspectAge,
-                        Effect::Polling,
-                        Effect::NoteSavedState,
-                    ],
+                    effects: vec![Effect::HideColumn { index, column }],
                 }
             }
             None => {
@@ -1707,15 +1603,10 @@ impl Model {
                 (self.settings.window.columns).push(SavedColumn { column });
                 Accepted {
                     touched: Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                    effects: vec![
-                        Effect::ShowColumn {
-                            index: self.columns.len() - 1,
-                            column,
-                        },
-                        Effect::InspectAge,
-                        Effect::Polling,
-                        Effect::NoteSavedState,
-                    ],
+                    effects: vec![Effect::ShowColumn {
+                        index: self.columns.len() - 1,
+                        column,
+                    }],
                 }
             }
         };
@@ -1730,7 +1621,7 @@ impl Model {
         let lacks = self.panels.toggle_column(side, PanelColumn::of(column));
         let mut accepted = Accepted {
             touched: Areas::panel(side),
-            effects: vec![Effect::PreparePanel(side), Effect::NoteSavedState],
+            effects: vec![Effect::PreparePanel(side)],
         };
         if lacks {
             if self.panels.search(side).is_some() {
@@ -1934,13 +1825,10 @@ impl Model {
             *folder = item;
             touched |= Areas::INSPECTOR;
         }
-        let mut effects = vec![
-            Effect::Redraw {
-                list: List::Search,
-                rows,
-            },
-            Effect::InspectAge,
-        ];
+        let mut effects = vec![Effect::Redraw {
+            list: List::Search,
+            rows,
+        }];
         effects.extend(refresh);
         Accepted { touched, effects }
     }
@@ -2055,8 +1943,6 @@ impl Model {
             },
             Effect::ReleaseOperations,
             Effect::FetchVisible(List::Search),
-            Effect::InspectAge,
-            Effect::Polling,
         ]);
         Some(Accepted {
             touched: Areas::list(List::Search) | Areas::INSPECTOR | Areas::STATUS | Areas::KEY_BAR,
@@ -2120,21 +2006,15 @@ impl Model {
                     .list
                     .results
                     .start_search(generation, search, sort, needs);
-                return {
-                    let mut accepted = Accepted {
-                        touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
-                        effects: vec![Effect::InspectAge],
-                    };
-                    accepted.effects.extend(Some(Effect::Fetch(Fetch {
-                        generation,
-                        ask: Ask::Rows(List::Search, ask),
-                    })));
-                    accepted.effects.push(Effect::NameSearchSoon(List::Search));
-
-                    accepted
-                        .effects
-                        .extend([Effect::Polling, Effect::NoteSavedState]);
-                    accepted
+                return Accepted {
+                    touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
+                    effects: vec![
+                        Effect::Fetch(Fetch {
+                            generation,
+                            ask: Ask::Rows(List::Search, ask),
+                        }),
+                        Effect::NameSearchSoon(List::Search),
+                    ],
                 };
             }
         };
@@ -2149,7 +2029,7 @@ impl Model {
         if named {
             Accepted {
                 touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge, Effect::Polling, Effect::NoteSavedState],
+                effects: Vec::new(),
             }
         } else {
             Accepted::default()
@@ -2210,21 +2090,15 @@ impl Model {
                     let generation = self.generation();
                     let shown = self.list_mut(list).expect("the panel searches");
                     let ask = shown.results.start_search(generation, search, sort, needs);
-                    return {
-                        let mut accepted = Accepted {
-                            touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                            effects: vec![Effect::InspectAge],
-                        };
-                        accepted.effects.extend(Some(Effect::Fetch(Fetch {
-                            generation,
-                            ask: Ask::Rows(list, ask),
-                        })));
-                        accepted.effects.push(Effect::NameSearchSoon(list));
-
-                        accepted
-                            .effects
-                            .extend([Effect::Polling, Effect::NoteSavedState]);
-                        accepted
+                    return Accepted {
+                        touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
+                        effects: vec![
+                            Effect::Fetch(Fetch {
+                                generation,
+                                ask: Ask::Rows(list, ask),
+                            }),
+                            Effect::NameSearchSoon(list),
+                        ],
                     };
                 }
             }
@@ -2265,16 +2139,15 @@ impl Model {
         shown.results.show_message(message);
         shown.abandon_keeping();
         shown.set_selection(Selection::None);
-        shown.chosen_size = None;
         Accepted {
             touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
             effects: vec![
                 Effect::ClearSelection(list),
                 Effect::SetCount { list, count: 0 },
+                // A search still in flight would show "Waiting…" over the
+                // message once it is slow.
+                Effect::Cancel(Purpose::Results(list)),
                 Effect::Cancel(Purpose::Selection(list)),
-                Effect::InspectAge,
-                Effect::Polling,
-                Effect::NoteSavedState,
             ],
         }
     }
@@ -2343,23 +2216,16 @@ impl Model {
     pub(crate) fn cancel_results(&mut self, list: List) -> Accepted {
         if list == List::Search {
             self.search.enter_on_answer = false;
+            // The rows on screen are not the typed text's, so Enter must
+            // search again instead of opening one of them.
+            self.search.due |= self.search.list.results.searching();
         }
         if let Some(shown) = self.list_mut(list) {
             shown.results.cancel();
         }
-        {
-            let mut accepted = Accepted {
-                touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge],
-            };
-
-            accepted
-                .effects
-                .extend(Some(Effect::Cancel(Purpose::Results(list))));
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        Accepted {
+            touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
+            effects: vec![Effect::Cancel(Purpose::Results(list))],
         }
     }
 
@@ -2402,7 +2268,6 @@ impl Model {
         shown.chosen_by_focus = by_focus;
         let mut effects = if positions.is_empty() || shown.results.shown_ask().is_none() {
             shown.set_selection(Selection::None);
-            shown.chosen_size = None;
             Vec::new()
         } else {
             let source = SelectionSource::Cached {
@@ -2414,20 +2279,13 @@ impl Model {
         };
         // The request for the older selection reads other files (DESIGN.md: T6,
         // T7); a new request of the purpose ends it too.
-        if effects.is_empty() {
+        if (effects.iter()).all(|effect| matches!(effect, Effect::Deselect { .. })) {
             effects.extend(older.map(|_| Effect::Cancel(Purpose::Selection(list))));
         }
-        {
-            let mut accepted = Accepted {
-                touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge, Effect::ListPasses],
-            };
-            accepted.effects.extend(effects);
-
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        effects.insert(0, Effect::ListPasses);
+        Accepted {
+            touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
+            effects,
         }
     }
 
@@ -2441,20 +2299,11 @@ impl Model {
         let older = shown.selection.asked();
         shown.chosen_by_focus = false;
         shown.set_selection(Selection::TooMany(count));
-        shown.chosen_size = None;
-        {
-            let mut accepted = Accepted {
-                touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge, Effect::ListPasses],
-            };
-
-            accepted
-                .effects
-                .extend(older.map(|_| Effect::Cancel(Purpose::Selection(list))));
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        let mut effects = vec![Effect::ListPasses];
+        effects.extend(older.map(|_| Effect::Cancel(Purpose::Selection(list))));
+        Accepted {
+            touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
+            effects,
         }
     }
 
@@ -2476,7 +2325,6 @@ impl Model {
             source,
             running: false,
         });
-        shown.chosen_size = None;
         let Some(accepted) = self.inline_filter(list) else {
             return Vec::new();
         };
@@ -2488,6 +2336,11 @@ impl Model {
                         | Effect::CalculatingSoon
                         | Effect::ReadSelectionSoon(_)
                         | Effect::Cancel(_)
+                        // `Nothing` would only redraw the list at each click.
+                        | Effect::Deselect {
+                            rows: Deselect::All | Deselect::Taken,
+                            ..
+                        }
                 )
             })
             .collect()
@@ -2561,12 +2414,7 @@ impl Model {
                 }
                 return Accepted {
                     touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                    effects: vec![
-                        Effect::InspectAge,
-                        Effect::Polling,
-                        Effect::NoteSavedState,
-                        Effect::ListPasses,
-                    ],
+                    effects: vec![Effect::ListPasses],
                 };
             }
             return Accepted::default();
@@ -2590,19 +2438,9 @@ impl Model {
                 positions: positions.expect("only cached input can lack rows"),
                 asked: None,
             });
-            return {
-                let mut accepted = Accepted {
-                    touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                    effects: vec![Effect::InspectAge, Effect::ListPasses],
-                };
-
-                accepted
-                    .effects
-                    .extend(Some(Effect::ReadSelectionSoon(list)));
-                accepted
-                    .effects
-                    .extend([Effect::Polling, Effect::NoteSavedState]);
-                accepted
+            return Accepted {
+                touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
+                effects: vec![Effect::ListPasses, Effect::ReadSelectionSoon(list)],
             };
         };
         let deselect = if files.len() == count {
@@ -2612,25 +2450,17 @@ impl Model {
         } else {
             Deselect::Taken
         };
-        let effects = self.adopt_selection(list, files, chosen_size, sums);
-        {
-            let mut accepted = Accepted {
-                touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![
-                    Effect::Deselect {
-                        list,
-                        rows: deselect,
-                    },
-                    Effect::ListPasses,
-                    Effect::InspectAge,
-                ],
-            };
-            accepted.effects.extend(effects);
-
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        let mut effects = vec![
+            Effect::Deselect {
+                list,
+                rows: deselect,
+            },
+            Effect::ListPasses,
+        ];
+        effects.extend(self.adopt_selection(list, files, chosen_size, sums));
+        Accepted {
+            touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
+            effects,
         }
     }
 
@@ -2659,7 +2489,6 @@ impl Model {
             source,
             running: false,
         });
-        shown.chosen_size = None;
         true
     }
 
@@ -2675,7 +2504,6 @@ impl Model {
         };
         if files.is_empty() {
             shown.set_selection(Selection::None);
-            shown.chosen_size = None;
             return Vec::new();
         }
         let folder = match (list, files.as_ref()) {
@@ -2788,12 +2616,9 @@ impl Model {
             rows: 0,
         };
         self.job_started(Job::Export);
-        {
-            let mut accepted = Accepted {
-                touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge],
-            };
-            accepted.effects.extend(Some(Effect::Fetch(Fetch {
+        Accepted {
+            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            effects: vec![Effect::Fetch(Fetch {
                 generation,
                 ask: Ask::Export(ExportAsk {
                     search,
@@ -2807,12 +2632,7 @@ impl Model {
                         || plan.columns.contains(&EsColumn::Folders),
                     format: plan.result_format(),
                 }),
-            })));
-
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+            })],
         }
     }
 
@@ -2823,19 +2643,9 @@ impl Model {
             return Accepted::default();
         }
         self.export = Export::Idle;
-        {
-            let mut accepted = Accepted {
-                touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge],
-            };
-
-            accepted
-                .effects
-                .extend(Some(Effect::Cancel(Purpose::Export)));
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        Accepted {
+            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            effects: vec![Effect::Cancel(Purpose::Export)],
         }
     }
 
@@ -2848,14 +2658,7 @@ impl Model {
     /// start no poll.
     pub(crate) fn polls_status(&self, on_screen: bool) -> bool {
         self.failure.as_ref().is_some_and(DaemonFailure::recovers)
-            || (on_screen
-                && self.failure.is_none()
-                && self.volumes().iter().any(|volume| {
-                    matches!(
-                        volume.phase,
-                        VolumePhase::Bootstrapping | VolumePhase::Rescanning
-                    )
-                }))
+            || (on_screen && self.failure.is_none() && self.volumes().iter().any(is_indexing))
             || List::ALL
                 .into_iter()
                 .any(|list| self.indexing_in_scope(list))
@@ -2970,12 +2773,8 @@ impl Model {
 
     pub(crate) fn can_cancel(&self, job: Job) -> bool {
         match job {
-            Job::Export => self.exporting(),
             Job::Fix => self.fix.can_cancel(),
-            Job::Operation => self
-                .operation
-                .as_ref()
-                .is_some_and(StatusOperation::can_cancel),
+            Job::Export | Job::Operation => self.job_runs(job),
         }
     }
 
@@ -3047,19 +2846,9 @@ impl Model {
         self.job_started(Job::Fix);
         let generation = self.generation();
         self.fix_generation = Some(generation);
-        {
-            let mut accepted = Accepted {
-                touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                effects: vec![Effect::PostSettings, Effect::InspectAge],
-            };
-            accepted
-                .effects
-                .extend(Some(Effect::RunFix { generation, work }));
-
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        Accepted {
+            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            effects: vec![Effect::PostSettings, Effect::RunFix { generation, work }],
         }
     }
 
@@ -3075,18 +2864,11 @@ impl Model {
                 work: FixWork::Download(setup),
             }
         });
-        {
-            let mut accepted = Accepted {
-                touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                effects: vec![Effect::PostSettings, Effect::InspectAge],
-            };
-
-            accepted.effects.extend(effect);
-
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        let mut effects = vec![Effect::PostSettings];
+        effects.extend(effect);
+        Accepted {
+            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            effects,
         }
     }
 
@@ -3129,17 +2911,11 @@ impl Model {
         } else {
             None
         };
-        {
-            let mut accepted = Accepted {
-                touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                effects: vec![Effect::PostSettings, Effect::InspectAge],
-            };
-            accepted.effects.extend(effect);
-
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        let mut effects = vec![Effect::PostSettings];
+        effects.extend(effect);
+        Accepted {
+            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            effects,
         }
     }
 
@@ -3161,17 +2937,9 @@ impl Model {
         if !self.fix.cancel() {
             return Accepted::default();
         }
-        {
-            let mut accepted = Accepted {
-                touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                effects: vec![Effect::PostSettings, Effect::InspectAge],
-            };
-            accepted.effects.extend(Some(Effect::StopFix));
-
-            accepted
-                .effects
-                .extend([Effect::Polling, Effect::NoteSavedState]);
-            accepted
+        Accepted {
+            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            effects: vec![Effect::PostSettings, Effect::StopFix],
         }
     }
 
@@ -3205,13 +2973,7 @@ impl Model {
         let searched = self
             .list(list)
             .and_then(|shown| shown.results.shown_search());
-        searched.is_some()
-            && self.coverage(list).volumes().any(|v| {
-                matches!(
-                    v.phase,
-                    VolumePhase::Bootstrapping | VolumePhase::Rescanning
-                )
-            })
+        searched.is_some() && self.coverage(list).volumes().any(is_indexing)
     }
 
     /// Whether [`Model::coverage`] names only the volumes that `list`'s
@@ -3330,8 +3092,7 @@ impl Model {
                 }
             }
             Purpose::IncludeCount => {
-                self.include_count_asked = None;
-                self.included_count = Some(match fetched.outcome {
+                self.include_count = IncludeCount::Arrived(match fetched.outcome {
                     Outcome::IncludedCount(entries) => Ok(entries),
                     Outcome::Failed(failure) => Err(failure),
                     other => unreachable!("a count's reply is a count or a failure: {other:?}"),
@@ -3392,7 +3153,6 @@ impl Model {
                         // A new search's rows are other files (DESIGN.md: T2),
                         // and the disk as it is now.
                         shown.set_selection(Selection::None);
-                        shown.chosen_size = None;
                         shown.reset_kept();
                         let waits = list == List::Search
                             && std::mem::take(&mut self.search.enter_on_answer);
@@ -3407,10 +3167,9 @@ impl Model {
                                     Effect::ReleaseOperations,
                                     Effect::FetchVisible(list),
                                     Effect::NewRows(list, new_rows),
-                                    Effect::InspectAge,
+                                    Effect::MarkMatches(list),
                                 ],
                             };
-                            accepted.effects.push(Effect::MarkMatches(list));
                             if waits
                                 && count > 0
                                 && let Some(ask) = self
@@ -3429,7 +3188,6 @@ impl Model {
                         effects: vec![
                             Effect::Rows { list, rows, count },
                             Effect::FetchVisible(list),
-                            Effect::InspectAge,
                         ],
                     },
                     RowsChange::Refreshed => {
@@ -3456,11 +3214,6 @@ impl Model {
                     None
                 };
                 accepted.effects.extend(effect);
-                if accepted.touched != Areas::NONE {
-                    accepted
-                        .effects
-                        .extend([Effect::Polling, Effect::NoteSavedState]);
-                }
                 accepted
             }
             Outcome::ResultSnapshotGone => self.snapshot_gone(list),
@@ -3562,7 +3315,6 @@ impl Model {
             });
             accepted.effects.extend(self.explain_or_ask(list));
         }
-        accepted.effects.push(Effect::Polling);
         accepted
     }
 
@@ -3620,7 +3372,6 @@ impl Model {
                             Effect::PreparePanel(Side::Left),
                             Effect::PreparePanel(Side::Right),
                             Effect::ReadMemory,
-                            Effect::InspectAge,
                         ],
                     };
 
@@ -3628,9 +3379,6 @@ impl Model {
                         .effects
                         .extend((!lists.is_empty()).then_some(Effect::SearchAgain(lists)));
                     accepted.effects.extend(redraw.into_iter().flatten());
-                    accepted
-                        .effects
-                        .extend([Effect::Polling, Effect::NoteSavedState]);
                     accepted
                 }
             }
@@ -3665,14 +3413,10 @@ impl Model {
                             Effect::PreparePanel(Side::Left),
                             Effect::PreparePanel(Side::Right),
                             Effect::ReadMemory,
-                            Effect::InspectAge,
                         ],
                     };
                     accepted.effects.extend(effect);
 
-                    accepted
-                        .effects
-                        .extend([Effect::Polling, Effect::NoteSavedState]);
                     accepted
                 }
             }
@@ -3720,23 +3464,16 @@ impl Model {
                 } else {
                     self.select(list, reply.files)
                 };
-                {
-                    let mut accepted = Accepted {
-                        touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                        effects: vec![
-                            Effect::Redraw { list, rows },
-                            Effect::FetchVisible(list),
-                            Effect::ListPasses,
-                            Effect::InspectAge,
-                        ],
-                    };
-                    accepted.effects.extend(effects);
-
-                    accepted
-                        .effects
-                        .extend([Effect::Polling, Effect::NoteSavedState]);
-                    accepted
-                }
+                let mut accepted = Accepted {
+                    touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
+                    effects: vec![
+                        Effect::Redraw { list, rows },
+                        Effect::FetchVisible(list),
+                        Effect::ListPasses,
+                    ],
+                };
+                accepted.effects.extend(effects);
+                accepted
             }
             Outcome::Totals(totals) if matches!(shown.selection, Selection::Folder { .. }) => {
                 if let Selection::Folder { contents, .. } = &mut shown.selection {
@@ -3744,7 +3481,7 @@ impl Model {
                 }
                 Accepted {
                     touched: Areas::INSPECTOR,
-                    effects: vec![Effect::InspectAge],
+                    effects: Vec::new(),
                 }
             }
             Outcome::ResultSnapshotGone => {
@@ -3761,12 +3498,7 @@ impl Model {
                 shown.set_selection(Selection::None);
                 Accepted {
                     touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                    effects: vec![
-                        Effect::InspectAge,
-                        Effect::Polling,
-                        Effect::NoteSavedState,
-                        Effect::ListPasses,
-                    ],
+                    effects: vec![Effect::ListPasses],
                 }
             }
             other => unreachable!(
@@ -3793,7 +3525,7 @@ impl Model {
                 *rows = written;
                 return Accepted {
                     touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                    effects: vec![Effect::InspectAge, Effect::Polling, Effect::NoteSavedState],
+                    effects: Vec::new(),
                 };
             }
             Outcome::Exported { rows } => {
@@ -3801,7 +3533,7 @@ impl Model {
                 self.export = Export::Done { path, rows };
                 return Accepted {
                     touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                    effects: vec![Effect::InspectAge, Effect::Polling, Effect::NoteSavedState],
+                    effects: Vec::new(),
                 };
             }
             Outcome::ExportFailed(failure) => failed(path, ExportError::Write(failure)),
@@ -3830,23 +3562,10 @@ impl Model {
         order
     }
 
-    /// The sort a click on `column`'s header asks for: the column's key,
-    /// reversed on a second click, and largest or newest first on the first
-    /// click on Size or Date modified, as gozler's sort keys do.
+    /// The sort a click on `column`'s header asks for, as a panel's
+    /// ([`header_sort`]); `None` for a column that does not sort.
     pub(crate) fn header_sort(&self, column: Column) -> Option<SortSpec> {
-        let key = column.row().sort_key?;
-        let sort = self.sort();
-        Some(if sort.key == key {
-            SortSpec {
-                key,
-                dir: match sort.dir {
-                    SortDir::Asc => SortDir::Desc,
-                    SortDir::Desc => SortDir::Asc,
-                },
-            }
-        } else {
-            SortSpec::default_for(key)
-        })
+        Some(header_sort(self.sort(), column.row().sort_key?))
     }
 
     /// The sort View > Sort by's `key` asks for: the shown direction for the
@@ -3867,17 +3586,6 @@ impl Model {
             .filter_map(|&index| self.columns.get(index))
             .map(|&column| SavedColumn { column })
             .collect();
-    }
-
-    pub(crate) fn observe_saved_state(&mut self) -> Accepted {
-        Accepted {
-            touched: Areas::NONE,
-            effects: if self.saved_state_changed() {
-                vec![Effect::SaveSoon]
-            } else {
-                Vec::new()
-            },
-        }
     }
 
     /// Records the state that `ui.json` saves and answers whether it
@@ -3914,6 +3622,14 @@ impl Model {
         self.saved = settings;
         Some(changes)
     }
+}
+
+/// Whether `volume` is being read, so its state changes without the person.
+fn is_indexing(volume: &VolumeStatus) -> bool {
+    matches!(
+        volume.phase,
+        VolumePhase::Bootstrapping | VolumePhase::Rescanning
+    )
 }
 
 /// The parts of `ranges` inside `span`, from `span`'s start.
@@ -4357,8 +4073,14 @@ pub(crate) mod tests {
             original.filters.location
         );
         assert_eq!(model.saved.window.filters.kind, Kind::Documents);
-        assert_eq!(model.saved.window.sort.key, original.sort.key);
-        assert_eq!(model.saved.window.sort.dir, SortDir::Desc);
+        assert_eq!(
+            model.saved.window.sort,
+            SortSpec {
+                key: SortKey::Size,
+                dir: SortDir::Desc
+            },
+            "the whole sort the person saw"
+        );
         model.prepare_search(crate::core::startup::Search {
             text: "next".into(),
             ..Default::default()
@@ -4529,13 +4251,10 @@ pub(crate) mod tests {
         let current = model.mark_matches(List::Search).unwrap().run();
         assert_eq!(
             model.accept_marked(List::Search, current).effects,
-            [
-                Effect::Redraw {
-                    list: List::Search,
-                    rows: 0..1
-                },
-                Effect::Polling
-            ]
+            [Effect::Redraw {
+                list: List::Search,
+                rows: 0..1
+            }]
         );
     }
 
@@ -4627,12 +4346,7 @@ pub(crate) mod tests {
             accepted,
             Accepted {
                 touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![
-                    Effect::InspectAge,
-                    Effect::Cancel(Purpose::Results(List::Search)),
-                    Effect::Polling,
-                    Effect::NoteSavedState
-                ]
+                effects: vec![Effect::Cancel(Purpose::Results(List::Search))]
             }
         );
         assert_eq!(
@@ -4644,6 +4358,27 @@ pub(crate) mod tests {
         );
         assert_eq!(model.search_list().results().total(), 10);
         assert!(model.exporting());
+    }
+
+    /// The rows of the search before stay on screen, so Enter would open a
+    /// file that the typed text does not find.
+    #[test]
+    fn enter_after_a_cancelled_search_searches_again() {
+        let mut model = showing(10);
+        search(&mut model, "pending");
+        model.cancel_results(List::Search);
+        assert_eq!(model.enter_in_search_box(), SearchBoxEnter::Search);
+        let fetch = search(&mut model, "answered");
+        model.accept(rows(&fetch, 50_000));
+        model
+            .rows_needed(List::Search, 40_000..40_040)
+            .expect("the rows are not cached");
+        model.cancel_results(List::Search);
+        assert_eq!(
+            model.enter_in_search_box(),
+            SearchBoxEnter::Enter,
+            "the rows on screen are the text's"
+        );
     }
 
     #[test]
@@ -4801,10 +4536,7 @@ pub(crate) mod tests {
                     Effect::ReleaseOperations,
                     Effect::FetchVisible(List::Search),
                     Effect::NewRows(List::Search, NewRows::Different),
-                    Effect::InspectAge,
                     Effect::MarkMatches(List::Search),
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -4826,10 +4558,7 @@ pub(crate) mod tests {
                     Effect::ReleaseOperations,
                     Effect::FetchVisible(List::Panel(Side::Left)),
                     Effect::NewRows(List::Panel(Side::Left), NewRows::Different),
-                    Effect::InspectAge,
                     Effect::MarkMatches(List::Panel(Side::Left)),
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -4958,7 +4687,7 @@ pub(crate) mod tests {
                         link_reconciles_dropped: 0,
                         unread_links: None,
                         unread_folders: 0,
-                        memory: None,
+                        memory: Default::default(),
                         writes: None,
                     }],
                     volumes_incomplete: false,
@@ -4967,7 +4696,7 @@ pub(crate) mod tests {
                     allocator_committed: 0,
                     result_snapshots_bytes: 0,
                     index_pages: None,
-                    include: None,
+                    include: Default::default(),
                     left_out: Vec::new(),
                     caller_sees: CallerSees::EveryFile,
                     links: None,
@@ -5000,12 +4729,7 @@ pub(crate) mod tests {
             model.set_matching(case),
             Accepted {
                 touched: Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                effects: vec![
-                    Effect::InspectAge,
-                    Effect::SearchAgain(vec![List::Search]),
-                    Effect::Polling,
-                    Effect::NoteSavedState
-                ]
+                effects: vec![Effect::SearchAgain(vec![List::Search])]
             }
         );
         let older = search(&mut model, "repo");
@@ -5023,7 +4747,7 @@ pub(crate) mod tests {
             model.name_search(List::Search),
             Accepted {
                 touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge, Effect::Polling, Effect::NoteSavedState]
+                effects: Vec::new()
             }
         );
         assert_eq!(captions::results_status(&model, &English), "Searching…");
@@ -5060,10 +4784,7 @@ pub(crate) mod tests {
                     Effect::ReleaseOperations,
                     Effect::FetchVisible(List::Search),
                     Effect::NewRows(List::Search, NewRows::Different),
-                    Effect::InspectAge,
                     Effect::MarkMatches(List::Search),
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5086,10 +4807,8 @@ pub(crate) mod tests {
                         list: List::Search,
                         count: 0
                     },
+                    Effect::Cancel(Purpose::Results(List::Search)),
                     Effect::Cancel(Purpose::Selection(List::Search)),
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5126,10 +4845,7 @@ pub(crate) mod tests {
                     Effect::PreparePanel(Side::Left),
                     Effect::PreparePanel(Side::Right),
                     Effect::ReadMemory,
-                    Effect::InspectAge,
                     Effect::SearchAgain(vec![List::Search]),
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5151,9 +4867,6 @@ pub(crate) mod tests {
                     Effect::PreparePanel(Side::Left),
                     Effect::PreparePanel(Side::Right),
                     Effect::ReadMemory,
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5174,9 +4887,6 @@ pub(crate) mod tests {
                     Effect::PreparePanel(Side::Left),
                     Effect::PreparePanel(Side::Right),
                     Effect::ReadMemory,
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5195,10 +4905,7 @@ pub(crate) mod tests {
                     Effect::PreparePanel(Side::Left),
                     Effect::PreparePanel(Side::Right),
                     Effect::ReadMemory,
-                    Effect::InspectAge,
                     Effect::SearchAgain(vec![List::Search]),
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5232,9 +4939,6 @@ pub(crate) mod tests {
                     Effect::PreparePanel(Side::Left),
                     Effect::PreparePanel(Side::Right),
                     Effect::ReadMemory,
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5438,9 +5142,6 @@ pub(crate) mod tests {
                     Effect::PreparePanel(Side::Left),
                     Effect::PreparePanel(Side::Right),
                     Effect::ReadMemory,
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5461,10 +5162,8 @@ pub(crate) mod tests {
                         list: List::Search,
                         count: 0
                     },
+                    Effect::Cancel(Purpose::Results(List::Search)),
                     Effect::Cancel(Purpose::Selection(List::Search)),
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5497,9 +5196,6 @@ pub(crate) mod tests {
                     Effect::PreparePanel(Side::Left),
                     Effect::PreparePanel(Side::Right),
                     Effect::ReadMemory,
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5565,10 +5261,8 @@ pub(crate) mod tests {
                         list: List::Search,
                         count: 0
                     },
+                    Effect::Cancel(Purpose::Results(List::Search)),
                     Effect::Cancel(Purpose::Selection(List::Search)),
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5601,10 +5295,8 @@ pub(crate) mod tests {
                         list: List::Search,
                         count: 0
                     },
+                    Effect::Cancel(Purpose::Results(List::Search)),
                     Effect::Cancel(Purpose::Selection(List::Search)),
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -5710,12 +5402,7 @@ pub(crate) mod tests {
             accepted,
             Accepted {
                 touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![
-                    Effect::InspectAge,
-                    Effect::ListPasses,
-                    Effect::Polling,
-                    Effect::NoteSavedState
-                ]
+                effects: vec![Effect::ListPasses]
             }
         );
         assert_eq!(paths(&model), [r"C:\row3", r"C:\row4", r"C:\row9"]);
@@ -5769,7 +5456,7 @@ pub(crate) mod tests {
         let mut taken = Taken::default();
         taken.insert(id, Path::new(r"D:\unrelated"), false);
         let taken = Arc::new(taken);
-        model.observe_operations(
+        let preparing = || -> Arc<[Operation]> {
             Arc::from([Operation {
                 id,
                 request: Arc::new(Request::Delete {
@@ -5782,11 +5469,10 @@ pub(crate) mod tests {
                 editable: false,
                 devices: Vec::new(),
                 retries: Vec::new(),
-            }]),
-            Arc::clone(&taken),
-            Instant::now(),
-        );
-        model.set_taken(taken, [None; 2]);
+            }])
+        };
+        model.observe_operations(preparing(), Arc::clone(&taken), Instant::now());
+        model.set_taken(Arc::clone(&taken), [None; 2]);
         let pending = model.take_following().expect("the receipt needs following");
         model.accept_followed(pending.run(&English, &|_| String::new()));
         assert_eq!(model.search_list().selection().asked(), None);
@@ -5799,6 +5485,14 @@ pub(crate) mod tests {
             panic!("folder_size returns a folder query")
         };
         assert_eq!(search.scope.as_deref(), Some(r"C:\row0"));
+
+        // Receipts come twice a second, and a selection that filters shows no
+        // size and no name, so a receipt that ends nothing starts no filter.
+        model.set_selection(List::Search, vec![1..3].into(), None);
+        model.observe_operations(preparing(), taken, Instant::now());
+        let progress = model.take_following().expect("the receipt needs following");
+        model.accept_followed(progress.run(&English, &|_| String::new()));
+        assert_eq!(paths(&model), [r"C:\row1", r"C:\row2"]);
     }
 
     /// `D:\Archive` can name a folder or a copy's new file, and only the
@@ -5968,13 +5662,7 @@ pub(crate) mod tests {
             accepted,
             Accepted {
                 touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![
-                    Effect::InspectAge,
-                    Effect::ListPasses,
-                    Effect::ReadSelectionSoon(List::Search),
-                    Effect::Polling,
-                    Effect::NoteSavedState
-                ]
+                effects: vec![Effect::ListPasses, Effect::ReadSelectionSoon(List::Search)]
             }
         );
         assert_eq!(captions::selection_status(&model, &English), "2 selected");
@@ -5999,9 +5687,6 @@ pub(crate) mod tests {
                     },
                     Effect::FetchVisible(List::Search),
                     Effect::ListPasses,
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -6021,12 +5706,7 @@ pub(crate) mod tests {
             accepted,
             Accepted {
                 touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![
-                    Effect::InspectAge,
-                    Effect::ListPasses,
-                    Effect::Polling,
-                    Effect::NoteSavedState
-                ]
+                effects: vec![Effect::ListPasses]
             }
         );
         assert_eq!(model.read_selection(List::Search), None);
@@ -6070,9 +5750,10 @@ pub(crate) mod tests {
                     },
                     Effect::FetchVisible(List::Search),
                     Effect::ListPasses,
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
+                    Effect::Deselect {
+                        list: List::Search,
+                        rows: Deselect::Taken
+                    },
                 ]
             }
         );
@@ -6111,13 +5792,7 @@ pub(crate) mod tests {
             model.set_selection(List::Search, vec![40_000..40_002].into(), None),
             Accepted {
                 touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![
-                    Effect::InspectAge,
-                    Effect::ListPasses,
-                    Effect::ReadSelectionSoon(List::Search),
-                    Effect::Polling,
-                    Effect::NoteSavedState
-                ]
+                effects: vec![Effect::ListPasses, Effect::ReadSelectionSoon(List::Search)]
             }
         );
         assert_eq!(
@@ -6209,7 +5884,7 @@ pub(crate) mod tests {
             model.accept(totals(&second, 7)),
             Accepted {
                 touched: Areas::INSPECTOR,
-                effects: vec![Effect::InspectAge]
+                effects: Vec::new()
             }
         );
         assert_eq!(size(&model), "2 KB (2,048 bytes) in 7 files");
@@ -6220,11 +5895,8 @@ pub(crate) mod tests {
             Accepted {
                 touched: Areas::list(List::Search) | Areas::STATUS | Areas::KEY_BAR,
                 effects: vec![
-                    Effect::InspectAge,
                     Effect::ListPasses,
                     Effect::Cancel(Purpose::Selection(List::Search)),
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -6255,10 +5927,8 @@ pub(crate) mod tests {
                         list: List::Search,
                         count: 0
                     },
+                    Effect::Cancel(Purpose::Results(List::Search)),
                     Effect::Cancel(Purpose::Selection(List::Search)),
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -6295,10 +5965,7 @@ pub(crate) mod tests {
                     Effect::ReleaseOperations,
                     Effect::FetchVisible(List::Search),
                     Effect::NewRows(List::Search, NewRows::Different),
-                    Effect::InspectAge,
                     Effect::MarkMatches(List::Search),
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             },
             "a search in flight shows its own reply"
@@ -6338,6 +6005,33 @@ pub(crate) mod tests {
         all.insert(OperationId::for_tests(2), Path::new(r"C:\row2"), false);
         let shown = model.set_taken(Arc::new(all), [None, None]);
         assert_eq!(shown.search_deselect, Deselect::All);
+    }
+
+    /// A Shift+click across a struck-through row highlights it, though no
+    /// command acts on it. Only the click's own filter can say so, because
+    /// the taken entries do not change.
+    #[test]
+    fn a_new_selection_across_a_taken_row_unhighlights_it() {
+        let mut model = showing(10);
+        let mut taken = Taken::default();
+        taken.insert(OperationId::for_tests(1), Path::new(r"C:\row1"), false);
+        model.set_taken(Arc::new(taken), [None, None]);
+        let deselects = |accepted: Accepted| {
+            (accepted.effects.into_iter())
+                .filter(|effect| matches!(effect, Effect::Deselect { .. }))
+                .collect::<Vec<_>>()
+        };
+        let across = model.set_selection(List::Search, vec![0..3].into(), None);
+        assert_eq!(
+            deselects(across),
+            [Effect::Deselect {
+                list: List::Search,
+                rows: Deselect::Taken
+            }]
+        );
+        assert_eq!(paths(&model), [r"C:\row0", r"C:\row2"]);
+        let apart = model.set_selection(List::Search, vec![2..4].into(), None);
+        assert!(deselects(apart).is_empty(), "no redraw at every click");
     }
 
     /// T2: the rows of a new search are other files.
@@ -6401,7 +6095,7 @@ pub(crate) mod tests {
             ended,
             Accepted {
                 touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge, Effect::Polling, Effect::NoteSavedState]
+                effects: vec![]
             }
         );
         assert_eq!(
@@ -6438,9 +6132,6 @@ pub(crate) mod tests {
                     Effect::PreparePanel(Side::Left),
                     Effect::PreparePanel(Side::Right),
                     Effect::ReadMemory,
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -6580,13 +6271,10 @@ pub(crate) mod tests {
                 touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
                 effects: vec![
                     Effect::PostSettings,
-                    Effect::InspectAge,
                     Effect::RunFix {
                         generation: Generation(2),
                         work: FixWork::Commands(vec!["net start gozler".into()])
                     },
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -6622,20 +6310,11 @@ pub(crate) mod tests {
         assert_eq!(
             accepted,
             Accepted {
-                touched: Areas::TITLE
-                    | Areas::SEARCH
-                    | Areas::INSPECTOR
-                    | Areas::STATUS
-                    | Areas::LEFT_PANEL
-                    | Areas::RIGHT_PANEL
-                    | Areas::KEY_BAR,
+                touched: Areas::OUTSIDE_FILTERS,
                 effects: vec![
                     Effect::Menu,
                     Effect::Tray,
-                    Effect::InspectAge,
                     Effect::SearchAgain(vec![List::Search]),
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -6654,10 +6333,8 @@ pub(crate) mod tests {
                         list: List::Search,
                         count: 0
                     },
+                    Effect::Cancel(Purpose::Results(List::Search)),
                     Effect::Cancel(Purpose::Selection(List::Search)),
-                    Effect::InspectAge,
-                    Effect::Polling,
-                    Effect::NoteSavedState
                 ]
             }
         );
@@ -6762,7 +6439,7 @@ pub(crate) mod tests {
                 effects: vec![]
             }
         );
-        assert_eq!(model.included_count(), None);
+        assert_eq!(model.included_count(), &IncludeCount::Waiting);
         let second = model.count_included(IndexSettings::default());
         assert_eq!(
             model.accept(counted(&second)),
@@ -6771,7 +6448,7 @@ pub(crate) mod tests {
                 effects: vec![Effect::PostSettings]
             }
         );
-        assert_eq!(model.included_count(), Some(&Ok(7)));
+        assert_eq!(model.included_count(), &IncludeCount::Arrived(Ok(7)));
         // Closing Settings forgets it, so the next session starts empty.
         assert_eq!(
             model.forget_included_count(),
@@ -6780,7 +6457,30 @@ pub(crate) mod tests {
                 effects: vec![]
             }
         );
-        assert_eq!(model.included_count(), None);
+        assert_eq!(model.included_count(), &IncludeCount::Waiting);
+    }
+
+    /// A service that does not run sends no status after the save, so the
+    /// next Settings dialog would show the old Include settings and save them
+    /// over the new ones.
+    #[test]
+    fn include_settings_saved_while_the_service_is_stopped_stay_known() {
+        let mut model = model();
+        let ask = model.status_needed().expect("no status request runs");
+        model.accept(status(&ask, VolumePhase::Live));
+        let ask = model.status_needed().expect("the first one answered");
+        let stopped = DaemonFailure::NotRunning(NotRunning::Stopped);
+        model.accept(failed(&ask, stopped.clone()));
+        let held = model.status.as_ref().expect("the reply supplied status");
+        let saved = IndexSettings {
+            excluded_names: "*.tmp".into(),
+            ..held.include.clone()
+        };
+        assert_ne!(held.include, saved);
+        model.settings_saved(Some(saved.clone()));
+        let (held, failure) = model.service();
+        assert_eq!(held.map(|status| &status.include), Some(&saved));
+        assert_eq!(failure, Some(&stopped));
     }
 
     /// The rows fetch that `fetch`'s chunk ask stands for, so [`rows`]
@@ -6863,19 +6563,20 @@ pub(crate) mod tests {
     #[test]
     fn a_completed_delete_expires_and_a_new_operation_shows() {
         let mut model = model();
+        let delete = Request::Delete {
+            sources: vec![r"C:\a.txt".into()],
+        };
+        let outcome = gozler_fileops::Outcome::new(
+            gozler_fileops::End::Complete,
+            1,
+            0,
+            Vec::new(),
+            gozler_fileops::Shortfalls::default(),
+        );
         let ended = |id| {
-            Some(StatusOperation::Ended {
+            Some(StatusOperation::Summary {
                 id: OperationId::for_tests(id),
-                request: Arc::new(Request::Delete {
-                    sources: vec![r"C:\a.txt".into()],
-                }),
-                outcome: Arc::new(gozler_fileops::Outcome::new(
-                    gozler_fileops::End::Complete,
-                    1,
-                    0,
-                    Vec::new(),
-                    gozler_fileops::Shortfalls::default(),
-                )),
+                completion: file_operations::Completion::of(&delete, &outcome),
             })
         };
         let start = Instant::now();
@@ -6921,15 +6622,16 @@ pub(crate) mod tests {
                 lookup,
                 ..Shortfalls::default()
             };
-            model.set_operation(Some(StatusOperation::Ended {
+            let copy = Request::Copy {
+                policy: Policy::default(),
+                sources: vec![r"C:\a.txt".into()],
+                destination: Destination::Folder(r"D:\b".into()),
+                left_out: Vec::new(),
+            };
+            let outcome = Outcome::new(end, 1, 0, Vec::new(), shortfalls);
+            model.set_operation(Some(StatusOperation::Summary {
                 id: OperationId::for_tests(1),
-                request: Arc::new(Request::Copy {
-                    policy: Policy::default(),
-                    sources: vec![r"C:\a.txt".into()],
-                    destination: Destination::Folder(r"D:\b".into()),
-                    left_out: Vec::new(),
-                }),
-                outcome: Arc::new(Outcome::new(end, 1, 0, Vec::new(), shortfalls)),
+                completion: file_operations::Completion::of(&copy, &outcome),
             }));
             let start = Instant::now();
             [0, 5].map(|seconds| {

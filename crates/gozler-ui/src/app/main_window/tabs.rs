@@ -249,7 +249,7 @@ impl Panels {
             Some(ask) => self.read(window, side, Some(ask)),
             None => {
                 self.show_panel(window, side);
-                window.note_saved_state(self.panel(side).list.hwnd().parent());
+                window.note_saved_state(window.hwnd());
             }
         }
     }

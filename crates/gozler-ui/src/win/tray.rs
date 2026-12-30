@@ -1,7 +1,7 @@
 //! The icon in the notification area, its menu and its notification (DESIGN.md:
 //! Window lifetime).
 
-use super::wake::OpenWaker;
+use super::wake::{OpenWaker, TRAY};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -18,9 +18,6 @@ use windows::core::{PCWSTR, w};
 
 mod work;
 pub(crate) use work::{Notice, Session, Update};
-
-/// The private message that the icon sends its callback endpoint.
-pub(crate) const TRAY: u32 = super::wake::WAKE + 4;
 
 /// What the person did with the icon.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

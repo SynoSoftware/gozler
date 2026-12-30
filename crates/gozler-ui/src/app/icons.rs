@@ -148,12 +148,23 @@ impl Icons {
         self.unchecked.take()
     }
 
-    /// Records which checked reparse points are links.
-    pub(super) fn learn_links(&self, checked: Vec<(String, bool)>) {
+    /// Records which checked reparse points are links, and gives whether one
+    /// is, so its row now shows the link arrow.
+    pub(super) fn learn_links(&self, checked: Vec<(String, bool)>) -> bool {
         let mut links = self.links.borrow_mut();
+        let mut changed = false;
         for (path, link) in checked {
+            changed |= link;
             links.insert(path, Some(link));
         }
+        changed
+    }
+
+    /// Forgets the reparse points still waiting for their check, after the
+    /// work gave up on it, so the next row that shows one asks again.
+    pub(super) fn forget_unchecked(&self) {
+        self.links.borrow_mut().retain(|_, link| link.is_some());
+        self.unchecked.borrow_mut().clear();
     }
 }
 

@@ -1,8 +1,8 @@
 //! Native folder listing and watch resources. The work owner admits one
 //! reading per panel; this module keeps its native handles on that worker.
 
-use super::Hwnd;
 use super::wake::OpenWaker;
+use super::{Hwnd, os_error};
 use crate::core::panel::{FolderChange, ReadAsk, ReadEvent, Side};
 use crate::core::work::{INLINE_ITEMS, Retirement};
 use gozler_core::links::{ReparseTarget, parse_reparse_data};
@@ -256,7 +256,7 @@ pub(crate) fn is_folder(path: &[u16]) -> std::io::Result<bool> {
     open_entry(&verbatim_wide(path), Access::Inspect, Reparse::Open)
         .and_then(|entry| entry.attribute_tag())
         .map(|tag| tag.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
-        .map_err(|error| std::io::Error::from_raw_os_error(error.code as i32))
+        .map_err(os_error)
 }
 
 /// Whether the reparse tag `tag` is a junction's or a symbolic link's,
@@ -299,7 +299,7 @@ pub(crate) fn link_target(path: &[u16]) -> Option<String> {
 fn open_wide(path: &[u16], access: Access, reparse: Reparse) -> std::io::Result<()> {
     open_entry(&verbatim_wide(path), access, reparse)
         .map(drop)
-        .map_err(|error| std::io::Error::from_raw_os_error(error.code as i32))
+        .map_err(os_error)
 }
 
 /// Whether `path` is on one of this PC's drives, where a window that runs
@@ -321,7 +321,7 @@ pub(crate) fn on_this_pc(path: &[u16]) -> bool {
 }
 
 pub(super) fn reason(error: &WinError) -> String {
-    super::error_text(&std::io::Error::from_raw_os_error(error.code as i32))
+    super::code_text(error.code)
 }
 
 /// Registers `handle`, a watched folder's or a viewed file's, for its

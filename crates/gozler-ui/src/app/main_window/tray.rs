@@ -15,7 +15,7 @@ impl Tray {
     /// Adds the tray icon while Gozler keeps running in the notification
     /// area, and removes it otherwise; another window has none (DESIGN.md:
     /// Window lifetime).
-    pub(super) fn update_tray(&self, window: &MainWindow, _hwnd: Hwnd) {
+    pub(super) fn update_tray(&self, window: &MainWindow) {
         let keeps_running =
             window.instance() == Instance::First && window.model.borrow().choices().keep_running;
         let tip = window

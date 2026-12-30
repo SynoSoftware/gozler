@@ -28,7 +28,9 @@ impl Checks {
                 let checked = local_service::check_files(&files, worker, cancel);
                 (files, checked)
             })
-            .background(),
+            // The check runs up to three programs, each of which has the
+            // time limit of `local_service::printed`.
+            .held(),
             files: None,
         }
     }
@@ -67,14 +69,9 @@ impl Checks {
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> bool {
-        let inspecting = self.inspect.tick(now);
-        let checking = self.checking.tick(now);
-        if checking == Some(Waiting::Expired) {
-            self.cache.abandon();
-        }
-        [inspecting, checking]
-            .into_iter()
-            .any(|waiting| waiting.is_some_and(|waiting| waiting != Waiting::Expired))
+        self.inspect
+            .tick(now)
+            .is_some_and(|waiting| waiting != Waiting::Expired)
     }
 
     pub(super) fn close(&mut self) -> Retirement {

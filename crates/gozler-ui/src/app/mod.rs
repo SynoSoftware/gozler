@@ -316,8 +316,8 @@ fn save_setup_choices(
     choices: SetupChoices,
     worker: &win::work::OffThread,
 ) -> std::io::Result<()> {
-    // `keep` leaves ui.json untouched: writing rewrites a file it cannot read
-    // with the defaults.
+    // `keep` leaves ui.json untouched: writing replaces a damaged file with
+    // the defaults.
     let edits_file = choices.keep_running.is_some()
         || choices.alerts != SetupAlerts::Keep
         || choices.shortcut.is_some();

@@ -132,8 +132,11 @@ impl SearchList {
         retired
     }
 
+    /// Replaces the selection; its sums and its size are unknown until the
+    /// caller sets them.
     pub(super) fn set_selection(&mut self, selection: Selection) {
         self.selection_sums = Sums::default();
+        self.chosen_size = None;
         let items = self.selection.items();
         let previous = std::mem::replace(&mut self.selection, selection);
         self.retired.push(previous, items);
@@ -170,7 +173,6 @@ impl SearchList {
         self.results.clear();
         self.set_selection(Selection::None);
         self.reset_kept();
-        self.chosen_size = None;
     }
 
     /// The row at `index` as the list shows it: `None` while its chunk has

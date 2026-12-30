@@ -130,7 +130,7 @@ fn apply_order(entries: &mut [Entry], mut order: Vec<usize>) {
 }
 
 /// What gozlerd gave an entry of a panel's folder, by its name.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Given {
     pub(crate) name: Box<[u16]>,
     /// A folder's size.
@@ -267,8 +267,9 @@ impl FolderRows {
 
     /// Gives the entries gozlerd's answer `outcome`: every entry, or only
     /// the entries `names` when the request asked for them alone, so the
-    /// others keep their values. A failed answer for `names` changes
-    /// nothing, so a live refresh that fails keeps the values shown.
+    /// others keep their values. A failed answer for `names` never comes
+    /// here ([`super::Panels::accept_sizes`]), so a live refresh that fails
+    /// keeps the values shown.
     pub(super) fn apply_sizes(&mut self, outcome: &Outcome, names: Option<&HashSet<Box<[u16]>>>) {
         let entries = match outcome {
             Outcome::Rows(chunk) => chunk.rows.as_ref(),
@@ -276,7 +277,6 @@ impl FolderRows {
         };
         match names {
             None => give_indexed_sizes(&mut self.entries, entries),
-            Some(_) if !matches!(outcome, Outcome::Rows(_)) => return,
             Some(names) => {
                 let mut asked: Vec<Entry> = Vec::new();
                 let mut at = Vec::new();
@@ -299,6 +299,22 @@ impl FolderRows {
             sort_listing(&mut self.entries, self.order);
         }
         self.totals = Totals::of(&self.entries);
+    }
+
+    /// Whether gozlerd's answer `rows` for the entries `names` changes a
+    /// value that a row shows.
+    pub(super) fn sizes_change(
+        &self,
+        rows: &[gozler_core::proto::ResultItem],
+        names: &HashSet<Box<[u16]>>,
+    ) -> bool {
+        let mut asked: Vec<Entry> = (names.iter())
+            .filter_map(|name| self.row_named(&Name::of(name.clone()), 0))
+            .filter_map(|row| self.entry(row, 0).cloned())
+            .collect();
+        let before: Vec<Given> = asked.iter().map(Given::of).collect();
+        give_indexed_sizes(&mut asked, rows);
+        asked.iter().map(Given::of).ne(before)
     }
 
     pub(super) fn follow_ends(&mut self, ends: Vec<End>, folder: &str) -> (bool, bool) {

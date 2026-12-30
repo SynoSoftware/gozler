@@ -5,9 +5,12 @@
 //! [`Commands::open_route`] decides where it goes.
 
 use super::fetch::List;
+use super::file_operations::failed::Lists;
+use super::file_operations::retries::units;
 use super::selection::DragEntry;
 use super::text::name_of;
 use gozler_core::proto::ResultItem;
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +44,13 @@ impl Selected {
             is_folder: item.is_dir,
         }
     }
+
+    fn of_failed(path: &Path) -> Self {
+        Self {
+            path: units(path),
+            is_folder: false,
+        }
+    }
 }
 
 /// Captures the command's entries without materializing a large selection on UI.
@@ -48,6 +58,8 @@ pub(crate) enum Entries {
     Ready(Vec<Selected>),
     Results(Arc<[ResultItem]>),
     Panel(super::panel::PanelEntries),
+    /// These rows of the files on the Failures tab.
+    Failed(Arc<Lists>, Vec<usize>),
 }
 
 impl Entries {
@@ -56,6 +68,7 @@ impl Entries {
             Self::Ready(entries) => entries.len(),
             Self::Results(files) => files.len(),
             Self::Panel(entries) => entries.items(),
+            Self::Failed(_, rows) => rows.len(),
         }
     }
 
@@ -64,6 +77,7 @@ impl Entries {
             Self::Ready(entries) => entries,
             Self::Results(files) => files.iter().map(Selected::of_result).collect(),
             Self::Panel(entries) => entries.resolve(),
+            Self::Failed(lists, rows) => lists.paths(&rows).map(Selected::of_failed).collect(),
         }
     }
 
@@ -78,6 +92,10 @@ impl Entries {
                 _ => None,
             },
             Self::Panel(entries) => entries.one(),
+            Self::Failed(lists, rows) => match rows.as_slice() {
+                [_] => lists.paths(rows).next().map(Selected::of_failed),
+                _ => None,
+            },
         }
     }
 
@@ -85,8 +103,9 @@ impl Entries {
     /// taken when nothing is selected, keeps only its path and kind.
     pub(crate) fn dragged(self) -> Vec<DragEntry> {
         match self {
-            Self::Ready(entries) => entries
-                .into_iter()
+            Self::Results(files) => files.iter().map(DragEntry::of_result).collect(),
+            Self::Panel(entries) => entries.dragged(),
+            entries @ (Self::Ready(_) | Self::Failed(..)) => (entries.resolve().into_iter())
                 .map(|entry| DragEntry {
                     path: entry.path,
                     is_folder: entry.is_folder,
@@ -95,8 +114,6 @@ impl Entries {
                     modified: None,
                 })
                 .collect(),
-            Self::Results(files) => files.iter().map(DragEntry::of_result).collect(),
-            Self::Panel(entries) => entries.dragged(),
         }
     }
 }
@@ -113,15 +130,22 @@ pub(crate) enum OpenRoute {
     /// when its command is empty.
     Run,
     /// The entry in Commander: its folder, or its containing folder with
-    /// the file focused; `commanded` are the entries that have a command,
-    /// which runs.
-    Commander {
-        entry: Selected,
-        commanded: Vec<Selected>,
-    },
+    /// the file focused. `others_run` is whether other entries can have a
+    /// command, which then runs for each that has one.
+    Commander { entry: Selected, others_run: bool },
 }
 
 impl Commands {
+    /// Whether Open has a command for a folder, or for a file.
+    pub(crate) fn opens(&self, is_folder: bool) -> bool {
+        let command = if is_folder {
+            &self.folders
+        } else {
+            &self.files
+        };
+        !command.trim().is_empty()
+    }
+
     /// The commands that `list` runs. **Owner ruling (DESIGN.md: Searching,
     /// "where Open goes"):** they serve Search, which behaves as Everything;
     /// Commander mode behaves as Total Commander, so its entries open as
@@ -142,19 +166,29 @@ impl Commands {
     /// without one shows in Commander, so Open from Search never opens
     /// Explorer; in Commander mode, whose `self` is [`Commands::for_list`]'s,
     /// an entry opens as Windows opens it.
+    ///
+    /// Runs on the window's thread, so of a large selection it builds only
+    /// the entry that Commander shows.
     pub(crate) fn open_route(&self, list: List, entries: &Entries) -> OpenRoute {
-        let selected: Vec<Selected> = match (list, entries) {
-            (List::Search, Entries::Ready(entries)) => entries.clone(),
-            (List::Search, Entries::Results(items)) => {
-                items.iter().map(Selected::of_result).collect()
-            }
-            _ => return OpenRoute::Run,
+        let (folders, files) = (self.opens(true), self.opens(false));
+        if list != List::Search || (folders && files) {
+            return OpenRoute::Run;
+        }
+        let shows = |is_folder: bool| if is_folder { !folders } else { !files };
+        let entry = match entries {
+            Entries::Ready(entries) => (entries.iter())
+                .find(|entry| shows(entry.is_folder))
+                .cloned(),
+            Entries::Results(items) => (items.iter())
+                .find(|item| shows(item.is_dir))
+                .map(Selected::of_result),
+            Entries::Panel(_) | Entries::Failed(..) => None,
         };
-        let (commanded, uncommanded): (Vec<_>, Vec<_>) = selected
-            .into_iter()
-            .partition(|entry| self.expand(EntryAction::Open, entry).is_some());
-        match uncommanded.into_iter().next() {
-            Some(entry) => OpenRoute::Commander { entry, commanded },
+        match entry {
+            Some(entry) => OpenRoute::Commander {
+                entry,
+                others_run: entries.items() > 1 && (folders || files),
+            },
             None => OpenRoute::Run,
         }
     }
@@ -361,8 +395,7 @@ mod tests {
         let commander = |route| matches!(route, OpenRoute::Commander { .. });
         assert!(matches!(
             none.open_route(List::Search, &folders),
-            OpenRoute::Commander { entry, commanded }
-                if entry == folder(r"D:\Music") && commanded.is_empty()
+            OpenRoute::Commander { entry, others_run: false } if entry == folder(r"D:\Music")
         ));
         assert!(!commander(set.open_route(List::Search, &folders)));
         assert!(!commander(
@@ -377,8 +410,8 @@ mod tests {
         let mixed = Entries::Ready(vec![folder(r"D:\Music"), file.clone()]);
         assert!(matches!(
             set.open_route(List::Search, &mixed),
-            OpenRoute::Commander { entry, commanded }
-                if entry == file && commanded == [folder(r"D:\Music")]
+            OpenRoute::Commander { entry, others_run: true } if entry == file
         ));
+        assert!(set.opens(true) && !set.opens(false));
     }
 }

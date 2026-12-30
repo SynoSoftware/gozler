@@ -41,10 +41,10 @@ impl Work {
         self.task.take_retired()
     }
 
-    pub(super) fn tick(&mut self, now: Instant) -> bool {
-        self.task
-            .tick(now)
-            .is_some_and(|waiting| waiting != Waiting::Expired)
+    /// How the checks wait; [`Waiting::Expired`] once, when the work gives
+    /// up on them, and no answer comes for the paths asked so far.
+    pub(super) fn tick(&mut self, now: Instant) -> Option<Waiting> {
+        self.task.tick(now)
     }
 
     pub(super) fn close(&mut self) -> Retirement {

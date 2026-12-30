@@ -3,19 +3,19 @@
 //! own template and native controls, run by [`run_modal`], so it is light or
 //! dark as every other dialog is: a Windows task dialog draws its texts dark
 //! blue and black in every visual style, also on a dark ground. A caller
-//! gives only texts, and the box decides the rest in one place: it removes
-//! each part that has no text, so the heading of a question without a body
-//! stands right above the buttons; it makes the buttons, the primary first
-//! and Cancel last; it focuses the default button, which `Enter` presses;
-//! and it sizes itself to its texts and centres on its owner. `Esc` and the
-//! close button mean Cancel.
+//! gives only texts and the buttons' icons, and the box decides the rest in
+//! one place: it removes each part that has no text, so the heading of a
+//! question without a body stands right above the buttons; it makes the
+//! buttons, the primary first and Cancel last; it focuses the default
+//! button, which `Enter` presses; and it sizes itself to its texts and
+//! centres on its owner. `Esc` and the close button mean Cancel.
 
 use super::{
     DialogEnd, DialogMessage, DialogProc, Opened, end, horizontal_units, item, run_modal,
     set_default_button, vertical_units,
 };
 use crate::core::captions::{
-    ButtonIcon, DialogCaptions, DialogItem, Guard, Question, QuestionBody,
+    BoxButton, ButtonIcon, DialogCaptions, DialogItem, Guard, Question, QuestionBody,
 };
 use crate::core::ids::{ControlId, DialogId};
 use crate::core::layout::{Px, Rect, icon};
@@ -52,12 +52,11 @@ pub(crate) fn ask(owner: Hwnd, question: &Question) -> bool {
             QuestionBody::Lines(lines) => Body::Lines(lines),
         },
         footer: question.footer.as_deref(),
-        choices: &[question.confirm.as_str()],
+        choices: std::slice::from_ref(&question.confirm),
         cancel: Some(Cancel {
-            caption: &question.cancel,
+            button: &question.cancel,
             is_default: cancel_first,
         }),
-        shield: question.elevates,
     }
     .run()
         == Some(0)
@@ -70,8 +69,8 @@ pub(crate) fn choose(
     owner: Hwnd,
     title: &str,
     instruction: &str,
-    choices: &[&str],
-    cancel: &str,
+    choices: &[BoxButton],
+    cancel: &BoxButton,
 ) -> Option<usize> {
     MessageBox {
         owner: Some(owner),
@@ -82,10 +81,9 @@ pub(crate) fn choose(
         footer: None,
         choices,
         cancel: Some(Cancel {
-            caption: cancel,
+            button: cancel,
             is_default: false,
         }),
-        shield: false,
     }
     .run()
 }
@@ -103,9 +101,14 @@ pub(crate) fn info_box(owner: Hwnd, text: &str, title: &str) {
     report(Some(owner), title, text, IDI_INFORMATION);
 }
 
-/// A message box with `text` beside Windows' icon `icon` and one OK button.
+/// A message box with `text` beside Windows' icon `icon` and one OK button,
+/// which has no icon when the box has no owner, because the box can then
+/// show before Show icons is read.
 fn report(owner: Option<Hwnd>, title: &str, text: &str, icon: PCWSTR) {
-    let ok = windows_ok();
+    let ok = BoxButton {
+        caption: windows_ok(),
+        icon: owner.and(ButtonIcon::of("button.ok", false)),
+    };
     MessageBox {
         owner,
         title,
@@ -113,9 +116,8 @@ fn report(owner: Option<Hwnd>, title: &str, text: &str, icon: PCWSTR) {
         heading: "",
         body: Body::Text(text),
         footer: None,
-        choices: &[ok.as_str()],
+        choices: std::slice::from_ref(&ok),
         cancel: None,
-        shield: false,
     }
     .run();
 }
@@ -132,11 +134,8 @@ struct MessageBox<'a> {
     /// A line under the buttons, beside the small information icon.
     footer: Option<&'a str>,
     /// The buttons before Cancel, the primary first.
-    choices: &'a [&'a str],
+    choices: &'a [BoxButton],
     cancel: Option<Cancel<'a>>,
-    /// The first choice asks Windows for administrator permission, so it
-    /// shows the shield.
-    shield: bool,
 }
 
 enum Body<'a> {
@@ -148,7 +147,7 @@ enum Body<'a> {
 
 /// The Cancel button after the choices.
 struct Cancel<'a> {
-    caption: &'a str,
+    button: &'a BoxButton,
     /// Cancel is the default button instead of the first choice, so an
     /// `Enter` pressed without reading chooses nothing.
     is_default: bool,
@@ -174,6 +173,13 @@ impl MessageBox<'_> {
             Ok(DialogEnd::Ok) => showing.chosen.get(),
             Ok(DialogEnd::Cancel) | Err(_) => None,
         }
+    }
+
+    /// The buttons in their order, each with its control's ID.
+    fn buttons(&self) -> impl Iterator<Item = (u16, &BoxButton)> {
+        (self.choices.iter().enumerate())
+            .map(|(index, button)| (choice_id(index), button))
+            .chain((self.cancel.iter()).map(|cancel| (DialogItem::Cancel.id(), cancel.button)))
     }
 
     /// The button that `Enter` presses and the focus starts on.
@@ -241,12 +247,7 @@ impl DialogProc for Showing<'_> {
             footer.map(|_| IDI_INFORMATION),
             icon::SMALL.to_px(dpi),
         );
-        let captions = (message.choices.iter().enumerate())
-            .map(|(index, caption)| (choice_id(index), *caption))
-            .chain(
-                (message.cancel.as_ref()).map(|cancel| (DialogItem::Cancel.id(), cancel.caption)),
-            );
-        for (id, caption) in captions {
+        for (id, BoxButton { caption, icon }) in message.buttons() {
             let Ok(button) = Button::create(dialog, id) else {
                 continue;
             };
@@ -254,8 +255,8 @@ impl DialogProc for Showing<'_> {
             if let Some(font) = &font {
                 button.hwnd().set_font(font);
             }
+            button.set_icon(*icon);
         }
-        self.show_shield(dialog);
         let focus = message.default_button();
         set_default_button(dialog, focus);
         fonts.extend(font);
@@ -278,13 +279,10 @@ impl DialogProc for Showing<'_> {
     }
 
     fn icons_outdated(&self, dialog: Hwnd) {
-        self.show_shield(dialog);
-    }
-
-    fn later_captions(&self) -> Vec<(String, bool)> {
-        match self.message.choices.first() {
-            Some(first) if self.message.shield => vec![((*first).to_owned(), true)],
-            _ => Vec::new(),
+        for (id, BoxButton { icon, .. }) in self.message.buttons() {
+            if let Some(button) = Button::of_dialog(dialog, id) {
+                button.set_icon(*icon);
+            }
         }
     }
 
@@ -292,7 +290,8 @@ impl DialogProc for Showing<'_> {
     /// wide, against the right edge under them, and the footer under a
     /// divider below; then sizes the box to them and centres it on its
     /// owner. Sentences wrap at [`WRAP`]; label and value lines and the
-    /// footer keep one line up to the width of the owner's monitor.
+    /// footer keep one line up to the width of the owner's monitor. Buttons
+    /// that together are wider than that share its width.
     fn buttons_sized(&self, dialog: Hwnd, width: Px) {
         let Ok(font) = Font::of(dialog) else {
             return;
@@ -314,10 +313,8 @@ impl DialogProc for Showing<'_> {
         let heading_meter = heading_font.as_ref().map(TextMeter::new);
         let footer = part(ControlId::MessageFooter);
         let message = self.message;
-        let buttons: Vec<Hwnd> = (0..message.choices.len())
-            .map(choice_id)
-            .chain(message.cancel.as_ref().map(|_| DialogItem::Cancel.id()))
-            .filter_map(|id| item(dialog, id))
+        let buttons: Vec<Hwnd> = (message.buttons())
+            .filter_map(|(id, _)| item(dialog, id))
             .collect();
         let body = part(ControlId::MessageBody);
         let texts: Vec<(Hwnd, &TextMeter)> = [
@@ -331,7 +328,7 @@ impl DialogProc for Showing<'_> {
         let indent = icon.map_or(Px(0), |_| icon_side + across(7));
         let gap = across(4);
         let count = i32::try_from(buttons.len()).unwrap_or(0);
-        let row = Px(width.0 * count + gap.0 * (count - 1).max(0));
+        let gaps = Px(gap.0 * (count - 1).max(0));
         let wrap = across(WRAP);
         let heading_width = heading
             .zip(heading_meter.as_ref())
@@ -355,12 +352,13 @@ impl DialogProc for Showing<'_> {
         let frame = (outer.width - client.width, outer.height - client.height);
         let needed = (indent + heading_width.max(body_width))
             .max(footer_width)
-            .max(row);
+            .max(Px(width.0 * count) + gaps);
         let content = if area.width > Px(0) {
             needed.min(area.width - frame.0 - margin - margin)
         } else {
             needed
         };
+        let width = width.min(Px((content - gaps).0 / count.max(1)));
 
         let mut moves = Vec::new();
         let mut y = top;
@@ -395,7 +393,7 @@ impl DialogProc for Showing<'_> {
         }
         y = y + group;
         let height = down(14);
-        let mut x = margin + content - row;
+        let mut x = margin + content - Px(width.0 * count) - gaps;
         for &button in &buttons {
             moves.push((
                 button,
@@ -470,16 +468,6 @@ impl DialogProc for Showing<'_> {
 }
 
 impl Showing<'_> {
-    /// Gives the first choice the administrator shield, when it asks Windows
-    /// for permission.
-    fn show_shield(&self, dialog: Hwnd) {
-        if self.message.shield
-            && let Some(button) = Button::of_dialog(dialog, choice_id(0))
-        {
-            button.set_icon(Some(ButtonIcon::Shield));
-        }
-    }
-
     /// Shows Windows' icon `name`, `side` pixels square, in the static
     /// control `id`, or removes the control for `None`, so it takes no room.
     fn show_icon(&self, dialog: Hwnd, id: ControlId, name: Option<PCWSTR>, side: Px) {

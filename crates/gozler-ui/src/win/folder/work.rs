@@ -79,10 +79,8 @@ fn read_and_watch(reading: Reading, cancel: &CancelToken) {
         if stop.stopped() {
             return false;
         }
-        let Some(handle) = watch.handle_value() else {
-            return false;
-        };
-        let (request, acknowledgment) = Register::new(handle, Arc::clone(&notification));
+        let (request, acknowledgment) =
+            Register::new(watch.handle_value(), Arc::clone(&notification));
         let mut request = Some(request);
         let mut sent = false;
         waker.deliver(|| {

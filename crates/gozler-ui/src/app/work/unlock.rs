@@ -99,24 +99,33 @@ impl Work {
             .map(|(_, answer)| answer)
     }
 
-    /// How the Unlock command, or a Retry, waits for its answer.
-    pub(super) fn waiting(&self, now: Instant) -> Option<Waiting> {
+    /// The search that the status bar shows: the Unlock command's, else a
+    /// Retry's. Both can run at once.
+    fn shown(&self, now: Instant) -> Option<(Asker, Waiting)> {
         [Asker::Command, Asker::Retry]
             .into_iter()
-            .find_map(|asker| self.searches[asker.slot()].waiting(now))
+            .find_map(|asker| Some((asker, self.searches[asker.slot()].waiting(now)?)))
+    }
+
+    /// How the Unlock command, or a Retry, waits for its answer.
+    pub(super) fn waiting(&self, now: Instant) -> Option<Waiting> {
+        self.shown(now).map(|(_, waiting)| waiting)
     }
 
     /// Cancels what [`Self::waiting`] is about.
-    pub(super) fn cancel_command(&mut self) {
-        for asker in [Asker::Command, Asker::Retry] {
+    pub(super) fn cancel_shown(&mut self) {
+        if let Some((asker, _)) = self.shown(Instant::now()) {
             self.searches[asker.slot()].cancel();
         }
     }
 
     /// Whether the programs that hold the files of a Retry are being looked
-    /// for, so its dialog is still to come.
+    /// for, so its dialog is still to come. A cancelled search whose call has
+    /// not returned does not count.
     pub(in crate::app) fn searches_for_retry(&self) -> bool {
-        self.searches[Asker::Retry.slot()].is_running()
+        self.searches[Asker::Retry.slot()]
+            .waiting(Instant::now())
+            .is_some()
     }
 
     /// Asks which of `watched` are still used, unless the last question has

@@ -16,7 +16,8 @@ pub(crate) use message::{ask, choose, error_box, info_box};
 
 use super::controls::{Button, ListView, TreeItem, has_image, send};
 use super::gdi::{Font, StaticColors, TextMeter, icons_shown};
-use super::notify::DispInfo;
+use super::notify::{DispInfo, InfoTip};
+pub(crate) use super::wake::REPLY;
 use super::{Hwnd, wide};
 use crate::core::captions::{ButtonIcon, DialogCaptions, DialogItem, SETTINGS_NOTES};
 use crate::core::commands::Keystroke;
@@ -51,10 +52,6 @@ const DWLP_USER: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(2 * size_of::<isi
 
 /// `DWLP_MSGRESULT`: the dialog's answer to the message it handled.
 const DWLP_MSGRESULT: WINDOW_LONG_PTR_INDEX = WINDOW_LONG_PTR_INDEX(0);
-
-/// The private message that tells a dialog a reply is ready
-/// ([`DialogMessage::Reply`]).
-pub(crate) const REPLY: u32 = super::wake::WAKE + 6;
 
 /// A dialog message decoded for its handler.
 pub(crate) enum DialogMessage {
@@ -526,19 +523,11 @@ unsafe extern "system" fn procedure<D: DialogProc>(
                     // SAFETY: LVN_GETINFOTIPW's lparam points to an
                     // NMLVGETINFOTIPW whose pszText holds cchTextMax
                     // characters, which the list reads once this returns.
-                    let request = unsafe { &mut *(lparam.0 as *mut NMLVGETINFOTIPW) };
-                    let size = usize::try_from(request.cchTextMax).unwrap_or(0);
-                    if let Ok(row) = usize::try_from(request.iItem)
-                        && size > 0
+                    let tip = InfoTip(unsafe { &mut *(lparam.0 as *mut NMLVGETINFOTIPW) });
+                    if let Some(row) = tip.row()
                         && let Some(text) = running.state.info_tip(id, row)
                     {
-                        let text = wide(&text);
-                        let length = text.len().min(size);
-                        // SAFETY: as above, pszText holds `size` characters.
-                        let buffer =
-                            unsafe { std::slice::from_raw_parts_mut(request.pszText.0, size) };
-                        buffer[..length].copy_from_slice(&text[..length]);
-                        buffer[length - 1] = 0;
+                        tip.set(&text);
                     }
                     return 0;
                 }
@@ -663,7 +652,7 @@ unsafe extern "system" fn procedure<D: DialogProc>(
             return 0;
         }
         REPLY => DialogMessage::Reply,
-        super::shortcut::CAPTURED => match super::shortcut::captured(wparam, lparam) {
+        super::wake::CAPTURED => match super::shortcut::captured(wparam, lparam) {
             Some((capture, windows, keystroke)) => DialogMessage::KeysCaptured {
                 capture,
                 windows,

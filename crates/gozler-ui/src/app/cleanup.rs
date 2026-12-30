@@ -39,16 +39,20 @@ fn remove(worker: &win::work::OffThread) -> io::Result<()> {
             "Cleanup requires the desktop user",
         ));
     }
-    let data_dir = win::shell::local_app_data()
-        .map_err(io::Error::other)?
-        .join("Gozler");
-    win::shell::remove_settings(worker)?;
-    for name in ["ui.json", "ui.json.tmp"] {
-        match std::fs::remove_file(data_dir.join(name)) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+    // A step that fails keeps no other from running; the first error counts.
+    let mut result = win::shell::remove_settings(worker);
+    match win::shell::local_app_data() {
+        Ok(folder) => {
+            for name in ["ui.json", "ui.json.tmp"] {
+                result = result.and(
+                    match std::fs::remove_file(folder.join("Gozler").join(name)) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+                        removed => removed,
+                    },
+                );
+            }
         }
+        Err(error) => result = result.and(Err(io::Error::other(error))),
     }
-    Ok(())
+    result
 }

@@ -317,6 +317,9 @@ fn presents(call: &str, file: &str, function: &str) -> bool {
         "EM_SETSEL" if matches!((file, function), ("win/controls.rs", "select_when_focused")) => {
             true
         }
+        // The window that a file dialog is about to open over: a disabled
+        // window looks the same, and `mark_after` would draw all of it again.
+        "EnableWindow" if matches!((file, function), ("win/work/start_folder.rs", "find")) => true,
         // The `win` wrappers that run the setter inside `mark_after`, and the
         // Viewer's area, which takes the focus on a click and draws no focus
         // cue.

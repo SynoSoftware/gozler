@@ -115,6 +115,8 @@ pub(super) struct Poll {
     pub(super) expired_hover: Vec<drops::Expired>,
     /// Whether the work gave up on the extensions' icon lookups.
     pub(super) expired_icons: bool,
+    /// Whether the work gave up on the checks of reparse points.
+    pub(super) expired_links: bool,
 }
 
 pub(super) struct Work {
@@ -227,7 +229,8 @@ impl Work {
         active |= self.indexed.tick(now);
         let icons = self.icons.tick(now);
         active |= icons.is_some_and(|waiting| waiting != Waiting::Expired);
-        active |= self.links.tick(now);
+        let links = self.links.tick(now);
+        active |= links.is_some_and(|waiting| waiting != Waiting::Expired);
         active |= self.unlock.tick(now);
         active |= self.retry.tick(now);
         for task in &mut self.releases {
@@ -239,6 +242,7 @@ impl Work {
             expired_requests,
             expired_hover,
             expired_icons: icons == Some(Waiting::Expired),
+            expired_links: links == Some(Waiting::Expired),
         }
     }
 
@@ -263,8 +267,7 @@ impl Work {
         {
             return Some(Awaited::SelectionList(side));
         }
-        (list == List::Search && self.clipboard.waiting(now) == Some(Waiting::Slow))
-            .then_some(Awaited::Clipboard)
+        self.clipboard.slow(list, now).then_some(Awaited::Clipboard)
     }
 
     pub(super) fn cancel_awaited(&mut self, awaited: Awaited) {
@@ -278,12 +281,10 @@ impl Work {
             Awaited::Pairing => self.settings.cancel_pairing(),
             Awaited::Settings => self.settings.cancel_read_registry(),
             Awaited::Recovery => {}
-            Awaited::Holders => self.unlock.cancel_command(),
-            Awaited::Listing(side) => {
-                self.panels.cancel(side);
-                self.folders.cancel_read(side);
-            }
+            Awaited::Holders => self.unlock.cancel_shown(),
             Awaited::SelectionList(side) => self.panels.cancel_listing(side),
+            // The panels cancel the reading that they own.
+            Awaited::Listing(_) => {}
             // The window forgets the command; the work it waits for goes on.
             Awaited::Command(_) => {}
         }

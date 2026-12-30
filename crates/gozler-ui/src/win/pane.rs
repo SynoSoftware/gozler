@@ -87,9 +87,9 @@ impl Hwnd {
     }
 }
 
-/// Draws the Location list's items, and passes the controls' notifications
-/// and colour requests to the main window, and the scroll bar's requests
-/// with the pane as their sender, as a scroll bar control sends them.
+/// Passes the controls' notifications and colour requests to the main
+/// window, and the scroll bar's requests with the pane as their sender, as a
+/// scroll bar control sends them.
 unsafe extern "system" fn procedure(
     hwnd: HWND,
     msg: u32,

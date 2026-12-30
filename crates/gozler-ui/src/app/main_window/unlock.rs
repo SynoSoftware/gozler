@@ -102,7 +102,7 @@ impl MainWindow {
         let unchecked = answer.found.unchecked.lines(&Words {
             strings: &strings,
             numbers: &*self.numbers.borrow(),
-            windows: &error_text,
+            windows: &win::code_text,
         });
         let text = match (unchecked.is_empty(), one) {
             (true, Some(name)) => strings.format("unlock.free_name", &[name]),
@@ -132,11 +132,6 @@ impl MainWindow {
         self.unlocked.replace(Some((text, Notice::default())));
         self.update_status();
     }
-}
-
-/// Windows' text for the error `code`.
-fn error_text(code: u32) -> String {
-    win::error_text(&std::io::Error::from_raw_os_error(code as i32))
 }
 
 /// What the dialog does now.
@@ -201,7 +196,7 @@ impl Unlock<'_> {
         let words = Words {
             strings: &self.strings,
             numbers: &*numbers,
-            windows: &error_text,
+            windows: &win::code_text,
         };
         read(&self.proposal.borrow(), &words)
     }

@@ -84,7 +84,8 @@ pub(in crate::app) struct Work {
     counts: [Task<Counting, Counted>; 2],
     finding: [Task<Finding, Found>; 2],
     selecting: [Task<Selecting, Selected>; 2],
-    saving: [Task<Save, Saved>; 2],
+    /// The files to write, in the order asked.
+    saving: [Task<Vec<Save>, Vec<Saved>>; 2],
     loading: [Task<Load, Loaded>; 2],
     retired: Retirement,
 }
@@ -125,7 +126,8 @@ impl Work {
                 )
             }),
             saving: std::array::from_fn(|_| {
-                Task::new(waker.clone(), Replacement::Cancel, save).with_size(Save::items)
+                Task::new(waker.clone(), Replacement::Finish, save)
+                    .with_size(|saves| saves.iter().map(Save::items).sum())
             }),
             loading: std::array::from_fn(|_| Task::new(waker.clone(), Replacement::Cancel, load)),
             retired: Retirement::default(),
@@ -133,9 +135,10 @@ impl Work {
     }
 
     pub(in crate::app) fn save(&mut self, side: Side, input: Save) {
-        let task = &mut self.saving[side.index()];
-        task.replace(input);
-        self.retired.append(task.take_retired());
+        self.saving[side.index()].submit(vec![input], |mut earlier, mut later| {
+            earlier.append(&mut later);
+            earlier
+        });
     }
 
     pub(in crate::app) fn load(&mut self, side: Side, input: Load) {
@@ -148,7 +151,7 @@ impl Work {
         let mut answers = Vec::new();
         for task in &mut self.saving {
             if let Some((_, answer)) = task.take() {
-                answers.push(answer);
+                answers.extend(answer);
             }
             self.retired.append(task.take_retired());
         }
@@ -269,10 +272,6 @@ impl Work {
         self.calculations[side.index()].waiting(now)
     }
 
-    pub(in crate::app) fn cancel(&mut self, side: Side) {
-        self.calculations[side.index()].cancel();
-    }
-
     pub(super) fn tick(&mut self, now: Instant) -> bool {
         let mut active = false;
         for task in &mut self.calculations {
@@ -347,17 +346,24 @@ impl Work {
     }
 }
 
-fn save(input: Save, _worker: &OffThread, cancel: &CancelToken) -> Saved {
-    let paths = super::operations::paths_of(input.entries, cancel);
-    let result = if cancel.is_cancelled() {
-        Ok(())
-    } else {
-        std::fs::write(&input.file, listing(&paths, input.names))
-    };
-    Saved {
-        file: input.file,
-        result,
+fn save(saves: Vec<Save>, _worker: &OffThread, cancel: &CancelToken) -> Vec<Saved> {
+    let mut saved = Vec::with_capacity(saves.len());
+    for save in saves {
+        let paths = super::operations::paths_of(save.entries, cancel);
+        if cancel.is_cancelled() {
+            break;
+        }
+        let result = std::fs::write(&save.file, listing(&paths, save.names));
+        // Cancel ends a write with an error, which is no failure to report.
+        if cancel.is_cancelled() {
+            break;
+        }
+        saved.push(Saved {
+            file: save.file,
+            result,
+        });
     }
+    saved
 }
 
 fn load(input: Load, worker: &OffThread, _cancel: &CancelToken) -> Loaded {

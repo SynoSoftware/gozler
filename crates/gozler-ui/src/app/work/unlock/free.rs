@@ -3,7 +3,7 @@ use super::find::is_running;
 use crate::app::work::elevated::run_copy;
 use crate::app::work::shell::read_capped;
 use crate::core::startup::UNLOCK_ARGUMENT;
-use crate::core::unlock::{Order, Refusal, Way};
+use crate::core::unlock::{ACCESS_DENIED, Order, Refusal, Way};
 use crate::win::shell::{Session, refused};
 use crate::win::{Hwnd, programs};
 use gozler_client::CancelToken;
@@ -31,7 +31,6 @@ const END_WAIT: Duration = Duration::from_secs(5);
 const STOP_WAIT: Duration = Duration::from_secs(30);
 
 const FILE_NOT_FOUND: u32 = 2;
-const ACCESS_DENIED: u32 = 5;
 const INVALID_HANDLE: u32 = 6;
 const INVALID_DATA: u32 = 13;
 const SHARING_VIOLATION: u32 = 32;

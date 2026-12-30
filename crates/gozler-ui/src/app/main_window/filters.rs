@@ -5,12 +5,15 @@ use super::{
     MenuItem, Numbers, Px, RangeItem, Rect, ScrollRequest, SizeFilter, Tool, Toolbar, captions,
     clear_glyph, date_items, size_items, win,
 };
+use crate::core::layout::{WheelStep, wheel_steps};
 
 /// The filter pane's header, its window and its controls, in Tab order, and
 /// Show filters. Each label comes right before its control, so its access
 /// key focuses the control (DESIGN.md: Filter pane).
 pub(super) struct FilterPane {
     pub(super) scroll: Cell<Px>,
+    /// The wheel's turn not yet scrolled, as [`wheel_steps`] keeps it.
+    wheel: Cell<i32>,
     pub(super) range_list: Cell<RangeList>,
     /// In the search row while the pane is hidden.
     pub(super) show: Toolbar,
@@ -74,6 +77,7 @@ impl FilterPane {
         let drop_down = |id: ControlId| DropDownList::create(pane, id.id());
         let mut filters = FilterPane {
             scroll: Cell::new(Px(0)),
+            wheel: Cell::new(0),
             range_list: Cell::new(RangeList::Idle),
             show,
             title,
@@ -205,7 +209,6 @@ impl FilterPane {
     /// Gives the filter pane's lists their items and selects the model's
     /// choices.
     pub(super) fn show_filters(&self, window: &MainWindow, captions: &FilterCaptions) {
-        let pane = self;
         let (positions, located, only_directly) = {
             let model = window.model.borrow();
             let filters = model.filters();
@@ -218,15 +221,15 @@ impl FilterPane {
         // Each item shows the icon of its place in `Kind::ALL`.
         let kinds: Vec<(&str, usize)> =
             captions.kinds.iter().map(String::as_str).zip(0..).collect();
-        pane.kind.set_items(&kinds, positions.kind);
-        pane.location
+        self.kind.set_items(&kinds, positions.kind);
+        self.location
             .set_paths(&captions.locations, positions.location);
         // Only directly in a folder needs a folder.
-        pane.only_directly.hwnd().set_enabled(located);
-        pane.only_directly.set_checked(only_directly);
-        pane.date.set_items(&captions.dates, positions.date);
-        pane.size.set_items(&captions.sizes, positions.size);
-        for ((_, list), position) in pane.attributes.iter().zip(positions.attributes) {
+        self.only_directly.hwnd().set_enabled(located);
+        self.only_directly.set_checked(only_directly);
+        self.date.set_items(&captions.dates, positions.date);
+        self.size.set_items(&captions.sizes, positions.size);
+        for ((_, list), position) in self.attributes.iter().zip(positions.attributes) {
             list.set_items(&captions.attribute_choices, position);
         }
     }
@@ -248,20 +251,15 @@ impl FilterPane {
                 model.filters().positions(&items).location,
             )
         };
-        window
-            .controls()
-            .filters
-            .location
-            .set_paths(&locations, position);
+        self.location.set_paths(&locations, position);
     }
 
     /// Places the pane's controls for the scroll position nearest
     /// `position` that `filters` allows; [`MainWindow::layout`] places the pane.
     pub(super) fn place_filters(&self, filters: &FilterLayout, position: Px) {
-        let pane = self;
         let position = filters.scrolled(position, ScrollRequest::To(position));
         self.scroll.set(position);
-        let moves: Vec<(Hwnd, Rect)> = pane
+        let moves: Vec<(Hwnd, Rect)> = self
             .placed(filters)
             .into_iter()
             .map(|(control, rect, drop_down)| {
@@ -282,7 +280,7 @@ impl FilterPane {
             })
             .collect();
         win::move_children(&moves);
-        pane.pane
+        self.pane
             .set_vertical_scroll(filters.content_height, filters.pane.height, position);
     }
 
@@ -305,6 +303,17 @@ impl FilterPane {
         if position != self.scroll.get() {
             self.place_filters(&filters, position);
         }
+    }
+
+    /// The mouse wheel turned by `delta` over the pane, while Windows
+    /// scrolls `step` at a notch.
+    pub(super) fn scroll_wheel(&self, window: &MainWindow, step: WheelStep, delta: i32) {
+        self.scroll_filters(window, |filters, position| {
+            let notch = filters.wheel_notch(step);
+            let (pixels, rest) = wheel_steps(self.wheel.get(), notch, delta);
+            self.wheel.set(rest);
+            filters.scrolled(position, ScrollRequest::To(position - Px(pixels)))
+        });
     }
 
     /// Scrolls the pane so that `control`, which a key focused, shows.
@@ -419,11 +428,7 @@ impl FilterPane {
         let location = {
             let model = window.model.borrow();
             let items = model.location_items();
-            window
-                .controls()
-                .filters
-                .location
-                .selected()
+            (self.location.selected())
                 .and_then(|i| items.get(i))
                 .map(|item| item.folder().map(str::to_owned))
                 .filter(|location| *location != model.filters().location)
@@ -448,40 +453,39 @@ impl FilterPane {
 
     /// A notification of a control in the filter pane.
     pub(super) fn on_filter(&self, window: &MainWindow, hwnd: Hwnd, event: ControlEvent) {
-        let pane = self;
-        let tool = pane.tools.clicked(event).or(pane.show.clicked(event));
+        let tool = self.tools.clicked(event).or(self.show.clicked(event));
         if tool == Some(ControlId::ClearFilters.id()) {
             window.run(hwnd, MenuItem::Run(CommandId::ClearFilters));
         } else if tool.is_some() {
             // Hide filters, or Show filters in the search row.
             window.run(hwnd, MenuItem::Run(CommandId::Filters));
-        } else if pane.choose_folder.clicked(event) {
+        } else if self.choose_folder.clicked(event) {
             self.choose_folder(window, hwnd);
-        } else if pane.only_directly.clicked(event) {
-            let checked = pane.only_directly.is_checked();
+        } else if self.only_directly.clicked(event) {
+            let checked = self.only_directly.is_checked();
             self.change_filters(window, hwnd, |f| f.only_directly = checked);
-        } else if pane.date.selection_changed(event) {
+        } else if self.date.selection_changed(event) {
             let date = window.model.borrow().filters().date;
             // Custom… opens its dialog only when the list closes on it, so
             // the arrow keys pass it by and keep the previous filter.
-            if let Some(RangeItem::Choice(date)) = pane
+            if let Some(RangeItem::Choice(date)) = self
                 .date
                 .selected()
                 .and_then(|i| date_items(date).get(i).copied())
             {
                 self.change_filters(window, hwnd, |f| f.date = date);
             }
-        } else if pane.size.selection_changed(event) {
+        } else if self.size.selection_changed(event) {
             let size = window.model.borrow().filters().size;
-            if let Some(RangeItem::Choice(size)) = pane
+            if let Some(RangeItem::Choice(size)) = self
                 .size
                 .selected()
                 .and_then(|i| size_items(size).get(i).copied())
             {
                 self.change_filters(window, hwnd, |f| f.size = size);
             }
-        } else if let Some(range) = pane.range_of(event.sender()) {
-            let list = pane.range(range);
+        } else if let Some(range) = self.range_of(event.sender()) {
+            let list = self.range(range);
             if let Some(closing) = list.closing(event) {
                 self.range_list.set(RangeList::Closing(range, closing));
             } else if list.closed(event) {
@@ -492,12 +496,12 @@ impl FilterPane {
                     hwnd.post_deferred();
                 }
             }
-        } else if let Some(index) = pane
+        } else if let Some(index) = self
             .attributes
             .iter()
             .position(|(_, list)| list.selection_changed(event))
         {
-            let choice = pane.attributes[index]
+            let choice = self.attributes[index]
                 .1
                 .selected()
                 .and_then(|i| AttributeChoice::ALL.get(i).copied());
@@ -512,12 +516,7 @@ impl FilterPane {
     pub(super) fn refresh_commands(&self, window: &MainWindow) {
         let enabled = {
             let model = window.model.borrow();
-            let state = super::State {
-                model: &model,
-                operations_ready: window.file_operations.get().is_some(),
-                focus: super::Focus::Other,
-                list: model.active_list(),
-            };
+            let state = window.state(&model, super::Focus::Other, model.active_list());
             (CommandId::ClearFilters.row().enabled)(&state)
         };
         self.tools

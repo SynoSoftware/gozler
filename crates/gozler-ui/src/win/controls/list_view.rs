@@ -21,20 +21,21 @@ use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 use windows::Win32::UI::Controls::{
     HDF_SORTDOWN, HDF_SORTUP, HDHITTESTINFO, HDI_FORMAT, HDITEMW, HDM_GETITEMRECT, HDM_GETITEMW,
     HDM_HITTEST, HDM_SETITEMW, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH,
-    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVHT_ONITEMICON, LVHT_ONITEMSTATEICON,
-    LVIF_STATE, LVIR_BOUNDS, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED, LVIS_OVERLAYMASK,
-    LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_CANCELEDITLABEL, LVM_DELETECOLUMN,
-    LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNORDERARRAY, LVM_GETCOLUMNW, LVM_GETCOLUMNWIDTH,
-    LVM_GETCOUNTPERPAGE, LVM_GETEDITCONTROL, LVM_GETHEADER, LVM_GETIMAGELIST, LVM_GETITEMCOUNT,
-    LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT, LVM_GETSELECTIONMARK,
-    LVM_GETSTRINGWIDTHW, LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW, LVM_REDRAWITEMS,
-    LVM_SCROLL, LVM_SETCALLBACKMASK, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT, LVM_SETITEMSTATE,
-    LVM_SETSELECTIONMARK, LVN_BEGINDRAG, LVN_ITEMACTIVATE, LVN_ITEMCHANGING, LVN_KEYDOWN,
-    LVNI_FOCUSED, LVNI_SELECTED, LVS_EDITLABELS, LVS_EX_CHECKBOXES, LVS_EX_DOUBLEBUFFER,
-    LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_OWNERDATA,
-    LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK,
-    NM_DBLCLK, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN, WC_LISTVIEWW,
+    LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVHITTESTINFO, LVHITTESTINFO_FLAGS, LVHT_ONITEMICON,
+    LVHT_ONITEMSTATEICON, LVIF_STATE, LVIR_BOUNDS, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED,
+    LVIS_OVERLAYMASK, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_CANCELEDITLABEL,
+    LVM_DELETECOLUMN, LVM_EDITLABELW, LVM_ENSUREVISIBLE, LVM_GETCOLUMNORDERARRAY, LVM_GETCOLUMNW,
+    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETEDITCONTROL, LVM_GETHEADER, LVM_GETIMAGELIST,
+    LVM_GETITEMCOUNT, LVM_GETITEMRECT, LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETSELECTEDCOUNT,
+    LVM_GETSELECTIONMARK, LVM_GETSTRINGWIDTHW, LVM_GETTOPINDEX, LVM_HITTEST, LVM_INSERTCOLUMNW,
+    LVM_REDRAWITEMS, LVM_SCROLL, LVM_SETCALLBACKMASK, LVM_SETCOLUMNORDERARRAY, LVM_SETCOLUMNW,
+    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMCOUNT,
+    LVM_SETITEMSTATE, LVM_SETSELECTIONMARK, LVN_BEGINDRAG, LVN_ITEMACTIVATE, LVN_ITEMCHANGING,
+    LVN_KEYDOWN, LVNI_FOCUSED, LVNI_SELECTED, LVS_EDITLABELS, LVS_EX_CHECKBOXES,
+    LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_HEADERDRAGDROP, LVS_EX_INFOTIP,
+    LVS_EX_LABELTIP, LVS_OWNERDATA, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
+    LVSICF_NOSCROLL, LVSIL_SMALL, NM_CLICK, NM_DBLCLK, NMHDR, NMITEMACTIVATE, NMLISTVIEW,
+    NMLVKEYDOWN, WC_LISTVIEWW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     DragDetect, VIRTUAL_KEY, VK_DOWN, VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT,
@@ -197,16 +198,9 @@ impl ListView {
         } else {
             // SAFETY: a list view sends a click with an NMITEMACTIVATE.
             let point = unsafe { (*header.cast::<NMITEMACTIVATE>()).ptAction };
-            let mut hit = LVHITTESTINFO {
-                pt: point,
-                ..Default::default()
-            };
-            // SAFETY: `hit` is a local that the list reads and fills in.
-            let row = unsafe { send_pointer(list, LVM_HITTEST, 0, &raw mut hit) };
+            let (row, flags) = ListView(list).hit(point)?;
             // The flag is also a bit of LVHT_ONITEM.
-            u64::try_from(row)
-                .ok()
-                .filter(|_| hit.flags == LVHT_ONITEMSTATEICON)?
+            (flags == LVHT_ONITEMSTATEICON).then_some(row)?
         };
         usize::try_from(row).ok()
     }
@@ -477,7 +471,7 @@ impl ListView {
 
     /// Sets the states `mask` of the row `index`, or of every row for
     /// `usize::MAX`, which is -1, to `state`.
-    fn set_state(
+    pub(super) fn set_state(
         self,
         index: usize,
         mask: LIST_VIEW_ITEM_STATE_FLAGS,
@@ -595,20 +589,29 @@ impl ListView {
 
     /// The row at `point`, in screen coordinates, if one is there.
     pub(crate) fn row_at(self, point: (i32, i32)) -> Option<u64> {
-        let mut hit = LVHITTESTINFO {
-            pt: POINT {
-                x: point.0,
-                y: point.1,
-            },
-            ..Default::default()
-        };
-        // SAFETY: `hit.pt` is a local the call converts in place.
-        if !unsafe { ScreenToClient(self.0.0, &mut hit.pt) }.as_bool() {
+        self.hit_on_screen(point).map(|(row, _)| row)
+    }
+
+    /// The row at the screen point `(x, y)`, and the part of it there.
+    fn hit_on_screen(self, (x, y): (i32, i32)) -> Option<(u64, LVHITTESTINFO_FLAGS)> {
+        let mut point = POINT { x, y };
+        // SAFETY: `point` is a local the call converts in place.
+        if !unsafe { ScreenToClient(self.0.0, &mut point) }.as_bool() {
             return None;
         }
+        self.hit(point)
+    }
+
+    /// The row at `point`, in the list's client coordinates, and the part of
+    /// it there.
+    fn hit(self, point: POINT) -> Option<(u64, LVHITTESTINFO_FLAGS)> {
+        let mut hit = LVHITTESTINFO {
+            pt: point,
+            ..Default::default()
+        };
         // SAFETY: `hit` is a local that the list reads and fills in.
         let row = unsafe { send_pointer(self.0, LVM_HITTEST, 0, &raw mut hit) };
-        u64::try_from(row).ok()
+        Some((u64::try_from(row).ok()?, hit.flags))
     }
 
     /// Follows a drag of a row that began in this list: calls `over` with
@@ -696,33 +699,30 @@ impl ListView {
     }
 
     /// The row whose icon is at `point`, in screen coordinates.
-    pub(crate) fn icon_at(self, (x, y): (i32, i32)) -> Option<u64> {
-        let mut hit = LVHITTESTINFO {
-            pt: POINT { x, y },
-            ..Default::default()
-        };
-        // SAFETY: `hit.pt` is a local the call converts in place.
-        if !unsafe { ScreenToClient(self.0.0, &mut hit.pt) }.as_bool() {
-            return None;
-        }
-        // SAFETY: `hit` is a local that the list reads and fills in.
-        let row = unsafe { send_pointer(self.0, LVM_HITTEST, 0, &raw mut hit) };
-        u64::try_from(row)
-            .ok()
-            .filter(|_| hit.flags.contains(LVHT_ONITEMICON))
+    pub(crate) fn icon_at(self, point: (i32, i32)) -> Option<u64> {
+        let (row, flags) = self.hit_on_screen(point)?;
+        flags.contains(LVHT_ONITEMICON).then_some(row)
     }
 
-    /// The top of the first row, above the list's own top when it is
-    /// scrolled, and the height of every row.
-    fn row_places(self) -> Option<(i32, i32)> {
+    /// The place of `row` in the list's client coordinates; `None` when the
+    /// list does not hold it.
+    pub(super) fn row_rect(self, row: u64) -> Option<RECT> {
         let mut rect = RECT {
             left: LVIR_BOUNDS as i32,
             ..RECT::default()
         };
         // SAFETY: `rect` is a local that the list reads the part from and
-        // fills in; a list without rows fails.
-        let found = unsafe { send_pointer(self.0, LVM_GETITEMRECT, 0, &raw mut rect) } != 0;
-        (found && rect.bottom > rect.top).then_some((rect.top, rect.bottom - rect.top))
+        // fills in.
+        let held = unsafe { send_pointer(self.0, LVM_GETITEMRECT, row as usize, &raw mut rect) };
+        (held != 0).then_some(rect)
+    }
+
+    /// The top of the first row, above the list's own top when it is
+    /// scrolled, and the height of every row; `None` for a list without
+    /// rows.
+    fn row_places(self) -> Option<(i32, i32)> {
+        let rect = self.row_rect(0)?;
+        (rect.bottom > rect.top).then_some((rect.top, rect.bottom - rect.top))
     }
 
     /// The gap between two rows nearest `point`, in the client coordinates of
@@ -780,16 +780,7 @@ impl ListView {
         if client.x < 0 || client.x >= size.width.0 || client.y < 0 || client.y >= size.height.0 {
             return None;
         }
-        let mut rect = RECT {
-            left: LVIR_BOUNDS as i32,
-            ..RECT::default()
-        };
-        // SAFETY: `rect` is a local that the list reads the part from and
-        // fills in; a list without rows fails, and nothing scrolls.
-        if unsafe { send_pointer(self.0, LVM_GETITEMRECT, 0, &raw mut rect) } == 0 {
-            return None;
-        }
-        let row = rect.bottom - rect.top;
+        let (_, row) = self.row_places()?;
         if client.y < self.header().client_size().height.0 + row {
             Some(ScrollEdge::Top)
         } else if client.y >= size.height.0 - row {
@@ -816,17 +807,11 @@ impl ListView {
         if wanted == top {
             return;
         }
-        let mut rect = RECT {
-            left: LVIR_BOUNDS as i32,
-            ..RECT::default()
-        };
-        // SAFETY: `rect` is a local that the list reads the part from and
-        // fills in; a list without rows fails, and nothing scrolls.
-        if unsafe { send_pointer(self.0, LVM_GETITEMRECT, 0, &raw mut rect) } == 0 {
+        let Some((_, height)) = self.row_places() else {
             return;
-        }
+        };
         // In report view the list scrolls by pixels, rounded to whole rows.
-        let pixels = (wanted as isize - top as isize) * (rect.bottom - rect.top) as isize;
+        let pixels = (wanted as isize - top as isize) * height as isize;
         crate::win::present::scroll_now(self.0, || send(self.0, LVM_SCROLL, 0, pixels));
     }
 
@@ -859,15 +844,7 @@ impl ListView {
     pub(crate) fn focused_row_point(self) -> Option<(i32, i32)> {
         let row = self.focused_or_first_selected()?;
         self.ensure_visible(row);
-        let mut rect = RECT {
-            left: LVIR_BOUNDS as i32,
-            ..RECT::default()
-        };
-        // SAFETY: `rect` is a local that the list reads the part from and
-        // fills in.
-        if unsafe { send_pointer(self.0, LVM_GETITEMRECT, row as usize, &raw mut rect) } == 0 {
-            return None;
-        }
+        let rect = self.row_rect(row)?;
         let mut point = POINT {
             x: rect.left,
             y: rect.bottom,
@@ -926,15 +903,8 @@ impl ListView {
     /// Whether the last of [`Self::visible_rows`] shows in part, and is not
     /// the row below the whole rows.
     fn shows_part_row(self) -> bool {
-        let row = self.visible_rows().end - 1;
-        let mut rect = RECT {
-            left: LVIR_BOUNDS as i32,
-            ..RECT::default()
-        };
-        // SAFETY: `rect` is a local that the list reads the part from and
-        // fills in.
-        let held = unsafe { send_pointer(self.0, LVM_GETITEMRECT, row as usize, &raw mut rect) };
-        held != 0 && rect.top < self.0.client_size().height.0
+        self.row_rect(self.visible_rows().end - 1)
+            .is_some_and(|rect| rect.top < self.0.client_size().height.0)
     }
 
     /// The width the columns fill once a resize gives the list the outer

@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::model::may_apply;
+use crate::core::model::{AgeTimer, may_apply};
 
 struct PaneFocus {
     covered: bool,
@@ -17,11 +17,35 @@ impl MainWindow {
         self.cancel_stale_reveal();
         if accepted.touched == Areas::NONE && accepted.effects.is_empty() {
             self.retire_model();
+        } else {
+            let revision = self.update_revision.get().wrapping_add(1);
+            self.update_revision.set(revision);
+            self.apply_at(hwnd, revision, accepted);
+        }
+        self.follow_model(hwnd);
+    }
+
+    /// Starts or stops the timers that follow the model's state, the save
+    /// timer included. Each check compares the state now with the one it saw
+    /// last, so it needs no revision, and an update that a newer one overtook
+    /// is still saved.
+    fn follow_model(&self, hwnd: Hwnd) {
+        if !self.update_live() {
             return;
         }
-        let revision = self.update_revision.get().wrapping_add(1);
-        self.update_revision.set(revision);
-        self.apply_at(hwnd, revision, accepted);
+        self.update_poll(hwnd);
+        let (age, changed) = {
+            let mut model = self.model.borrow_mut();
+            (model.inspect_age(), model.saved_state_changed())
+        };
+        match age {
+            AgeTimer::Keep => {}
+            AgeTimer::Restart => hwnd.set_timer(Timer::Age.id(), AGE_REFRESH_MS),
+            AgeTimer::Stop => hwnd.kill_timer(Timer::Age.id()),
+        }
+        if changed {
+            self.save_later(hwnd);
+        }
     }
 
     fn apply_at(&self, hwnd: Hwnd, revision: u64, accepted: Accepted) {
@@ -153,7 +177,7 @@ impl MainWindow {
             Effect::ShowColumn { index, column } => model.columns().get(*index) == Some(column),
             Effect::HideColumn { column, .. } => !model.columns().contains(column),
             // The newer update owns the native selection and its row focus.
-            Effect::ClearSelection(_) | Effect::Deselect { .. } | Effect::Age(_) => false,
+            Effect::ClearSelection(_) | Effect::Deselect { .. } => false,
             _ => true,
         }
     }
@@ -241,8 +265,9 @@ impl MainWindow {
                             .push_back(Effect::SearchAgain(remaining));
                         break;
                     }
-                    let active =
-                        list == List::Search || self.model.borrow().mode() == Mode::Commander;
+                    let active = list == List::Search
+                        || self.model.borrow().mode() == Mode::Commander
+                        || self.controls().panels.entering_side().is_some();
                     if active {
                         let accepted = self.begin_search(hwnd, list);
                         self.apply_at(hwnd, revision, accepted);
@@ -379,7 +404,7 @@ impl MainWindow {
             }
             Effect::Menu => self.replace_menu_bar(hwnd),
             Effect::Theme => self.follow_theme(hwnd),
-            Effect::Tray => self.tray.update_tray(self, hwnd),
+            Effect::Tray => self.tray.update_tray(self),
             Effect::SwitchPanels => {
                 self.controls().key_bar.sync_alt(self);
                 let mode = self.model.borrow().mode();
@@ -398,23 +423,6 @@ impl MainWindow {
                 self.apply_at(hwnd, revision, accepted);
             }
             Effect::HomeFocus | Effect::PaneFocus => {}
-            Effect::InspectAge => {
-                let accepted = self.model.borrow_mut().inspect_age();
-                self.apply_at(hwnd, revision, accepted);
-            }
-            Effect::Age(timer) => match timer {
-                crate::core::model::AgeTimer::Keep => {}
-                crate::core::model::AgeTimer::Restart => {
-                    hwnd.set_timer(Timer::Age.id(), AGE_REFRESH_MS)
-                }
-                crate::core::model::AgeTimer::Stop => hwnd.kill_timer(Timer::Age.id()),
-            },
-            Effect::Polling => self.update_poll(hwnd),
-            Effect::NoteSavedState => {
-                let accepted = self.model.borrow_mut().observe_saved_state();
-                self.apply_at(hwnd, revision, accepted);
-            }
-            Effect::SaveSoon => self.save_later(hwnd),
             Effect::ListPasses => self.start_list_passes(),
         }
     }

@@ -7,9 +7,9 @@
 //! shows the selected row's file, folder or program in Commander, or
 //! searches a disk's drives for what writes there.
 
-use super::{Hwnd, Instance, MainWindow, Timer};
+use super::{Hwnd, Instance, MainWindow, Timer, WindowsNumbers};
 use crate::app::work::wear::Stop;
-use crate::core::captions::DialogCaptions;
+use crate::core::captions::{DialogCaptions, DialogItem};
 use crate::core::ids::{ControlId, DialogId, IconId};
 use crate::core::model::Column;
 use crate::core::startup::Request as StartupRequest;
@@ -123,8 +123,32 @@ impl Wear {
         }
     }
 
+    /// Shows the warnings' lines in `dialog`'s list, with the line `selected`
+    /// selected.
+    fn show_rows(
+        &self,
+        dialog: Hwnd,
+        strings: &Strings,
+        numbers: &RefCell<WindowsNumbers>,
+        selected: Option<usize>,
+    ) {
+        let Some(list) = ReportList::of_dialog(dialog, ControlId::WearList.id()) else {
+            return;
+        };
+        let cells: Vec<[String; 4]> = {
+            let numbers = numbers.borrow();
+            let warnings = self.shared.warnings.borrow();
+            (warnings.lines())
+                .map(|line| line.cells(strings, &*numbers))
+                .collect()
+        };
+        let shown = self.shared.shown.replace(cells.clone());
+        list.move_rows(&shown, &cells, selected);
+        self.shared.enable_show(dialog);
+    }
+
     /// Words the open window in the language of `strings`.
-    pub(in crate::app) fn set_strings(&self, strings: &Strings) {
+    pub(in crate::app) fn set_strings(&self, strings: &Strings, numbers: &RefCell<WindowsNumbers>) {
         let Some(dialog) = self.shared.dialog.get() else {
             return;
         };
@@ -137,6 +161,9 @@ impl Wear {
         }
         Self::set_headers(dialog, strings);
         self.set_lead(dialog, strings);
+        let selected =
+            ReportList::of_dialog(dialog, ControlId::WearList.id()).and_then(ReportList::selected);
+        self.show_rows(dialog, strings, numbers, selected);
     }
 
     /// Closes the window, as Exit does.
@@ -237,14 +264,10 @@ impl MainWindow {
             return;
         }
         let strings = self.model.borrow().strings().clone();
-        let (cells, selected): (Vec<[String; 4]>, _) = {
-            let numbers = self.numbers.borrow();
+        let selected = selected.and_then(|selected| {
             let warnings = shared.warnings.borrow();
-            let cells = (warnings.lines()).map(|line| line.cells(&strings, &*numbers));
-            let selected = selected
-                .and_then(|selected| warnings.lines().position(|line| line.key() == selected));
-            (cells.collect(), selected)
-        };
+            warnings.lines().position(|line| line.key() == selected)
+        });
         let dialog = match open {
             Some(dialog) => dialog,
             None => match self.wear.open(&strings, hwnd) {
@@ -259,11 +282,8 @@ impl MainWindow {
             },
         };
         self.wear.set_lead(dialog, &strings);
-        if let Some(list) = ReportList::of_dialog(dialog, ControlId::WearList.id()) {
-            let shown = shared.shown.replace(cells.clone());
-            list.move_rows(&shown, &cells, selected);
-            shared.enable_show(dialog);
-        }
+        self.wear
+            .show_rows(dialog, &strings, &self.numbers, selected);
         dialog.show_and_flash();
     }
 
@@ -327,7 +347,7 @@ impl DialogProc for WearDialog {
             }
             DialogMessage::Edited { id } if id == list => self.shared.enable_show(dialog),
             // Close, Esc and the title bar's close button.
-            DialogMessage::Command { id: 2 } => dialog.destroy(),
+            DialogMessage::Command { id } if id == DialogItem::Cancel.id() => dialog.destroy(),
             _ => return false,
         }
         true

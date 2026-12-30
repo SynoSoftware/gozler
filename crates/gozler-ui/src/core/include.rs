@@ -73,17 +73,25 @@ impl IncludeDrive {
 /// The connected drives of `status` in its order, then the drives that
 /// `settings` names and that are not connected, which keep their rows so a
 /// choice for a docking drive is not lost. `label` gives the volume label of
-/// a mount prefix, which only Windows knows.
+/// a mount prefix, which only Windows knows: empty for a volume without one,
+/// and `None` until Windows answered, when the saved name's label stays.
 pub(crate) fn include_drives(
     status: &DaemonStatus,
     settings: &IndexSettings,
     label: &dyn Fn(&str) -> Option<String>,
 ) -> Vec<IncludeDrive> {
+    let saved_label = |guid: &str| {
+        (settings.drives.iter())
+            .find(|choice| choice.volume.eq_ignore_ascii_case(guid))
+            .map(|choice| IncludeDrive::saved(choice).label)
+    };
     let mut drives: Vec<IncludeDrive> = mounted_drives(status)
         .map(|(guid, prefix)| IncludeDrive {
             volume: guid.to_owned(),
             prefix: prefix.to_owned(),
-            label: label(prefix).unwrap_or_default(),
+            label: label(prefix)
+                .or_else(|| saved_label(guid))
+                .unwrap_or_default(),
             connected: true,
         })
         .collect();
@@ -98,7 +106,9 @@ pub(crate) fn include_drives(
     drives
 }
 
-fn mounted_drives(status: &DaemonStatus) -> impl Iterator<Item = (&str, &str)> {
+/// The GUID path and the mount prefix of each drive that `status` lists,
+/// indexed or left out.
+pub(crate) fn mounted_drives(status: &DaemonStatus) -> impl Iterator<Item = (&str, &str)> {
     status
         .volumes
         .iter()
@@ -198,6 +208,8 @@ pub(crate) enum AfterOk {
     Unchanged,
     /// The service is counting them.
     Counting,
+    /// The person stopped the count.
+    Cancelled,
     /// About how many the service counted. `adds` is whether the edited
     /// settings index again what the index does not hold, which the count
     /// cannot include.

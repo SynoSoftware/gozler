@@ -20,6 +20,7 @@ use crate::core::layout::{
     COMPACT_GAP, Dip, JOB_TEXT_MIN_WIDTH, Px, Rect, RightWidth, StatusLayout, TRANSFER_MIN_WIDTH,
     TextForm,
 };
+use crate::core::model::Job;
 use crate::core::status_bar::Held;
 use crate::core::status_transfer::{Caption, Click, Warning};
 use crate::win::controls::{self, Label, Tooltip};
@@ -38,8 +39,16 @@ const JOB_GROUP: usize = 1;
 /// Update. In the main window, the right group's other parts follow it,
 /// then the memory figures' parts while they show.
 const RIGHT_GROUP: usize = 2;
-/// The tooltip areas of the main window's status bar: the memory figures,
-/// in their order, then the files total.
+/// Every work entry of a bar, in the order of their tooltip areas.
+const WORKS: [WorkId; 4] = [
+    WorkId::Job(Job::Export),
+    WorkId::Job(Job::Fix),
+    WorkId::Job(Job::Operation),
+    WorkId::Waiting,
+];
+
+/// The tooltip areas of a status bar. A dialog's bar has a place only for
+/// some of them.
 const MEMORY: usize = 0;
 const FILES_TOTAL: usize = MEMORY + MEMORY_FIGURES;
 const ACTIVITY_TEXT: usize = FILES_TOTAL + 1;
@@ -47,7 +56,9 @@ const VIEW_TEXT: usize = ACTIVITY_TEXT + 1;
 const TRANSFER: usize = VIEW_TEXT + 1;
 /// The first of the warnings.
 const WARNING: usize = TRANSFER + 1;
-const TIP_AREAS: usize = WARNING + WARNINGS;
+/// The first of the work entries' texts.
+const WORK_TEXT: usize = WARNING + WARNINGS;
+const TIP_AREAS: usize = WORK_TEXT + WORKS.len();
 
 #[derive(Clone, Copy)]
 pub(super) enum Slot {
@@ -58,7 +69,7 @@ pub(super) enum Slot {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum WorkId {
-    Job(crate::core::model::Job),
+    Job(Job),
     Waiting,
 }
 
@@ -93,8 +104,8 @@ pub(super) struct StatusBar {
     indexing: RefCell<Vec<Indexing>>,
     /// The main window's Show inspector, a toolbar of its one icon.
     show_details: Option<Toolbar>,
-    /// The tooltips of the main window's memory figures and files total.
-    part_tips: Option<Tooltip>,
+    /// The tooltips of the texts that let the mouse through to the bar.
+    part_tips: Tooltip,
     transfer: Option<Transfer>,
     warning: Option<WarningEntry>,
     /// The width that the left group holds, so "Searching…" between two
@@ -104,7 +115,6 @@ pub(super) struct StatusBar {
     warning_held: Cell<Held>,
     warning_places: RefCell<Vec<Rect>>,
     split: Cell<Option<Px>>,
-    work_width: Cell<Px>,
 }
 
 impl StatusBar {
@@ -138,25 +148,19 @@ impl StatusBar {
         let status = StatusBar {
             bar,
             view: Label::create_heading(bar.hwnd(), ControlId::StatusView.id())?,
-            work: [
-                WorkId::Job(crate::core::model::Job::Export),
-                WorkId::Job(crate::core::model::Job::Fix),
-                WorkId::Job(crate::core::model::Job::Operation),
-                WorkId::Waiting,
-            ]
-            .into_iter()
-            .map(|id| Work::create(bar.hwnd()).map(|work| (id, work)))
-            .collect::<windows::core::Result<_>>()?,
+            work: WORKS
+                .into_iter()
+                .map(|id| Work::create(bar.hwnd()).map(|work| (id, work)))
+                .collect::<windows::core::Result<_>>()?,
             indexing: RefCell::new(Vec::new()),
             show_details: None,
-            part_tips: Some(Tooltip::create_areas(bar.hwnd(), TIP_AREAS)?),
+            part_tips: Tooltip::create_areas(bar.hwnd(), TIP_AREAS)?,
             transfer: None,
             warning: None,
             view_held: Cell::new(Held::default()),
             warning_held: Cell::new(Held::default()),
             warning_places: RefCell::default(),
             split: Cell::new(None),
-            work_width: Cell::new(Px(0)),
         };
         Ok(status)
     }
@@ -195,12 +199,6 @@ impl StatusBar {
             .collect()
     }
 
-    pub(super) fn set_progress_captions(&self, captions: &[String; 2]) {
-        for (_, work) in &self.work {
-            work.set_progress_caption(&captions[1]);
-        }
-    }
-
     pub(super) fn set_cancel_caption(&self, caption: &str) {
         for (_, work) in &self.work {
             work.set_cancel_caption(caption);
@@ -235,18 +233,6 @@ impl StatusBar {
         self.place_controls(layout);
     }
 
-    /// Places the main window's groups and controls, and shows Show inspector
-    /// while `layout` has a place for it, `right` in the right group and
-    /// `memory` in the memory figures' parts.
-    pub(super) fn place_in_window(
-        &self,
-        layout: &StatusLayout,
-        right: &[ValuePart],
-        memory: Option<&MemoryCaptions>,
-    ) {
-        self.show_window_end(layout, right, memory);
-    }
-
     fn place_controls(&self, layout: &StatusLayout) {
         let inset = self.content_inset();
         let view = Rect {
@@ -256,19 +242,15 @@ impl StatusBar {
             height: layout.middle.height,
         };
         win::move_children(&[(self.view.hwnd(), view)]);
-        if let Some(tips) = self.part_tips {
-            tips.place_area(VIEW_TEXT, view);
-            tips.set_area(VIEW_TEXT, &self.view.hwnd().text());
-        }
-        if let Some(tips) = &self.part_tips {
-            // A hidden group's tips cover nothing.
-            let figures = layout
-                .memory
-                .map(|memory| memory.figures)
-                .unwrap_or_default();
-            for (area, rect) in (MEMORY..).zip(figures) {
-                tips.place_area(area, rect);
-            }
+        self.part_tips.place_area(VIEW_TEXT, view);
+        self.part_tips.set_area(VIEW_TEXT, &self.view.hwnd().text());
+        // A hidden group's tips cover nothing.
+        let figures = layout
+            .memory
+            .map(|memory| memory.figures)
+            .unwrap_or_default();
+        for (area, rect) in (MEMORY..).zip(figures) {
+            self.part_tips.place_area(area, rect);
         }
         let mut moves = Vec::new();
         if let Some(show) = self.show_details {
@@ -325,6 +307,10 @@ impl StatusBar {
         let queue: QueueCaptions = queue.unwrap_or_default();
         self.show_view(&view.join(" · "));
         let Some(layout) = layout else { return false };
+        let Some(transfer) = self.transfer else {
+            self.place(layout);
+            return self.place_activity(layout, &work, &activity, queue).1;
+        };
         let dpi = self.bar.hwnd().dpi();
         let gap = COMPACT_GAP.to_px(dpi);
         let minimum = work.iter().fold(Px(0), |width, (_, job)| {
@@ -342,38 +328,29 @@ impl StatusBar {
                 }
         }) + Dip(TRANSFER_MIN_WIDTH.0 * queue.entries() as i32).to_px(dpi)
             + Dip(COMPACT_GAP.0 * (work.len() as i32 + 2)).to_px(dpi);
-        self.work_width.set(minimum);
-        let layout = if self.transfer.is_some() {
-            self.show_window_end(layout, &right, memory)
-        } else {
-            self.place(layout);
-            *layout
-        };
+        let (layout, shown) = self.fit_right(&layout.reserve_middle(minimum), &right);
         let (transfer_rect, lost) = self.place_activity(&layout, &work, &activity, queue);
-        if let Some(transfer) = self.transfer {
-            self.split.set(
-                transfer_rect
-                    .filter(|_| !work.is_empty() || !activity.is_empty())
-                    .map(|rect| rect.x),
-            );
-            self.show_window_end(&layout, &right, memory);
-            match (queue.transfer, transfer_rect) {
-                (Some(caption), Some(rect)) => transfer.show(caption, rect),
-                _ => transfer.hide(),
-            }
-            if let Some(tips) = &self.part_tips {
-                tips.place_area(TRANSFER, transfer.entry().unwrap_or_default());
-                tips.set_area(
-                    TRANSFER,
-                    (queue.transfer).map_or("", |caption| caption.summary_tip.as_str()),
-                );
-                let places = self.warning_places.borrow();
-                for at in 0..WARNINGS {
-                    let tip = queue.warnings.get(at).map_or("", |one| one.tip.as_str());
-                    tips.place_area(WARNING + at, places.get(at).copied().unwrap_or_default());
-                    tips.set_area(WARNING + at, tip);
-                }
-            }
+        self.split.set(
+            transfer_rect
+                .filter(|_| !work.is_empty() || !activity.is_empty())
+                .map(|rect| rect.x),
+        );
+        self.show_window_end(&layout, &right, &shown, memory);
+        match (queue.transfer, transfer_rect) {
+            (Some(caption), Some(rect)) => transfer.show(caption, rect),
+            _ => transfer.hide(),
+        }
+        let tips = self.part_tips;
+        tips.place_area(TRANSFER, transfer.entry().unwrap_or_default());
+        tips.set_area(
+            TRANSFER,
+            (queue.transfer).map_or("", |caption| caption.summary_tip.as_str()),
+        );
+        let places = self.warning_places.borrow();
+        for at in 0..WARNINGS {
+            let tip = queue.warnings.get(at).map_or("", |one| one.tip.as_str());
+            tips.place_area(WARNING + at, places.get(at).copied().unwrap_or_default());
+            tips.set_area(WARNING + at, tip);
         }
         lost
     }
@@ -492,12 +469,17 @@ impl StatusBar {
         }
         let placed = layout.place_entries(&all_widths, dpi);
         let mut lost = false;
-        for (id, control) in &self.work {
-            if let Some(index) = jobs.iter().position(|(shown, _)| shown == id) {
+        for (area, (id, control)) in (WORK_TEXT..).zip(&self.work) {
+            let tip = if let Some(index) = jobs.iter().position(|(shown, _)| shown == id) {
                 lost |= control.show(jobs[index].1, placed[index], layout, &meter, gap);
+                jobs[index].1.text.as_str()
             } else {
                 lost |= control.hide();
-            }
+                ""
+            };
+            let place = control.text_place().unwrap_or_default();
+            self.part_tips.place_area(area, place);
+            self.part_tips.set_area(area, tip);
         }
         let transfer_rect = (queue.transfer).and_then(|_| placed.get(jobs.len()).copied());
         let warning_rect =
@@ -540,33 +522,24 @@ impl StatusBar {
             area.x = area.x + width + gap;
             area.width = (area.width - width - gap).max(Px(0));
         }
-        if let Some(tips) = self.part_tips {
-            tips.place_area(ACTIVITY_TEXT, activity_rect);
-            let text = activity
-                .iter()
-                .map(|caption| format!("{} {}", caption.label, caption.value))
-                .collect::<Vec<_>>()
-                .join(" ");
-            tips.set_area(ACTIVITY_TEXT, &text);
-        }
+        self.part_tips.place_area(ACTIVITY_TEXT, activity_rect);
+        let text = activity
+            .iter()
+            .map(|caption| format!("{} {}", caption.label, caption.value))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.part_tips.set_area(ACTIVITY_TEXT, &text);
         (transfer_rect, lost)
     }
 
-    /// Makes a part of the main window's status bar for each item of
-    /// `right` that `layout` has room for, then for each memory figure
-    /// while they show, and shows them, each after its icon. A part keeps
-    /// the text and icon of the part that had its index before, so every
-    /// part after the middle group is shown again, or emptied.
-    ///
-    /// The files total shows without its size where it does not fit whole.
-    /// While that happens, or a total after it is left out, its tooltip
-    /// shows both totals whole.
-    fn show_window_end(
+    /// Fits the main window's groups to the left group's text and to
+    /// `right`. Returns the layout, and the form and width of each item of
+    /// `right` that it has room for.
+    fn fit_right(
         &self,
         layout: &StatusLayout,
         right: &[ValuePart],
-        memory: Option<&MemoryCaptions>,
-    ) -> StatusLayout {
+    ) -> (StatusLayout, Vec<(TextForm, Px)>) {
         // The totals read as one sentence, "… and 12 folders", only while no
         // divider stands between them.
         let joined = self.bar.hides_borders();
@@ -598,24 +571,36 @@ impl StatusBar {
             self.view_held.set(held);
             width
         };
-        let dpi = self.bar.hwnd().dpi();
         let width = self.bar.hwnd().client_size().width;
         let wanted = widths.iter().fold(Px(0), |sum, width| sum + width.whole);
-        let layout = layout
-            .reserve_middle(self.work_width.get())
-            .fit_groups(view, wanted, width, dpi);
-        let forms = layout.right_parts_shown(&widths);
-        let shown = forms.len();
-        let shown_widths: Vec<Px> = (widths.iter().zip(&forms))
-            .map(|(width, form)| width.of(*form))
+        let layout = layout.fit_groups(view, wanted, width);
+        let shown: Vec<(TextForm, Px)> = (widths.iter().zip(layout.right_parts_shown(&widths)))
+            .map(|(width, form)| (form, width.of(form)))
             .collect();
-        let layout = layout.fit_groups(
-            view,
-            shown_widths.iter().fold(Px(0), |sum, width| sum + *width),
-            width,
-            dpi,
-        );
-        let mut part_widths = layout.part_widths(&shown_widths);
+        let needed = shown.iter().fold(Px(0), |sum, (_, width)| sum + *width);
+        (layout.fit_groups(view, needed, width), shown)
+    }
+
+    /// Makes a part of the main window's status bar for each item of
+    /// `right` that `forms` gives a form and width, then for each memory
+    /// figure while they show, and shows them, each after its icon. A part
+    /// keeps the text and icon of the part that had its index before, so
+    /// every part after the middle group is shown again, or emptied.
+    ///
+    /// The files total shows without its size where it does not fit whole.
+    /// While that happens, or a total after it is left out, its tooltip
+    /// shows both totals whole.
+    fn show_window_end(
+        &self,
+        layout: &StatusLayout,
+        right: &[ValuePart],
+        forms: &[(TextForm, Px)],
+        memory: Option<&MemoryCaptions>,
+    ) {
+        let joined = self.bar.hides_borders();
+        let shown = forms.len();
+        let widths: Vec<Px> = forms.iter().map(|(_, width)| *width).collect();
+        let mut part_widths = layout.part_widths(&widths);
         let right_group = self.right_group();
         if let Some(start) = self.split.get() {
             let before = (start - layout.middle.x)
@@ -632,14 +617,14 @@ impl StatusBar {
             self.bar.set_tip(JOB_GROUP + 1, "");
         }
         let memory = memory.filter(|_| layout.memory.is_some());
-        if let (Some(tips), Some(memory)) = (&self.part_tips, memory) {
+        if let Some(memory) = memory {
             for (area, figure) in (MEMORY..).zip(&memory.figures) {
-                tips.set_area(area, &figure.tip);
+                self.part_tips.set_area(area, &figure.tip);
             }
         }
         let figures = memory.map(|memory| &memory.figures);
         // The text of a right part is the one its form says.
-        let right_items = (right.iter().zip(&forms)).map(|(item, form)| {
+        let right_items = (right.iter().zip(forms)).map(|(item, (form, _))| {
             let text = match (&item.narrow, form) {
                 (Some(narrow), TextForm::Short) => narrow.text.as_str(),
                 _ => item.text.as_str(),
@@ -692,23 +677,20 @@ impl StatusBar {
                 });
             self.bar.set_icon(part, glyph, severity_color(severity));
         }
-        self.show_files_tip(right, &forms);
-        self.place_controls(&layout);
-        layout
+        self.show_files_tip(right, forms);
+        self.place_controls(layout);
     }
 
     /// Gives the files total's part the tooltip of both totals while its
     /// text is shortened or a total after it is left out, and no tooltip
     /// otherwise.
-    fn show_files_tip(&self, right: &[ValuePart], forms: &[TextForm]) {
-        let Some(tips) = &self.part_tips else {
-            return;
-        };
+    fn show_files_tip(&self, right: &[ValuePart], forms: &[(TextForm, Px)]) {
+        let tips = self.part_tips;
         let tip = (right[..forms.len()].iter())
             .position(|item| item.narrow.is_some())
             .and_then(|index| {
                 let narrow = right[index].narrow.as_ref()?;
-                let cut = forms[index] == TextForm::Short || forms.len() < right.len();
+                let cut = forms[index].0 == TextForm::Short || forms.len() < right.len();
                 cut.then_some((index, narrow.tip.as_str()))
             });
         match tip {

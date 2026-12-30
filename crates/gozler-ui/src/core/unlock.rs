@@ -3,8 +3,8 @@
 //! to. `app::work::unlock` finds the programs, and carries out what this
 //! decides.
 
-use super::captions::{Guard, Question, QuestionBody};
-use super::file_operations::retries::Retrial;
+use super::captions::{BoxButton, Guard, Question, QuestionBody};
+use super::file_operations::{retries::Retrial, text_of};
 use super::glyph::{Cell, Glyph, Icon, Tone};
 use super::model::Column;
 use super::text::{Numbers, Strings, name_of, path_part, without_access_key};
@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const ACCESS_DENIED: u32 = 5;
+pub(crate) const ACCESS_DENIED: u32 = 5;
 const SHARING_VIOLATION: u32 = 32;
 const LOCK_VIOLATION: u32 = 33;
 const USER_MAPPED_FILE: u32 = 1224;
@@ -392,6 +392,12 @@ impl Holder {
         }
     }
 
+    /// What the person chose with Change, while the program can still let go
+    /// that way.
+    fn chosen(&self) -> Option<Way> {
+        self.way.filter(|way| self.ways().contains(way))
+    }
+
     /// The way that disturbs the program and its work least.
     fn gentlest(&self, deleting: bool) -> Option<Way> {
         let ways = self.ways();
@@ -547,10 +553,14 @@ impl Proposal {
                     // some of that was ticked.
                     let leaves =
                         !program.kind.can_free() || holder.holds_any() && !holder.takes_any();
+                    // A program that the person keeps running does not end
+                    // for a file that only its end frees.
+                    let unlocks = holder.is_partly_taken() || holder.chosen() == Some(Way::Unlock);
                     let program = in_order(program);
                     holder.holds = (program.locks.iter())
                         .map(|lock| {
-                            if leaves || left.contains(&lock.path) {
+                            let stays = unlocks && !lock.usage.can_unlock();
+                            if leaves || stays || left.contains(&lock.path) {
                                 Hold::Leave
                             } else {
                                 Hold::Take
@@ -668,7 +678,7 @@ impl Proposal {
         if holder.is_partly_taken() {
             return Some(Way::Unlock);
         }
-        (holder.way).or_else(|| holder.gentlest(self.deletes()))
+        (holder.chosen()).or_else(|| holder.gentlest(self.deletes()))
     }
 
     /// The choices of Change for the program in `row`, each with its
@@ -918,10 +928,9 @@ impl Proposal {
             instruction,
             body: QuestionBody::Text(body),
             footer: None,
-            confirm: words.text(confirm),
-            cancel: words.text("button.cancel"),
+            confirm: BoxButton::new(words.strings, confirm),
+            cancel: BoxButton::new(words.strings, "button.cancel"),
             guard: Guard::Warning,
-            elevates: false,
         })
     }
 
@@ -1003,10 +1012,6 @@ fn in_order(mut program: Program) -> Program {
         )
     });
     program
-}
-
-fn text_of(path: &Path) -> String {
-    path.to_string_lossy().into_owned()
 }
 
 fn file_name(path: &Path) -> String {

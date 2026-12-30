@@ -5,10 +5,10 @@
 //! window rule 1). Each page is a child dialog of its own template, whose
 //! controls this dialog's procedure handles.
 
-use super::dialogs::ServiceReport;
+use super::dialogs::{ServiceReport, point_at};
 use super::include::{Elevated, NotSaved};
 use super::indexed_folders::IndexedFolders;
-use super::main_window::{MainWindow, PreparedShortcuts};
+use super::main_window::{MainWindow, PreparedShortcuts, ShortcutFailure};
 use super::status_bar::{Entry as StatusEntry, Slot as StatusSlot, StatusBar};
 use crate::core::captions::{
     self, Answer, ButtonIcon, CONDITION_ICONS, DialogCaptions, DialogItem, JobCaption, JobProgress,
@@ -21,9 +21,9 @@ use crate::core::file_operations::policy_names;
 use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::ids::{ControlId, DialogId};
-use crate::core::include::AfterOk;
+use crate::core::include::{AfterOk, connected_drives};
 use crate::core::layout::{Px, Rect, StatusLayout, StatusWidths, icon};
-use crate::core::model::Model;
+use crate::core::model::{IncludeCount, Model};
 use crate::core::open::{browse_command, browse_compare_command};
 use crate::core::results::Fix;
 use crate::core::settings::{
@@ -1015,7 +1015,9 @@ impl<'a> SettingsDialog<'a> {
             return AfterOk::NotCounted;
         }
         match self.main.settings.included_count(self.main) {
-            Some(Ok(entries)) => {
+            IncludeCount::Waiting | IncludeCount::Asked(_) => AfterOk::Counting,
+            IncludeCount::Cancelled => AfterOk::Cancelled,
+            IncludeCount::Arrived(Ok(entries)) => {
                 let volumes = self.main.settings.connected_volumes(self.main);
                 let volumes: Vec<&str> = volumes.iter().map(String::as_str).collect();
                 AfterOk::Counted {
@@ -1023,8 +1025,7 @@ impl<'a> SettingsDialog<'a> {
                     adds: edited.adds_to(&applied, &volumes),
                 }
             }
-            Some(Err(failure)) => AfterOk::Failed(failure),
-            None => AfterOk::Counting,
+            IncludeCount::Arrived(Err(failure)) => AfterOk::Failed(failure),
         }
     }
 
@@ -1148,13 +1149,22 @@ impl<'a> SettingsDialog<'a> {
         after: AfterSave,
         since: Option<Instant>,
     ) -> bool {
-        let Some(service) = service else {
+        let Some(mut service) = service else {
             return false;
         };
+        // The dialog can open before Windows gave the drives' labels, so the
+        // saved names take them now. A drive that appeared since gets no
+        // choice here, because the draft would then differ from what is saved.
+        service.include = service.include.map(|include| {
+            let shown = self.main.settings.include_drives(self.main, &include);
+            let mut drives = connected_drives(&shown);
+            drives.retain(|(volume, _)| include.drive(volume).is_some());
+            include.with_drives(&drives)
+        });
         self.await_step(Awaited::Service(service.clone(), after), since);
         self.main
             .settings
-            .run_as_administrator(self.main, self.window, Elevated::Save(service));
+            .run_as_administrator(self.main, Elevated::Save(service));
         true
     }
 
@@ -1315,7 +1325,7 @@ impl<'a> SettingsDialog<'a> {
         self.await_step(Awaited::Rebuild, None);
         self.main
             .settings
-            .run_as_administrator(self.main, self.window, Elevated::Rebuild);
+            .run_as_administrator(self.main, Elevated::Rebuild);
         self.update_apply(dialog);
     }
 
@@ -1407,13 +1417,7 @@ impl<'a> SettingsDialog<'a> {
                 }
             }
             Err(error) => {
-                let message = error.message(&self.strings, false);
-                self.refuse(
-                    dialog,
-                    SettingsPage::Keyboard,
-                    shortcut_control(error.mode()),
-                    &message,
-                );
+                self.refuse_shortcut(dialog, &error);
                 self.update_apply(dialog);
             }
         }
@@ -1519,7 +1523,7 @@ impl<'a> SettingsDialog<'a> {
         self.commands.replace(rows);
         if let Some(list) = self.command_list() {
             match shown {
-                Some(shown) => self.filling(|| list.update_rows(&shown, &cells)),
+                Some(shown) => self.filling(|| list.change_rows(&shown, &cells)),
                 None => self.filling(|| list.set_rows(&cells, index)),
             }
         }
@@ -1613,6 +1617,14 @@ impl<'a> SettingsDialog<'a> {
             (ControlId::KeyboardRemove, key),
         ] {
             if let Some(button) = self.control(SettingsPage::Keyboard, control) {
+                // Remove takes a command's last shortcut away; Add… is what
+                // the person does next.
+                if !enabled && Hwnd::focused() == Some(button) {
+                    match self.control(SettingsPage::Keyboard, ControlId::KeyboardAdd) {
+                        Some(add) if command => add.focus(),
+                        _ => focus_off(button.parent().parent(), button),
+                    }
+                }
                 button.set_enabled(enabled);
             }
         }
@@ -1742,10 +1754,11 @@ impl<'a> SettingsDialog<'a> {
         };
         let slow = self.save_slow();
         if let Some(apply) = dialog::item(dialog, ControlId::SettingsApply.id()) {
-            if slow {
+            let enabled = changed && !slow;
+            if !enabled {
                 focus_off(dialog, apply);
             }
-            apply.set_enabled(changed && !slow);
+            apply.set_enabled(enabled);
         }
         for button in [
             DialogItem::Ok.id(),
@@ -2454,17 +2467,12 @@ impl<'a> SettingsDialog<'a> {
         let Some(text) = self.main.service_report() else {
             return;
         };
-        let captions = DialogCaptions::new(DialogId::ServiceReport, &self.strings);
-        let _ = dialog::run_modal(
-            dialog,
-            DialogId::ServiceReport,
-            &captions,
-            &ServiceReport {
-                text,
-                main: self.main,
-                window: self.window,
-            },
-        );
+        let report = ServiceReport {
+            text,
+            main: self.main,
+            window: self.window,
+        };
+        (self.main).open_dialog(dialog, DialogId::ServiceReport, &report);
         // The service may have stopped while the report was open, which
         // disabled Report, and Windows gives the focus back to it.
         if let Some(report) = self.control(SettingsPage::Service, ControlId::ServiceReport)
@@ -2485,11 +2493,18 @@ impl<'a> SettingsDialog<'a> {
         }
         self.show_page(dialog, Some(page));
         if let Some(control) = self.control(page, control) {
-            control.focus();
-            if let Some(balloon) = self.balloon.get() {
-                balloon.show(control, text);
-            }
+            point_at(&self.balloon, control, text);
         }
+    }
+
+    /// Says at its box why a Show shortcut was refused.
+    fn refuse_shortcut(&self, dialog: Hwnd, error: &ShortcutFailure) {
+        self.refuse(
+            dialog,
+            SettingsPage::Keyboard,
+            shortcut_control(error.mode()),
+            &error.message(&self.strings, false),
+        );
     }
 
     /// Gives the edited values to the main window, and answers whether they
@@ -2543,13 +2558,7 @@ impl<'a> SettingsDialog<'a> {
             &last.choices,
         ) {
             Err(error) => {
-                let message = error.message(&self.strings, false);
-                self.refuse(
-                    dialog,
-                    SettingsPage::Keyboard,
-                    shortcut_control(error.mode()),
-                    &message,
-                );
+                self.refuse_shortcut(dialog, &error);
                 return false;
             }
             Ok(registration) => registration,
@@ -2572,13 +2581,7 @@ impl<'a> SettingsDialog<'a> {
                     return false;
                 }
                 Some(Err(error)) => {
-                    let message = error.message(&self.strings, false);
-                    self.refuse(
-                        dialog,
-                        SettingsPage::Keyboard,
-                        shortcut_control(error.mode()),
-                        &message,
-                    );
+                    self.refuse_shortcut(dialog, &error);
                     return false;
                 }
                 Some(Ok(())) => {}
@@ -3216,20 +3219,7 @@ impl DialogProc for SettingsDialog<'_> {
                 self.main.settings.find_total_commander(self.main);
                 true
             }
-            DialogMessage::Focus { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => return false,
+            _ => return false,
         };
         if handled {
             if let Some(balloon) = self.balloon.get() {
@@ -3367,17 +3357,12 @@ impl<'a> CommandShortcut<'a> {
     /// OK stays disabled while no key is pressed.
     fn update_ok(dialog: Hwnd) {
         let empty = Self::hotkey(dialog).is_none_or(|h| h.value() == HotkeyValue::Empty);
-        if let Some(ok) = dialog::item(dialog, DialogItem::Ok.id()) {
-            ok.set_enabled(!empty);
-        }
+        dialog::set_ok_enabled(dialog, !empty);
     }
 
     fn refuse(&self, dialog: Hwnd, text: &str) {
         if let Some(hotkey) = Self::hotkey(dialog) {
-            hotkey.hwnd().focus();
-            if let Some(balloon) = self.balloon.get() {
-                balloon.show(hotkey.hwnd(), text);
-            }
+            point_at(&self.balloon, hotkey.hwnd(), text);
         }
     }
 }
@@ -3441,23 +3426,7 @@ impl DialogProc for CommandShortcut<'_> {
                 }
                 true
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 }

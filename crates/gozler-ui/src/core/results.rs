@@ -1396,8 +1396,8 @@ impl ShownRows {
             return;
         }
         for part in typed_parts(&self.ask.search.query, &parts) {
-            let is_want = part == "--writes"
-                || serde_json::from_value::<Want>(serde_json::Value::String(part.clone())).is_ok();
+            let is_want =
+                serde_json::from_value::<Want>(serde_json::Value::String(part.clone())).is_ok();
             if !is_want && !self.skipped.contains(&part) {
                 self.skipped.push(part);
             }

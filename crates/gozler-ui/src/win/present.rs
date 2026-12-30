@@ -16,7 +16,7 @@
 //! `ui-frames.log` through the watchdog's thread ([`log_frames`]), so the
 //! window's thread never writes the file. A release build never calls it.
 
-use super::window::DEFERRED;
+use super::wake::{DEFERRED, PRESENT};
 use super::{Hwnd, from_rect};
 use crate::core::layout::{Dpi, Px};
 use crate::core::present::{Call, Cause, Cover, Frame, Marked, Start, Updates};
@@ -138,10 +138,6 @@ pub(crate) enum Repaint {
     Erased,
 }
 
-/// The message the presenter posts to the main window when an update
-/// leaves marks unpainted; the update it opens paints them ([`finish`]).
-pub(crate) const PRESENT: u32 = super::wake::WAKE + 11;
-
 /// Names the main window, whose marked windows the presenter publishes,
 /// and makes its cover.
 pub(crate) fn set_main_window(main: Hwnd) {
@@ -189,9 +185,9 @@ fn create_cover(main: Hwnd) -> Option<Hwnd> {
     set_flag(cover, DWMWA_TRANSITIONS_FORCEDISABLED, true)?;
     set_flag(cover, DWMWA_CLOAK, true)?;
     // Windows 11 rounds a popup's corners and then draws a border and a
-    // shadow around it. The cover's top edge lies just under the menu bar,
-    // so they showed as a line there each time the cover went up. The
-    // cover's region rounds its bottom corners instead ([`shape_cover`]).
+    // shadow around it, which would show at the cover's edges each time it
+    // goes up. The cover's region rounds its bottom corners instead
+    // ([`shape_cover`]).
     // Windows 10 knows no such attribute, and draws neither.
     let square = DWMWCP_DONOTROUND;
     // SAFETY: the value is the attribute's enum and outlives the call.
@@ -1010,11 +1006,11 @@ fn hide_cover(cover: Hwnd) {
     send_image(cover, None);
 }
 
-/// Gives `cover` the bitmap `image`, or none, and returns the one it showed.
-fn send_image(cover: Hwnd, image: Option<HBITMAP>) -> Option<HBITMAP> {
+/// Gives `cover` the bitmap `image`, or none.
+fn send_image(cover: Hwnd, image: Option<HBITMAP>) {
     let image = image.map_or(0, |image| image.0 as isize);
     // SAFETY: plain values; the control only shows the bitmap.
-    let previous = unsafe {
+    unsafe {
         SendMessageW(
             cover.0,
             STM_SETIMAGE,
@@ -1022,7 +1018,6 @@ fn send_image(cover: Hwnd, image: Option<HBITMAP>) -> Option<HBITMAP> {
             Some(LPARAM(image)),
         )
     };
-    (previous.0 != 0).then_some(HBITMAP(previous.0 as *mut _))
 }
 
 fn delete_bitmap(bitmap: HBITMAP) {

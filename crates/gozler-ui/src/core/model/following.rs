@@ -123,10 +123,7 @@ impl Model {
         for folder in decided {
             changed |= self.list_destination(folder);
         }
-        changed.then(|| Accepted {
-            touched: Areas::NONE,
-            effects: vec![Effect::NoteSavedState],
-        })
+        changed.then(Accepted::default)
     }
 
     pub(crate) fn can_receive_operations(&self) -> bool {
@@ -263,7 +260,11 @@ impl Model {
             if let Some(evidence) = evidence {
                 if let Some(shown) = self.list_mut(list) {
                     shown.accept_end(evidence, ended.as_ref().map(Arc::clone));
-                    self.refilter_selection(list);
+                    // A filtering selection shows no details, so progress alone
+                    // must not start one.
+                    if ended.is_some() {
+                        self.refilter_selection(list);
+                    }
                 } else {
                     let items = evidence.items();
                     self.retired.push(evidence, items);

@@ -54,8 +54,6 @@ pub(crate) enum Glyph {
     /// A thin cross: Cancel, Close, Exit, a hidden item on the Context menu
     /// page, and cancels a file operation.
     Cancel,
-    ChromeMaximize,
-    ChromeRestore,
     Switch,
     /// An arrow head pointing down: hides the inspector, which sits at the
     /// bottom.
@@ -91,8 +89,8 @@ pub(crate) enum Glyph {
     Edit,
     /// An eraser: every Clear, which empties its box, and Clear filters.
     EraseTool,
-    /// A cross in a circle: a service that does not run and a drive that
-    /// failed.
+    /// A cross in a circle: a service that does not run, a drive that failed,
+    /// and End task, which stands beside Cancel's thin cross.
     Error,
     /// An arrow leaving a box: Export results.
     Export,
@@ -163,7 +161,7 @@ pub(crate) enum Glyph {
     Redo,
     /// A circular arrow: Refresh.
     Refresh,
-    /// A minus: Remove, and Hide in the File operations window.
+    /// A minus: Remove.
     Remove,
     /// A text cursor in a box: Copy name.
     Rename,
@@ -185,7 +183,8 @@ pub(crate) enum Glyph {
     /// to change.
     Sync,
     TwoPage,
-    /// An arrow turning back: Reset and Reset all.
+    /// An arrow turning back: Reset and Reset all, Undo, and Don't save, which
+    /// drops the changes.
     Undo,
     /// A wide arrow pointing up: an item that shows only with Shift.
     UpArrowShiftKey,
@@ -209,15 +208,13 @@ pub(crate) enum Glyph {
 }
 
 impl Glyph {
-    pub(crate) const ALL: [Glyph; 76] = [
+    pub(crate) const ALL: [Glyph; 74] = [
         Glyph::Accept,
         Glyph::Add,
         Glyph::Back,
         Glyph::BackToWindow,
         Glyph::BulletedList,
         Glyph::Cancel,
-        Glyph::ChromeMaximize,
-        Glyph::ChromeRestore,
         Glyph::Switch,
         Glyph::ChevronDown,
         Glyph::ChevronRight,
@@ -297,8 +294,6 @@ impl Glyph {
             Glyph::BackToWindow => '\u{E73F}',
             Glyph::BulletedList => '\u{E8FD}',
             Glyph::Cancel => '\u{E711}',
-            Glyph::ChromeMaximize => '\u{E922}',
-            Glyph::ChromeRestore => '\u{E923}',
             Glyph::Switch => '\u{E8AB}',
             Glyph::TwoPage => '\u{E89A}',
             Glyph::ChevronDown => '\u{E70D}',

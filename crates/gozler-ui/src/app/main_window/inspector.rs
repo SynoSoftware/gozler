@@ -157,19 +157,15 @@ impl Inspector {
         if window.model.borrow().panes().page {
             return;
         }
-        let inspector = self;
-        inspector.heading.hwnd().set_text(&captions.heading);
-        for (index, (label, _)) in inspector.fields.iter().enumerate() {
+        self.heading.hwnd().set_text(&captions.heading);
+        for (index, (label, _)) in self.fields.iter().enumerate() {
             let label_text = captions
                 .fields
                 .get(index)
                 .map_or("", |(label, _)| label.as_str());
             label.hwnd().set_text(label_text);
         }
-        inspector
-            .note
-            .hwnd()
-            .set_text(captions.note().unwrap_or(""));
+        self.note.hwnd().set_text(captions.note().unwrap_or(""));
         let icon = match &captions.inspected {
             Inspected::One {
                 name, is_folder, ..
@@ -191,7 +187,7 @@ impl Inspector {
         self.show_age(window);
         self.fit_inspector(window);
         if icon_changed {
-            inspector.icon.show_file_icon(self.large_images.zip(icon));
+            self.icon.show_file_icon(self.large_images.zip(icon));
         }
     }
 
@@ -211,8 +207,7 @@ impl Inspector {
                 gozler_core::output::filetime::unix_ms_to_filetime(now),
             )
         });
-        let inspector = self;
-        inspector.age.hwnd().set_text(age.as_deref().unwrap_or(""));
+        self.age.hwnd().set_text(age.as_deref().unwrap_or(""));
     }
 
     /// Fits the inspector's texts to their lines in the shown layout
@@ -245,12 +240,10 @@ impl Inspector {
         window: &MainWindow,
         placed: &InspectorLayout,
     ) -> InspectorFit {
-        let created = window.created();
-        let inspector = &created.controls.inspector;
         let shown = InspectorCaptions::new(&window.model.borrow(), &*window.numbers.borrow());
         // The copy icons copy one entry's name and folder.
         let one_entry = matches!(shown.inspected, Inspected::One { .. });
-        let fonts = created.fonts.borrow();
+        let fonts = window.created().fonts.borrow();
         let meter = TextMeter::new(&fonts.ui);
         let focused = Hwnd::focused();
         let mut moves = Vec::new();
@@ -259,12 +252,11 @@ impl Inspector {
             let width = TextMeter::new(&fonts.heading).plain_width(&shown.heading);
             let (text, icon) = placed.copy_beside(heading, width);
             heading = text;
-            moves.push((inspector.copy_name.hwnd(), icon));
+            moves.push((self.copy_name.hwnd(), icon));
         }
-        moves.push((inspector.heading.hwnd(), heading));
+        moves.push((self.heading.hwnd(), heading));
         let mut texts: Vec<(Edit, String)> = Vec::new();
-        for (index, ((_, line), &(_, value))) in
-            placed.fields.iter().zip(&inspector.fields).enumerate()
+        for (index, ((_, line), &(_, value))) in placed.fields.iter().zip(&self.fields).enumerate()
         {
             let text = shown.fields.get(index).map_or("", |(_, v)| v.as_str());
             let margins = value.margins();
@@ -272,16 +264,16 @@ impl Inspector {
             if index == 0 && one_entry {
                 let (fitted, icon) = placed.copy_beside(rect, meter.plain_width(text) + margins);
                 rect = fitted;
-                moves.push((inspector.copy_folder.hwnd(), icon));
+                moves.push((self.copy_folder.hwnd(), icon));
             } else if index == MODIFIED_ROW && shown.modified().is_some() {
                 let (fitted, age) = placed.age_beside(
                     rect,
                     meter.plain_width(text) + margins,
                     meter.plain_width(" "),
-                    meter.plain_width(&inspector.age.hwnd().text()),
+                    meter.plain_width(&self.age.hwnd().text()),
                 );
                 rect = fitted;
-                moves.push((inspector.age.hwnd(), age));
+                moves.push((self.age.hwnd(), age));
             }
             moves.push((value.hwnd(), rect));
             let room = rect.width - margins;
@@ -355,15 +347,13 @@ impl Inspector {
     /// The inspector's button that `event` says the person
     /// clicked, with what it runs.
     fn command_button_clicked(&self, event: super::ControlEvent) -> Option<CommandButton> {
-        let inspector = self;
-        let text = inspector
+        let text = self
             .text_buttons()
             .into_iter()
             .find(|(_, control)| control.clicked(event))
             .map(|(button, _)| button);
         let icon = || {
-            inspector
-                .icon_tools()
+            self.icon_tools()
                 .into_iter()
                 .find(|(button, toolbar)| toolbar.clicked(event) == Some(button.control.id()))
                 .map(|(button, _)| button)
@@ -395,18 +385,17 @@ impl Inspector {
 
 impl Inspector {
     pub(super) fn set_captions(&self, window: &MainWindow, captions: &super::WindowCaptions) {
-        let inspector = self;
         let [explore, open_file_location, open] = &captions.inspector_buttons;
         for (button, caption) in [
-            (inspector.buttons[0], explore),
-            (inspector.buttons[1], open_file_location),
-            (inspector.buttons[2], open),
-            (inspector.copy_path, &captions.copy_path),
+            (self.buttons[0], explore),
+            (self.buttons[1], open_file_location),
+            (self.buttons[2], open),
+            (self.copy_path, &captions.copy_path),
         ] {
             button.hwnd().set_text(&caption.caption);
-            inspector.tips.set(button.hwnd(), &caption.tip);
+            self.tips.set(button.hwnd(), &caption.tip);
         }
-        for ((button, toolbar), caption) in inspector.icon_tools().into_iter().zip([
+        for ((button, toolbar), caption) in self.icon_tools().into_iter().zip([
             &captions.copy_name,
             &captions.copy_folder,
             &captions.hide_details,
@@ -421,12 +410,7 @@ impl Inspector {
     pub(super) fn refresh_commands(&self, window: &MainWindow) {
         let (buttons, icons) = {
             let model = window.model.borrow();
-            let state = super::State {
-                model: &model,
-                operations_ready: window.file_operations.get().is_some(),
-                focus: super::Focus::Other,
-                list: model.active_list(),
-            };
+            let state = window.state(&model, super::Focus::Other, model.active_list());
             (
                 self.text_buttons()
                     .map(|(button, control)| (control, (button.command.row().enabled)(&state))),

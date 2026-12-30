@@ -18,7 +18,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::sync::Arc;
 
 /// A shipped language: its tag, its names and its embedded catalogue.
@@ -437,6 +437,13 @@ pub(crate) fn bytes(strings: &Strings, numbers: &dyn Numbers, n: u64) -> String 
         UNITS[unit],
         &[&numbers.decimal(kept as f64 / scale as f64, digits)],
     )
+}
+
+/// Byte counts among which one has the widest text that [`bytes`] gives in the
+/// `units`, where 1 is KB. Which one it is depends on the font and the
+/// language, so each unit has three digits with two, one and no decimals.
+pub(crate) fn widest_sizes(units: RangeInclusive<i32>) -> impl Iterator<Item = u64> {
+    units.flat_map(|unit| [9.99, 99.9, 999.0].map(|value| (value * 1024f64.powi(unit)) as u64))
 }
 
 /// The bytes of a full path that the Name or Path cell shows, `None` for

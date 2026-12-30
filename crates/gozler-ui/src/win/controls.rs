@@ -40,15 +40,15 @@ use windows::Win32::UI::Controls::{
     ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES,
     ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
     LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT,
-    LVIR_BOUNDS, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM,
-    LVM_ENSUREVISIBLE, LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMRECT,
-    LVM_GETITEMTEXTW, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW,
-    LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
-    LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP,
-    LVS_EX_LABELTIP, LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS,
-    LVS_SINGLESEL, LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32,
-    PBS_MARQUEE, PROGRESS_CLASSW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS,
-    TTF_TRACK, TTM_ADDTOOLW, TTM_GETTEXTW, TTM_GETTOOLINFOW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH,
+    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE,
+    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM,
+    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
+    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP,
+    LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
+    LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,
+    PROGRESS_CLASSW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK,
+    TTM_ADDTOOLW, TTM_GETTEXTW, TTM_GETTOOLINFOW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH,
     TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX,
     TTTOOLINFOW, UDM_SETRANGE32, WC_LISTVIEWW,
 };
@@ -191,6 +191,22 @@ fn item_text(list: Hwnd, length: u32, text: u32, index: usize) -> String {
     // SAFETY: the buffer holds the item's text and its NUL.
     let copied = unsafe { send_pointer(list, text, index, buffer.as_mut_ptr()) };
     String::from_utf16_lossy(&buffer[..copied.clamp(0, length as isize) as usize])
+}
+
+fn same_texts<S: AsRef<str>>(shown: &[String], items: &[S]) -> bool {
+    (shown.iter().map(String::as_str)).eq(items.iter().map(AsRef::as_ref))
+}
+
+/// Replaces a list's items with `items`, by the list's reset and add
+/// messages, such as `CB_RESETCONTENT` and `CB_ADDSTRING`.
+fn fill_items<S: AsRef<str>>(list: Hwnd, reset: u32, add: u32, items: &[S]) {
+    send(list, reset, 0, 0);
+    for item in items {
+        let item = wide(item.as_ref());
+        // SAFETY: `item` is a NUL-terminated string that outlives the call;
+        // the list keeps its own copy.
+        unsafe { send_pointer(list, add, 0, item.as_ptr()) };
+    }
 }
 
 /// A text box: the search box, or an inspector value.
@@ -449,7 +465,6 @@ impl Label {
     /// A line as [`Label::create_line`] makes, against its right edge, such
     /// as a count that ends under the end of a bar.
     pub(crate) fn create_right_line(parent: Hwnd, id: u16) -> windows::core::Result<Label> {
-        const SS_RIGHT: u32 = 0x2;
         child(
             parent,
             w!("STATIC"),
@@ -463,7 +478,6 @@ impl Label {
     /// A path centred in its height against its right edge that loses its
     /// middle when it is too long, so the drive and the last folder stay.
     pub(crate) fn create_right_path(parent: Hwnd, id: u16) -> windows::core::Result<Label> {
-        const SS_RIGHT: u32 = 0x2;
         const SS_PATHELLIPSIS: u32 = 0x8000;
         child(
             parent,
@@ -504,7 +518,6 @@ impl Label {
 
     /// A line as [`Label::create_heading`] makes, against its right edge.
     pub(crate) fn create_right_heading(parent: Hwnd, id: u16) -> windows::core::Result<Label> {
-        const SS_RIGHT: u32 = 0x2;
         child(
             parent,
             w!("STATIC"),
@@ -534,6 +547,7 @@ impl Divider {
 
 /// The static control styles, which the windows crate has only in a feature
 /// for system services.
+const SS_RIGHT: u32 = 0x2;
 const SS_NOPREFIX: u32 = 0x80;
 const SS_ENDELLIPSIS: u32 = 0x4000;
 const SS_CENTERIMAGE: u32 = 0x200;
@@ -941,18 +955,8 @@ impl DropDownList {
     /// reacts to it; unchanged items keep an open list open.
     pub(crate) fn set_items<S: AsRef<str>>(self, items: &[S], selected: usize) {
         let shown = item_texts(self.0, CB_GETCOUNT, CB_GETLBTEXTLEN, CB_GETLBTEXT);
-        if !shown
-            .iter()
-            .map(String::as_str)
-            .eq(items.iter().map(AsRef::as_ref))
-        {
-            send(self.0, CB_RESETCONTENT, 0, 0);
-            for item in items {
-                let item = wide(item.as_ref());
-                // SAFETY: `item` is a NUL-terminated string that outlives
-                // the call; the list keeps its own copy.
-                unsafe { send_pointer(self.0, CB_ADDSTRING, 0, item.as_ptr()) };
-            }
+        if !same_texts(&shown, items) {
+            fill_items(self.0, CB_RESETCONTENT, CB_ADDSTRING, items);
         }
         self.select(selected);
     }
@@ -1096,21 +1100,11 @@ impl ComboBox {
     /// the box.
     pub(crate) fn set_items<S: AsRef<str>>(self, items: &[S]) {
         let shown = item_texts(self.0, CB_GETCOUNT, CB_GETLBTEXTLEN, CB_GETLBTEXT);
-        if shown
-            .iter()
-            .map(String::as_str)
-            .eq(items.iter().map(AsRef::as_ref))
-        {
+        if same_texts(&shown, items) {
             return;
         }
         let text = self.0.text();
-        send(self.0, CB_RESETCONTENT, 0, 0);
-        for item in items {
-            let item = wide(item.as_ref());
-            // SAFETY: `item` is a NUL-terminated string that outlives the
-            // call; the list keeps its own copy.
-            unsafe { send_pointer(self.0, CB_ADDSTRING, 0, item.as_ptr()) };
-        }
+        fill_items(self.0, CB_RESETCONTENT, CB_ADDSTRING, items);
         self.0.set_text(&text);
     }
 
@@ -1259,18 +1253,8 @@ impl ListBox {
     /// so a list that does not change keeps its scroll position.
     pub(crate) fn set_items<S: AsRef<str>>(self, items: &[S], selected: usize) {
         let shown = item_texts(self.0, LB_GETCOUNT, LB_GETTEXTLEN, LB_GETTEXT);
-        if !shown
-            .iter()
-            .map(String::as_str)
-            .eq(items.iter().map(AsRef::as_ref))
-        {
-            send(self.0, LB_RESETCONTENT, 0, 0);
-            for item in items {
-                let item = wide(item.as_ref());
-                // SAFETY: `item` is a NUL-terminated string that outlives
-                // the call; the list keeps its own copy.
-                unsafe { send_pointer(self.0, LB_ADDSTRING, 0, item.as_ptr()) };
-            }
+        if !same_texts(&shown, items) {
+            fill_items(self.0, LB_RESETCONTENT, LB_ADDSTRING, items);
         }
         if self.selected() != Some(selected) {
             send(self.0, LB_SETCURSEL, selected, 0);
@@ -1459,12 +1443,7 @@ impl IconList {
     /// text, in the list's font and icons of now, as the layout sizes the
     /// list for them.
     pub(crate) fn row_size(self) -> Size {
-        let mut rect = RECT {
-            left: LVIR_BOUNDS as i32,
-            ..Default::default()
-        };
-        // SAFETY: `rect` is a local the call reads and fills in.
-        unsafe { send_pointer(self.0, LVM_GETITEMRECT, 0, &raw mut rect) };
+        let rect = ListView(self.0).row_rect(0).unwrap_or_default();
         let filled = send(self.0, LVM_GETCOLUMNWIDTH, 0, 0);
         send(self.0, LVM_SETCOLUMNWIDTH, 0, LVSCW_AUTOSIZE as isize);
         let widest = send(self.0, LVM_GETCOLUMNWIDTH, 0, 0);
@@ -1812,15 +1791,11 @@ impl CheckBox {
 
     /// Checks or clears the box, unless it already shows `checked`.
     pub(crate) fn set_checked(self, checked: bool) {
-        if self.is_checked() != checked {
-            super::present::mark_after(self.0, || {
-                send(self.0, BM_SETCHECK, usize::from(checked), 0)
-            });
-        }
+        set_checked(self.0, checked);
     }
 
     pub(crate) fn is_checked(self) -> bool {
-        send(self.0, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize
+        is_checked(self.0)
     }
 }
 
@@ -1856,16 +1831,25 @@ impl OptionButton {
     /// Turns the button on or off, unless it already is so. Windows lets the
     /// `Tab` key reach only the one that is on.
     pub(crate) fn set_checked(self, checked: bool) {
-        if self.is_checked() != checked {
-            super::present::mark_after(self.0, || {
-                send(self.0, BM_SETCHECK, usize::from(checked), 0)
-            });
-        }
+        set_checked(self.0, checked);
     }
 
     pub(crate) fn is_checked(self) -> bool {
-        send(self.0, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize
+        is_checked(self.0)
     }
+}
+
+/// Checks or clears `button`, unless it already shows `checked`.
+fn set_checked(button: Hwnd, checked: bool) {
+    if is_checked(button) != checked {
+        super::present::mark_after(button, || {
+            send(button, BM_SETCHECK, usize::from(checked), 0)
+        });
+    }
+}
+
+fn is_checked(button: Hwnd) -> bool {
+    send(button, BM_GETCHECK, 0, 0) == BST_CHECKED.0 as isize
 }
 
 /// A progress bar that shows that work runs, without saying how much of it
@@ -2133,24 +2117,6 @@ impl ReportList {
         }
     }
 
-    /// Changes the rows from `shown`, which the list holds, to `rows`. With
-    /// as many rows, or with `shown`'s rows first in `rows` by their first
-    /// cell, it sets only the cells that differ and adds the rows after
-    /// them, so the list redraws only those and its selection stays on the
-    /// same row; otherwise it replaces the rows as [`ReportList::set_rows`]
-    /// does.
-    pub(crate) fn update_rows<R: AsRef<[String]>>(self, shown: &[R], rows: &[R]) {
-        let kept = shown.len() == rows.len()
-            || (shown.len() < rows.len()
-                && (shown.iter().zip(rows))
-                    .all(|(old, new)| old.as_ref().first() == new.as_ref().first()));
-        if !kept {
-            self.set_rows(rows, None);
-            return;
-        }
-        self.change_rows(shown, rows);
-    }
-
     /// Changes the rows from `shown`, which the list holds, to `rows` in
     /// place, also when their number or order changes, and moves the
     /// selection to `selected`, the row that now shows what was selected.
@@ -2170,9 +2136,11 @@ impl ReportList {
         }
     }
 
-    /// Sets the cells of `rows` that differ from `shown`, and adds the rows
-    /// after them.
-    fn change_rows<R: AsRef<[String]>>(self, shown: &[R], rows: &[R]) {
+    /// Sets the cells of `rows` that differ from `shown`, which the list
+    /// holds, and adds the rows after them, so the list keeps its scroll and
+    /// its selection. The caller knows that the rows of `shown` are the first
+    /// of `rows`.
+    pub(crate) fn change_rows<R: AsRef<[String]>>(self, shown: &[R], rows: &[R]) {
         for (index, (old, new)) in shown.iter().zip(rows).enumerate() {
             for (column, (old, new)) in old.as_ref().iter().zip(new.as_ref()).enumerate() {
                 if old != new {

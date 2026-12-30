@@ -252,7 +252,7 @@ impl MainWindow {
             .as_ref()
             .is_some_and(|matching| matches!(matching.phase, MatchingPhase::Preparing { .. }));
         if !preparing
-            || !self.read_target_selection(self.list_control(list).hwnd().parent(), list)
+            || !self.read_target_selection(self.hwnd(), list)
             || self.model.borrow().panels().panel(side).rows_pending()
         {
             return;
@@ -428,7 +428,7 @@ impl MainWindow {
             deferred
         };
         if deferred {
-            self.wait_for_slow_selection(self.list_control(list).hwnd().parent());
+            self.wait_for_slow_selection(self.hwnd());
         }
     }
 
@@ -686,7 +686,7 @@ impl MainWindow {
             return None;
         }
         let control = self.list_control(list);
-        let hwnd = control.hwnd().parent();
+        let hwnd = self.hwnd();
         for _ in 0..2 {
             let count = control.count();
             let key = self.native_selection(list).borrow().capture.key(count);
@@ -752,7 +752,7 @@ impl MainWindow {
                         .capture
                         .known(count, RowSelection::new(positions, expected));
                     self.created().work.borrow_mut().lists.tell(list, input);
-                    self.accept_told_selections(control.hwnd().parent());
+                    self.accept_told_selections(self.hwnd());
                 }
                 return;
             }
@@ -791,14 +791,14 @@ impl MainWindow {
                     .read(key, read.chunks, read.items);
             if let Some(input) = input {
                 self.created().work.borrow_mut().lists.tell(list, input);
-                self.accept_told_selections(control.hwnd().parent());
+                self.accept_told_selections(self.hwnd());
             }
         } else if !finished && self.native_key(list) == key {
             self.native_selection(list).borrow_mut().reading = Some(read);
-            self.schedule_native_selection(control.hwnd().parent());
+            self.schedule_native_selection(self.hwnd());
         } else {
             self.retire_selection(read);
-            self.schedule_native_selection(control.hwnd().parent());
+            self.schedule_native_selection(self.hwnd());
         }
     }
 
@@ -1067,8 +1067,7 @@ impl MainWindow {
                 .panels_mut()
                 .native_selection_pending(side, true);
         }
-        let control = self.list_control(list);
-        self.schedule_native_selection(control.hwnd().parent());
+        self.schedule_native_selection(self.hwnd());
     }
 
     pub(super) fn apply_taken_deselections(&self, hwnd: Hwnd) {
@@ -1270,7 +1269,7 @@ impl MainWindow {
             native.update.is_some()
         };
         if pending && self.shutdown.borrow().is_none() {
-            self.schedule_native_selection(self.list_control(list).hwnd().parent());
+            self.schedule_native_selection(self.hwnd());
         }
     }
 
@@ -1280,7 +1279,9 @@ impl MainWindow {
             return;
         };
         let key = update.key;
-        let current = || self.native_key(list) == key && self.shutdown.borrow().is_none();
+        // Rows that arrive between two slices can change the list's count,
+        // and the writes go on: only another place or a seed replaces them.
+        let current = || key.same_list(self.native_key(list)) && self.shutdown.borrow().is_none();
         let control = self.list_control(list);
         let mut remaining = INLINE_ITEMS;
         if update.changes.is_none() {
@@ -1333,7 +1334,7 @@ impl MainWindow {
             return;
         }
         let focused = control.focused();
-        let hwnd = control.hwnd().parent();
+        let hwnd = self.hwnd();
         match (list, update.origin) {
             (List::Panel(side), Origin::Remap { .. }) if !update.superseded => {
                 self.model
@@ -1363,8 +1364,17 @@ impl MainWindow {
         let input = {
             let mut native = self.native_selection(list).borrow_mut();
             native.applying = false;
-            // A superseded capture is invalid, so the list is read again.
-            (!update.superseded).then(|| native.capture.known(count, update.selected.clone()))
+            if update.superseded {
+                // Its capture is invalid already, so the list is read again.
+                None
+            } else if native.capture.key(count) == key {
+                Some(native.capture.known(count, update.selected.clone()))
+            } else {
+                // The count changed during the writes, so the list can show
+                // another selection than the one written.
+                native.capture.invalidate();
+                None
+            }
         };
         if let List::Panel(side) = list {
             self.model

@@ -89,13 +89,15 @@ impl Work {
         }
     }
 
-    pub(in crate::app) fn mark(&mut self, list: List, input: Mark) {
-        let work = self
-            .slots
+    fn slot(&mut self, list: List) -> &mut Slot {
+        self.slots
             .iter_mut()
-            .find(|work| work.list == list)
-            .expect("each list has a work slot");
-        work.marking.replace(input);
+            .find(|slot| slot.list == list)
+            .expect("each list has a work slot")
+    }
+
+    pub(in crate::app) fn mark(&mut self, list: List, input: Mark) {
+        self.slot(list).marking.replace(input);
     }
 
     pub(in crate::app) fn take_marked(&mut self) -> Vec<(List, Marked)> {
@@ -116,24 +118,16 @@ impl Work {
     }
 
     pub(in crate::app) fn keep(&mut self, list: List, input: Keep) {
-        let task = self
-            .slots
-            .iter_mut()
-            .find(|work| work.list == list)
-            .expect("each list has a work slot");
-        task.keeping.replace(input);
-        let retired = task.keeping.take_retired();
+        let keeping = &mut self.slot(list).keeping;
+        keeping.replace(input);
+        let retired = keeping.take_retired();
         self.retired.append(retired);
     }
 
     pub(in crate::app) fn tell(&mut self, list: List, input: Telling) {
-        let work = self
-            .slots
-            .iter_mut()
-            .find(|work| work.list == list)
-            .expect("each list has a work slot");
-        work.telling.replace(input);
-        let retired = work.telling.take_retired();
+        let telling = &mut self.slot(list).telling;
+        telling.replace(input);
+        let retired = telling.take_retired();
         self.retired.append(retired);
     }
 
@@ -151,13 +145,9 @@ impl Work {
     }
 
     pub(in crate::app) fn filter(&mut self, list: List, input: Filter) {
-        let task = self
-            .slots
-            .iter_mut()
-            .find(|work| work.list == list)
-            .expect("each list has a work slot");
-        task.filtering.replace(input);
-        let retired = task.filtering.take_retired();
+        let filtering = &mut self.slot(list).filtering;
+        filtering.replace(input);
+        let retired = filtering.take_retired();
         self.retired.append(retired);
     }
 
@@ -212,13 +202,9 @@ impl Work {
     }
 
     pub(super) fn cancel_selection(&mut self, list: List) {
-        let work = self
-            .slots
-            .iter_mut()
-            .find(|work| work.list == list)
-            .expect("each list has a work slot");
-        work.telling.cancel();
-        work.filtering.cancel();
+        let slot = self.slot(list);
+        slot.telling.cancel();
+        slot.filtering.cancel();
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> bool {

@@ -18,12 +18,15 @@ const SERVICE_WAIT: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(100);
 const DOWNLOAD_PROGRESS: Duration = Duration::from_millis(250);
 const EVENTS: usize = 8;
+/// How long a run's folder is left alone ([`remove_old`]).
+const KEPT: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct Run {
     work: FixWork,
     folder: PathBuf,
     events: SyncSender<Event>,
     waker: OpenWaker,
+    closed: CancelToken,
 }
 
 struct Event(Option<FixEvent>);
@@ -44,6 +47,9 @@ pub(in crate::app) struct Fixes {
     events: Option<(Generation, Receiver<Event>)>,
     waker: OpenWaker,
     commands: bool,
+    /// Set when the window closes. Unlike the task's own token it leaves the
+    /// commands running, and ends only the wait for the service after them.
+    closed: CancelToken,
     retired: Retirement,
 }
 
@@ -54,6 +60,7 @@ impl Fixes {
             events: None,
             waker,
             commands: false,
+            closed: CancelToken::default(),
             retired: Retirement::default(),
         }
     }
@@ -74,6 +81,7 @@ impl Fixes {
             )),
             events: sender,
             waker: self.waker.clone(),
+            closed: self.closed.clone(),
         });
     }
 
@@ -141,6 +149,7 @@ impl Fixes {
     }
 
     pub(super) fn close(&mut self) -> impl FnOnce(&OffThread) + Send + 'static {
+        self.closed.cancel();
         let events = self.events.take();
         let task = self.task.take();
         let commands = self.commands;
@@ -178,7 +187,8 @@ fn run(input: Run, session: &win::shell::Session, _worker: &OffThread, cancel: &
     };
     match input.work {
         FixWork::Commands(lines) => {
-            run_commands(session, &lines, &input.folder, cancel, &|event| {
+            let unwatched = || cancel.is_cancelled() || input.closed.is_cancelled();
+            run_commands(session, &lines, &input.folder, &unwatched, &|event| {
                 report(FixEvent::Commands(event))
             })
         }
@@ -192,12 +202,13 @@ fn run(input: Run, session: &win::shell::Session, _worker: &OffThread, cancel: &
 }
 
 /// Hidden commands write Windows' reason to their private output file;
-/// `net start` gives the same exit code for unrelated failures.
+/// `net start` gives the same exit code for unrelated failures. The wait for
+/// the service after them ends once `unwatched` says that nobody waits for it.
 fn run_commands(
     session: &win::shell::Session,
     commands: &[String],
     folder: &Path,
-    stop: &CancelToken,
+    unwatched: &dyn Fn() -> bool,
     report: &dyn Fn(CommandEvent) -> bool,
 ) {
     if let Err(error) = std::fs::create_dir_all(folder) {
@@ -210,7 +221,8 @@ fn run_commands(
         .map(|command| format!("{command} >>\"{}\" 2>&1", said.display()))
         .collect::<Vec<_>>()
         .join(" && ");
-    run_watched(session, &format!("/c {parameters}"), &said, stop, report);
+    let parameters = format!("/c {parameters}");
+    run_watched(session, &parameters, &said, unwatched, report);
     let _ = std::fs::remove_file(&said);
     let _ = std::fs::remove_dir(folder);
 }
@@ -224,10 +236,12 @@ fn run_watched(
     session: &win::shell::Session,
     parameters: &str,
     said: &Path,
-    stop: &CancelToken,
+    unwatched: &dyn Fn() -> bool,
     report: &dyn Fn(CommandEvent) -> bool,
 ) -> bool {
-    let process = match session.start_as_administrator("cmd.exe", parameters) {
+    let started = win::shell::system_program("cmd.exe")
+        .and_then(|prompt| session.start_as_administrator(&prompt, parameters));
+    let process = match started {
         Ok(process) => process,
         Err(error) if win::shell::refused(&error) => {
             return report(CommandEvent::End(CommandResult::Refused));
@@ -258,7 +272,7 @@ fn run_watched(
     }
     let started = Instant::now();
     while started.elapsed() < SERVICE_WAIT {
-        if stop.is_cancelled() {
+        if unwatched() {
             return false;
         }
         std::thread::sleep(POLL);
@@ -352,6 +366,22 @@ fn download(setup: &Setup, folder: &Path, stop: &CancelToken, report: &dyn Fn(Se
     report(SetupEvent::Ready(path));
 }
 
+/// Deletes the folders of earlier runs beside `folder`, whose setups the
+/// person ran. A younger one can belong to another Gozler that downloads now.
+fn remove_old(folder: &Path) {
+    let runs = folder.parent().map(std::fs::read_dir);
+    for run in runs.into_iter().flatten().flatten().flatten() {
+        let age = (run.metadata().and_then(|metadata| metadata.modified()))
+            .ok()
+            .and_then(|modified| modified.elapsed().ok());
+        if run.file_name().to_string_lossy().starts_with("fix-")
+            && age.is_some_and(|age| age > KEPT)
+        {
+            let _ = std::fs::remove_dir_all(run.path());
+        }
+    }
+}
+
 /// Writes the setup to `path` in `folder`, reporting its bytes as they
 /// arrive. Returns whether every byte the release names arrived, and no
 /// more, or the error that kept the file from being written.
@@ -362,6 +392,7 @@ fn save(
     stop: &CancelToken,
     report: &dyn Fn(SetupEvent),
 ) -> io::Result<bool> {
+    remove_old(folder);
     std::fs::create_dir_all(folder)?;
     let mut file = BufWriter::new(File::create(path)?);
     let mut written = 0u64;

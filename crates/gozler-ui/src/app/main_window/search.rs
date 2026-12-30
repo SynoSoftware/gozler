@@ -65,12 +65,7 @@ impl Search {
     pub(super) fn refresh_commands(&self, window: &MainWindow) {
         let (enabled, matching, mode) = {
             let model = window.model.borrow();
-            let state = super::State {
-                model: &model,
-                operations_ready: window.file_operations.get().is_some(),
-                focus: super::Focus::Other,
-                list: model.active_list(),
-            };
+            let state = window.state(&model, super::Focus::Other, model.active_list());
             (
                 (CommandId::Match.row().enabled)(&state),
                 model.matching(),
@@ -125,7 +120,6 @@ impl Search {
     ) -> bool {
         let covered = window.model.borrow().panes().page;
         let message = message.filter(|_| !covered);
-        let controls = window.controls();
         let (text, buttons) = match message {
             Some(message) => (message.text.as_str(), message.buttons.as_slice()),
             None => ("", &[][..]),
@@ -133,8 +127,8 @@ impl Search {
         // Read first, because Windows takes the focus from a control it
         // disables.
         let focused = Hwnd::focused();
-        controls.search.message.hwnd().set_text(text);
-        for (index, button) in controls.search.message_buttons.iter().enumerate() {
+        self.message.hwnd().set_text(text);
+        for (index, button) in self.message_buttons.iter().enumerate() {
             let shown = buttons.get(index);
             button
                 .hwnd()
@@ -144,32 +138,30 @@ impl Search {
                 .hwnd()
                 .set_enabled(shown.is_none_or(|shown| shown.enabled));
             let tip = shown.and_then(|shown| shown.tooltip.as_deref());
-            controls
-                .search
-                .message_tips
+            self.message_tips
                 .set(button.hwnd(), tip.unwrap_or_default());
         }
         // A hidden message is placed when it shows again.
         if message.is_some()
             && let Some(list) = list
         {
-            let header = controls.search.list.header().screen_rect().height;
-            let shown: Vec<Hwnd> = (controls.search.message_buttons.iter())
+            let header = self.list.header().screen_rect().height;
+            let shown: Vec<Hwnd> = (self.message_buttons.iter())
                 .take(buttons.len())
                 .map(|button| button.hwnd())
                 .collect();
             moves.extend(window.message_moves(
                 list,
                 header,
-                controls.search.message.hwnd(),
+                self.message.hwnd(),
                 text,
                 &shown,
                 false,
             ));
         }
-        shown.push((controls.search.message.hwnd(), message.is_some()));
+        shown.push((self.message.hwnd(), message.is_some()));
         let mut focus_lost = false;
-        for (index, button) in controls.search.message_buttons.iter().enumerate() {
+        for (index, button) in self.message_buttons.iter().enumerate() {
             let usable = buttons.get(index).is_some_and(|shown| shown.enabled);
             focus_lost |= !usable && focused == Some(button.hwnd());
             shown.push((button.hwnd(), index < buttons.len()));

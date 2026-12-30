@@ -155,6 +155,7 @@ impl Work {
     /// a hung Explorer must not keep the process alive solely for this task.
     pub(crate) fn close(&mut self) -> impl FnOnce(&OffThread) + Send + 'static {
         let mut calls = std::mem::replace(&mut self.calls, task(self.waker.clone()));
+        calls.hurry();
         let idle = self.idle.take();
         self.dirty = false;
         self.desired.enabled = false;
@@ -172,8 +173,8 @@ fn task(waker: OpenWaker) -> Task<(Session, Update), Session> {
     Task::new(
         waker,
         Replacement::Finish,
-        |(mut session, update): (Session, Update), worker, _| {
-            session.update(update, worker);
+        |(mut session, update): (Session, Update), worker, cancel| {
+            session.update(update, worker, cancel);
             session
         },
     )

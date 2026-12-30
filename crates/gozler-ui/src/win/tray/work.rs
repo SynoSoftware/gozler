@@ -3,6 +3,8 @@
 
 use super::{Endpoint, TRAY};
 use crate::win::work::OffThread;
+use gozler_client::CancelToken;
+use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{LIM_SMALL, LoadIconMetric};
@@ -30,8 +32,17 @@ pub(crate) struct Session {
     endpoint: isize,
     resource: u16,
     icon: Option<isize>,
-    enabled: bool,
+    presence: Presence,
     tip: String,
+}
+
+/// Whether the notification area holds the icon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    Absent,
+    /// Explorer did not confirm the icon, but can still have added it.
+    Unconfirmed,
+    Shown,
 }
 
 impl Session {
@@ -40,12 +51,13 @@ impl Session {
             endpoint: endpoint.window,
             resource,
             icon: None,
-            enabled: false,
+            presence: Presence::Absent,
             tip: String::new(),
         }
     }
 
-    pub(crate) fn update(&mut self, update: Update, worker: &OffThread) {
+    /// `cancel` ends the tries to add an icon that Explorer does not confirm.
+    pub(crate) fn update(&mut self, update: Update, worker: &OffThread, cancel: &CancelToken) {
         if !update.enabled {
             self.remove(worker);
             return;
@@ -66,19 +78,23 @@ impl Session {
         if self.icon.is_none() {
             return;
         }
-        if !self.enabled || update.restart {
+        if self.presence != Presence::Shown || update.restart {
             let mut data = self.data(NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP);
             copy(&mut data.szTip, &update.tip);
-            notify_icon(NIM_ADD, &data, worker);
-            self.enabled = true;
+            self.presence = Presence::Unconfirmed;
+            if !add(&data, worker, cancel) {
+                return;
+            }
+            self.presence = Presence::Shown;
             self.tip = update.tip;
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             notify_icon(NIM_SETVERSION, &data, worker);
         } else if self.tip != update.tip {
             let mut data = self.data(NIF_TIP);
             copy(&mut data.szTip, &update.tip);
-            notify_icon(NIM_MODIFY, &data, worker);
-            self.tip = update.tip;
+            if notify_icon(NIM_MODIFY, &data, worker) {
+                self.tip = update.tip;
+            }
         }
         if let Some(notice) = update.notice {
             let mut data = self.data(NIF_INFO);
@@ -90,9 +106,9 @@ impl Session {
     }
 
     pub(crate) fn remove(&mut self, worker: &OffThread) {
-        if self.enabled {
+        if self.presence != Presence::Absent {
             notify_icon(NIM_DELETE, &self.data(NOTIFY_ICON_DATA_FLAGS(0)), worker);
-            self.enabled = false;
+            self.presence = Presence::Absent;
         }
     }
 
@@ -119,10 +135,33 @@ impl Drop for Session {
     }
 }
 
-fn notify_icon(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW, _worker: &OffThread) {
+/// Adds the icon, and tries again while Explorer is too busy or not there
+/// yet. Returns whether Explorer has the icon.
+fn add(data: &NOTIFYICONDATAW, worker: &OffThread, cancel: &CancelToken) -> bool {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            // One second, in steps short enough for Exit.
+            for _ in 0..10 {
+                if cancel.is_cancelled() {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+        // Explorer can add the icon after the first call timed out. A second
+        // add then fails, but a change of that icon succeeds.
+        if notify_icon(NIM_ADD, data, worker) || notify_icon(NIM_MODIFY, data, worker) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns whether Explorer accepted the call.
+fn notify_icon(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW, _worker: &OffThread) -> bool {
     // SAFETY: the complete data and owned icon outlive this copying call;
     // its message-only callback window is retained until process teardown.
-    let _ = unsafe { Shell_NotifyIconW(message, data) };
+    unsafe { Shell_NotifyIconW(message, data) }.as_bool()
 }
 
 fn copy(field: &mut [u16], text: &str) {

@@ -94,7 +94,6 @@ pub(crate) struct WindowCaptions {
     pub(crate) status: StatusCaptions,
     /// The status bar's Cancel, which stops the running job.
     pub(crate) status_cancel: String,
-    pub(crate) status_progress: [String; 2],
     pub(crate) status_widest: StatusWidest,
     /// `None` while Settings > General hides the memory group.
     pub(crate) memory_widest: Option<MemoryWidest>,
@@ -186,12 +185,14 @@ impl DialogItem {
 
 /// The icon of each push button's caption, by its catalogue key, so a
 /// caption shows the same icon on every button that has it (DESIGN.md:
-/// Look). A fix that needs administrator permission shows the
+/// Look). A button that always asks for administrator permission shows the
 /// administrator shield instead, so its caption has no icon here.
 const BUTTON_GLYPHS: &[(&str, Glyph)] = &[
     ("button.ok", Glyph::Accept),
     ("button.cancel", Glyph::Cancel),
     ("button.close", Glyph::Cancel),
+    ("button.yes", Glyph::Accept),
+    ("button.no", Glyph::Cancel),
     ("button.clear", Glyph::EraseTool),
     ("settings.apply", Glyph::Save),
     ("settings.reset", Glyph::Undo),
@@ -205,7 +206,17 @@ const BUTTON_GLYPHS: &[(&str, Glyph)] = &[
     ("settings_visibility.add", Glyph::Add),
     ("settings_visibility.remove", Glyph::Remove),
     ("service_report.copy", Glyph::Copy),
-    ("file_operations.hide", Glyph::Remove),
+    ("file_operations.copy", Glyph::CopyTo),
+    ("file_operations.move", Glyph::MoveToFolder),
+    ("file_operations.delete_button", Glyph::Delete),
+    ("file_operations.exit_button", Glyph::Cancel),
+    ("new_folder.create", Glyph::NewFolder),
+    ("transfer.mirror", Glyph::Copy),
+    ("transfer.sync", Glyph::Refresh),
+    ("sync.compare", Glyph::View),
+    ("sync.synchronize", Glyph::Refresh),
+    ("viewer.find_title", Glyph::Search),
+    ("wear.show", Glyph::FolderOpen),
     ("filter.clear", Glyph::EraseTool),
     ("filter.choose_folder", Glyph::FolderOpen),
     ("command.clear_filters", Glyph::EraseTool),
@@ -218,6 +229,9 @@ const BUTTON_GLYPHS: &[(&str, Glyph)] = &[
     ("fix.update", Glyph::Download),
     ("fix.downgrade", Glyph::Download),
     ("fix.open_services", Glyph::Processing),
+    ("fixing.install", Glyph::Download),
+    ("fixing.update", Glyph::Download),
+    ("fixing.downgrade", Glyph::Download),
     ("panel.retry", Glyph::Refresh),
     ("panel.choose_drive", Glyph::HardDrive),
     ("compare.browse", Glyph::FolderOpen),
@@ -226,13 +240,26 @@ const BUTTON_GLYPHS: &[(&str, Glyph)] = &[
     ("compare.next", Glyph::ChevronDown),
     ("compare.previous", Glyph::ChevronUp),
     ("compare.find", Glyph::Search),
+    ("compare.find_next", Glyph::Forward),
     ("compare.save_button", Glyph::Save),
+    ("compare.save_left", Glyph::Save),
+    ("compare.save_left_as", Glyph::Save),
+    ("compare.save_right", Glyph::Save),
+    ("compare.save_right_as", Glyph::Save),
+    ("compare.save_both", Glyph::Save),
+    ("compare.save_both_as", Glyph::Save),
+    ("compare.dont_save", Glyph::Undo),
     ("multi_rename.start_button", Glyph::Rename),
     ("multi_rename.undo", Glyph::Undo),
+    ("multi_rename.undo_button", Glyph::Undo),
     ("multi_rename.result_list", Glyph::Document),
     ("multi_rename.save_button", Glyph::Save),
+    ("multi_rename.replace_button", Glyph::Switch),
+    ("multi_rename.delete_button", Glyph::Delete),
     ("unlock.change", Glyph::Edit),
     ("unlock.title", Glyph::Unlock),
+    ("unlock.end_button", Glyph::Error),
+    ("unlock.restart_button", Glyph::Refresh),
 ];
 
 /// The icon of a push button whose caption is the catalogue text `key`.
@@ -279,8 +306,7 @@ pub(crate) struct CaptionTable {
     title: &'static str,
     /// Captions with an access key, which is unique in the dialog.
     keyed: &'static [(DialogItem, &'static str)],
-    /// Captions without one: the buttons that `Enter` and `Esc` press, and
-    /// texts that label no control.
+    /// Captions that have no access key, or whose key another place checks.
     plain: &'static [(DialogItem, &'static str)],
 }
 
@@ -330,6 +356,9 @@ impl CaptionTable {
                     (Control(C::TransferPathLabel), "transfer.to"),
                     (Control(C::TransferPolicyLabel), "transfer.existing"),
                     (Control(C::TransferRunFirst), "transfer.run_first"),
+                    (Control(C::TransferBrowse), "compare.browse"),
+                    (Control(C::TransferMirror), "transfer.mirror"),
+                    (Control(C::TransferSync), "transfer.sync"),
                 ],
                 plain: &[
                     (Control(C::TransferItemsLabel), "transfer.copies"),
@@ -337,9 +366,6 @@ impl CaptionTable {
                     (Control(C::TransferStaysLabel), "transfer.stays"),
                     (Control(C::TransferUsesLabel), "transfer.uses"),
                     (Control(C::TransferWaitsLabel), "transfer.waits"),
-                    (Control(C::TransferBrowse), "button.browse"),
-                    (Control(C::TransferMirror), "transfer.mirror"),
-                    (Control(C::TransferSync), "transfer.sync"),
                     (Ok, "file_operations.copy"),
                     (Cancel, "button.cancel"),
                 ],
@@ -363,11 +389,6 @@ impl CaptionTable {
                     (Ok, "file_operations.delete_button"),
                     (Cancel, "button.cancel"),
                 ],
-            },
-            DialogId::UnselectFiles => CaptionTable {
-                title: "select_files.unselect_title",
-                keyed: &[(Control(C::SelectFilesLabel), "select_files.mask")],
-                plain: &[(Ok, "button.ok"), (Cancel, "button.cancel")],
             },
             DialogId::ViewerFind => CaptionTable {
                 title: "viewer.find_title",
@@ -498,10 +519,10 @@ impl CaptionTable {
                     (Control(C::SyncDestinationLabel), "sync.destination"),
                     (Control(C::SyncMirror), "sync.mirror"),
                     (Control(C::SyncCompare), "sync.compare"),
+                    (Control(C::SyncSourceBrowse), "compare.browse"),
+                    (Control(C::SyncDestinationBrowse), "compare.browse_right"),
                 ],
                 plain: &[
-                    (Control(C::SyncSourceBrowse), "button.browse"),
-                    (Control(C::SyncDestinationBrowse), "button.browse"),
                     (Control(C::SyncDirection), "sync.direction"),
                     (Control(C::SyncHint), "sync.initial"),
                     (Ok, "sync.synchronize"),
@@ -822,13 +843,6 @@ impl CaptionTable {
                 keyed: &[(Control(C::ServiceReportCopy), "service_report.copy")],
                 plain: &[(Cancel, "button.close")],
             },
-            // The window sets the operation's name as the title, and the
-            // texts and the list from what failed.
-            DialogId::FileOperationsFailed => CaptionTable {
-                title: "file_operations.title",
-                keyed: &[],
-                plain: &[(Cancel, "button.close")],
-            },
             // DialogCaptions::command_shortcut fills in the command and the
             // title of Edit….
             DialogId::CommandShortcut => CaptionTable {
@@ -877,7 +891,6 @@ impl CaptionTable {
             | DialogId::Synchronize
             | DialogId::NewFolder
             | DialogId::SelectFiles
-            | DialogId::UnselectFiles
             | DialogId::DeleteUnseen
             | DialogId::ViewerFind
             | DialogId::MultiRename
@@ -891,7 +904,6 @@ impl CaptionTable {
             | DialogId::Favorites
             | DialogId::ServiceReport
             | DialogId::Wear
-            | DialogId::FileOperationsFailed
             | DialogId::CommandShortcut
             | DialogId::Unlock
             | DialogId::Message => None,
@@ -980,12 +992,11 @@ impl DialogCaptions {
             .text("file_operations.move_to_title")
             .clone_into(&mut captions.title);
         for (id, text) in &mut captions.items {
-            if *id == DialogItem::Ok.id() {
-                strings.text("file_operations.move").clone_into(text);
-            } else if *id == ControlId::TransferItemsLabel.id() {
+            if *id == ControlId::TransferItemsLabel.id() {
                 strings.text("transfer.moves").clone_into(text);
             }
         }
+        captions.set_ok(strings, "file_operations.move");
         captions
     }
 
@@ -998,16 +1009,21 @@ impl DialogCaptions {
             "transfer.edit_copy"
         };
         strings.text(title).clone_into(&mut captions.title);
-        let save = "multi_rename.save_button";
-        for (id, text) in &mut captions.items {
-            if *id == DialogItem::Ok.id() {
-                strings.text(save).clone_into(text);
+        captions.set_ok(strings, "multi_rename.save_button");
+        captions
+    }
+
+    /// Gives OK the caption `key`, and its icon in place of the one it has.
+    fn set_ok(&mut self, strings: &Strings, key: &str) {
+        let ok = DialogItem::Ok.id();
+        for (id, text) in &mut self.items {
+            if *id == ok {
+                strings.text(key).clone_into(text);
             }
         }
-        captions
-            .glyphs
-            .extend(button_glyph(save).map(|glyph| (DialogItem::Ok.id(), glyph)));
-        captions
+        self.glyphs.retain(|(id, _)| *id != ok);
+        self.glyphs
+            .extend(button_glyph(key).map(|glyph| (ok, glyph)));
     }
 
     /// The Unlock dialog's, for `purpose`: a Retry gives the title and the
@@ -1071,10 +1087,6 @@ impl WindowCaptions {
             inspector: InspectorCaptions::new(model, numbers),
             status: StatusCaptions::new(model, numbers),
             status_cancel: strings.text("button.cancel").to_owned(),
-            status_progress: [
-                strings.text("file_operations.progress_current").to_owned(),
-                strings.text("file_operations.progress_total").to_owned(),
-            ],
             status_widest: status_widest(strings, numbers),
             memory_widest: model
                 .choices()
@@ -1088,10 +1100,7 @@ impl WindowCaptions {
             key_bar: [key_bar(strings, false), key_bar(strings, true)],
             retry: strings.text("panel.retry").to_owned(),
             choose_drive: strings.text("panel.choose_drive").to_owned(),
-            free_widest: (2..=5)
-                .flat_map(|unit| {
-                    [9.99, 99.9, 999.0].map(move |value| (value * 1024f64.powi(unit)) as u64)
-                })
+            free_widest: text::widest_sizes(2..=5)
                 .map(|bytes| strings.format("panel.free", &[&text::bytes(strings, numbers, bytes)]))
                 .collect(),
         }
@@ -1203,12 +1212,26 @@ pub(crate) struct Question {
     pub(crate) body: QuestionBody,
     /// A line below the buttons, beside an information icon.
     pub(crate) footer: Option<String>,
-    pub(crate) confirm: String,
-    pub(crate) cancel: String,
+    pub(crate) confirm: BoxButton,
+    pub(crate) cancel: BoxButton,
     pub(crate) guard: Guard,
-    /// The confirm button asks Windows for administrator permission, so it
-    /// shows the shield.
-    pub(crate) elevates: bool,
+}
+
+/// A button of a message box.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoxButton {
+    pub(crate) caption: String,
+    pub(crate) icon: Option<ButtonIcon>,
+}
+
+impl BoxButton {
+    /// The button captioned with the catalogue text `key`, with its icon.
+    pub(crate) fn new(strings: &Strings, key: &str) -> BoxButton {
+        BoxButton {
+            caption: strings.text(key).to_owned(),
+            icon: ButtonIcon::of(key, false),
+        }
+    }
 }
 
 /// How a question guards its confirm button against an `Enter` pressed
@@ -1238,17 +1261,16 @@ pub(crate) fn setup_question(model: &Model, numbers: &dyn Numbers) -> Option<Que
     let strings = model.strings();
     let (fix, setup) = model.fix().confirming()?;
     let size = text::bytes(strings, numbers, setup.size);
-    let cancel = strings.text("button.cancel").to_owned();
+    let cancel = BoxButton::new(strings, "button.cancel");
     if fix == SetupFix::Download {
         return Some(Question {
             title: strings.text("fixing.install").to_owned(),
             instruction: strings.format("fixing.install_question", &[&setup.version]),
             body: QuestionBody::Text(strings.format("fixing.install_details", &[&size])),
             footer: None,
-            confirm: strings.text("fixing.install").to_owned(),
+            confirm: BoxButton::new(strings, "fixing.install"),
             cancel,
             guard: Guard::None,
-            elevates: false,
         });
     }
     let [title, question, confirm] = if setup.older {
@@ -1273,14 +1295,13 @@ pub(crate) fn setup_question(model: &Model, numbers: &dyn Numbers) -> Option<Que
             gozler_core::escompat::version(),
         )]),
         footer: Some(strings.format("fixing.download_size", &[&size])),
-        confirm: strings.text(confirm).to_owned(),
+        confirm: BoxButton::new(strings, confirm),
         cancel,
         guard: if setup.older {
             Guard::Warning
         } else {
             Guard::None
         },
-        elevates: false,
     })
 }
 
@@ -1298,10 +1319,12 @@ pub(crate) fn use_local_question(strings: &Strings, local: &LocalService) -> Que
         instruction: strings.text("fixing.use_local_question").to_owned(),
         body: QuestionBody::Lines(installed.into_iter().chain([compatible]).collect()),
         footer: Some(strings.format("fixing.found_in", &[&folder.display().to_string()])),
-        confirm: strings.text("fixing.switch").to_owned(),
-        cancel: strings.text("button.cancel").to_owned(),
+        confirm: BoxButton {
+            icon: Some(ButtonIcon::Shield),
+            ..BoxButton::new(strings, "fixing.switch")
+        },
+        cancel: BoxButton::new(strings, "button.cancel"),
         guard: Guard::None,
-        elevates: false,
     }
 }
 
@@ -1313,10 +1336,12 @@ pub(crate) fn reset_all_question(strings: &Strings) -> Question {
         instruction: strings.text("settings.reset_all_question").to_owned(),
         body: QuestionBody::Text(strings.text("settings.reset_all_body").to_owned()),
         footer: None,
-        confirm: text::without_access_key(strings.text("settings.reset")),
-        cancel: strings.text("button.cancel").to_owned(),
+        confirm: BoxButton {
+            caption: text::without_access_key(strings.text("settings.reset")),
+            ..BoxButton::new(strings, "settings.reset")
+        },
+        cancel: BoxButton::new(strings, "button.cancel"),
         guard: Guard::CancelFirst,
-        elevates: false,
     }
 }
 
@@ -1342,10 +1367,9 @@ pub(crate) fn keep_running_question(
         instruction: strings.text("settings_ssd_wear.question").to_owned(),
         body: QuestionBody::Text(off.join("\n")),
         footer: None,
-        confirm: strings.text("button.yes").to_owned(),
-        cancel: strings.text("button.no").to_owned(),
+        confirm: BoxButton::new(strings, "button.yes"),
+        cancel: BoxButton::new(strings, "button.no"),
         guard: Guard::None,
-        elevates: false,
     }
 }
 
@@ -1357,10 +1381,12 @@ pub(crate) fn administrator_question(strings: &Strings, folder: &str) -> Questio
         instruction: strings.format("panel.denied_question", &[folder]),
         body: QuestionBody::Text(strings.text("panel.denied_details").to_owned()),
         footer: None,
-        confirm: strings.text("button.continue").to_owned(),
-        cancel: strings.text("button.cancel").to_owned(),
+        confirm: BoxButton {
+            icon: Some(ButtonIcon::Shield),
+            ..BoxButton::new(strings, "button.continue")
+        },
+        cancel: BoxButton::new(strings, "button.cancel"),
         guard: Guard::None,
-        elevates: true,
     }
 }
 
@@ -1408,11 +1434,65 @@ pub(crate) fn failure_text(strings: &Strings, failure: &DaemonFailure) -> String
 #[cfg(test)]
 mod tests {
     use super::CaptionTable;
+    use crate::core::commands::menu_bar;
     use crate::core::ids::DialogId;
     use crate::core::results::Fix;
+    use crate::core::settings::Mode;
     use crate::core::text::{LANGUAGES, Strings, access_key, parse_catalogue};
     use std::collections::HashSet;
     use std::path::Path;
+
+    /// The captions that show together and that no [`CaptionTable`] holds.
+    /// Pause, Resume and Continue are one button, and so are Cancel and
+    /// Dismiss, so a set has one of each. The menu bar's letters count on the
+    /// File operations page.
+    fn sets_outside_tables() -> Vec<Vec<&'static str>> {
+        let menus: Vec<&str> = (menu_bar(Mode::Commander).iter())
+            .map(|menu| menu.label)
+            .collect();
+        let with_menus = |captions: &[&'static str]| [menus.as_slice(), captions].concat();
+        let mut sets = vec![
+            vec![
+                "compare.save_left",
+                "compare.save_left_as",
+                "compare.save_right",
+                "compare.save_right_as",
+                "compare.save_both",
+                "compare.save_both_as",
+                "compare.dont_save",
+            ],
+            vec![
+                "file_operations.delete_unseen_type",
+                "file_operations.delete_button",
+            ],
+            with_menus(&[
+                "operations_page.replace",
+                "operations_page.keep_both",
+                "operations_page.retry",
+                "operations_page.clear_list",
+                "operations_page.by_reason",
+                "operations_page.by_folder",
+            ]),
+        ];
+        for hold in [
+            "file_operations.pause",
+            "file_operations.resume",
+            "file_operations.continue",
+        ] {
+            for end in ["file_operations.cancel", "file_operations.dismiss"] {
+                sets.push(with_menus(&[
+                    "file_operations.cancel_all",
+                    hold,
+                    "operations_page.run_first",
+                    "operations_page.edit",
+                    end,
+                    "operations_page.retry",
+                    "operations_page.clear_list",
+                ]));
+            }
+        }
+        sets
+    }
 
     /// An access key that two controls of a dialog share focuses the first
     /// only, and a label without one leaves its control out of reach of the
@@ -1423,6 +1503,17 @@ mod tests {
         let keyed = |dialog: DialogId| CaptionTable::of(dialog).keyed;
         for language in LANGUAGES {
             let strings = Strings::load(language);
+            for shown in sets_outside_tables() {
+                let mut keys = HashSet::new();
+                for key in &shown {
+                    let caption = strings.text(key);
+                    assert!(
+                        access_key(caption).is_some_and(|k| keys.insert(k)),
+                        "{}: {caption} has no access key, or one that another of {shown:?} has",
+                        language.tag
+                    );
+                }
+            }
             for dialog in DialogId::ALL {
                 let mut keys = HashSet::new();
                 let shared = CaptionTable::shares_keys_with(dialog).map_or(&[][..], keyed);

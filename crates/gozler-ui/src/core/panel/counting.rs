@@ -40,28 +40,34 @@ impl Counting {
     }
 
     pub(crate) fn run(self) -> Counted {
-        let items = self.rows.shown_len() as u64;
+        let counts = Counts::of(&self.rows, &self.selected, self.up);
+        Counted {
+            input: self,
+            counts,
+        }
+    }
+}
+
+impl Counts {
+    pub(super) fn of(rows: &FolderRows, selected: &[Range<u64>], up: u64) -> Counts {
+        let items = rows.shown_len() as u64;
         let mut picked = 0;
         let chosen = Totals::of(
-            self.selected
+            selected
                 .iter()
                 .flat_map(Clone::clone)
-                .filter_map(|row| self.rows.entry(row, self.up))
+                .filter_map(|row| rows.entry(row, up))
                 .inspect(|_| picked += 1),
         );
         let (selected, size) = if picked == 0 {
-            let size = self.rows.shown_totals();
-            (None, (items > 0).then_some(size))
+            (None, (items > 0).then_some(rows.shown_totals()))
         } else {
             (Some(picked), Some(chosen))
         };
-        Counted {
-            input: self,
-            counts: Counts {
-                items,
-                selected,
-                size,
-            },
+        Counts {
+            items,
+            selected,
+            size,
         }
     }
 }

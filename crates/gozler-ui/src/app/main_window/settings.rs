@@ -7,6 +7,8 @@ use super::{
 };
 use crate::app::work::RegistryRead;
 use crate::core::captions::{ServicePages, TableRow};
+use crate::core::include::mounted_drives;
+use crate::core::model::IncludeCount;
 use gozler_core::proto::Disk;
 
 #[derive(Clone, Copy)]
@@ -20,13 +22,25 @@ pub(super) struct OpenSettings {
     pub(super) reply_posted: bool,
 }
 
+/// The mount prefixes of the drives whose labels Settings shows.
+fn labelled_prefixes(window: &MainWindow) -> Vec<String> {
+    let model = window.model.borrow();
+    let (status, _) = model.service();
+    status.map_or_else(Vec::new, |status| {
+        mounted_drives(status)
+            .map(|(_, prefix)| prefix.to_owned())
+            .collect()
+    })
+}
+
 /// The job that runs as administrator, which Settings starts one at a time.
 pub(super) enum ElevatedJob {
     Idle,
     /// Runs; once it ran, the window sends `SettingsSaved` when
     /// `tells_service`, and shows its lists again when
-    /// `changes_visibility`.
+    /// `changes_visibility`. `include` is the Include settings it saves.
     Running {
+        include: Option<IndexSettings>,
         tells_service: bool,
         changes_visibility: bool,
     },
@@ -176,7 +190,7 @@ impl SettingsBridge {
     /// File > Settings…: the dialog edits a copy of the settings, which OK
     /// and Apply give back through [`Self::apply_choices`] (DESIGN.md:
     /// Settings dialog).
-    pub(in crate::app) fn open_settings(&self, window: &MainWindow, _hwnd: Hwnd) {
+    pub(in crate::app) fn open_settings(&self, window: &MainWindow) {
         if self.open.get().is_some() {
             return;
         }
@@ -219,7 +233,7 @@ impl SettingsBridge {
     pub(in crate::app) fn applied_include(&self, window: &MainWindow) -> Option<IndexSettings> {
         let applied = {
             let model = window.model.borrow();
-            model.service().0.and_then(|status| status.include.clone())
+            model.service().0.map(|status| status.include.clone())
         }?;
         let drives = self.include_drives(window, &applied);
         Some(applied.with_drives(&connected_drives(&drives)))
@@ -361,20 +375,7 @@ impl SettingsBridge {
         &self,
         window: &MainWindow,
     ) -> Vec<(String, Option<String>)> {
-        let prefixes: Vec<String> = {
-            let model = window.model.borrow();
-            let (status, _) = model.service();
-            status
-                .map(|status| {
-                    let indexed = status.volumes.iter().map(|v| v.mounted());
-                    let left_out = status.left_out.iter().map(|v| v.mounted());
-                    indexed
-                        .chain(left_out)
-                        .map(|mounted| mounted.display_prefix().to_owned())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
+        let prefixes = labelled_prefixes(window);
         self.labels
             .borrow_mut()
             .retain(|(prefix, _)| prefixes.contains(prefix));
@@ -387,19 +388,7 @@ impl SettingsBridge {
         window: &MainWindow,
         labels: Vec<(String, Option<String>)>,
     ) {
-        let prefixes = {
-            let model = window.model.borrow();
-            let (status, _) = model.service();
-            status.map_or_else(Vec::new, |status| {
-                status
-                    .volumes
-                    .iter()
-                    .map(|volume| volume.mounted())
-                    .chain(status.left_out.iter().map(|volume| volume.mounted()))
-                    .map(|mounted| mounted.display_prefix().to_owned())
-                    .collect::<Vec<_>>()
-            })
-        };
+        let prefixes = labelled_prefixes(window);
         let labels = labels
             .into_iter()
             .filter(|(prefix, _)| prefixes.contains(prefix))
@@ -457,12 +446,9 @@ impl SettingsBridge {
         window.start(fetch);
     }
 
-    /// The count of the Include settings the dialog shows, once it arrived.
-    pub(in crate::app) fn included_count(
-        &self,
-        window: &MainWindow,
-    ) -> Option<Result<u64, DaemonFailure>> {
-        window.model.borrow().included_count().cloned()
+    /// The count of the Include settings the dialog shows.
+    pub(in crate::app) fn included_count(&self, window: &MainWindow) -> IncludeCount {
+        window.model.borrow().included_count().clone()
     }
 
     /// The Include settings changed, or Settings closed: the count in
@@ -477,17 +463,14 @@ impl SettingsBridge {
     /// index, as administrator, after Windows asks the person for
     /// permission (DESIGN.md: The Index page, The Visibility page). The
     /// Settings dialog starts no second job while one runs.
-    pub(in crate::app) fn run_as_administrator(
-        &self,
-        window: &MainWindow,
-        _hwnd: Hwnd,
-        job: Elevated,
-    ) {
+    pub(in crate::app) fn run_as_administrator(&self, window: &MainWindow, job: Elevated) {
+        let include = job.include().cloned();
         let tells_service = job.tells_service();
         let changes_visibility = job.changes_visibility();
         let mut work = window.created().work.borrow_mut();
         if work.elevated.start(job) {
             self.elevated_job.replace(ElevatedJob::Running {
+                include,
                 tells_service,
                 changes_visibility,
             });
@@ -504,15 +487,17 @@ impl SettingsBridge {
         let Some(answer) = answer else {
             return;
         };
-        let (tells_service, changes_visibility) = match *self.elevated_job.borrow() {
-            ElevatedJob::Running {
-                tells_service,
-                changes_visibility,
-            } => (tells_service, changes_visibility),
-            ElevatedJob::Idle | ElevatedJob::Answered(_) => (false, false),
-        };
+        let (include, tells_service, changes_visibility) =
+            match self.elevated_job.replace(ElevatedJob::Idle) {
+                ElevatedJob::Running {
+                    include,
+                    tells_service,
+                    changes_visibility,
+                } => (include, tells_service, changes_visibility),
+                ElevatedJob::Idle | ElevatedJob::Answered(_) => (None, false, false),
+            };
         if answer.is_ok() && tells_service {
-            let fetch = window.model.borrow_mut().settings_saved();
+            let fetch = window.model.borrow_mut().settings_saved(include);
             window.start(fetch);
         }
         if answer.is_ok() && changes_visibility {

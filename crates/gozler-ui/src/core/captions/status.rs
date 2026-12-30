@@ -129,8 +129,7 @@ impl MemoryWidest {
     /// Every form of a figure in MB and in GB, the units a process's
     /// working set and the driver's memory take, and the unknown figure.
     pub(super) fn new(strings: &Strings, numbers: &dyn Numbers) -> MemoryWidest {
-        let figures: Vec<String> = (2..=3)
-            .flat_map(|unit| [9.99, 99.9, 999.0].map(|value| (value * 1024f64.powi(unit)) as u64))
+        let figures: Vec<String> = text::widest_sizes(2..=3)
             .map(|bytes| text::bytes(strings, numbers, bytes))
             .chain([strings.text("status.memory_unknown").to_owned()])
             .collect();
@@ -177,12 +176,6 @@ pub(crate) struct StatusWidest {
     /// A running job's texts, which share the middle group with its
     /// progress bar and Cancel.
     pub(crate) running: Vec<String>,
-    /// A job's results, which have the middle group to themselves.
-    pub(crate) done: Vec<String>,
-    /// The right group's texts in Commander mode, which the layout sizes the
-    /// group for at the bar's right end, so the middle group has the rest
-    /// (DESIGN.md: The status bar in Commander mode).
-    pub(crate) panel_index: Vec<String>,
 }
 
 impl StatusCaptions {
@@ -277,12 +270,8 @@ impl StatusCaptions {
 const WIDEST_VERSION: &str = "10.10.10";
 
 /// The texts a fix shows in the status bar's middle group while it runs,
-/// and once it ended, which the group is sized for. Windows' words for a
-/// failure have no widest form, and a development build's instructions
-/// would widen the window for a case only developers meet, so a long one
-/// is cut off, as an exported file's long name is, and its tooltip shows
-/// it whole.
-fn fix_widest(strings: &Strings, numbers: &dyn Numbers, sizes: &[u64]) -> [Vec<String>; 2] {
+/// which the group is sized for.
+fn fix_widest(strings: &Strings, numbers: &dyn Numbers, sizes: &[u64]) -> Vec<String> {
     let version = || WIDEST_VERSION.to_owned();
     let commands = |fix, state| Fixer::Commands { fix, state };
     let setup = |state| Fixer::Setup {
@@ -319,53 +308,19 @@ fn fix_widest(strings: &Strings, numbers: &dyn Numbers, sizes: &[u64]) -> [Vec<S
             size,
         }))
     }));
-    let failed = CommandResult::CommandsFailed {
-        code: u32::MAX,
-        said: None,
-    };
-    let ended: Vec<Fixer> = fixes
-        .map(|fix| commands(fix, FixState::Ended(failed.clone())))
-        .into_iter()
-        .chain(
-            [
-                CommandResult::Done,
-                CommandResult::Cancelled,
-                CommandResult::Refused,
-                CommandResult::NoAnswer,
-            ]
-            .map(|result| commands(CommandFix::Start, FixState::Ended(result))),
-        )
-        .chain(
-            [
-                SetupResult::Cancelled,
-                SetupResult::UpToDate,
-                SetupResult::CheckFailed,
-                SetupResult::DownloadFailed,
-                SetupResult::Damaged,
-            ]
-            .map(|result| setup(FixState::Ended(result))),
-        )
-        .collect();
-    [running, ended].map(|fixes| {
-        fixes
-            .iter()
-            .map(|fix| fix_status(strings, numbers, fix).0)
-            .collect()
-    })
+    running
+        .iter()
+        .map(|fix| fix_status(strings, numbers, fix).0)
+        .collect()
 }
 
 pub(super) fn status_widest(strings: &Strings, numbers: &dyn Numbers) -> StatusWidest {
     let limit = numbers.integer(SELECTION_LIMIT);
     let showing = strings.count("status.results", WIDEST_TOTAL, numbers, &[]);
-    // Which size is widest depends on the font and the language, so every
-    // unit's widest forms are measured: 1,023 bytes, then a three-digit size
-    // with two, one and no decimals in each unit.
-    let sizes: Vec<u64> =
-        std::iter::once(1023)
-            .chain((1..=4).flat_map(|unit| {
-                [9.99, 99.9, 999.0].map(|value| (value * 1024f64.powi(unit)) as u64)
-            }))
-            .collect();
+    // The most digits that whole bytes take.
+    let sizes: Vec<u64> = std::iter::once(1023)
+        .chain(text::widest_sizes(1..=4))
+        .collect();
     let mut selected: Vec<String> = sizes
         .iter()
         .map(|&n| {
@@ -381,9 +336,6 @@ pub(super) fn status_widest(strings: &Strings, numbers: &dyn Numbers) -> StatusW
         strings.format("status.filtered", &[&showing]),
         strings.text("status.searching").to_owned(),
     ];
-    let [fix_running, fix_ended] = fix_widest(strings, numbers, &sizes);
-    let [operation_running, operation_ended] =
-        file_operations::status_widest(strings, numbers, WIDEST_TOTAL);
     StatusWidest {
         indexing: strings.text("status.indexing_short").to_owned(),
         view: results
@@ -395,46 +347,18 @@ pub(super) fn status_widest(strings: &Strings, numbers: &dyn Numbers) -> StatusW
             })
             .collect(),
         running: std::iter::once(strings.count("status.exporting", WIDEST_TOTAL, numbers, &[]))
-            .chain(fix_running)
-            .chain(operation_running)
-            .collect(),
-        done: std::iter::once(strings.count(
-            "status.exported",
-            WIDEST_TOTAL,
-            numbers,
-            &["results.csv"],
-        ))
-        .chain(fix_ended)
-        .chain(operation_ended)
-        .collect(),
-        panel_index: {
-            // An active search panel's index state and totals, as Search
-            // shows them; the layout adds the room of their two glyphs.
-            let widest = sizes[sizes.len() - 1];
-            let files = strings.count(
-                "status.files",
-                WIDEST_TOTAL,
+            .chain(fix_widest(strings, numbers, &sizes))
+            .chain(file_operations::status_widest(
+                strings,
                 numbers,
-                &[&text::bytes(strings, numbers, widest)],
-            );
-            let folders = strings.count("inspector.folders", WIDEST_TOTAL, numbers, &[]);
-            let totals = format!("{files} {} {folders}", strings.text("status.and"));
-            let volumes = ["status.volume_offline", "status.volume_failed"]
-                .map(|key| joined(strings, strings.format(key, &["C:"]), totals.clone()));
-            [
-                strings.format("panel.not_indexed", &["C:\\"]),
-                strings.format("panel.indexing", &["C:\\"]),
-                update_text(strings, WIDEST_VERSION),
-            ]
-            .into_iter()
-            .chain(volumes)
-            .collect()
-        },
+                WIDEST_TOTAL,
+            ))
+            .collect(),
     }
 }
 
-/// The list whose search the status bar describes: Search's, or in Two
-/// panels the active panel's while it searches (DESIGN.md: The status bar in
+/// The list whose search the status bar describes: Search's, or in Commander
+/// mode the active panel's while it searches (DESIGN.md: The status bar in
 /// Commander mode).
 fn status_list(model: &Model) -> Option<List> {
     match model.mode() {
@@ -748,15 +672,34 @@ fn indexing_progress(
     })
 }
 
-/// The status bar's right group: the service's failure while the list
-/// shows rows or another message, so the window says that the service
-/// stopped also when it keeps its rows (DESIGN.md: T10); else the parts of
-/// the search that the service skipped; else the index state, only when it
-/// affects the answer, or that the search stopped at its time limit
-/// (DESIGN.md: Status bar); else a
-/// newer release that Check for updates found (DESIGN.md: The General
-/// page).
+/// The first text of the status bar's right group: what [`service_status`]
+/// says, else a newer release that Check for updates found (DESIGN.md: The
+/// General page).
 pub(crate) fn index_status(model: &Model) -> String {
+    service_status(model)
+        .or_else(|| {
+            let version = model.newer_release()?;
+            Some(
+                model
+                    .strings()
+                    .format("status.update_available", &[version]),
+            )
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the status bar's right group names a newer release, so a click
+/// on it runs Update (DESIGN.md: The General page).
+pub(crate) fn shows_update(model: &Model) -> bool {
+    service_status(model).is_none() && model.newer_release().is_some()
+}
+
+/// The service's failure while the list shows rows or another message, so
+/// the window says that the service stopped also when it keeps its rows
+/// (DESIGN.md: T10); else the parts of the search that the service skipped;
+/// else the index state, only when it affects the answer, or that the search
+/// stopped at its time limit (DESIGN.md: Status bar).
+fn service_status(model: &Model) -> Option<String> {
     let strings = model.strings();
     let list = status_list(model);
     let shows_failure = (list.and_then(|list| model.list(list))).is_some_and(|list| {
@@ -768,48 +711,32 @@ pub(crate) fn index_status(model: &Model) -> String {
     if let (_, Some(failure)) = model.service()
         && !shows_failure
     {
-        return failure_text(strings, failure);
+        return Some(failure_text(strings, failure));
     }
     let Some(list) = list else {
-        return panel_index_status(model)
-            .or_else(|| {
-                model
-                    .newer_release()
-                    .map(|version| update_text(strings, version))
-            })
-            .unwrap_or_default();
+        return panel_index_status(model);
     };
     // A skipped part leaves matches out on every volume, so it comes before
     // a volume's state.
     let skipped = (model.list(list)).map_or(&[][..], |shown| shown.results().skipped());
     if !skipped.is_empty() {
-        return strings.format("status.skipped", &[&skipped.join(", ")]);
+        return Some(strings.format("status.skipped", &[&skipped.join(", ")]));
     }
     let coverage = model.coverage(list);
-    if let Some(volume) = coverage.volumes().find(|volume| {
-        matches!(
-            volume.phase,
-            VolumePhase::Offline | VolumePhase::Failed { .. }
-        )
-    }) {
-        let key = match volume.phase {
-            VolumePhase::Live
-            | VolumePhase::Snapshot
-            | VolumePhase::Bootstrapping
-            | VolumePhase::Rescanning => {
-                unreachable!("only offline and failed volumes reach this branch")
-            }
-            VolumePhase::Offline => "status.volume_offline",
-            VolumePhase::Failed { .. } => "status.volume_failed",
-        };
-        return strings.format(key, &[volume.mounted().display_prefix()]);
+    let unavailable = coverage.volumes().find_map(|volume| match volume.phase {
+        VolumePhase::Offline => Some((volume, "status.volume_offline")),
+        VolumePhase::Failed { .. } => Some((volume, "status.volume_failed")),
+        _ => None,
+    });
+    if let Some((volume, key)) = unavailable {
+        return Some(strings.format(key, &[volume.mounted().display_prefix()]));
     }
     // A volume that is not ready now shows its indexing in the center group
     // instead.
     let stopped =
         (model.list(list)).is_some_and(|shown| shown.results().incomplete() == Incomplete::Stopped);
     if stopped && coverage.incomplete().is_none() {
-        return strings.text("status.time_limit").to_owned();
+        return Some(strings.text("status.time_limit").to_owned());
     }
     // A write test leaves out files written before the writes' hour began.
     let writes_partial = model.list(list).is_some_and(|shown| {
@@ -818,18 +745,12 @@ pub(crate) fn index_status(model: &Model) -> String {
             && (results.shown_search()).is_some_and(|search| search.query.tests_writes())
     });
     if writes_partial {
-        return strings.text("status.writes_partial").to_owned();
+        return Some(strings.text("status.writes_partial").to_owned());
     }
     coverage
         .sizes_or_dates_unknown()
         .filter(|volume| volume.phase.is_complete())
         .map(|volume| strings.format("status.metadata", &[volume.mounted().display_prefix()]))
-        .or_else(|| {
-            model
-                .newer_release()
-                .map(|version| update_text(strings, version))
-        })
-        .unwrap_or_default()
 }
 
 /// Why the active panel's folder sizes may be unknown, as the status bar's
@@ -842,21 +763,12 @@ fn panel_index_status(model: &Model) -> Option<String> {
         let root = panels.panel(panels.active()).root();
         return Some(strings.format("panel.not_indexed", &[&root]));
     };
-    (matches!(
-        volume.phase,
-        VolumePhase::Offline | VolumePhase::Failed { .. }
-    ) || (volume.phase.is_complete() && volume.metadata_pending))
-        .then(|| strings.format("panel.indexing", &[volume.mounted().display_prefix()]))
-}
-
-fn update_text(strings: &Strings, version: &str) -> String {
-    strings.format("status.update_available", &[version])
-}
-
-/// Whether the status bar's right group names a newer release, so a click
-/// on it runs Update (DESIGN.md: The General page).
-pub(crate) fn shows_update(model: &Model) -> bool {
-    model
-        .newer_release()
-        .is_some_and(|version| index_status(model) == update_text(model.strings(), version))
+    let key = match volume.phase {
+        VolumePhase::Offline => "panel.offline",
+        VolumePhase::Failed { .. } => "panel.index_failed",
+        VolumePhase::Live | VolumePhase::Snapshot if volume.metadata_pending => "panel.indexing",
+        // The middle group shows a volume that is being indexed.
+        _ => return None,
+    };
+    Some(strings.format(key, &[volume.mounted().display_prefix()]))
 }

@@ -125,6 +125,7 @@ pub(crate) struct Calculated {
     pub(super) place: Place,
     pub(super) anchor: Option<u64>,
     pub(super) selected: RowSelection,
+    pub(super) counts: Counts,
     pub(super) awaited_place: Option<(Place, RowSelection)>,
     mapping: Mapping,
 }
@@ -366,6 +367,7 @@ impl Calculation {
             count: row_count(&place.selected),
             positions: Arc::clone(&place.selected),
         };
+        let counts = Counts::of(&rows, &selected.positions, up);
         Calculated {
             epoch,
             folder,
@@ -378,6 +380,7 @@ impl Calculation {
             place,
             anchor,
             selected,
+            counts,
             awaited_place,
             mapping,
         }

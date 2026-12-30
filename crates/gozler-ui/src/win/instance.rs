@@ -8,7 +8,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, LPARAM, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, LPARAM,
+    WPARAM,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS,
@@ -41,10 +42,14 @@ impl Drop for FirstInstance {
 }
 
 /// The mutex `name` if this process is the first to create it; `None` when
-/// another process holds it.
+/// another process holds it, also one that runs as administrator, whose mutex
+/// Windows refuses to open for a process without those rights.
 pub(crate) fn claim(name: &str) -> windows::core::Result<Option<FirstInstance>> {
     // SAFETY: a named mutex with default security, not owned at creation.
-    let handle = unsafe { CreateMutexW(None, false, &HSTRING::from(name)) }?;
+    let handle = match unsafe { CreateMutexW(None, false, &HSTRING::from(name)) } {
+        Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => return Ok(None),
+        created => created?,
+    };
     // SAFETY: no parameters; it reads the result of the call above.
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         // SAFETY: the handle is this function's own.
@@ -299,7 +304,8 @@ pub(crate) fn hand_over(window: Hwnd, message: u32, request: Option<&Request>) -
             Some(&raw mut answer),
         )
     };
-    matches!(request, Request::Location(_)) || sent.0 != 0 && answer == 1
+    // A window of an earlier version takes a location and answers 0.
+    sent.0 != 0 && (answer == 1 || matches!(request, Request::Location(_)))
 }
 
 /// Lets the first window come to the front, sends it `message` and returns

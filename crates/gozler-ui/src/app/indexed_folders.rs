@@ -575,23 +575,7 @@ impl DialogProc for IndexedFolders<'_> {
                 }
                 false
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::Edited { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 

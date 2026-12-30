@@ -19,6 +19,7 @@ use windows::Win32::System::IO::CancelSynchronousIo;
 mod shell;
 
 pub(crate) mod lanes;
+pub(super) mod start_folder;
 pub(crate) mod watchdog;
 
 /// Constructed only inside a worker; neither UI code nor an inline CPU pass
@@ -196,6 +197,14 @@ impl<I: Send + 'static, O: Send + 'static> Task<I, O> {
         }
         if let Some(running) = &self.running {
             running.cancel();
+        }
+    }
+
+    /// Sets the running call's token but still takes its answer, which
+    /// [`Self::cancel`] would discard.
+    pub(crate) fn hurry(&self) {
+        if let Some(running) = &self.running {
+            running.cancel.cancel();
         }
     }
 

@@ -11,7 +11,7 @@
 
 use crate::core::settings::ServiceChanges;
 use crate::win;
-use gozler_core::include::{INCLUDE_VALUE, REBUILD_VALUE, SETTINGS_KEY};
+use gozler_core::include::{INCLUDE_VALUE, IndexSettings, REBUILD_VALUE, SETTINGS_KEY};
 use std::io;
 use std::path::Path;
 use std::time::SystemTime;
@@ -65,6 +65,14 @@ pub(super) enum Elevated {
 }
 
 impl Elevated {
+    /// The Include settings that the job saves.
+    pub(super) fn include(&self) -> Option<&IndexSettings> {
+        match self {
+            Elevated::Save(changes) => changes.include.as_ref(),
+            Elevated::Rebuild => None,
+        }
+    }
+
     /// Whether the window sends `SettingsSaved` once the job ran.
     pub(super) fn tells_service(&self) -> bool {
         match self {

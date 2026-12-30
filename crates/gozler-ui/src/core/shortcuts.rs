@@ -154,17 +154,16 @@ pub(crate) enum Refusal {
 impl Refusal {
     /// What the dialog says about `keystroke`.
     pub(crate) fn message(self, strings: &Strings, keystroke: Keystroke) -> String {
-        let key = keystroke.text(strings);
         match self {
             Refusal::Mode(mode) => strings.format(
                 "settings_keyboard.refused_mode",
                 &[
-                    &key,
+                    &keystroke.text(strings),
                     &without_access_key(&MenuItem::Mode(mode).label(strings)),
                 ],
             ),
-            Refusal::Control => strings.format("settings_keyboard.refused_control", &[&key]),
-            Refusal::Typing => strings.format("settings_keyboard.refused_typing", &[&key]),
+            Refusal::Control => strings.text("settings_keyboard.refused_control").to_owned(),
+            Refusal::Typing => strings.text("settings_keyboard.refused_typing").to_owned(),
         }
     }
 }
@@ -316,6 +315,7 @@ impl Serialize for CommandShortcuts {
 /// Default keys that a version added after tables were saved, which such a
 /// table can give another command: Compare's was Copy path's before.
 const LATER_DEFAULTS: &[(CommandId, Keystroke)] = &[
+    (CommandId::View, Keystroke::plain(Key::Function(3))),
     (CommandId::Compare, Keystroke::ctrl_shift(Key::Letter(b'C'))),
     (CommandId::MultiRename, Keystroke::ctrl(Key::Letter(b'M'))),
     (CommandId::Rename, Keystroke::plain(Key::Function(2))),

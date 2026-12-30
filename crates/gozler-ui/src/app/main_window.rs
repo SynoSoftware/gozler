@@ -46,7 +46,9 @@ use crate::core::fetch::{
 };
 use crate::core::file_operations::page::{Change, Step, Tab, clear_question};
 use crate::core::file_operations::retries::{self, Press};
-use crate::core::file_operations::{QueueAction, delete_question, exit_question, menu_nodes};
+use crate::core::file_operations::{
+    QueueAction, delete_question, exit_question, menu_nodes, new_folder_failure,
+};
 use crate::core::fixer::SetupFix;
 use crate::core::glyph::Glyph;
 use crate::core::ids::{ControlId, DialogId};
@@ -64,8 +66,7 @@ use crate::core::model::{
 };
 use crate::core::open::{Commands, Entries, EntryAction, OpenRoute, Selected, notepad_command};
 use crate::core::operations::{
-    OperationDialog, OperationProgress, OperationSteps, PreparedFailure, QueueStep, Reporting,
-    SourceStep,
+    OperationDialog, OperationProgress, OperationSteps, QueueStep, SourceStep,
 };
 use crate::core::panel::{self, Paths, Side, Way};
 use crate::core::query::{
@@ -152,8 +153,8 @@ use key_bar::{KEY_TIPS, KeyBar};
 use panels::{PanelControls, Panels};
 use search::{Search, SearchRow};
 use settings::SettingsBridge;
-pub(in crate::app) use shortcuts::Prepared as PreparedShortcuts;
 use shortcuts::Shortcuts;
+pub(in crate::app) use shortcuts::{Failure as ShortcutFailure, Prepared as PreparedShortcuts};
 pub(in crate::app) use transfer::TransferStart;
 use transfer::{Action, Order};
 use tray::Tray;
@@ -402,6 +403,7 @@ impl Metrics {
 /// What `WM_CREATE` makes, which every later handler uses: the window
 /// procedure calls no other handler before it exists.
 struct Created {
+    hwnd: Hwnd,
     controls: Controls,
     /// Replaced only after every control has the new fonts, because
     /// `WM_SETFONT` does not take ownership.
@@ -609,11 +611,9 @@ enum ModalStep {
     /// Gives `Enter` to the first row of `ask`'s search, which `Enter` in
     /// the search box waited for, while the list still shows it.
     EnterFirst(ChunkAsk),
-    /// A file operation's retained failure dialog.
     Operation(OperationDialog),
     /// Who uses the selection, or the files of a Retry.
     Unlock(Box<super::work::unlock::Answer>),
-    PreparedFailure(PreparedFailure),
     Synchronize(OperationId),
     /// The dialog of a waiting copy or move, which the queue holds until it
     /// closes, over these entries.
@@ -773,7 +773,7 @@ impl MainWindow {
                 drop_target::register(hwnd, Rc::clone(&window) as Rc<dyn DropHandler>);
             window.drop_target.replace(registration);
         }
-        window.tray.update_tray(&window, hwnd);
+        window.tray.update_tray(&window);
         window.follow_wear(hwnd);
         let keeps_running = window.model.borrow().choices().keep_running;
         // Showing the window activates it, and WM_ACTIVATE focuses the
@@ -835,6 +835,7 @@ impl MainWindow {
     /// Shows `path` in Commander once its folder opens: a file in its
     /// folder, with the cursor on it, or a folder itself.
     fn reveal_entry(&self, hwnd: Hwnd, path: Vec<u16>, is_folder: bool) {
+        self.cancel_reveal();
         self.reveal
             .replace(Some(Reveal::Checking(self.model.borrow().navigation())));
         let entry = Selected { path, is_folder };
@@ -903,8 +904,23 @@ impl MainWindow {
             .expect("the window procedure runs a handler only after WM_CREATE made the controls")
     }
 
+    fn hwnd(&self) -> Hwnd {
+        self.created().hwnd
+    }
+
     fn controls(&self) -> &Controls {
         &self.created().controls
+    }
+
+    /// What the command table reads for a command on `list`, with the
+    /// focus at `focus`.
+    fn state<'a>(&self, model: &'a Model, focus: Focus, list: List) -> State<'a> {
+        State {
+            model,
+            operations_ready: self.file_operations.get().is_some(),
+            focus,
+            list,
+        }
     }
 
     fn log_error(&self, text: String) {
@@ -955,6 +971,7 @@ impl MainWindow {
         let metrics = Metrics::measure(&fonts, &captions, &controls, dpi);
         let waker = OpenWaker::new(hwnd);
         let _ = self.created.set(Created {
+            hwnd,
             controls,
             fonts: RefCell::new(fonts),
             metrics: Cell::new(metrics),
@@ -1047,7 +1064,8 @@ impl MainWindow {
         }
         self.viewers.set_strings(&Strings::load(language));
         self.compare_windows.set_strings(&Strings::load(language));
-        self.wear.set_strings(&Strings::load(language));
+        self.wear
+            .set_strings(&Strings::load(language), &self.numbers);
     }
 
     fn apply_text(&self, hwnd: Hwnd, captions: &WindowCaptions) {
@@ -1065,9 +1083,6 @@ impl MainWindow {
         controls.filters.show_filters(self, &captions.filters);
         controls.inspector.set_captions(self, captions);
         controls.status.set_cancel_caption(&captions.status_cancel);
-        controls
-            .status
-            .set_progress_captions(&captions.status_progress);
         controls
             .status
             .set_show_details_caption(&captions.show_details.caption);
@@ -1131,14 +1146,14 @@ impl MainWindow {
         self.show_status(&status);
         // Read after the render, which starts or ends the wait.
         let held = self.controls().status.held_remaining(Instant::now());
-        let parent = self.panel(Side::Left).list.hwnd().parent();
+        let hwnd = self.hwnd();
         if let Some(remaining) = notice.into_iter().chain(unlocked).chain(held).min() {
-            parent.set_timer(
+            hwnd.set_timer(
                 Timer::StatusNotice.id(),
                 remaining.as_millis().clamp(1, u128::from(u32::MAX)) as u32,
             );
         } else {
-            parent.kill_timer(Timer::StatusNotice.id());
+            hwnd.kill_timer(Timer::StatusNotice.id());
         }
         self.show_taskbar();
     }
@@ -1324,7 +1339,7 @@ impl MainWindow {
                 self.settings.total_commander.take();
                 self.model.borrow_mut().forget_total_commander()
             }
-            Purpose::IncludeCount => self.model.borrow_mut().forget_included_count(),
+            Purpose::IncludeCount => self.model.borrow_mut().cancel_included_count(),
             _ => return,
         };
         self.apply(hwnd, accepted);
@@ -1911,10 +1926,6 @@ impl MainWindow {
             // The paths are shortened to the list's new width.
             self.controls().filters.update_locations(self);
         }
-        let status = StatusCaptions::new(&self.model.borrow(), &*self.numbers.borrow());
-        controls
-            .status
-            .place_in_window(&layout.status, &status.right, status.memory.as_ref());
         controls.status.set_visible(!covered);
         created.layout.replace(Some(layout));
         if message_focus_lost {
@@ -2027,9 +2038,25 @@ impl MainWindow {
         self.file_operations.get()?.find()
     }
 
-    /// The inspector value that has the focus, if one has it.
-    fn focused_value(&self) -> Option<Edit> {
-        Hwnd::focused().and_then(|focused| self.controls().inspector.value(focused))
+    /// The text box that `focus` names, with `active` as the active panel;
+    /// `None` when it names none, or when the box lost the focus since.
+    fn focused_edit(&self, focus: Focus, active: Side) -> Option<Edit> {
+        match focus {
+            Focus::SearchBox { .. } => Some(self.controls().search.row.input),
+            Focus::Value { .. } => {
+                Hwnd::focused().and_then(|focused| self.controls().inspector.value(focused))
+            }
+            Focus::PathBox { .. } => Some(self.panel(active).path),
+            Focus::PanelSearch { .. } => Some(self.panel(active).search),
+            Focus::PanelFilter { .. } => Some(self.panel(active).filter),
+            Focus::PageFind { .. } => self.page_find(),
+            Focus::List
+            | Focus::RangeFilter
+            | Focus::Panel
+            | Focus::NameBox
+            | Focus::LookIn
+            | Focus::Other => None,
+        }
     }
 
     /// Each item's ID, whether it is enabled and whether it is checked, from
@@ -2047,12 +2074,7 @@ impl MainWindow {
         let model = self.model.borrow();
         let global_cancel =
             !model.page_shown() && self.main_waiting().is_some_and(Awaited::can_cancel);
-        let state = State {
-            model: &model,
-            operations_ready: self.file_operations.get().is_some(),
-            focus,
-            list: context.list,
-        };
+        let state = self.state(&model, focus, context.list);
         items
             .iter()
             .map(|item| {
@@ -2126,13 +2148,9 @@ impl MainWindow {
         } = context;
         let enabled = {
             let model = self.model.borrow();
-            item.enabled(&State {
-                model: &model,
-                operations_ready: self.file_operations.get().is_some(),
-                focus,
-                list,
-            }) || (item == MenuItem::Run(CommandId::Cancel)
-                && self.main_waiting().is_some_and(Awaited::can_cancel))
+            item.enabled(&self.state(&model, focus, list))
+                || (item == MenuItem::Run(CommandId::Cancel)
+                    && self.main_waiting().is_some_and(Awaited::can_cancel))
         };
         if !enabled {
             return;
@@ -2196,33 +2214,15 @@ impl MainWindow {
                     self.model.borrow_mut().cancel_job()
                 }
                 CommandId::Copy => match focus {
-                    Focus::SearchBox { .. } => {
+                    Focus::SearchBox { .. }
+                    | Focus::Value { .. }
+                    | Focus::PathBox { .. }
+                    | Focus::PanelSearch { .. }
+                    | Focus::PanelFilter { .. }
+                    | Focus::PageFind { .. } => {
                         self.cancel_copy(hwnd);
-                        return self.copy_text(hwnd, controls.search.row.input.selected_text());
-                    }
-                    Focus::Value { .. } => {
-                        self.cancel_copy(hwnd);
-                        if let Some(value) = self.focused_value() {
-                            self.copy_text(hwnd, value.selected_text());
-                        }
-                        return;
-                    }
-                    Focus::PathBox { .. } => {
-                        self.cancel_copy(hwnd);
-                        return self.copy_text(hwnd, self.panel(active).path.selected_text());
-                    }
-                    Focus::PanelSearch { .. } => {
-                        self.cancel_copy(hwnd);
-                        return self.copy_text(hwnd, self.panel(active).search.selected_text());
-                    }
-                    Focus::PanelFilter { .. } => {
-                        self.cancel_copy(hwnd);
-                        return self.copy_text(hwnd, self.panel(active).filter.selected_text());
-                    }
-                    Focus::PageFind { .. } => {
-                        self.cancel_copy(hwnd);
-                        let text = self.page_find().and_then(Edit::selected_text);
-                        return self.copy_text(hwnd, text);
+                        let edit = self.focused_edit(focus, active);
+                        return self.copy_text(hwnd, edit.and_then(Edit::selected_text));
                     }
                     Focus::List
                     | Focus::RangeFilter
@@ -2237,19 +2237,14 @@ impl MainWindow {
                 CommandId::CopyName => return self.copy(hwnd, list, ClipboardFormat::Names),
                 CommandId::CopyFolder => return self.copy(hwnd, list, ClipboardFormat::Folders),
                 CommandId::SelectAll => match focus {
-                    Focus::SearchBox { .. } => return controls.search.row.input.select_all(),
-                    Focus::Value { .. } => {
-                        if let Some(value) = self.focused_value() {
-                            value.select_all();
-                        }
-                        return;
-                    }
-                    Focus::PathBox { .. } => return self.panel(active).path.select_all(),
-                    Focus::PanelSearch { .. } => return self.panel(active).search.select_all(),
-                    Focus::PanelFilter { .. } => return self.panel(active).filter.select_all(),
-                    Focus::PageFind { .. } => {
-                        if let Some(find) = self.page_find() {
-                            find.select_all();
+                    Focus::SearchBox { .. }
+                    | Focus::Value { .. }
+                    | Focus::PathBox { .. }
+                    | Focus::PanelSearch { .. }
+                    | Focus::PanelFilter { .. }
+                    | Focus::PageFind { .. } => {
+                        if let Some(edit) = self.focused_edit(focus, active) {
+                            edit.select_all();
                         }
                         return;
                     }
@@ -2353,24 +2348,23 @@ impl MainWindow {
                 CommandId::Inspector => self.model.borrow_mut().toggle_inspector(),
                 CommandId::DarkMode => self.model.borrow_mut().toggle_dark(),
                 CommandId::ClearFilters => self.model.borrow_mut().clear_filters(),
-                CommandId::Settings => return self.settings.open_settings(self, hwnd),
+                CommandId::Settings => return self.settings.open_settings(self),
                 CommandId::ShowSearch => return self.show_mode(hwnd, Mode::Search),
                 CommandId::ShowCommander => return self.show_mode(hwnd, Mode::Commander),
                 CommandId::CopyToFolder | CommandId::MoveToFolder if mode == Mode::Commander => {
                     return self.controls().panels.transfer(
                         self,
-                        hwnd,
                         command == CommandId::MoveToFolder,
                         active,
                     );
                 }
-                CommandId::CopyToFolder => return self.copy_to_folder(hwnd, false, list),
-                CommandId::MoveToFolder => return self.copy_to_folder(hwnd, true, list),
+                CommandId::CopyToFolder => return self.copy_to_folder(false, list),
+                CommandId::MoveToFolder => return self.copy_to_folder(true, list),
                 CommandId::Synchronize => return self.synchronize_folders(hwnd, None),
                 CommandId::MultiRename => return self.multi_rename_selected(list),
                 CommandId::Rename => return controls.panels.rename(self, active),
                 CommandId::Unlock => return self.prepare_selected(list, PathAction::Unlock),
-                CommandId::Delete => return self.delete_selected(hwnd, list),
+                CommandId::Delete => return self.delete_selected(list),
                 CommandId::NewFolder => {
                     return self.controls().panels.new_folder(self, hwnd, active);
                 }
@@ -2525,7 +2519,7 @@ impl MainWindow {
 
     /// Runs the dialog `dialog` with `state`. A dialog that Windows cannot
     /// open leaves a line in `ui-error.log` and the window as it was.
-    fn open_dialog<D: DialogProc>(
+    pub(super) fn open_dialog<D: DialogProc>(
         &self,
         hwnd: Hwnd,
         dialog: DialogId,
@@ -2693,8 +2687,7 @@ impl MainWindow {
     /// Starts the wait of [`FILL_DELAY_MS`] for `list` again, after which
     /// [`Self::fill_after_wait`] runs.
     fn wait_to_fill(&self, list: List) {
-        let window = self.list_control(list).hwnd().parent();
-        window.set_timer(Timer::ColumnFill(list).id(), FILL_DELAY_MS);
+        (self.hwnd()).set_timer(Timer::ColumnFill(list).id(), FILL_DELAY_MS);
     }
 
     /// The person ended a drag of the window's border or title bar
@@ -2744,8 +2737,8 @@ impl MainWindow {
     }
 
     /// Starts the save timer when the state that `ui.json` saves changed
-    /// (DESIGN.md: Where settings are saved). Accepted transitions request
-    /// this observation as an effect; this entry serves panel events and
+    /// (DESIGN.md: Where settings are saved). [`Self::apply`] asks the same
+    /// after each accepted transition; this entry serves panel events and
     /// commands, window moves and [`Message::Deferred`]'s header drag.
     /// Viewer state arrives explicitly from its owner before observation.
     pub(super) fn note_saved_state(&self, hwnd: Hwnd) {
@@ -2781,9 +2774,6 @@ impl MainWindow {
     /// opens over another.
     fn run_modal_steps(&self, hwnd: Hwnd) {
         if self.delivering_operations.get() || self.operation_delivery.borrow().is_some() {
-            return;
-        }
-        if self.created().work.borrow().operations.preparing_report() {
             return;
         }
         if self.modal_running.replace(true) {
@@ -2995,14 +2985,10 @@ impl MainWindow {
                         self.controls().search.enter_first_or_focused(self);
                     }
                 }
-                ModalStep::Operation(dialog) => {
-                    let OperationDialog::Report(id) = dialog;
-                    if self.report_failure(id) {
-                        break;
-                    }
+                ModalStep::Operation(OperationDialog::Report(id)) => {
+                    self.report_new_folder(hwnd, id);
                 }
                 ModalStep::Unlock(answer) => self.unlock(hwnd, *answer),
-                ModalStep::PreparedFailure(prepared) => self.show_prepared_failure(hwnd, prepared),
                 ModalStep::Synchronize(id) => self.synchronize_folders(hwnd, Some(id)),
                 ModalStep::Edit(id, entries) => self.edit_transfer(hwnd, id, entries),
                 ModalStep::Page(action, question) => {
@@ -3306,8 +3292,9 @@ impl MainWindow {
             }
             work.links.take()
         };
-        if let Some(checked) = checked {
-            self.icons.learn_links(checked);
+        if let Some(checked) = checked
+            && self.icons.learn_links(checked)
+        {
             self.redraw_shown_lists();
         }
         // Rows showed extensions whose icons are not known yet.
@@ -3341,13 +3328,6 @@ impl MainWindow {
         self.controls().panels.read_panel_selection(self);
         if !self.update_live() {
             return;
-        }
-        let report = self.created().work.borrow_mut().operations.take_report();
-        if let Some(report) = report {
-            self.modal_steps
-                .borrow_mut()
-                .push_front(ModalStep::PreparedFailure(report));
-            hwnd.post_deferred();
         }
         let followed = self.created().work.borrow_mut().operations.take_followed();
         if let Some(answer) = followed {
@@ -3681,6 +3661,11 @@ impl MainWindow {
         if polled.expired_icons {
             self.icons.forget_unanswered();
         }
+        // The rows are not drawn again here, so a drive that does not answer
+        // is asked again only when something else draws them.
+        if polled.expired_links {
+            self.icons.forget_unchecked();
+        }
         for (purpose, generation) in polled.expired_requests {
             let accepted = self.model.borrow_mut().expire_request(purpose, generation);
             self.apply(hwnd, accepted);
@@ -3802,7 +3787,7 @@ impl MainWindow {
         let words = Words {
             strings: model.strings(),
             numbers: &*numbers,
-            windows: &|code| win::error_text(&std::io::Error::from_raw_os_error(code as i32)),
+            windows: &win::code_text,
         };
         let question = clear_question(&words, clear.items, 0);
         let operations = clear.operations.clone();
@@ -4015,17 +4000,12 @@ impl MainWindow {
                 return self.controls().panels.on_panel_key(self, hwnd, target, key);
             }
             KeyAction::Select(key) => {
-                let list = match self.controls().panels.panel_list(target) {
-                    Some(side) => List::Panel(side),
-                    None => List::Search,
-                };
-                self.select_key(hwnd, list, key);
+                let panel = self.controls().panels.panel_list(target);
+                self.select_key(hwnd, panel.map_or(List::Search, List::Panel), key);
             }
             KeyAction::View(key) => {
-                let list = match self.controls().panels.panel_list(target) {
-                    Some(side) => List::Panel(side),
-                    None => List::Search,
-                };
+                let panel = self.controls().panels.panel_list(target);
+                let list = panel.map_or(List::Search, List::Panel);
                 match key {
                     ViewKey::Focused => self.view(hwnd, list, true),
                     ViewKey::External => self.view_externally(list),
@@ -4110,12 +4090,16 @@ impl MainWindow {
             self.controls().panels.show_folder(self, side, folder);
             return;
         }
-        match self.open_commands(list).open_route(list, &entries) {
+        let commands = self.open_commands(list);
+        match commands.open_route(list, &entries) {
             OpenRoute::Run => self.open_entries(list, EntryAction::Open, entries),
-            OpenRoute::Commander { entry, commanded } => {
-                if !commanded.is_empty() {
-                    let commanded = Entries::Ready(commanded);
-                    self.open_entries(list, EntryAction::Open, commanded);
+            OpenRoute::Commander { entry, others_run } => {
+                if others_run {
+                    self.created()
+                        .work
+                        .borrow_mut()
+                        .shell
+                        .run_commands(list, entries, commands);
                 }
                 self.show_in_commander(list, entry, CommandId::Open);
             }
@@ -4235,8 +4219,7 @@ impl MainWindow {
         let Some(drag) = drag else { return };
         self.redraw_drop_rows(drag.target.as_ref().and_then(DropFolder::lit_row));
         if drag.scrolling.is_some() {
-            let window = self.controls().search.list.hwnd().parent();
-            window.kill_timer(Timer::DropScroll.id());
+            self.hwnd().kill_timer(Timer::DropScroll.id());
         }
     }
 
@@ -4289,7 +4272,7 @@ impl MainWindow {
             .work
             .borrow_mut()
             .clipboard
-            .copy(entries, format);
+            .copy(list, entries, format);
     }
 
     /// Puts the text that an edit box selected on the clipboard, as
@@ -4298,7 +4281,8 @@ impl MainWindow {
     pub(super) fn copy_text(&self, hwnd: Hwnd, text: Option<String>) {
         let Some(text) = text else { return };
         hwnd.kill_timer(Timer::Clipboard.id());
-        self.created().work.borrow_mut().clipboard.copy_text(text);
+        let list = self.model.borrow().active_list();
+        (self.created().work.borrow_mut().clipboard).copy_text(Some(list), text);
     }
 
     fn cancel_copy(&self, hwnd: Hwnd) {
@@ -4311,18 +4295,19 @@ impl MainWindow {
     /// file, which alone shows with `focused_only`, as `Shift+F3` asks
     /// (DESIGN.md: The Viewer).
     fn view(&self, hwnd: Hwnd, list: List, focused_only: bool) {
+        // Several files start at the focused one. Search's model keeps no
+        // focused row; its list does.
+        let row = (list == List::Search && !focused_only)
+            .then(|| self.controls().search.list.focused())
+            .flatten();
         let (focused, chosen, strings) = {
             let model = self.model.borrow();
             let chosen = model.chosen_count(list);
-            // Several files start at the focused one. Search's model keeps
-            // no focused row; its list does.
             let focused = match list {
-                List::Search if chosen > 1 && !focused_only => {
-                    (self.controls().search.list.focused())
-                        .and_then(|row| model.shown_row(list, row))
-                        .filter(|row| !row.is_dir)
-                        .map(wide_path)
-                }
+                List::Search if chosen > 1 && !focused_only => row
+                    .and_then(|row| model.shown_row(list, row))
+                    .filter(|row| !row.is_dir)
+                    .map(wide_path),
                 _ => model.file_to_view(list),
             };
             (focused, chosen, model.strings().clone())
@@ -4591,7 +4576,7 @@ impl MainWindow {
                     hwnd,
                     Accepted {
                         touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                        effects: vec![Effect::InspectAge, Effect::ListPasses],
+                        effects: vec![Effect::ListPasses],
                     },
                 );
             }
@@ -4689,7 +4674,7 @@ impl MainWindow {
         self.run_queue_steps(steps);
         self.start_list_passes();
         if self.model.borrow().can_release_operations() {
-            self.schedule_operations(self.controls().search.list.hwnd().parent());
+            self.schedule_operations(self.hwnd());
         }
     }
 
@@ -4796,12 +4781,11 @@ impl MainWindow {
         let covered =
             (self.created().layout.borrow().as_ref()).is_some_and(|layout| layout.page.is_some());
         if shows != covered {
-            let controls = self.controls();
             if shows {
-                controls.inspector.remember_inspector_focus(self);
+                self.controls().inspector.remember_inspector_focus(self);
             }
             let accepted = self.model.borrow().page_turned();
-            self.apply(controls.search.row.input.hwnd().parent(), accepted);
+            self.apply(self.hwnd(), accepted);
         }
     }
 
@@ -4846,16 +4830,14 @@ impl MainWindow {
             PageAction::Show(path) => {
                 self.reveal_entry(hwnd, path.as_os_str().encode_wide().collect(), false);
             }
-            PageAction::CopyPaths(paths) => {
-                let entries = (paths.iter())
-                    .map(|path| Selected {
-                        path: path.as_os_str().encode_wide().collect(),
-                        is_folder: false,
-                    })
-                    .collect();
+            PageAction::CopyPaths(lists, rows) => {
                 hwnd.kill_timer(Timer::Clipboard.id());
-                (self.created().work.borrow_mut().clipboard)
-                    .copy(Entries::Ready(entries), ClipboardFormat::Paths);
+                let list = self.model.borrow().active_list();
+                (self.created().work.borrow_mut().clipboard).copy(
+                    list,
+                    Entries::Failed(lists, rows),
+                    ClipboardFormat::Paths,
+                );
             }
             PageAction::Log(text) => self.log_error(text),
             PageAction::Retry(files, how) => self.press_retry(files, how),
@@ -4872,7 +4854,7 @@ impl MainWindow {
         let words = Words {
             strings: model.strings(),
             numbers: &*numbers,
-            windows: &|code| win::error_text(&std::io::Error::from_raw_os_error(code as i32)),
+            windows: &win::code_text,
         };
         match action {
             PageAction::Run(command, targets) => (self.file_operations.get()?)
@@ -4884,7 +4866,7 @@ impl MainWindow {
             | PageAction::FilesAtOnce(..)
             | PageAction::Retry(..)
             | PageAction::Show(_)
-            | PageAction::CopyPaths(_)
+            | PageAction::CopyPaths(..)
             | PageAction::Log(_) => None,
         }
     }
@@ -4951,44 +4933,25 @@ impl MainWindow {
         self.note_saved_state(hwnd);
     }
 
-    /// Prepares the report of the ended operation `id`, unless it was shown;
-    /// whether it did, so the later modal steps wait for the report.
-    fn report_failure(&self, id: OperationId) -> bool {
-        let (operation, strings) = {
-            let model = self.model.borrow();
-            (model.operation_report(id), model.strings().clone())
+    /// Says why the operation `id` could not create its folder, and then
+    /// releases its report.
+    fn report_new_folder(&self, hwnd: Hwnd, id: OperationId) {
+        let text = {
+            let (model, numbers) = (self.model.borrow(), self.numbers.borrow());
+            let words = Words {
+                strings: model.strings(),
+                numbers: &*numbers,
+                windows: &win::code_text,
+            };
+            (model.operation_report(id)).and_then(|report| new_folder_failure(&words, &report))
         };
-        let Some(operation) = operation else {
-            return false;
-        };
-        self.created().work.borrow_mut().operations.prepare_report(
-            Reporting { operation, strings },
-            self.numbers.borrow().clone(),
-        );
-        true
-    }
-
-    fn show_prepared_failure(&self, hwnd: Hwnd, mut prepared: PreparedFailure) {
-        let current = self
-            .model
-            .borrow()
-            .operation_outcome(prepared.id)
-            .is_some_and(|outcome| Arc::ptr_eq(&outcome, &prepared.outcome));
-        if current {
-            if let Some(failure) = prepared.failure.take() {
-                let failure =
-                    super::file_operations::show_failure(hwnd, &prepared.strings, failure);
-                prepared.failure = Some(failure);
-            }
-            if self.shutdown.borrow().is_none() {
-                self.model.borrow_mut().operation_reported(prepared.id);
-                self.start_list_passes();
-                hwnd.post(QUEUE_CHANGED);
-            }
+        let Some(text) = text else { return };
+        self.error_box(hwnd, &text, "file_operations.new_folder");
+        if self.shutdown.borrow().is_none() {
+            self.model.borrow_mut().operation_reported(id);
+            self.start_list_passes();
+            hwnd.post(QUEUE_CHANGED);
         }
-        let mut retired = Retirement::default();
-        retired.push(prepared, crate::core::work::INLINE_ITEMS + 1);
-        self.created().work.borrow_mut().retire(retired);
     }
 
     fn transfer_request(
@@ -5077,7 +5040,7 @@ impl MainWindow {
         self.created().work.borrow_mut().retire(retired);
     }
 
-    fn copy_to_folder(&self, _hwnd: Hwnd, moves: bool, list: List) {
+    fn copy_to_folder(&self, moves: bool, list: List) {
         self.prepare_selected(list, PathAction::Transfer { moves });
     }
 
@@ -5221,7 +5184,7 @@ impl MainWindow {
 
     /// Delete, and the list's `Delete` and `Shift+Delete`: the Delete
     /// question, then the permanent delete (DESIGN.md: File operations).
-    fn delete_selected(&self, _hwnd: Hwnd, list: List) {
+    fn delete_selected(&self, list: List) {
         let (place, unseen) = match list {
             List::Panel(side) => (
                 Some(self.model.borrow().panels().command_place(side)),
@@ -5377,12 +5340,12 @@ impl MainWindow {
         let replaced = Arc::clone(self.model.borrow().panels().taken());
         let shown = self.controls().panels.show_panels_taken(self, taken);
         self.created().work.borrow_mut().retire_taken(replaced);
-        if shown.search_lost {
-            let lost = Accepted {
+        if shown.search_selected {
+            let details = Accepted {
                 touched: Areas::SEARCH | Areas::INSPECTOR | Areas::STATUS | Areas::KEY_BAR,
-                effects: vec![Effect::InspectAge, Effect::ListPasses],
+                effects: vec![Effect::ListPasses],
             };
-            self.apply(hwnd, lost);
+            self.apply(hwnd, details);
         }
         self.show_list_taken(List::Search, shown.search_deselect);
         self.start_list_passes();
@@ -6107,15 +6070,11 @@ impl WindowProc for MainWindow {
                 Some(LRESULT(0))
             }
             Message::VerticalScroll { .. } => None,
-            Message::MouseWheel { delta, point }
+            Message::MouseWheel { delta, step, point }
                 if self.controls().filters.pane.is_visible()
                     && self.controls().filters.pane.screen_rect().contains(point) =>
             {
-                self.controls()
-                    .filters
-                    .scroll_filters(self, |filters, position| {
-                        filters.scrolled(position, ScrollRequest::Wheel(delta))
-                    });
+                self.controls().filters.scroll_wheel(self, step, delta);
                 Some(LRESULT(0))
             }
             Message::MouseWheel { .. } => None,

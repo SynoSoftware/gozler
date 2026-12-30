@@ -80,9 +80,8 @@ fn unfinished(sources: &[PathBuf], outcome: &Outcome) -> HashSet<usize> {
     if !matches!(outcome.end, Ended::Complete) {
         return (0..sources.len()).collect();
     }
-    let key = |path: &str| fold(path.trim_end_matches('\\').as_bytes());
     let positions: HashMap<Vec<u8>, usize> = (sources.iter().enumerate())
-        .map(|(at, path)| (key(&path.to_string_lossy()), at))
+        .map(|(at, path)| (folder_key(&path.to_string_lossy()), at))
         .collect();
     let mut kept = HashSet::new();
     let failed = (outcome.listed.iter()).filter(|listed| {
@@ -95,7 +94,7 @@ fn unfinished(sources: &[PathBuf], outcome: &Outcome) -> HashSet<usize> {
         let path = listed.path.to_string_lossy();
         let mut at: &str = &path;
         loop {
-            if let Some(source) = positions.get(&key(at)) {
+            if let Some(source) = positions.get(&folder_key(at)) {
                 kept.insert(*source);
                 break;
             }
@@ -314,12 +313,15 @@ pub(crate) fn listed_paths(text: &str, folder: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// A name without its extension; a folder's whole name, because a folder
-/// has no extension.
+/// A name without its extension; the whole name of a folder, which has no
+/// extension, and of a name such as `.gitignore`, whose empty stem would
+/// match every other name that starts with its only dot.
 pub(crate) fn stem_of(name: &[u8], folder: bool) -> &[u8] {
     match gozler_core::query::extension(name, folder) {
-        Some(extension) => &name[..name.len() - extension.len() - 1],
-        None => name,
+        Some(extension) if extension.len() + 1 < name.len() => {
+            &name[..name.len() - extension.len() - 1]
+        }
+        _ => name,
     }
 }
 

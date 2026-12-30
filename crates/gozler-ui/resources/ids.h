@@ -22,7 +22,6 @@
 #define IDC_STATUS_PROGRESS 70
 #define IDC_STATUS_CANCEL 71
 #define IDC_STATUS_TEXT 3044
-#define IDC_STATUS_ACTIVITY 3047
 #define IDC_STATUS_VIEW 3048
 // Show inspector, at the right end of the status bar while the inspector is
 // hidden.
@@ -379,7 +378,6 @@
 
 // Commander mode's Select files and Unselect files: the mask.
 #define IDD_SELECT_FILES 124
-#define IDD_UNSELECT_FILES 125
 #define IDC_SELECT_FILES_LABEL 3901
 #define IDC_SELECT_FILES_MASK 3902
 

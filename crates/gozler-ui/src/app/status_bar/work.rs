@@ -15,7 +15,7 @@ pub(super) struct Work {
     shown: Cell<JobProgress>,
     /// Where its text stands while it shows, in the bar's client
     /// coordinates. The text lets the mouse through, so the bar gets a click
-    /// on it.
+    /// on it and shows its tooltip.
     text_place: Cell<Option<Rect>>,
 }
 
@@ -24,7 +24,7 @@ impl Work {
         let text = Label::create_line(parent, ControlId::StatusText.id())?;
         let progress = ProgressBar::create(parent, ControlId::StatusProgress.id())?;
         let cancel = Button::create(parent, ControlId::StatusCancel.id())?;
-        let tips = Tooltip::create(parent, &[text.hwnd(), cancel.hwnd()])?;
+        let tips = Tooltip::create(parent, &[cancel.hwnd()])?;
         let work = Self {
             text,
             progress,
@@ -48,10 +48,6 @@ impl Work {
 
     pub(super) fn show_cancel_icon(&self) {
         self.cancel.set_icon(ButtonIcon::of("button.cancel", false));
-    }
-
-    pub(super) fn set_progress_caption(&self, caption: &str) {
-        self.progress.hwnd().set_text(caption);
     }
 
     pub(super) fn show(
@@ -100,7 +96,6 @@ impl Work {
         ]);
         let caption = meter.compact_path(&job.text, text_width);
         self.text.hwnd().set_text(&caption);
-        self.tips.set(self.text.hwnd(), &job.text);
         self.tips.set(
             self.cancel.hwnd(),
             &format!("{}: {}", self.cancel.hwnd().text(), job.text),
@@ -133,6 +128,10 @@ impl Work {
             self.progress.set_moving(false);
         }
         lost
+    }
+
+    pub(super) fn text_place(&self) -> Option<Rect> {
+        self.text_place.get()
     }
 
     /// Whether `point` of the bar is on the text of the entry.

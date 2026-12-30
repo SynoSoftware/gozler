@@ -153,10 +153,26 @@ const LIST_BOX_CHROME: Dip = Dip(6);
 const LOCATION_ROWS: usize = 5;
 /// How thick a scroll bar is, as Windows draws it at 100 %.
 pub(crate) const SCROLL_BAR: Dip = Dip(17);
-/// The lines one notch of the mouse wheel scrolls, as Windows' default.
-const WHEEL_LINES: i32 = 3;
 /// One notch of the mouse wheel, `WHEEL_DELTA`.
-pub(crate) const WHEEL_DELTA: i32 = 120;
+const WHEEL_DELTA: i32 = 120;
+
+/// What Windows' mouse setting says one notch of the wheel scrolls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WheelStep {
+    Lines(u32),
+    /// One screen at a time.
+    Page,
+}
+
+/// The whole steps that a wheel message of `delta` turns, at `notch` steps
+/// for a notch, and the part of a step to pass as `rest` with the next
+/// message, because a touchpad sends a notch in parts.
+pub(crate) fn wheel_steps(rest: i32, notch: i32, delta: i32) -> (i32, i32) {
+    let turned = i64::from(rest) + i64::from(delta) * i64::from(notch);
+    let steps = turned / i64::from(WHEEL_DELTA);
+    let steps = steps.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+    (steps as i32, (turned % i64::from(WHEEL_DELTA)) as i32)
+}
 const LIST_MIN_WIDTH: Dip = Dip(300);
 /// A list row is this much taller than its font, as File Explorer's.
 const ROW_PADDING: Dip = Dip(7);
@@ -218,8 +234,9 @@ pub(crate) struct Panes {
 }
 
 impl Default for Panes {
-    /// The first height fits the seven fields of one entry (DESIGN.md:
-    /// Inspector pane).
+    /// The first height is below the lowest pane, so the inspector starts at
+    /// the lowest height that shows every row
+    /// ([`InspectorLayout::min_height`]).
     fn default() -> Panes {
         Panes {
             filters: true,
@@ -348,8 +365,6 @@ pub(crate) struct StatusWidths {
     view: Px,
     indexing: Px,
     running: Px,
-    done: Px,
-    panel_index: Px,
 }
 
 impl StatusWidths {
@@ -361,8 +376,6 @@ impl StatusWidths {
             view: widest_of(&widest.view),
             indexing: measure(&widest.indexing),
             running: widest_of(&widest.running),
-            done: widest_of(&widest.done),
-            panel_index: widest_of(&widest.panel_index),
         }
     }
 }
@@ -772,9 +785,6 @@ pub(crate) enum ScrollRequest {
     Bottom,
     /// The scroll box dragged to this position.
     To(Px),
-    /// The mouse wheel turned by this `WM_MOUSEWHEEL` delta, positive away
-    /// from the person.
-    Wheel(i32),
 }
 
 /// The filter pane's header in the client area, and under it the pane's
@@ -957,9 +967,26 @@ impl FilterLayout {
         (self.content_height - self.pane.height).max(Px(0))
     }
 
+    /// How far one page scrolls.
+    fn page(&self) -> Px {
+        self.pane.height.max(self.line)
+    }
+
+    /// The pixels that one notch of the wheel scrolls while Windows scrolls
+    /// `step`.
+    pub(crate) fn wheel_notch(&self, step: WheelStep) -> i32 {
+        match step {
+            WheelStep::Lines(lines) => self
+                .line
+                .0
+                .saturating_mul(i32::try_from(lines).unwrap_or(i32::MAX)),
+            WheelStep::Page => self.page().0,
+        }
+    }
+
     /// The scroll position after `request` from `position`.
     pub(crate) fn scrolled(&self, position: Px, request: ScrollRequest) -> Px {
-        let page = self.pane.height.max(self.line);
+        let page = self.page();
         let to = match request {
             ScrollRequest::LineUp => position - self.line,
             ScrollRequest::LineDown => position + self.line,
@@ -968,9 +995,6 @@ impl FilterLayout {
             ScrollRequest::Top => Px(0),
             ScrollRequest::Bottom => self.max_position(),
             ScrollRequest::To(to) => to,
-            ScrollRequest::Wheel(delta) => {
-                position - Px(self.line.0 * WHEEL_LINES * delta / WHEEL_DELTA)
-            }
         };
         to.clamp(Px(0), self.max_position())
     }
@@ -1071,7 +1095,7 @@ impl InspectorLayout {
         // rows, so they end the content whatever the pane's height.
         let on_row = |index: usize, x: Px| Rect {
             x,
-            y: area.y + Self::button_line(dpi, font_height, index).y,
+            y: area.y + Self::row_top(dpi, font_height, index),
             width,
             height: button_height,
         };
@@ -1170,19 +1194,10 @@ impl InspectorLayout {
         }
     }
 
-    /// A button's place on field row `index`, from the pane's top, which
-    /// fills the row's height.
-    fn button_line(dpi: Dpi, font_height: Px, index: usize) -> Rect {
-        Rect {
-            y: Self::row_top(dpi, font_height, index),
-            height: Self::row_height(dpi, font_height, index),
-            ..Rect::default()
-        }
-    }
-
     /// The lowest pane, which shows every row and the buttons on the last.
     fn min_height(dpi: Dpi, font_height: Px) -> Px {
-        Self::button_line(dpi, font_height, Self::FIELD_ROWS - 1).bottom()
+        let last = Self::FIELD_ROWS - 1;
+        Self::row_top(dpi, font_height, last) + Self::row_height(dpi, font_height, last)
     }
 
     /// The narrowest pane whose heading's row fits with Hide inspector, and
@@ -1387,8 +1402,9 @@ impl Layout {
 
     /// The two panels side by side from the menu bar to the key bar, with a
     /// divider between them and no splitter (DESIGN.md: Commander mode's window),
-    /// and the key bar's buttons sharing its width. The status bar has no left
-    /// group, because each panel's status line shows its drive's free space.
+    /// and the key bar's buttons sharing its width. The smallest width leaves
+    /// out the status bar's left group, because the active panel's status line
+    /// also shows the free space that the group shows.
     fn compute_commander(
         client: Size,
         dpi: Dpi,
@@ -1493,12 +1509,6 @@ impl Layout {
         };
         let width = client.width.max(min_client.width);
         let height = client.height.max(min_client.height);
-        // Panel totals already have their own lines above this bar.
-        status.give_middle_the_rest(
-            captions.status.panel_index + px(STATUS_PART_PADDING),
-            width,
-            dpi,
-        );
         let key_top = height - status_height - key_row;
         let half = Px((width.0 - 1) / 2);
         let mut dividers = vec![Rect {
@@ -1770,7 +1780,7 @@ impl Layout {
             InspectorLayout::compute(area, room, dpi, font_height, captions)
         });
 
-        let mut status = StatusLayout::compute(
+        let status = StatusLayout::compute(
             &captions.status,
             captions.status_cancel.width(dpi),
             dpi,
@@ -1782,11 +1792,6 @@ impl Layout {
                 icons: captions.icons,
                 show_details: !panes.inspector,
             }),
-        );
-        status.give_middle_the_rest(
-            captions.status.panel_index + px(STATUS_PART_PADDING),
-            client.width,
-            dpi,
         );
         let body_width =
             left + if panes.inspector {
@@ -1991,14 +1996,9 @@ impl StatusLayout {
         layout
     }
 
-    pub(crate) fn fit_groups(mut self, view: Px, right: Px, width: Px, dpi: Dpi) -> Self {
-        let end = if self.followed() {
-            self.end
-        } else {
-            SCROLL_BAR.to_px(dpi)
-        };
-        let view = view.min((width - end - self.minimum_middle).max(Px(0)));
-        let room = (width - end - view).max(Px(0));
+    pub(crate) fn fit_groups(mut self, view: Px, right: Px, width: Px) -> Self {
+        let view = view.min((width - self.end - self.minimum_middle).max(Px(0)));
+        let room = (width - self.end - view).max(Px(0));
         let right = right.min((room - self.minimum_middle).max(Px(0)));
         let shift = view - self.groups[0];
         self.groups = [view, room - right];
@@ -2047,11 +2047,7 @@ impl StatusLayout {
             running_text
         };
         let running = minimum_text + related + px(PROGRESS_WIDTH) + related + cancel_width;
-        let minimum_middle = if window_end.is_some() {
-            running
-        } else {
-            running.max(widths.done)
-        } + px(STATUS_PART_PADDING);
+        let minimum_middle = running + px(STATUS_PART_PADDING);
         let groups = [widths.view + px(STATUS_PART_PADDING), minimum_middle];
         let centred = |control: Px| Px((height.0 - control.0) / 2);
         let button_height = font_height + px(STATUS_BUTTON_PADDING);
@@ -2061,9 +2057,8 @@ impl StatusLayout {
             width: cancel_width,
             height: button_height,
         };
-        let edge = cancel.x;
         let progress = Rect {
-            x: edge - related - px(PROGRESS_WIDTH),
+            x: cancel.x - related - px(PROGRESS_WIDTH),
             y: centred(px(PROGRESS_HEIGHT)),
             width: px(PROGRESS_WIDTH),
             height: px(PROGRESS_HEIGHT),
@@ -2106,45 +2101,18 @@ impl StatusLayout {
             memory,
             right: window_end
                 .map(|end| (right_end.unwrap_or(inner(end)) - groups[0] - groups[1]).max(Px(0))),
-            end: window_end
-                .zip(right_end)
-                .map_or(Px(0), |(end, right_end)| end.width - right_end),
+            end: window_end.map_or(Px(0), |end| end.width - right_end.unwrap_or(inner(end))),
         }
     }
 
-    /// Leaves out the left group, which Commander mode does not have, by giving
-    /// it no width.
+    /// Leaves the left group out of the smallest width by giving it no width.
+    /// [`Self::fit_groups`] gives it the room that its text needs.
     fn drop_view_group(&mut self) {
         let width = self.groups[0];
         self.groups[0] = Px(0);
         self.middle.x = Px(0);
         self.cancel.x = self.cancel.x - width;
         self.progress.x = self.progress.x - width;
-    }
-
-    /// Widens the middle group of a bar `width` wide so the right group
-    /// keeps only `right`, as Commander mode draws it. The right group ends
-    /// where the memory group starts, or before the right margin when it is
-    /// the last part. The running job's progress bar and Cancel stay beside
-    /// its text.
-    fn give_middle_the_rest(&mut self, right: Px, width: Px, dpi: Dpi) {
-        let end = if self.followed() {
-            self.end
-        } else {
-            SCROLL_BAR.to_px(dpi)
-        };
-        let start = self.groups[0] + self.groups[1];
-        self.groups[1] = self.groups[1].max(width - end - right - self.groups[0]);
-        self.middle.width = self.groups[1];
-        if let Some(rest) = &mut self.right {
-            *rest = (*rest - (self.groups[0] + self.groups[1] - start)).max(Px(0));
-        }
-    }
-
-    /// Whether a part follows the right group: the memory group's or the
-    /// last part with its icons.
-    fn followed(&self) -> bool {
-        self.memory.is_some() || self.show_details.is_some()
     }
 
     /// Which of the right group's parts show and in which form: the first
@@ -2224,7 +2192,7 @@ mod tests {
             Mode::Commander,
             &Panes::default(),
         );
-        let status = layout.status.fit_groups(Px(0), Px(0), Px(1600), dpi);
+        let status = layout.status.fit_groups(Px(0), Px(0), Px(1600));
         let parts = status.part_widths(&[]);
         assert_eq!(
             parts[0] + parts[1] + parts[2],
@@ -2253,7 +2221,7 @@ mod tests {
             Some(&end),
         );
         let width = layout.min_width(dpi);
-        let layout = layout.fit_groups(layout.groups[0], Px(1000), width, dpi);
+        let layout = layout.fit_groups(layout.groups[0], Px(1000), width);
         let indexing = captions.status.indexing + Px(4);
         let controls = layout.progress.width + layout.cancel.width + Px(12);
         let wanted = layout.running_text + Px(4);
@@ -2286,8 +2254,6 @@ mod tests {
             view: Px(100),
             indexing: Px(0),
             running: Px(100),
-            done: Px(100),
-            panel_index: Px(100),
         };
         let end = WindowEnd {
             width: Px(800),

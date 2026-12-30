@@ -11,7 +11,7 @@
 
 use super::Hwnd;
 use super::keys::{key_of, virtual_key};
-use super::wake::OpenWaker;
+use super::wake::{CAPTURED, OpenWaker};
 use crate::core::commands::Keystroke;
 use crate::core::shortcuts::ShowShortcut;
 use std::cell::RefCell;
@@ -297,10 +297,6 @@ impl Drop for HookThread {
         self.stop.signal();
     }
 }
-
-/// The message a [`Capture`] posts to its dialog for each key pressed in
-/// the shortcut box, which [`captured`] reads.
-pub(crate) const CAPTURED: u32 = super::wake::WAKE + 7;
 
 /// [`CAPTURED`]'s bits for the modifiers held, in its `lparam`.
 const CAPTURED_WINDOWS: isize = 1;

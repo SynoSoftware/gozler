@@ -8,9 +8,11 @@ use super::controls::ListView;
 use super::keys::key_of;
 use super::menu::Accelerators;
 use super::notify::{Command, Notification};
+use super::wake::{CHAR, FOCUS_MOVED, KEY_DOWN, MODIFIERS_CHANGED};
+pub(crate) use super::wake::{DEFERRED, WEAR_SHOW};
 use super::{Hwnd, from_rect, to_rect, wide};
 use crate::core::commands::{Key, Keystroke};
-use crate::core::layout::{Dpi, Px, Rect, ScrollRequest, Size};
+use crate::core::layout::{Dpi, Px, Rect, ScrollRequest, Size, WheelStep};
 use crate::core::panel::Way;
 use crate::core::settings::Placement;
 use std::cell::{Cell, RefCell};
@@ -46,20 +48,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSGF_MESSAGEBOX, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
     PostQuitMessage, PostThreadMessageW, QS_ALLINPUT, SB_BOTTOM, SB_LINEDOWN, SB_LINEUP,
     SB_PAGEDOWN, SB_PAGEUP, SB_THUMBPOSITION, SB_THUMBTRACK, SB_TOP, SB_VERT, SC_KEYMENU,
-    SCROLLINFO, SIF_TRACKPOS, SM_CXICON, SM_CXSMICON, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNORMAL, SYSTEM_METRICS_INDEX, SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW,
-    SetWindowPlacement, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE,
-    WH_MSGFILTER, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_ACTIVATE, WM_APPCOMMAND,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE,
-    WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_DROPFILES,
-    WM_ENABLE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_HOTKEY, WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCMOUSEMOVE, WM_NOTIFY, WM_PARENTNOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN,
-    WM_SETCURSOR, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE,
-    WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_CONTROLPARENT, WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
+    SCROLLINFO, SIF_TRACKPOS, SM_CXICON, SM_CXSMICON, SPI_GETWHEELSCROLLLINES, SW_SHOWMAXIMIZED,
+    SW_SHOWMINNOACTIVE, SW_SHOWNORMAL, SYSTEM_METRICS_INDEX, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowsHookExW,
+    SystemParametersInfoW, TranslateMessage, UnhookWindowsHookEx, WA_INACTIVE, WH_MSGFILTER,
+    WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_ACTIVATE, WM_APPCOMMAND, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_COPYDATA, WM_CREATE, WM_CTLCOLORMSGBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENABLE,
+    WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_HOTKEY,
+    WM_INITMENUPOPUP, WM_KEYDOWN, WM_KEYFIRST, WM_KEYLAST, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_NCDESTROY, WM_NCMOUSEMOVE,
+    WM_NOTIFY, WM_PARENTNOTIFY, WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONDOWN, WM_SETCURSOR,
+    WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOLORCHANGE, WM_SYSCOMMAND,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_THEMECHANGED, WM_TIMER, WM_VSCROLL, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_CONTROLPARENT, WS_EX_LEFT, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -141,6 +144,7 @@ pub(crate) enum Message<'a> {
     /// it alone.
     MouseWheel {
         delta: i32,
+        step: WheelStep,
         /// In screen coordinates.
         point: (i32, i32),
     },
@@ -206,7 +210,6 @@ pub(crate) enum Message<'a> {
     },
     /// A native hotkey or Windows-key hook delivered its registration ID.
     Hotkey(i32),
-    /// The tray icon was clicked or its menu asked for.
     /// Another process sent `text` with `WM_COPYDATA`, under `tag`.
     CopyData {
         tag: usize,
@@ -261,12 +264,27 @@ fn load_icon(icon: u16, metric: SYSTEM_METRICS_INDEX) -> HICON {
     .unwrap_or_default()
 }
 
+/// [`load_icon`], which loads each icon once for each size, because the size
+/// can change with the DPI while a dialog opens many times.
+fn window_icon(icon: u16, metric: SYSTEM_METRICS_INDEX) -> HICON {
+    // SAFETY: a plain value.
+    let key = (icon, unsafe { GetSystemMetrics(metric) });
+    ICONS.with_borrow_mut(|icons| {
+        if let Some((_, loaded)) = icons.iter().find(|(each, _)| *each == key) {
+            return *loaded;
+        }
+        let loaded = load_icon(icon, metric);
+        icons.push((key, loaded));
+        loaded
+    })
+}
+
 /// Gives `window` the executable's icon resource `icon`, for its title bar,
 /// taskbar button and Alt+Tab entry, as [`register_class`] gives a class.
 /// A window of a dialog template has the generic icon without it.
 pub(crate) fn set_icons(window: Hwnd, icon: u16) {
     for (size, metric) in [(ICON_BIG, SM_CXICON), (ICON_SMALL, SM_CXSMICON)] {
-        let icon = load_icon(icon, metric);
+        let icon = window_icon(icon, metric);
         // SAFETY: WM_SETICON takes an icon handle, which the window keeps
         // using; the icon is never destroyed.
         unsafe {
@@ -493,29 +511,10 @@ pub(crate) fn window_size(hwnd: Hwnd, client: Size, dpi: Dpi) -> Size {
     }
 }
 
-/// The private message that offers a key to the main window, or to a window
-/// that [`own_keys`] names ([`Message::KeyDown`]).
-const KEY_DOWN: u32 = super::wake::WAKE + 1;
-
-/// The private message a window posts itself ([`Message::Deferred`]).
-pub(crate) const DEFERRED: u32 = super::wake::WAKE + 2;
-
-/// The private message that tells the main window where a key moved the
-/// focus ([`Message::FocusMoved`]).
-const FOCUS_MOVED: u32 = super::wake::WAKE + 3;
-
-/// The private message that offers a character to the main window
-/// ([`Message::Char`]).
-const CHAR: u32 = super::wake::WAKE + 7;
-
-const MODIFIERS_CHANGED: u32 = super::wake::WAKE + 8;
-
-/// The private message with which SSD wear's Show asks the main window to
-/// show the selected folder in Commander.
-pub(crate) const WEAR_SHOW: u32 = super::wake::WAKE + 15;
-
 thread_local! {
-
+    /// The icons that [`window_icon`] loaded, by resource and size. None is
+    /// destroyed, because the windows keep using them.
+    static ICONS: RefCell<Vec<((u16, i32), HICON)>> = const { RefCell::new(Vec::new()) };
     /// The windows that [`own_keys`] names.
     static OWN_KEYS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
     /// Whether [`message_filter`] is routing a message.
@@ -1115,8 +1114,6 @@ unsafe extern "system" fn procedure<W: WindowProc>(
     }
 }
 
-/// # Safety
-/// `wparam` and `lparam` are the parameters Windows sent with `msg`.
 /// Whether `previous`, the window that lost activation, is another
 /// program's or none. A window that no longer exists counts as this
 /// program's, so a dialog of Gozler's that is already gone still gives the
@@ -1132,6 +1129,8 @@ fn from_another_program(previous: HWND) -> bool {
     thread != 0 && process != std::process::id()
 }
 
+/// # Safety
+/// `wparam` and `lparam` are the parameters Windows sent with `msg`.
 unsafe fn decode<'a>(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Message<'a> {
     let low = |v: usize| (v & 0xffff) as u16;
     let high = |v: usize| ((v >> 16) & 0xffff) as u16;
@@ -1203,6 +1202,7 @@ unsafe fn decode<'a>(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Message<'a> {
         }
         WM_MOUSEWHEEL => Message::MouseWheel {
             delta: i32::from(high(wparam.0) as i16),
+            step: wheel_step(),
             point: (
                 i32::from(low(lparam.0 as usize) as i16),
                 i32::from(high(lparam.0 as usize) as i16),
@@ -1374,6 +1374,29 @@ fn client_point(lparam: LPARAM) -> (i32, i32) {
         i32::from((value & 0xffff) as u16 as i16),
         i32::from(((value >> 16) & 0xffff) as u16 as i16),
     )
+}
+
+/// What Windows' mouse setting says one notch of the wheel scrolls, as
+/// its own lists read it, or Windows' default of 3 lines when the call
+/// fails.
+fn wheel_step() -> WheelStep {
+    /// The setting's value for one screen at a time, which the `windows`
+    /// crate does not define.
+    const WHEEL_PAGESCROLL: u32 = u32::MAX;
+    let mut lines = 3u32;
+    // SAFETY: the call writes one u32 to `lines`.
+    let _ = unsafe {
+        SystemParametersInfoW(
+            SPI_GETWHEELSCROLLLINES,
+            0,
+            Some((&raw mut lines).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    };
+    match lines {
+        WHEEL_PAGESCROLL => WheelStep::Page,
+        lines => WheelStep::Lines(lines),
+    }
 }
 
 /// What the `WM_VSCROLL` code `code` asks of `from`'s vertical scroll bar;

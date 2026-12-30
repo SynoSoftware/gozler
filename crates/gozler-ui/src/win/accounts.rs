@@ -3,12 +3,12 @@
 //! Windows' "Select Users or Groups" dialog, which Windows' own permission
 //! editors open.
 
-use super::Hwnd;
 use super::shell::io_error;
 use super::work::OffThread;
+use super::{Hwnd, os_error};
 use crate::core::settings::SeeEveryFile;
 use gozler_core::include::{SEE_EVERY_FILE_VALUE, SETTINGS_KEY};
-use gozler_winfs::{Sid, WinError};
+use gozler_winfs::Sid;
 use std::io;
 use windows::Win32::Networking::ActiveDirectory::{
     CFSTR_DSOP_DS_SELECTION_LIST, CLSID_DsObjectPicker, DS_SELECTION, DS_SELECTION_LIST,
@@ -31,10 +31,6 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_ARRAY, VT_UI1};
 use windows::core::{PCWSTR, w};
-
-fn os_error(error: WinError) -> io::Error {
-    io::Error::from_raw_os_error(error.code as i32)
-}
 
 /// The stored list; a missing key or value is an empty list.
 pub(crate) fn see_every_file(_worker: &OffThread) -> io::Result<SeeEveryFile> {

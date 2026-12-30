@@ -132,15 +132,15 @@ fn checked(path: &str) -> Result<String, Refusal> {
 /// Refuses a device name, also with an extension, such as `nul.txt`.
 fn refuse_reserved(name: &str) -> Result<(), Refusal> {
     let stem = name.split('.').next().unwrap_or_default().trim_end();
-    let reserved = matches!(
-        stem.to_ascii_uppercase().as_bytes(),
-        b"CON"
-            | b"PRN"
-            | b"AUX"
-            | b"NUL"
-            | [b'C', b'O', b'M', b'1'..=b'9']
-            | [b'L', b'P', b'T', b'1'..=b'9']
-    );
+    let stem = stem.to_ascii_uppercase();
+    let port = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"));
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || port.is_some_and(|port| {
+            let mut digits = port.chars();
+            matches!(digits.next(), Some('1'..='9' | '¹' | '²' | '³')) && digits.next().is_none()
+        });
     match reserved {
         true => Err(Refusal::Reserved(name.to_owned())),
         false => Ok(()),

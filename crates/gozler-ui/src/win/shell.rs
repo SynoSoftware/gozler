@@ -3,7 +3,7 @@
 //! run as administrator, dragging entries out, the person's registry settings,
 //! and the Date taken that File Explorer shows.
 
-use super::Hwnd;
+use super::{Hwnd, os_error};
 use crate::core::clipboard::folder_of;
 use crate::core::selection::DragEntry;
 use std::cell::Cell;
@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use windows::Win32::Foundation::{
     CloseHandle, E_POINTER, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, FILETIME, HANDLE,
-    HWND, POINT, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    MAX_PATH, POINT, PROPERTYKEY, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Security::{
     DuplicateTokenEx, SecurityImpersonation, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
@@ -38,6 +38,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_ROUTINE_FLAGS, REG_SZ, RRF_RT_REG_BINARY,
     RRF_RT_REG_SZ, RegDeleteKeyValueW, RegDeleteTreeW, RegGetValueW, RegSetKeyValueW,
 };
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CreateProcessWithTokenW, GetExitCodeProcess, INFINITE, LOGON_WITH_PROFILE,
     OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -48,16 +49,17 @@ use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, DragQueryPoint, FOLDERID_Documents,
     FOLDERID_Downloads, FOLDERID_LocalAppData, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM,
     FOS_NOTESTFILECREATE, FOS_OVERWRITEPROMPT, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog,
-    HDROP, IFileOpenDialog, IFileSaveDialog, IFileSystemBindData, IFileSystemBindData_Impl,
-    ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent, ILRemoveLastID, IModalWindow,
-    IShellItem, IShellItem2, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY, KNOWN_FOLDER_FLAG,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHCreateDataObject,
-    SHCreateItemFromParsingName, SHDoDragDrop, SHELLEXECUTEINFOW, SHGetKnownFolderPath,
-    SHOP_FILEPATH, SHObjectProperties, SHOpenFolderAndSelectItems, SHParseDisplayName,
-    SIGDN_FILESYSPATH, STR_FILE_SYS_BIND_DATA, ShellExecuteExW,
+    HDROP, IFileDialog, IFileOpenDialog, IFileSaveDialog, IFileSystemBindData,
+    IFileSystemBindData_Impl, ILClone, ILCreateFromPathW, ILFindLastID, ILFree, ILIsParent,
+    ILRemoveLastID, IModalWindow, IShellItem, IShellItem2, KF_FLAG_DEFAULT, KF_FLAG_DONT_VERIFY,
+    KNOWN_FOLDER_FLAG, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS,
+    SHCreateDataObject, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHDoDragDrop,
+    SHELLEXECUTEINFOW, SHGetKnownFolderPath, SHOP_FILEPATH, SHObjectProperties,
+    SHOpenFolderAndSelectItems, SHParseDisplayName, SIGDN_FILESYSPATH, STR_FILE_SYS_BIND_DATA,
+    ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetShellWindow, GetWindowThreadProcessId, SHOW_WINDOW_CMD, SW_HIDE, SW_SHOWNORMAL,
+    GetShellWindow, GetWindowThreadProcessId, IsWindow, SW_HIDE, SW_SHOWNORMAL,
 };
 use windows::core::{GUID, HSTRING, IUnknown, Interface, PCWSTR, PWSTR, w};
 
@@ -302,31 +304,18 @@ impl Session {
 
     pub(crate) fn open(&self, target: &str) -> io::Result<()> {
         self.ready()?;
-        execute(
-            HWND::default(),
-            w!("open"),
-            &HSTRING::from(target),
-            &HSTRING::new(),
-            None,
-            SEE_MASK_NOASYNC,
-            SW_SHOWNORMAL,
-        )
-        .map(|_| ())
+        show(w!("open"), &HSTRING::from(target), &HSTRING::new(), None)
     }
 
     pub(crate) fn start_program(&self, program: &Path) -> io::Result<()> {
         self.ready()?;
         let program: Vec<_> = program.as_os_str().encode_wide().collect();
-        execute(
-            HWND::default(),
+        show(
             w!("open"),
             &HSTRING::from_wide(&program),
             &HSTRING::new(),
             None,
-            SEE_MASK_NOASYNC,
-            SW_SHOWNORMAL,
         )
-        .map(|_| ())
     }
 
     pub(crate) fn open_entry(&self, path: &[u16]) -> io::Result<()> {
@@ -334,16 +323,12 @@ impl Session {
         // A program starts in its own folder, as File Explorer and Total
         // Commander start it, so it finds the files beside it.
         let folder = HSTRING::from_wide(folder_of(path));
-        execute(
-            HWND::default(),
+        show(
             PCWSTR::null(),
             &HSTRING::from_wide(path),
             &HSTRING::new(),
             Some(&folder),
-            SEE_MASK_NOASYNC,
-            SW_SHOWNORMAL,
         )
-        .map(|_| ())
     }
 
     pub(crate) fn explore(&self, folder: &[u16]) -> io::Result<()> {
@@ -356,16 +341,13 @@ impl Session {
             parameters.push(u16::from(b'\\'));
         }
         parameters.push(quote);
-        execute(
-            HWND::default(),
+        let explorer = format!(r"{}\explorer.exe", windows_folder(GetWindowsDirectoryW)?);
+        show(
             PCWSTR::null(),
-            &HSTRING::from("explorer.exe"),
+            &HSTRING::from(explorer),
             &HSTRING::from_wide(&parameters),
             None,
-            SEE_MASK_NOASYNC,
-            SW_SHOWNORMAL,
         )
-        .map(|_| ())
     }
 
     pub(crate) fn show_in_folder(&self, folder: &[u16], entries: &[Vec<u16>]) -> io::Result<()> {
@@ -394,16 +376,12 @@ impl Session {
 
     pub(crate) fn run_command(&self, program: &str, parameters: &str) -> io::Result<()> {
         self.ready()?;
-        execute(
-            HWND::default(),
+        show(
             PCWSTR::null(),
             &HSTRING::from(program),
             &HSTRING::from(parameters),
             None,
-            SEE_MASK_NOASYNC,
-            SW_SHOWNORMAL,
         )
-        .map(|_| ())
     }
 
     fn ready(&self) -> io::Result<()> {
@@ -459,17 +437,48 @@ fn show_in_folder(folder: &[u16], entries: &[Vec<u16>]) -> io::Result<()> {
     result.map_err(io_error)
 }
 
+/// A folder as the shell names it, which a file dialog opens at.
+pub(super) struct StartFolder(*mut ITEMIDLIST);
+
+// SAFETY: the item list is plain memory with one owner, which any thread may
+// read and free.
+unsafe impl Send for StartFolder {}
+
+impl StartFolder {
+    /// The folder `path`, or `None` when it does not exist. It asks the
+    /// folder's drive or server.
+    pub(super) fn find(
+        path: &str,
+        session: &Session,
+        _worker: &super::work::OffThread,
+    ) -> Option<Self> {
+        session.ready().ok()?;
+        let mut list = std::ptr::null_mut();
+        // SAFETY: the path outlives the call, which writes `list`.
+        unsafe { SHParseDisplayName(&HSTRING::from(path), None::<&IBindCtx>, &mut list, 0, None) }
+            .ok()?;
+        (!list.is_null()).then_some(Self(list))
+    }
+}
+
+impl Drop for StartFolder {
+    fn drop(&mut self) {
+        // SAFETY: this value owns the list.
+        unsafe { ILFree(Some(self.0)) };
+    }
+}
+
 /// One file type of the save dialog: its name and its extension.
 pub(crate) struct FileType<'a> {
     pub(crate) name: &'a str,
     pub(crate) extension: &'a str,
 }
 
-/// Shows the Windows save dialog, open at `start` when that folder exists,
-/// which asks before it replaces a file, and returns the chosen file and the
-/// index of the type it showed, or `None` when the person cancels. It runs
-/// its own message loop, so the caller holds no borrow across it
-/// (DESIGN.md: window rule 1).
+/// Shows the Windows save dialog, open at `start` when that folder answers
+/// soon ([`super::work::start_folder::find`]), which asks before it replaces
+/// a file, and returns the chosen file and the index of the type it showed,
+/// or `None` when the person cancels. It runs its own message loop, so the
+/// caller holds no borrow across it (DESIGN.md: window rule 1).
 pub(crate) fn save_dialog(
     owner: Hwnd,
     title: &str,
@@ -490,8 +499,9 @@ pub(crate) fn save_dialog(
             pszSpec: PCWSTR(spec.as_ptr()),
         })
         .collect();
-    // SAFETY: every string outlives the dialog, which copies them; the
-    // chosen path is copied, then freed as the call requires.
+    let start = start.and_then(|path| super::work::start_folder::find(owner, path));
+    // SAFETY: every string outlives the dialog, which copies them and
+    // belongs to this thread's apartment.
     unsafe {
         let dialog: IFileSaveDialog =
             CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -510,36 +520,23 @@ pub(crate) fn save_dialog(
                 .ok()?;
         }
         dialog.SetTitle(&HSTRING::from(title)).ok()?;
-        if let Some(start) = start
-            && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
-                &HSTRING::from(start),
-                None::<&IBindCtx>,
-            )
-        {
-            let _ = dialog.SetFolder(&folder);
-        }
+        start_at(&dialog, start.as_ref());
         dialog.SetFileName(&HSTRING::from(file_name)).ok()?;
         show_picker(&dialog, owner)?;
         let index = dialog.GetFileTypeIndex().ok()?;
-        let path = dialog
-            .GetResult()
-            .ok()?
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .ok()?;
-        let text = path.to_string();
-        CoTaskMemFree(Some(path.0.cast_const().cast()));
+        let path = chosen_path(&dialog)?;
         let index = usize::try_from(index).ok()?.checked_sub(1)?;
-        Some((PathBuf::from(text.ok()?), index))
+        Some((PathBuf::from(path), index))
     }
 }
 
-/// Shows the Windows folder picker, open at `start` when that folder
-/// exists, and returns the chosen folder, or `None` when the person
-/// cancels. It runs its own message loop, so the caller holds no borrow
-/// across it (DESIGN.md: window rule 1).
+/// Shows the Windows folder picker, open at `start` when that folder answers
+/// soon ([`super::work::start_folder::find`]), and returns the chosen folder,
+/// or `None` when the person cancels. It runs its own message loop, so the
+/// caller holds no borrow across it (DESIGN.md: window rule 1).
 pub(crate) fn pick_folder(owner: Hwnd, start: Option<&str>) -> Option<String> {
-    // SAFETY: every string outlives the call that reads it; the chosen
-    // path is copied, then freed as the call requires.
+    let start = start.and_then(|path| super::work::start_folder::find(owner, path));
+    // SAFETY: the dialog belongs to this thread's apartment.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -548,15 +545,35 @@ pub(crate) fn pick_folder(owner: Hwnd, start: Option<&str>) -> Option<String> {
         dialog
             .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
             .ok()?;
-        if let Some(start) = start
-            && let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(
-                &HSTRING::from(start),
-                None::<&IBindCtx>,
-            )
+        start_at(&dialog, start.as_ref());
+        show_picker(&dialog, owner)?;
+        chosen_path(&dialog)
+    }
+}
+
+/// Opens `dialog` at `folder`; without one it opens where Windows chooses.
+///
+/// # Safety
+/// `dialog` belongs to the calling thread's apartment.
+unsafe fn start_at(dialog: &IFileDialog, folder: Option<&StartFolder>) {
+    // SAFETY: the caller's dialog; the item copies the folder's list.
+    unsafe {
+        if let Some(folder) = folder
+            && let Ok(folder) = SHCreateItemFromIDList::<IShellItem>(folder.0)
         {
             let _ = dialog.SetFolder(&folder);
         }
-        show_picker(&dialog, owner)?;
+    }
+}
+
+/// The path that the person chose in `dialog`.
+///
+/// # Safety
+/// `dialog` belongs to the calling thread's apartment.
+unsafe fn chosen_path(dialog: &IFileDialog) -> Option<String> {
+    // SAFETY: the caller's dialog; the path is copied, then freed as the call
+    // requires.
+    unsafe {
         let path = dialog
             .GetResult()
             .ok()?
@@ -568,11 +585,17 @@ pub(crate) fn pick_folder(owner: Hwnd, start: Option<&str>) -> Option<String> {
     }
 }
 
-/// Shows `dialog` over `owner` until it closes; `None` when it gives no choice.
+/// Shows `dialog` over `owner` until it closes; `None` when it gives no
+/// choice, and when `owner` closed or the loop under it ends already, as can
+/// happen while the start folder was looked up.
 ///
 /// # Safety
 /// `dialog` belongs to the calling thread's apartment.
 unsafe fn show_picker(dialog: &IModalWindow, owner: Hwnd) -> Option<()> {
+    // SAFETY: IsWindow accepts a handle that may have been destroyed.
+    if !unsafe { IsWindow(Some(owner.0)) }.as_bool() || super::window::quit_ended_modal(owner) {
+        return None;
+    }
     let _modal = super::present::modal_loop();
     // SAFETY: the caller's dialog, and a plain window handle.
     let shown = unsafe { dialog.Show(Some(owner.0)) };
@@ -645,8 +668,8 @@ pub(crate) fn pick_file(owner: Hwnd, title: &str, name: &str, spec: &str) -> Opt
         pszName: PCWSTR(name.as_ptr()),
         pszSpec: PCWSTR(spec.as_ptr()),
     }];
-    // SAFETY: every string outlives the dialog, which copies them; the
-    // chosen path is copied, then freed as the call requires.
+    // SAFETY: every string outlives the dialog, which copies them and
+    // belongs to this thread's apartment.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -657,14 +680,7 @@ pub(crate) fn pick_file(owner: Hwnd, title: &str, name: &str, spec: &str) -> Opt
         dialog.SetFileTypes(&filter).ok()?;
         dialog.SetTitle(&HSTRING::from(title)).ok()?;
         show_picker(&dialog, owner)?;
-        let path = dialog
-            .GetResult()
-            .ok()?
-            .GetDisplayName(SIGDN_FILESYSPATH)
-            .ok()?;
-        let text = path.to_string();
-        CoTaskMemFree(Some(path.0.cast_const().cast()));
-        text.ok()
+        chosen_path(&dialog)
     }
 }
 
@@ -797,14 +813,22 @@ fn delete_key(key: &str) -> io::Result<()> {
     registry(unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(key)) })
 }
 
+/// Removes what Gozler wrote to the person's registry. A step that fails
+/// keeps no other from running, and the first error comes back.
 pub(crate) fn remove_settings(worker: &super::work::OffThread) -> io::Result<()> {
-    windows_shortcut::set_disabled(&[], worker)?;
-    delete_value(RUN_KEY, GOZLER)?;
-    delete_value(STARTUP_APPROVED_KEY, GOZLER)?;
-    for key in VERB_KEYS {
-        delete_key(key)?;
-    }
-    delete_key(r"Software\Gozler")
+    let shortcut = windows_shortcut::set_disabled(&[], worker);
+    // This key holds the backup that a later try restores Explorer from.
+    let settings = match &shortcut {
+        Ok(()) => delete_key(r"Software\Gozler"),
+        Err(_) => Ok(()),
+    };
+    let [folder, background] = VERB_KEYS.map(delete_key);
+    shortcut
+        .and(delete_value(RUN_KEY, GOZLER))
+        .and(delete_value(STARTUP_APPROVED_KEY, GOZLER))
+        .and(folder)
+        .and(background)
+        .and(settings)
 }
 
 /// Whether Windows starts Gozler at sign-in: the `Run` value exists, and
@@ -895,22 +919,25 @@ impl Drop for Process {
 }
 
 impl Session {
-    /// Waits for Windows' permission prompt on this worker's apartment. No
-    /// owner HWND may attach its input or lifetime to the window's thread.
+    /// Starts `program`, a full path, hidden, and waits for Windows'
+    /// permission prompt on this worker's apartment. No owner HWND may attach
+    /// its input or lifetime to the window's thread.
+    ///
+    /// It starts in Windows' system folder, because the command prompt looks
+    /// for a program such as `net` in its current folder first, and any
+    /// program of the person can put a file into this process's.
     pub(crate) fn start_as_administrator(
         &self,
         program: &str,
         parameters: &str,
     ) -> io::Result<Process> {
         self.ready()?;
+        let system = HSTRING::from(windows_folder(GetSystemDirectoryW)?);
         let process = execute(
-            HWND::default(),
             w!("runas"),
             &HSTRING::from(program),
             &HSTRING::from(parameters),
-            None,
-            SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-            SW_HIDE,
+            Start::Hidden(&system),
         )?;
         if process.is_invalid() {
             return Err(io_error(windows::Win32::Foundation::E_FAIL.into()));
@@ -928,16 +955,12 @@ impl Session {
         self.ready()?;
         let program: Vec<_> = program.as_os_str().encode_wide().collect();
         let parameters: Vec<_> = parameters.encode_wide().collect();
-        execute(
-            HWND::default(),
+        show(
             w!("runas"),
             &HSTRING::from_wide(&program),
             &HSTRING::from_wide(&parameters),
             None,
-            SEE_MASK_NOASYNC,
-            SW_SHOWNORMAL,
         )
-        .map(|_| ())
     }
 
     /// Runs `program` as administrator and gives its exit code once it ends,
@@ -966,8 +989,7 @@ pub(crate) fn run_as_user(
     parameters: &OsStr,
     _worker: &super::work::OffThread,
 ) -> io::Result<u32> {
-    gozler_winfs::enable_desktop_privileges()
-        .map_err(|error| io::Error::from_raw_os_error(error.code as i32))?;
+    gozler_winfs::enable_desktop_privileges().map_err(os_error)?;
     let mut program: Vec<u16> = program.as_os_str().encode_wide().collect();
     let mut command: Vec<u16> = [u16::from(b'"')]
         .into_iter()
@@ -1029,22 +1051,59 @@ pub(crate) fn run_as_user(
     }
 }
 
-/// `ShellExecuteExW` with `verb`, without Windows' own error messages,
-/// because the caller says what failed. Gives the process handle that
-/// `SEE_MASK_NOCLOSEPROCESS` in `mask` asks for.
-fn execute(
-    owner: HWND,
+/// The full path of `name`, a program or a console in Windows' system folder,
+/// such as `cmd.exe`. Windows looks for a bare name in the current folder
+/// first, where any program of the person can put its own.
+pub(crate) fn system_program(name: &str) -> io::Result<String> {
+    Ok(format!(r"{}\{name}", windows_folder(GetSystemDirectoryW)?))
+}
+
+/// The folder that `read`, `GetSystemDirectoryW` or `GetWindowsDirectoryW`,
+/// gives.
+fn windows_folder(read: unsafe fn(Option<&mut [u16]>) -> u32) -> io::Result<String> {
+    let mut path = [0u16; MAX_PATH as usize];
+    // SAFETY: both functions write at most the buffer's length.
+    let length = unsafe { read(Some(&mut path)) } as usize;
+    match path.get(..length) {
+        Some(path) if !path.is_empty() => Ok(String::from_utf16_lossy(path)),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// How [`execute`] starts a program.
+enum Start<'a> {
+    /// With its window, in the folder, or in this process's without one.
+    Shown(Option<&'a HSTRING>),
+    /// Without a window, in the folder; the caller gets the process handle.
+    Hidden(&'a HSTRING),
+}
+
+/// Starts `program` with its window, as [`execute`].
+fn show(
     verb: PCWSTR,
     program: &HSTRING,
     parameters: &HSTRING,
-    directory: Option<&HSTRING>,
-    mask: u32,
-    show: SHOW_WINDOW_CMD,
+    folder: Option<&HSTRING>,
+) -> io::Result<()> {
+    execute(verb, program, parameters, Start::Shown(folder)).map(|_| ())
+}
+
+/// `ShellExecuteExW` with `verb`, without Windows' own error messages,
+/// because the caller says what failed. Gives the process handle of
+/// [`Start::Hidden`].
+fn execute(
+    verb: PCWSTR,
+    program: &HSTRING,
+    parameters: &HSTRING,
+    start: Start,
 ) -> io::Result<HANDLE> {
+    let (directory, mask, show) = match start {
+        Start::Shown(folder) => (folder, 0, SW_SHOWNORMAL),
+        Start::Hidden(folder) => (Some(folder), SEE_MASK_NOCLOSEPROCESS, SW_HIDE),
+    };
     let mut info = SHELLEXECUTEINFOW {
         cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: mask | SEE_MASK_FLAG_NO_UI,
-        hwnd: owner,
+        fMask: mask | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
         lpVerb: verb,
         lpFile: PCWSTR(program.as_ptr()),
         lpParameters: if parameters.is_empty() {

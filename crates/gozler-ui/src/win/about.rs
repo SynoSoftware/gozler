@@ -13,15 +13,14 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW,
-    COLOR_WINDOWTEXT, DC_BRUSH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    EndPaint, FillRect, GetMonitorInfoW, GetStockObject, GetSysColor, HBRUSH, HDC, LOGFONTW,
-    MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, PAINTSTRUCT, RGBQUAD, SelectObject,
-    SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
+    BeginPaint, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+    DC_BRUSH, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, EndPaint, FillRect,
+    GetMonitorInfoW, GetStockObject, GetSysColor, HBRUSH, HDC, LOGFONTW, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromRect, PAINTSTRUCT, RGBQUAD, SelectObject, SetBkMode, SetDCBrushColor,
+    SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::Controls::{
     BP_PAINTPARAMS, BPBF_TOPDOWNDIB, BPPF_ERASE, BeginBufferedPaint, BufferedPaintInit,
     BufferedPaintSetAlpha, BufferedPaintUnInit, CloseThemeData, DRAWITEMSTRUCT, DTT_COMPOSITED,
@@ -32,9 +31,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DI_NORMAL, DrawIconEx, GetClientRect, GetParent, HICON, HTCAPTION, IMAGE_ICON, LR_SHARED,
-    LoadImageW, MINMAXINFO, SC_MAXIMIZE, SC_SIZE, SPI_GETHIGHCONTRAST, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetWindowPos,
-    SystemParametersInfoW, WM_DPICHANGED, WM_DRAWITEM, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND,
+    LoadImageW, MINMAXINFO, SC_MAXIMIZE, SC_SIZE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+    SetWindowPos, WM_DPICHANGED, WM_DRAWITEM, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_NCCALCSIZE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_PAINT,
     WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSCOMMAND, WM_THEMECHANGED,
 };
@@ -548,20 +546,7 @@ struct Palette {
 
 impl Palette {
     fn read(transparency: bool) -> Self {
-        let mut contrast = HIGHCONTRASTW {
-            cbSize: size_of::<HIGHCONTRASTW>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: the local has the size and layout the system requires.
-        let _ = unsafe {
-            SystemParametersInfoW(
-                SPI_GETHIGHCONTRAST,
-                contrast.cbSize,
-                Some((&raw mut contrast).cast()),
-                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-            )
-        };
-        let contrast = contrast.dwFlags.contains(HCF_HIGHCONTRASTON);
+        let contrast = super::gdi::high_contrast();
         // SAFETY: these are system-owned color values, not GDI objects.
         let color = |index| COLORREF(unsafe { GetSysColor(index) });
         let foreground = if contrast {
@@ -577,8 +562,9 @@ impl Palette {
         Self {
             foreground,
             background,
+            // Gray text means unavailable in high contrast.
             secondary: if contrast {
-                color(COLOR_GRAYTEXT)
+                foreground
             } else {
                 mix(foreground, background, 180)
             },

@@ -313,14 +313,6 @@ pub(super) fn with_open_list(closed: Rect) -> Rect {
     }
 }
 
-/// Sets `control`'s text when it differs, so an update that changes
-/// nothing does not repaint it.
-fn show_text(control: Hwnd, text: &str) {
-    if control.text() != text {
-        control.set_text(text);
-    }
-}
-
 /// The folder a panel that saved none shows the first time: Documents on
 /// the left and Downloads on the right, the two folders a person copies
 /// between most (DESIGN.md: A panel).
@@ -590,7 +582,7 @@ impl Panels {
             });
         }
         if stale {
-            window.layout(self.panel(Side::Left).list.hwnd().parent());
+            window.layout(window.hwnd());
         }
     }
 
@@ -612,15 +604,15 @@ impl Panels {
         let captions = PanelCaptions::new(&window.model.borrow(), side, &*window.numbers.borrow());
         let c = self.panel(side);
         let kind = c.kind.get();
-        show_text(c.drive.hwnd(), &captions.drive);
+        c.drive.hwnd().set_text(&captions.drive);
         if Hwnd::focused() != Some(c.path.hwnd()) {
-            show_text(c.path.hwnd(), &captions.path);
+            c.path.hwnd().set_text(&captions.path);
         }
-        show_text(c.counts.hwnd(), &captions.counts);
-        show_text(c.quick.hwnd(), &captions.counts);
-        show_text(c.free.hwnd(), &captions.free);
-        show_text(c.folder.hwnd(), &captions.folder);
-        show_text(c.filter_count.hwnd(), &captions.filtered);
+        c.counts.hwnd().set_text(&captions.counts);
+        c.quick.hwnd().set_text(&captions.counts);
+        c.free.hwnd().set_text(&captions.free);
+        c.folder.hwnd().set_text(&captions.folder);
+        c.filter_count.hwnd().set_text(&captions.filtered);
         self.show_tabs(window, side, placed.and_then(|placed| placed.tabs));
         if let Some(look_in) = kind {
             c.look_in
@@ -709,9 +701,9 @@ impl Panels {
         let visible = self.panel_visible(window);
         let c = self.panel(side);
         let text = message.as_deref().unwrap_or_default();
-        show_text(c.message.hwnd(), text);
-        show_text(c.retry.hwnd(), &caption);
-        show_text(c.choose_drive.hwnd(), &choose_caption);
+        c.message.hwnd().set_text(text);
+        c.retry.hwnd().set_text(&caption);
+        c.choose_drive.hwnd().set_text(&choose_caption);
         c.retry.set_icon(captions::ButtonIcon::of(key, false));
         if visible
             && message.is_some()
@@ -1050,7 +1042,7 @@ impl Panels {
             self.show_panel(window, side);
             // A new sort is saved state; the folder changes when the
             // reading opens, in `on_panel_events`.
-            window.note_saved_state(self.panel(side).list.hwnd().parent());
+            window.note_saved_state(window.hwnd());
         }
     }
 
@@ -1116,7 +1108,7 @@ impl Panels {
                         .folders
                         .is_reading(side, reading)
                     {
-                        let ask = window.model.borrow_mut().panels_mut().read_again(side);
+                        let ask = window.model.borrow_mut().panels_mut().lost(side);
                         self.read(window, side, ask);
                     }
                 }
@@ -1148,7 +1140,7 @@ impl Panels {
             );
             let reread = window.model.borrow_mut().panels_mut().take_reread(side);
             if reread {
-                let ask = window.model.borrow_mut().panels_mut().read_again(side);
+                let ask = window.model.borrow_mut().panels_mut().restart_reading(side);
                 self.read(window, side, ask);
             }
         }
@@ -1417,8 +1409,11 @@ impl Panels {
                 return;
             }
             self.entering.borrow_mut().take();
-            let shown = window.model.borrow_mut().show_mode(Mode::Commander);
+            let mut shown = window.model.borrow_mut().show_mode(Mode::Commander);
+            // `enter_commander` started both panels already.
+            (shown.effects).retain(|effect| !matches!(effect, Effect::SwitchPanels));
             window.apply(hwnd, shown);
+            window.controls().key_bar.sync_alt(window);
             // The listing scrolled while the list was hidden and had no
             // height, so the entry comes into view now.
             let list = self.panel(side).list;
@@ -1526,8 +1521,7 @@ impl Panels {
     pub(super) fn show_panel_sizes(&self, window: &MainWindow, side: Side) {
         let update = window.model.borrow_mut().panels_mut().take_update(side);
         if let Some(update) = update {
-            let hwnd = window.controls().search.row.input.hwnd().parent();
-            self.apply_panel_update(window, hwnd, side, update);
+            self.apply_panel_update(window, window.hwnd(), side, update);
         } else {
             window.rows_shown(List::Panel(side));
             self.show_panel(window, side);
@@ -1681,7 +1675,7 @@ impl Panels {
         }
         if changed {
             window.update_status();
-            window.note_saved_state(self.panel(side).list.hwnd().parent());
+            window.note_saved_state(window.hwnd());
         }
     }
 
@@ -1937,7 +1931,7 @@ impl Panels {
         let ask = window.model.borrow_mut().panels_mut().go(side, path, focus);
         let generation = ask.generation;
         self.read(window, side, Some(ask));
-        let hwnd = self.panel(side).list.hwnd().parent();
+        let hwnd = window.hwnd();
         if window.model.borrow().mode() == Mode::Search {
             self.enter_commander(window, hwnd);
         } else {
@@ -2247,7 +2241,7 @@ impl Panels {
                         .then(|| model.set_selection(List::Panel(side), Vec::new().into(), focused))
                 };
                 if let Some(accepted) = accepted {
-                    window.apply(list.hwnd().parent(), accepted);
+                    window.apply(window.hwnd(), accepted);
                 }
                 // The status line shows the focused result's folder.
                 if self.panel(side).kind.get() == Some(LookIn::AllDrives) {
@@ -2272,7 +2266,7 @@ impl Panels {
         let count = list.selected_count();
         if searching && count > SELECTION_LIMIT {
             let accepted = (window.model.borrow_mut()).select_too_many(List::Panel(side), count);
-            window.apply(list.hwnd().parent(), accepted);
+            window.apply(window.hwnd(), accepted);
             self.show_panel(window, side);
             window
                 .model
@@ -2303,7 +2297,7 @@ impl Panels {
                     .model
                     .borrow_mut()
                     .set_selection(List::Panel(side), selected, focused);
-            window.apply(list.hwnd().parent(), accepted);
+            window.apply(window.hwnd(), accepted);
         }
         window.start_list_passes();
         window.retire_model();
@@ -2372,7 +2366,7 @@ impl Panels {
     /// (DESIGN.md: Copy and Move). Gozler's own rename in the panel's folder
     /// keeps the focus, and the selection, on the renamed entry, which a rename
     /// by another program does not.
-    pub(super) fn transfer(&self, window: &MainWindow, _hwnd: Hwnd, moves: bool, side: Side) {
+    pub(super) fn transfer(&self, window: &MainWindow, moves: bool, side: Side) {
         let (place, selected, count) = {
             let model = window.model.borrow();
             let panels = model.panels();
@@ -2514,19 +2508,15 @@ impl Panels {
             }
         };
         let dialog = SelectFiles::new(&typed, &masks);
-        let id = match rule.change {
-            Change::Clear => DialogId::UnselectFiles,
-            Change::Select | Change::Invert | Change::Replace => DialogId::SelectFiles,
-        };
         let captions = {
             let model = window.model.borrow();
             let strings = model.strings();
-            let mut captions = DialogCaptions::new(id, strings);
-            // The title names the command, such as Select only folders.
+            let mut captions = DialogCaptions::new(DialogId::SelectFiles, strings);
+            // The title names the command, such as Unselect files.
             captions.title = command_title(strings, command);
             captions
         };
-        let ended = win::dialog::run_modal(hwnd, id, &captions, &dialog).ok();
+        let ended = win::dialog::run_modal(hwnd, DialogId::SelectFiles, &captions, &dialog).ok();
         let chosen = dialog.chosen().filter(|_| ended == Some(DialogEnd::Ok));
         let typed = chosen.as_ref().map(|(text, _)| text.clone());
         let accepted = window.model.borrow_mut().save_masks(dialog.masks(), typed);

@@ -6,9 +6,9 @@
 
 use super::main_window::MainWindow;
 use super::work::{ShellTarget, Transparency};
-use crate::core::captions::DialogItem;
+use crate::core::captions::{DialogCaptions, DialogItem};
 use crate::core::commands::{Key, Keystroke};
-use crate::core::ids::ControlId;
+use crate::core::ids::{ControlId, DialogId};
 use crate::core::query::{DateRange, DateRangeError, Day, SizeRange, SizeRangeError, SizeUnit};
 use crate::core::text::{Numbers, Strings};
 use crate::core::typed::{self, Refusal};
@@ -120,22 +120,7 @@ impl DialogProc for About<'_> {
                 self.main.settings.open_link(self.main, target);
                 true
             }
-            DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Edited { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 
@@ -216,25 +201,17 @@ impl DialogProc for ServiceReport<'_> {
                 }
                 true
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::Edited { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
+    }
+}
+
+/// Focuses `control`, also when Windows made no `balloon`, and points the
+/// balloon `text` at it.
+pub(super) fn point_at(balloon: &OnceCell<Balloon>, control: Hwnd, text: &str) {
+    control.focus();
+    if let Some(balloon) = balloon.get() {
+        balloon.show(control, text);
     }
 }
 
@@ -298,10 +275,7 @@ impl CustomDate {
     /// Points the balloon `text` at the box `field` and focuses it.
     fn refuse(&self, dialog: Hwnd, field: ControlId, text: &str) {
         if let Some(field) = dialog::item(dialog, field.id()) {
-            field.focus();
-            if let Some(balloon) = self.balloon.get() {
-                balloon.show(field, text);
-            }
+            point_at(&self.balloon, field, text);
         }
     }
 }
@@ -358,23 +332,7 @@ impl DialogProc for CustomDate {
                 }
                 true
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 }
@@ -429,8 +387,7 @@ impl CustomSize {
         )
     }
 
-    /// OK stays disabled while both fields are empty, as Custom date's
-    /// while neither check box is on.
+    /// OK stays disabled while both fields are empty, as Custom date's does.
     fn update_ok(&self, dialog: Hwnd) {
         dialog::set_ok_enabled(
             dialog,
@@ -441,10 +398,7 @@ impl CustomSize {
     /// Points the balloon `text` at the field `field` and focuses it.
     fn refuse(&self, dialog: Hwnd, field: ControlId, text: &str) {
         if let Some(field) = dialog::item(dialog, field.id()) {
-            field.focus();
-            if let Some(balloon) = self.balloon.get() {
-                balloon.show(field, text);
-            }
+            point_at(&self.balloon, field, text);
         }
     }
 }
@@ -509,23 +463,7 @@ impl DialogProc for CustomSize {
                 }
                 true
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 }
@@ -653,23 +591,7 @@ impl DialogProc for NewFolder<'_> {
                 name.select_all();
                 true
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 }
@@ -743,23 +665,7 @@ impl DialogProc for DeleteUnseen {
                 }
                 true
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 }
@@ -853,29 +759,32 @@ impl DialogProc for SelectFiles {
                 }
                 true
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 
     fn closed(&self, dialog: Hwnd) {
         window::own_keys(dialog, false);
     }
+}
+
+/// Runs the Find dialog of a Viewer or a compare window over `owner`, which
+/// `make` builds from the query that `last` holds. What the person chose,
+/// which `last` then holds, or `None` for Cancel.
+pub(super) fn ask_query(
+    owner: Hwnd,
+    captions: &DialogCaptions,
+    last: &RefCell<Option<Query>>,
+    make: fn(Query) -> ViewerFind,
+) -> Option<Query> {
+    let shown = make(last.borrow().clone().unwrap_or_default());
+    let end = dialog::run_modal(owner, DialogId::ViewerFind, captions, &shown).ok()?;
+    if end != DialogEnd::Ok {
+        return None;
+    }
+    let query = shown.chosen();
+    last.replace(Some(query.clone()));
+    Some(query)
 }
 
 /// The Viewer's Find: the text, or the bytes in hex, to look for
@@ -985,23 +894,7 @@ impl DialogProc for ViewerFind {
                 }
                 true
             }
-            DialogMessage::Command { .. }
-            | DialogMessage::LinkActivated { .. }
-            | DialogMessage::DoubleClicked { .. }
-            | DialogMessage::Timer { .. }
-            | DialogMessage::Reply
-            | DialogMessage::Tree { .. }
-            | DialogMessage::RowDragged { .. }
-            | DialogMessage::RowChecked { .. }
-            | DialogMessage::Focus { .. }
-            | DialogMessage::KeysCaptured { .. }
-            | DialogMessage::Key { .. }
-            | DialogMessage::ColumnClicked { .. }
-            | DialogMessage::ContextMenu { .. }
-            | DialogMessage::Chosen { .. }
-            | DialogMessage::Picked { .. }
-            | DialogMessage::Updating { .. }
-            | DialogMessage::Other => false,
+            _ => false,
         }
     }
 }

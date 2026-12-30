@@ -1005,6 +1005,28 @@ pub(crate) enum Focus {
     Other,
 }
 
+impl Focus {
+    /// Whether text is selected in the focused text control, in which Copy,
+    /// Cut and Select all act on the text; `None` for another control, and
+    /// for the name box, which takes those keys itself.
+    fn text_selected(self) -> Option<bool> {
+        match self {
+            Focus::SearchBox { text_selected }
+            | Focus::Value { text_selected }
+            | Focus::PathBox { text_selected }
+            | Focus::PanelSearch { text_selected }
+            | Focus::PanelFilter { text_selected }
+            | Focus::PageFind { text_selected } => Some(text_selected),
+            Focus::List
+            | Focus::Panel
+            | Focus::RangeFilter
+            | Focus::NameBox
+            | Focus::LookIn
+            | Focus::Other => None,
+        }
+    }
+}
+
 fn always(_: &State) -> bool {
     true
 }
@@ -1132,14 +1154,8 @@ fn can_paste(state: &State) -> bool {
 /// Copy acts on the focused control (DESIGN.md: C8).
 fn copy(state: &State) -> bool {
     match state.focus {
-        Focus::SearchBox { text_selected }
-        | Focus::Value { text_selected }
-        | Focus::PathBox { text_selected }
-        | Focus::PanelSearch { text_selected }
-        | Focus::PanelFilter { text_selected }
-        | Focus::PageFind { text_selected } => text_selected,
         Focus::List | Focus::Panel => files(state),
-        Focus::RangeFilter | Focus::NameBox | Focus::LookIn | Focus::Other => false,
+        focus => focus.text_selected().unwrap_or(false),
     }
 }
 
@@ -1322,6 +1338,13 @@ impl Keystroke {
     pub(crate) const fn alt(key: Key) -> Keystroke {
         Keystroke {
             alt: true,
+            ..Keystroke::plain(key)
+        }
+    }
+
+    pub(crate) const fn shift(key: Key) -> Keystroke {
+        Keystroke {
+            shift: true,
             ..Keystroke::plain(key)
         }
     }
@@ -1591,10 +1614,7 @@ fn focus_keys(focus: Focus) -> impl Iterator<Item = &'static (Keystroke, KeyActi
                         KeyAction::Run(CommandId::Delete),
                     ),
                     (
-                        Keystroke {
-                            shift: true,
-                            ..Keystroke::plain(Key::Delete)
-                        },
+                        Keystroke::shift(Key::Delete),
                         KeyAction::Run(CommandId::Delete),
                     ),
                     (
@@ -1617,10 +1637,7 @@ fn focus_keys(focus: Focus) -> impl Iterator<Item = &'static (Keystroke, KeyActi
                         KeyAction::Select(SelectKey::Restore),
                     ),
                     (
-                        Keystroke {
-                            shift: true,
-                            ..Keystroke::plain(Key::Function(3))
-                        },
+                        Keystroke::shift(Key::Function(3)),
                         KeyAction::View(ViewKey::Focused),
                     ),
                     (
@@ -1703,12 +1720,6 @@ fn focus_keys(focus: Focus) -> impl Iterator<Item = &'static (Keystroke, KeyActi
 /// The keys of a panel's list besides [`SELECT_KEYS`].
 const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
     use KeyAction::Panel as P;
-    const fn shift(key: Key) -> Keystroke {
-        Keystroke {
-            shift: true,
-            ..Keystroke::plain(key)
-        }
-    }
     &[
         (Keystroke::plain(Key::Enter), P(PanelKey::Enter)),
         (
@@ -1727,7 +1738,10 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
             Keystroke::plain(Key::Delete),
             KeyAction::Run(CommandId::Delete),
         ),
-        (shift(Key::Delete), KeyAction::Run(CommandId::Delete)),
+        (
+            Keystroke::shift(Key::Delete),
+            KeyAction::Run(CommandId::Delete),
+        ),
         (
             Keystroke::ctrl(Key::Letter(b'X')),
             KeyAction::Run(CommandId::Cut),
@@ -1737,7 +1751,10 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
             KeyAction::Run(CommandId::Paste),
         ),
         // Total Commander's rename in the row, beside File Explorer's `F2`.
-        (shift(Key::Function(6)), KeyAction::Run(CommandId::Rename)),
+        (
+            Keystroke::shift(Key::Function(6)),
+            KeyAction::Run(CommandId::Rename),
+        ),
         (
             Keystroke::plain(Key::NumPlus),
             KeyAction::Run(CommandId::SelectFiles),
@@ -1763,7 +1780,7 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
             KeyAction::Run(CommandId::UnselectSameExtension),
         ),
         (
-            shift(Key::NumMinus),
+            Keystroke::shift(Key::NumMinus),
             KeyAction::Run(CommandId::UnselectOnlyFiles),
         ),
         (
@@ -1777,14 +1794,14 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
         // With `Shift`, the folder choice opposite to the setting's, as
         // Total Commander's keys do.
         (
-            shift(Key::NumPlus),
+            Keystroke::shift(Key::NumPlus),
             KeyAction::Choice {
                 with_folders: CommandId::SelectOnlyFiles,
                 files_only: CommandId::SelectFilesAndFolders,
             },
         ),
         (
-            shift(Key::NumStar),
+            Keystroke::shift(Key::NumStar),
             KeyAction::Choice {
                 with_folders: CommandId::InvertOnlyFiles,
                 files_only: CommandId::InvertFilesAndFolders,
@@ -1804,7 +1821,10 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
                 files_only: CommandId::SelectAll,
             },
         ),
-        (shift(Key::Function(3)), KeyAction::View(ViewKey::Focused)),
+        (
+            Keystroke::shift(Key::Function(3)),
+            KeyAction::View(ViewKey::Focused),
+        ),
         (
             Keystroke::alt(Key::Function(3)),
             KeyAction::View(ViewKey::External),
@@ -1817,12 +1837,6 @@ const PANEL_KEYS: &[(Keystroke, KeyAction)] = {
 const SELECT_KEYS: &[(Keystroke, KeyAction)] = {
     use KeyAction::Select as S;
     use SelectKey::{Mark, Move};
-    const fn shift(key: Key) -> Keystroke {
-        Keystroke {
-            shift: true,
-            ..Keystroke::plain(key)
-        }
-    }
     &[
         (Keystroke::plain(Key::Up), S(Move(Movement::Up))),
         (Keystroke::plain(Key::Down), S(Move(Movement::Down))),
@@ -1830,12 +1844,12 @@ const SELECT_KEYS: &[(Keystroke, KeyAction)] = {
         (Keystroke::plain(Key::PageDown), S(Move(Movement::PageDown))),
         (Keystroke::plain(Key::Home), S(Move(Movement::Home))),
         (Keystroke::plain(Key::End), S(Move(Movement::End))),
-        (shift(Key::Up), S(Mark(Movement::Up))),
-        (shift(Key::Down), S(Mark(Movement::Down))),
-        (shift(Key::PageUp), S(Mark(Movement::PageUp))),
-        (shift(Key::PageDown), S(Mark(Movement::PageDown))),
-        (shift(Key::Home), S(Mark(Movement::Home))),
-        (shift(Key::End), S(Mark(Movement::End))),
+        (Keystroke::shift(Key::Up), S(Mark(Movement::Up))),
+        (Keystroke::shift(Key::Down), S(Mark(Movement::Down))),
+        (Keystroke::shift(Key::PageUp), S(Mark(Movement::PageUp))),
+        (Keystroke::shift(Key::PageDown), S(Mark(Movement::PageDown))),
+        (Keystroke::shift(Key::Home), S(Mark(Movement::Home))),
+        (Keystroke::shift(Key::End), S(Mark(Movement::End))),
         (
             Keystroke::plain(Key::Space),
             S(SelectKey::Toggle { down: false }),
@@ -2048,15 +2062,7 @@ impl MenuItem {
         match self {
             Self::Run(command) if command.selection_rule().is_some() => true,
             Self::Run(CommandId::ClearSelection) => true,
-            Self::Run(CommandId::SelectAll) => !matches!(
-                focus,
-                Focus::SearchBox { .. }
-                    | Focus::Value { .. }
-                    | Focus::PathBox { .. }
-                    | Focus::PanelSearch { .. }
-                    | Focus::PanelFilter { .. }
-                    | Focus::PageFind { .. }
-            ),
+            Self::Run(CommandId::SelectAll) => focus.text_selected().is_none(),
             _ => false,
         }
     }
@@ -2064,19 +2070,7 @@ impl MenuItem {
     pub(crate) fn reads_selection(self, focus: Focus) -> bool {
         use CommandId as C;
         match self {
-            Self::Run(C::Copy | C::Cut)
-                if matches!(
-                    focus,
-                    Focus::SearchBox { .. }
-                        | Focus::Value { .. }
-                        | Focus::PathBox { .. }
-                        | Focus::PanelSearch { .. }
-                        | Focus::PanelFilter { .. }
-                        | Focus::PageFind { .. }
-                ) =>
-            {
-                false
-            }
+            Self::Run(C::Copy | C::Cut) => focus.text_selected().is_none(),
             Self::PasteInto => true,
             Self::Run(
                 C::Open
@@ -2084,8 +2078,6 @@ impl MenuItem {
                 | C::OpenFileLocation
                 | C::Explore
                 | C::Properties
-                | C::Copy
-                | C::Cut
                 | C::CopyAsPath
                 | C::CopyName
                 | C::CopyFolder
@@ -2099,6 +2091,7 @@ impl MenuItem {
                 | C::SearchInThisFolder
                 | C::View
                 | C::Edit
+                | C::Compare
                 | C::OpenTab
                 | C::SaveSelection
                 | C::SaveSelectionToFile,

@@ -282,6 +282,7 @@ impl Work {
         active |= self.labels.tick(now).is_some();
         active |= self.account_names.tick(now).is_some();
         active |= self.disks.tick(now).is_some();
+        active |= self.app_mode.tick(now).is_some();
         if let Some(task) = &mut self.saving {
             active |= task.tick(now).is_some();
         }
@@ -296,6 +297,7 @@ impl Work {
         self.retired.append(self.labels.take_retired());
         self.retired.append(self.account_names.take_retired());
         self.retired.append(self.disks.take_retired());
+        self.retired.append(self.app_mode.take_retired());
         if let Some(task) = &mut self.saving {
             self.retired.append(task.take_retired());
         }
@@ -350,7 +352,20 @@ pub(in crate::app) fn load_settings(path: &Path) -> Settings {
 }
 
 pub(crate) fn write_settings(path: &Path, changes: Changes, _worker: &OffThread) -> io::Result<()> {
-    let text = std::fs::read_to_string(path).ok();
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        // No file yet, or a damaged one that is not text: both are written
+        // whole. After another error, such as a lock, the file can be good.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            None
+        }
+        Err(error) => return Err(error),
+    };
     let text = changes.apply(text.as_deref());
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;

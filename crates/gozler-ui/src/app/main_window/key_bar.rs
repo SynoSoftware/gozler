@@ -1,6 +1,6 @@
 use super::{
-    Button, ButtonIcon, ControlEvent, ControlId, Focus, Hwnd, MainWindow, State, Tooltip,
-    WindowCaptions, commands,
+    Button, ButtonIcon, ControlEvent, ControlId, Focus, Hwnd, MainWindow, Tooltip, WindowCaptions,
+    commands,
 };
 use std::cell::Cell;
 
@@ -89,12 +89,7 @@ impl KeyBar {
     pub(super) fn update_key_bar(&self, window: &MainWindow) {
         let enabled: Vec<bool> = {
             let model = window.model.borrow();
-            let state = State {
-                model: &model,
-                operations_ready: window.file_operations.get().is_some(),
-                focus: Focus::Panel,
-                list: model.active_list(),
-            };
+            let state = window.state(&model, Focus::Panel, model.active_list());
             (0..KEY_BAR.len())
                 .map(|index| {
                     commands::key_bar_item(index, self.alt.get()).is_some_and(|item| {

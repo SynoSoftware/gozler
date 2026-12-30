@@ -57,6 +57,9 @@ enum Invocation {
         action: EntryAction,
         entries: Entries,
         commands: Commands,
+        /// Whether Open leaves out the entries without a command, which
+        /// Commander shows, instead of opening them as Windows does.
+        commanded_only: bool,
     },
     /// Show in Commander, which waits until the entry's folder opens
     /// (DESIGN.md: Searching, "where Open goes"), for `command`: Open or
@@ -237,6 +240,23 @@ impl Work {
             action,
             entries,
             commands,
+            commanded_only: false,
+        });
+    }
+
+    /// Opens those of `entries` that have a command, with it.
+    pub(in crate::app) fn run_commands(
+        &mut self,
+        list: List,
+        entries: Entries,
+        commands: Commands,
+    ) {
+        self.invoke(Invocation::Entries {
+            list,
+            action: EntryAction::Open,
+            entries,
+            commands,
+            commanded_only: true,
         });
     }
 
@@ -406,16 +426,23 @@ fn open(
             }),
             ..Opened::default()
         },
-        Invocation::Target(_, target) => Opened {
-            failure: session
-                .open(target.address())
-                .err()
-                .map(|error| OpenFailure {
-                    target: OpenTarget::Path(target.address().encode_utf16().collect()),
+        Invocation::Target(_, target) => {
+            let address = target.address();
+            let opened = match target {
+                ShellTarget::Services => crate::win::shell::system_program(address)
+                    .and_then(|console| session.open(&console)),
+                ShellTarget::Repository | ShellTarget::Company | ShellTarget::Credits => {
+                    session.open(address)
+                }
+            };
+            Opened {
+                failure: opened.err().map(|error| OpenFailure {
+                    target: OpenTarget::Path(address.encode_utf16().collect()),
                     error,
                 }),
-            ..Opened::default()
-        },
+                ..Opened::default()
+            }
+        }
         Invocation::Administrator { entry, data_dir } => {
             let parameters = administrator_parameters(&entry, data_dir.as_deref());
             let started = std::env::current_exe()
@@ -474,6 +501,7 @@ fn open(
             action,
             entries,
             commands,
+            commanded_only,
         } => {
             let mut opened = Opened::default();
             if cancel.is_cancelled() {
@@ -482,7 +510,8 @@ fn open(
             let entries = entries
                 .resolve()
                 .into_iter()
-                .take_while(|_| !cancel.is_cancelled());
+                .take_while(|_| !cancel.is_cancelled())
+                .filter(|entry| !commanded_only || commands.opens(entry.is_folder));
             let entries: Vec<_> = if list == List::Search {
                 entries
                     .filter(|entry| {

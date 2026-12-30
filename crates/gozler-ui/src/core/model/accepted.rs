@@ -3,7 +3,6 @@
 
 use super::{Column, DaemonFailure, ExportError, Fetch, FixWork, List, PathBuf, Purpose, Side};
 use crate::core::fetch::ChunkAsk;
-use crate::core::inspector::AgeTimer;
 use crate::core::layout::column_sizing::NewRows;
 use crate::core::search_list::Deselect;
 use gozler_fileops::OperationId;
@@ -23,6 +22,16 @@ impl Areas {
     pub(crate) const LEFT_PANEL: Self = Self(1 << 6);
     pub(crate) const RIGHT_PANEL: Self = Self(1 << 7);
     pub(crate) const KEY_BAR: Self = Self(1 << 8);
+    /// All but the filter pane, which follows only its own changes.
+    pub(crate) const OUTSIDE_FILTERS: Self = Self(
+        Self::TITLE.0
+            | Self::SEARCH.0
+            | Self::INSPECTOR.0
+            | Self::STATUS.0
+            | Self::LEFT_PANEL.0
+            | Self::RIGHT_PANEL.0
+            | Self::KEY_BAR.0,
+    );
 
     pub(crate) fn contains(self, area: Self) -> bool {
         self.0 & area.0 == area.0
@@ -57,6 +66,8 @@ impl BitOrAssign for Areas {
     }
 }
 
+/// The window applies an empty one too: after each, it saves the state that
+/// changed and starts or stops the timers that follow the model.
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Accepted {
     pub(crate) touched: Areas,
@@ -137,11 +148,6 @@ pub(crate) enum Effect {
     SwitchPanels,
     HomeFocus,
     PaneFocus,
-    InspectAge,
-    Age(AgeTimer),
-    Polling,
-    NoteSavedState,
-    SaveSoon,
     ListPasses,
     MarkMatches(List),
 }

@@ -1,14 +1,12 @@
 use super::cell_list::CellList;
-use super::{send, send_pointer};
+use super::{ListView, send};
 use crate::core::glyph::Icon;
 use crate::core::layout::Px;
 use crate::core::unlock::Row;
-use crate::win::{Hwnd, present};
-use windows::Win32::Foundation::RECT;
+use crate::win::Hwnd;
 use windows::Win32::UI::Controls::{
-    HIMAGELIST, ImageList_Destroy, LIST_VIEW_ITEM_STATE_FLAGS, LVIR_BOUNDS, LVIS_FOCUSED,
-    LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_ENSUREVISIBLE, LVM_GETITEMRECT,
-    LVM_GETITEMSTATE, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE,
+    HIMAGELIST, ImageList_Destroy, LIST_VIEW_ITEM_STATE_FLAGS, LVIS_FOCUSED, LVIS_SELECTED,
+    LVIS_STATEIMAGEMASK, LVM_GETITEMSTATE, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST,
     LVS_EX_CHECKBOXES, LVSIL_STATE,
 };
 
@@ -64,18 +62,12 @@ impl CheckList {
         let mask = LVIS_STATEIMAGEMASK.0;
         let now = send(self.hwnd(), LVM_GETITEMSTATE, index, mask as isize) as u32 & mask;
         if now != image {
-            self.set_state(index, image, mask);
+            ListView(self.hwnd()).set_state(
+                index,
+                LVIS_STATEIMAGEMASK,
+                LIST_VIEW_ITEM_STATE_FLAGS(image),
+            );
         }
-    }
-
-    fn set_state(&self, index: usize, state: u32, mask: u32) {
-        let item = LVITEMW {
-            stateMask: LIST_VIEW_ITEM_STATE_FLAGS(mask),
-            state: LIST_VIEW_ITEM_STATE_FLAGS(state),
-            ..Default::default()
-        };
-        // SAFETY: `item` outlives the call, which reads it.
-        unsafe { send_pointer(self.hwnd(), LVM_SETITEMSTATE, index, &raw const item) };
     }
 
     pub(crate) fn selected(&self) -> Option<usize> {
@@ -83,34 +75,22 @@ impl CheckList {
     }
 
     pub(crate) fn select(&self, index: usize) {
-        let both = LVIS_SELECTED.0 | LVIS_FOCUSED.0;
-        self.set_state(index, both, both);
-        present::scroll_now(self.hwnd(), || {
-            send(self.hwnd(), LVM_ENSUREVISIBLE, index, 0)
-        });
+        let list = ListView(self.hwnd());
+        let both = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+        list.set_state(index, both, both);
+        list.ensure_visible(index as u64);
     }
 
     /// Selects nothing and shows the first row, as a list that opens does.
     pub(crate) fn start_over(&self) {
-        // The index -1 stands for every row.
-        self.set_state(usize::MAX, 0, LVIS_SELECTED.0);
-        present::scroll_now(self.hwnd(), || send(self.hwnd(), LVM_ENSUREVISIBLE, 0, 0));
+        let list = ListView(self.hwnd());
+        list.deselect_all();
+        list.ensure_visible(0);
     }
 
     /// The height that shows `rows` rows; `None` while the list is empty.
     pub(crate) fn height(&self, rows: usize) -> Option<Px> {
-        let mut first = RECT {
-            left: LVIR_BOUNDS as i32,
-            ..Default::default()
-        };
-        // SAFETY: `first` is a local the call reads and fills in.
-        let known = unsafe { send_pointer(self.hwnd(), LVM_GETITEMRECT, 0, &raw mut first) };
-        if known == 0 {
-            return None;
-        }
-        let border = self.hwnd().screen_rect().height - self.hwnd().client_size().height;
-        // The first row starts under the header.
-        Some(border + Px(first.top + (first.bottom - first.top) * rows as i32))
+        ListView(self.hwnd()).height(rows)
     }
 
     /// Frees the images of the check boxes, before the list is destroyed.

@@ -2,6 +2,7 @@
 //! filters, the sort, and the search that they make with the text.
 
 use super::glyph::Glyph;
+use super::panel::same_folder;
 use gozler_core::proto::VolumeStatus;
 use gozler_core::query::{QueryError, QueryStart, SIZE_WORDS, TermMatch};
 use gozler_core::search::{Search, SearchInput, TextMatch};
@@ -141,7 +142,7 @@ impl Filters {
         if !self
             .chosen_folders
             .iter()
-            .any(|chosen| chosen.eq_ignore_ascii_case(&folder))
+            .any(|chosen| same_folder(chosen, &folder))
         {
             self.chosen_folders.push(folder.clone());
             let extra = self.chosen_folders.len().saturating_sub(CHOSEN_FOLDERS);
@@ -272,10 +273,7 @@ pub(crate) fn location_items<'a>(
     let mut items = vec![LocationItem::Everywhere];
     items.extend(volumes.iter().map(LocationItem::Volume));
     for folder in filters.chosen_folders.iter().chain(&filters.location) {
-        if !items.iter().any(|item| {
-            item.folder()
-                .is_some_and(|f| f.eq_ignore_ascii_case(folder))
-        }) {
+        if !(items.iter()).any(|item| item.folder().is_some_and(|f| same_folder(f, folder))) {
             items.push(LocationItem::Folder(folder));
         }
     }
@@ -304,7 +302,7 @@ impl Filters {
             location: found(locations.iter().position(|item| {
                 match (item.folder(), self.location.as_deref()) {
                     (None, None) => true,
-                    (Some(item), Some(location)) => item.eq_ignore_ascii_case(location),
+                    (Some(item), Some(location)) => same_folder(item, location),
                     _ => false,
                 }
             })),
@@ -544,6 +542,10 @@ impl SizeUnit {
     }
 }
 
+/// The most decimals a custom size shows, which hold every digit of an
+/// `f64`.
+const SIZE_DECIMALS: usize = 17;
+
 /// A custom size range in bytes, either end open, and the unit the person
 /// typed it in, which it shows in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -581,13 +583,17 @@ impl SizeRange {
     }
 
     /// The dialog's Minimum and Maximum for the range, in its unit with the
-    /// separator `separator`, as [`SizeRange::parse`] reads them back.
+    /// separator `separator`: the shortest numbers that [`SizeRange::parse`]
+    /// reads back as this range.
     pub(crate) fn fields(&self, separator: &str) -> (String, String) {
-        let field = |bytes: Option<u64>| {
-            bytes.map_or_else(String::new, |bytes| {
-                let value = format!("{:.2}", bytes as f64 / self.unit.bytes() as f64);
-                let value = value.trim_end_matches('0').trim_end_matches('.');
-                value.replace('.', separator)
+        let field = |count: Option<u64>| {
+            count.map_or_else(String::new, |count| {
+                let value = count as f64 / self.unit.bytes() as f64;
+                let text = |decimals: usize| format!("{value:.decimals$}").replace('.', separator);
+                (0..SIZE_DECIMALS)
+                    .map(text)
+                    .find(|text| bytes(text, self.unit, separator) == Some(Some(count)))
+                    .unwrap_or_else(|| text(SIZE_DECIMALS))
             })
         };
         (field(self.min), field(self.max))
@@ -967,5 +973,19 @@ mod tests {
             SizeRange::parse("2", "1", SizeUnit::Kb, "."),
             Err(SizeRangeError::MinimumAboveMaximum)
         );
+    }
+
+    /// OK in Custom size saves what its boxes show, so a text that rounds
+    /// the size would change the filter that the person only looked at.
+    #[test]
+    fn a_custom_size_opens_as_it_was_typed() {
+        let range = SizeRange::parse("0,004", "1,234", SizeUnit::Gb, ",").unwrap();
+        let (minimum, maximum) = range.fields(",");
+        assert_eq!(
+            SizeRange::parse(&minimum, &maximum, SizeUnit::Gb, ","),
+            Ok(range)
+        );
+        let short = SizeRange::parse("1.5", "10", SizeUnit::Mb, ".").unwrap();
+        assert_eq!(short.fields("."), ("1.5".to_owned(), "10".to_owned()));
     }
 }

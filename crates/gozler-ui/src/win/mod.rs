@@ -43,6 +43,7 @@ pub(crate) mod work;
 
 use crate::core::layout::{Px, Rect, Size};
 use crate::core::settings::Placement;
+use gozler_winfs::WinError;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     InvalidateRect, MapWindowPoints, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
@@ -594,12 +595,19 @@ pub(crate) fn place_children(moves: &[(Hwnd, Rect)], shown: &[(Hwnd, bool)]) {
 /// language, such as "Access is denied."
 pub(crate) fn error_text(error: &std::io::Error) -> String {
     match error.raw_os_error() {
-        Some(code) => {
-            windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code as u32))
-                .message()
-                .trim()
-                .to_owned()
-        }
+        Some(code) => code_text(code as u32),
         None => error.to_string(),
     }
+}
+
+/// As [`error_text`], for a Windows error code.
+pub(crate) fn code_text(code: u32) -> String {
+    windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(code))
+        .message()
+        .trim()
+        .to_owned()
+}
+
+fn os_error(error: WinError) -> std::io::Error {
+    std::io::Error::from_raw_os_error(error.code as i32)
 }

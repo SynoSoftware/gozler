@@ -5,13 +5,13 @@ use gozler_core::include::FolderCheck;
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::UI::Controls::{
-    HTREEITEM, TREE_VIEW_ITEM_STATE_FLAGS, TVE_EXPAND, TVGN_CARET, TVGN_CHILD, TVGN_FIRSTVISIBLE,
-    TVGN_NEXT, TVGN_NEXTVISIBLE, TVGN_ROOT, TVI_LAST, TVI_ROOT, TVIF_CHILDREN, TVIF_PARAM,
-    TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0, TVIS_STATEIMAGEMASK,
-    TVITEMEXW_CHILDREN, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE, TVM_EXPAND, TVM_GETITEMSTATE,
-    TVM_GETITEMW, TVM_GETNEXTITEM, TVM_GETVISIBLECOUNT, TVM_INSERTITEMW, TVM_SELECTITEM,
-    TVM_SETEXTENDEDSTYLE, TVM_SETITEMW, TVS_CHECKBOXES, TVS_EX_AUTOHSCROLL, TVS_EX_DOUBLEBUFFER,
-    TVS_EX_PARTIALCHECKBOXES,
+    HIMAGELIST, HTREEITEM, ImageList_Destroy, TREE_VIEW_ITEM_STATE_FLAGS, TVE_EXPAND, TVGN_CARET,
+    TVGN_CHILD, TVGN_FIRSTVISIBLE, TVGN_NEXT, TVGN_NEXTVISIBLE, TVGN_ROOT, TVI_LAST, TVI_ROOT,
+    TVIF_CHILDREN, TVIF_PARAM, TVIF_STATE, TVIF_TEXT, TVINSERTSTRUCTW, TVINSERTSTRUCTW_0,
+    TVIS_STATEIMAGEMASK, TVITEMEXW_CHILDREN, TVITEMW, TVM_DELETEITEM, TVM_ENSUREVISIBLE,
+    TVM_EXPAND, TVM_GETIMAGELIST, TVM_GETITEMSTATE, TVM_GETITEMW, TVM_GETNEXTITEM,
+    TVM_GETVISIBLECOUNT, TVM_INSERTITEMW, TVM_SELECTITEM, TVM_SETEXTENDEDSTYLE, TVM_SETITEMW,
+    TVS_CHECKBOXES, TVS_EX_AUTOHSCROLL, TVS_EX_DOUBLEBUFFER, TVS_EX_PARTIALCHECKBOXES, TVSIL_STATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GWL_STYLE, GetWindowLongPtrW, HWND_MESSAGE, KillTimer, SetParent, SetTimer,
@@ -249,8 +249,14 @@ unsafe extern "system" fn remove_slice(_: HWND, _: u32, timer: usize, _: u32) {
                     return;
                 }
             }
+            // Windows leaves the check boxes' images to the program.
+            let images = send(tree.0, TVM_GETIMAGELIST, TVSIL_STATE as usize, 0);
             // SAFETY: a window of this thread that no dialog holds any more.
             let _ = unsafe { DestroyWindow(tree.0.0) };
+            if images != 0 {
+                // SAFETY: the tree made these images and is gone.
+                let _ = unsafe { ImageList_Destroy(Some(HIMAGELIST(images))) };
+            }
             trees.pop();
         }
         // SAFETY: the thread timer this call runs for.
