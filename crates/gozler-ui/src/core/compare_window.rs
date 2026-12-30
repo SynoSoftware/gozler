@@ -11,8 +11,9 @@ use super::glyph::Glyph;
 use super::layout::{self, Dip, Dpi, Px, Rect, Size};
 use super::panel::Side;
 use super::text::{self, Numbers, Strings, menu_label};
-use super::viewer::{CODE_PAGES, CodePage, Encoding, Mode};
+use super::viewer::{Encoding, Mode};
 pub(crate) use super::viewer_window::{DEFAULT_ZOOM, zoomed};
+use super::viewer_window::{encoding_items, encoding_label};
 
 /// A command of the compare window's menus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,25 +203,6 @@ impl CompareCommand {
     }
 }
 
-/// An encoding's label, as the Viewer's Encoding menu names it.
-fn encoding_label(strings: &Strings, encoding: Encoding) -> String {
-    let key = match encoding {
-        Encoding::CodePage(CodePage::Ansi) => "viewer.ansi",
-        Encoding::CodePage(CodePage::Oem) => "viewer.oem",
-        Encoding::Utf8 => "viewer.utf8",
-        Encoding::Utf16Le => "viewer.utf16_le",
-        Encoding::Utf16Be => "viewer.utf16_be",
-        Encoding::CodePage(CodePage::Number(number)) => {
-            let (_, name, script) = CODE_PAGES
-                .iter()
-                .find(|(each, ..)| *each == number)
-                .expect("the menu offers only the listed code pages");
-            return strings.format("viewer.code_page", &[strings.text(script), name]);
-        }
-    };
-    strings.text(key).to_owned()
-}
-
 /// The menu of the encodings button: Left ▸ and Right ▸, each with the
 /// Viewer's encodings (DESIGN.md: Compare by content).
 pub(crate) fn encoding_menu(strings: &Strings) -> Vec<MenuNode> {
@@ -231,20 +213,9 @@ pub(crate) fn encoding_menu(strings: &Strings) -> Vec<MenuNode> {
         aligned_right: false,
     };
     let encodings = |side: Side| {
-        let item = |encoding| C::Encoding(side, encoding).item(strings);
-        let code_pages = CODE_PAGES
-            .iter()
-            .map(|(number, ..)| item(Encoding::CodePage(CodePage::Number(*number))))
-            .collect();
-        vec![
-            item(Encoding::CodePage(CodePage::Ansi)),
-            item(Encoding::CodePage(CodePage::Oem)),
-            item(Encoding::Utf8),
-            item(Encoding::Utf16Le),
-            item(Encoding::Utf16Be),
-            MenuNode::Separator,
-            menu("viewer.other_code_pages", code_pages),
-        ]
+        encoding_items(strings, |encoding| {
+            C::Encoding(side, encoding).item(strings)
+        })
     };
     vec![
         menu("compare.left", encodings(Side::Left)),
@@ -395,12 +366,6 @@ pub(crate) enum CompareKey {
 const KEYS: &[(Keystroke, CompareKey)] = {
     use CompareCommand as C;
     use CompareKey::{Cancel, Command};
-    const fn shift(key: Key) -> Keystroke {
-        Keystroke {
-            shift: true,
-            ..Keystroke::plain(key)
-        }
-    }
     &[
         (Keystroke::plain(Key::Escape), Cancel),
         (Keystroke::ctrl(Key::Letter(b'S')), Command(C::Save)),
@@ -409,19 +374,22 @@ const KEYS: &[(Keystroke, CompareKey)] = {
         (Keystroke::ctrl(Key::Letter(b'C')), Command(C::Copy)),
         (Keystroke::ctrl(Key::Insert), Command(C::Copy)),
         (Keystroke::ctrl(Key::Letter(b'V')), Command(C::Paste)),
-        (shift(Key::Insert), Command(C::Paste)),
+        (Keystroke::shift(Key::Insert), Command(C::Paste)),
         (Keystroke::ctrl(Key::Letter(b'A')), Command(C::SelectAll)),
         (Keystroke::plain(Key::Function(7)), Command(C::Find)),
         (Keystroke::ctrl(Key::Letter(b'F')), Command(C::Find)),
         (Keystroke::plain(Key::Function(3)), Command(C::FindNext)),
-        (shift(Key::Function(3)), Command(C::FindPrevious)),
+        (Keystroke::shift(Key::Function(3)), Command(C::FindPrevious)),
         (Keystroke::plain(Key::Function(6)), Command(C::EditMode)),
         (Keystroke::alt(Key::Right), Command(C::CopyToRight)),
         (Keystroke::alt(Key::Left), Command(C::CopyToLeft)),
         (Keystroke::alt(Key::Down), Command(C::NextDifference)),
         (Keystroke::alt(Key::Up), Command(C::PreviousDifference)),
         (Keystroke::plain(Key::Function(2)), Command(C::NextInLine)),
-        (shift(Key::Function(2)), Command(C::PreviousInLine)),
+        (
+            Keystroke::shift(Key::Function(2)),
+            Command(C::PreviousInLine),
+        ),
         (Keystroke::plain(Key::Function(9)), Command(C::TwoLineList)),
         (Keystroke::ctrl(Key::Letter(b'U')), Command(C::Swap)),
         (Keystroke::ctrl(Key::Plus), Command(C::ZoomIn)),
@@ -435,7 +403,10 @@ const KEYS: &[(Keystroke, CompareKey)] = {
             Keystroke::plain(Key::Tab),
             CompareKey::NextPane { forward: true },
         ),
-        (shift(Key::Tab), CompareKey::NextPane { forward: false }),
+        (
+            Keystroke::shift(Key::Tab),
+            CompareKey::NextPane { forward: false },
+        ),
         (
             Keystroke::ctrl(Key::Tab),
             CompareKey::NextPane { forward: true },
@@ -444,7 +415,7 @@ const KEYS: &[(Keystroke, CompareKey)] = {
             Keystroke::ctrl_shift(Key::Tab),
             CompareKey::NextPane { forward: false },
         ),
-        (shift(Key::Function(10)), CompareKey::ContextMenu),
+        (Keystroke::shift(Key::Function(10)), CompareKey::ContextMenu),
     ]
 };
 
@@ -525,6 +496,9 @@ pub(crate) enum Note {
     Truncated(usize),
     /// Edit mode is off for a file larger than it works for.
     EditLarge,
+    /// Edit mode is off for a file whose line ends or characters it would
+    /// change.
+    EditChanges,
 }
 
 /// The text of `note`.
@@ -550,6 +524,7 @@ pub(crate) fn note_text(strings: &Strings, numbers: &dyn Numbers, note: Note) ->
             "compare.edit_large",
             &[&text::bytes(strings, numbers, super::compare::EDIT_LIMIT)],
         ),
+        Note::EditChanges => strings.text("compare.edit_changes").to_owned(),
     }
 }
 

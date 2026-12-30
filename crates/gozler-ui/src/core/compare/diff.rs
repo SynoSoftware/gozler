@@ -10,14 +10,26 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ops::Range;
 
-/// A key that occurs more often than this in a part of the first sequence
-/// never anchors that part, as in Git's histogram diff, which bounds the
-/// work of each part.
-const MAX_CHAIN: usize = 64;
+/// How much work one diff may take before it settles for a coarser match.
+#[derive(Clone, Copy)]
+pub(crate) struct Effort {
+    /// A key that occurs more often than this in a part of the first
+    /// sequence never anchors that part, as in Git's histogram diff, which
+    /// bounds the work of each part.
+    pub(crate) chain: usize,
+    /// The steps that the whole diff gives [`fewest_edits`]: past them, a
+    /// part without an anchor is one hunk.
+    pub(crate) edit_steps: usize,
+}
 
-/// The steps that one diff gives [`fewest_edits`], a fraction of a second:
-/// past them, a part without an anchor is one hunk.
-const EDIT_STEPS: usize = 1 << 26;
+impl Effort {
+    /// For the lines of two files, off the window's thread: the steps take
+    /// a fraction of a second.
+    pub(crate) const LINES: Effort = Effort {
+        chain: 64,
+        edit_steps: 1 << 26,
+    };
+}
 
 /// The most insertions and deletions that [`middle`] follows on each side
 /// of the middle, which bounds its memory.
@@ -33,19 +45,22 @@ pub(crate) struct Hunk {
 }
 
 /// The hunks that turn `a` into `b`, in order; `None` when `cancelled`
-/// says so, which it is asked between parts. The work runs on an explicit
-/// stack, because a part can split into one key and the rest many times
-/// over.
-pub(crate) fn diff(a: &[u32], b: &[u32], cancelled: &dyn Fn() -> bool) -> Option<Vec<Hunk>> {
+/// says so, which it is asked before each part. The work runs on an
+/// explicit stack, because a part can split into one key and the rest many
+/// times over.
+pub(crate) fn diff(
+    a: &[u32],
+    b: &[u32],
+    effort: Effort,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<Vec<Hunk>> {
     let mut hunks: Vec<Hunk> = Vec::new();
     // Parts still to match; the last one pushed is the leftmost, so the
     // hunks come out in order.
     let mut parts = vec![(0..a.len(), 0..b.len())];
-    let mut steps = 0usize;
-    let mut edit_steps = EDIT_STEPS;
+    let mut edit_steps = effort.edit_steps;
     while let Some((mut ra, mut rb)) = parts.pop() {
-        steps += 1;
-        if steps.is_multiple_of(1024) && cancelled() {
+        if cancelled() {
             return None;
         }
         trim(a, b, &mut ra, &mut rb);
@@ -56,7 +71,7 @@ pub(crate) fn diff(a: &[u32], b: &[u32], cancelled: &dyn Fn() -> bool) -> Option
             push(&mut hunks, ra, rb);
             continue;
         }
-        match anchor(a, b, ra.clone(), rb.clone()) {
+        match anchor(a, b, (ra.clone(), rb.clone()), effort.chain) {
             Found::Anchor(Anchor {
                 a: matched_a,
                 b: matched_b,
@@ -257,19 +272,19 @@ enum Found {
 
 /// The run of equal keys that anchors the parts `ra` of `a` and `rb` of
 /// `b`: of the runs around each key of `rb` that occurs in `ra` at most
-/// [`MAX_CHAIN`] times, the one whose least frequent key occurs least often
+/// `chain` times, the one whose least frequent key occurs least often
 /// in `ra`, of those the longest, and of those the nearest to the middles
 /// of `ra` and `rb`. The middles keep the parts it splits into of even
 /// size, so files that differ in every other line take time in proportion
 /// to n log n, not n², and of the places of a repeated run they pair the
 /// ones that face each other.
-fn anchor(a: &[u32], b: &[u32], ra: Range<usize>, rb: Range<usize>) -> Found {
+fn anchor(a: &[u32], b: &[u32], (ra, rb): (Range<usize>, Range<usize>), chain: usize) -> Found {
     // Where each key occurs in `ra`, up to one more than the chain allows,
     // which marks it as too frequent.
     let mut index: HashMap<u32, Vec<usize>> = HashMap::new();
     for i in ra.clone() {
         let places = index.entry(a[i]).or_default();
-        if places.len() <= MAX_CHAIN {
+        if places.len() <= chain {
             places.push(i);
         }
     }
@@ -283,7 +298,7 @@ fn anchor(a: &[u32], b: &[u32], ra: Range<usize>, rb: Range<usize>) -> Found {
             j += 1;
             continue;
         };
-        if places.len() > MAX_CHAIN {
+        if places.len() > chain {
             frequent = true;
             j += 1;
             continue;
@@ -336,7 +351,7 @@ mod tests {
     }
 
     fn hunks(a: &[u32], b: &[u32]) -> Vec<(Range<usize>, Range<usize>)> {
-        diff(a, b, &never)
+        diff(a, b, Effort::LINES, &never)
             .expect("nothing cancels")
             .into_iter()
             .map(|hunk| (hunk.a, hunk.b))
@@ -385,7 +400,7 @@ mod tests {
         /// them are equal, so they turn `a` into `b` exactly.
         #[test]
         fn the_hunks_turn_one_sequence_into_the_other(a in sequence(), b in sequence()) {
-            let found = diff(&a, &b, &never).expect("nothing cancels");
+            let found = diff(&a, &b, Effort::LINES, &never).expect("nothing cancels");
             let mut rebuilt = Vec::new();
             let (mut i, mut j) = (0, 0);
             for hunk in &found {

@@ -5,7 +5,7 @@ use super::ViewerEvent;
 use crate::core::clipboard::{Publication, RETRY_AFTER};
 use crate::core::open::Entries;
 use crate::core::viewer::find::{Pattern, Query};
-use crate::core::viewer::{LINE_BYTES, Mode, found_in_text};
+use crate::core::viewer::{LINE_BYTES, Mode, bytes_of_chars, found_in_text};
 use crate::core::viewer_window::{BLOCK_BYTES, CopyText, FindIn, Found};
 use crate::win::clipboard::{ClipboardBlock, CopyAttempt, CopyFailure};
 use crate::win::folder::{Register, reason, unregister, verbatim_wide};
@@ -313,9 +313,15 @@ impl Reading {
         };
         let len = at.len.min(self.len);
         let (reach, context) = (pattern.reach(), pattern.back());
+        let mut from = at.from;
+        if at.chars > 0 {
+            let line = from.min(len)..from.saturating_add(LINE_BYTES as u64).min(len);
+            let piece = self.read_range(line)?;
+            from += bytes_of_chars(encoding, &piece, at.chars, &code_page_text) as u64;
+        }
         let mut found = None;
         if at.backward {
-            let mut end = at.from.min(len);
+            let mut end = from.min(len);
             while found.is_none() && end > text_start {
                 if !current() {
                     return Ok(None);
@@ -327,7 +333,7 @@ impl Reading {
                 end = start;
             }
         } else {
-            let mut start = at.from.max(text_start);
+            let mut start = from.max(text_start);
             while found.is_none() && start < len {
                 if !current() {
                     return Ok(None);
@@ -728,6 +734,7 @@ mod tests {
                 },
                 len: 8,
                 from: 0,
+                chars: 0,
                 backward: false,
                 start: 0,
             };

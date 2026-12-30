@@ -17,9 +17,10 @@ use super::open::Selected;
 use super::panel::Side;
 use super::viewer::find::{Query, cases};
 use super::viewer::{
-    CodePage, CodePageText, Encoding, HEX_ROW_BYTES, byte_order_mark, chosen_encoding,
-    decode_piece, detect_encoding, hex_columns, is_word,
+    CodePage, CodePageText, Detected, Encoding, HEX_ROW_BYTES, SNIFF_BYTES, byte_order_mark,
+    chosen_encoding, decode_piece, detect_encoding, hex_columns, is_word, starts_as_utf8,
 };
+use diff::Effort;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::{Range, RangeInclusive};
@@ -145,7 +146,8 @@ impl LineEnd {
 pub(crate) struct Form {
     pub(crate) encoding: Encoding,
     pub(crate) byte_order_mark: bool,
-    /// The line end that most of its lines had.
+    /// Its first line end; a text whose line ends differ is not
+    /// [`Text::editable`], so it is not saved.
     pub(crate) line_end: LineEnd,
     /// Whether its last line ended with a line end.
     pub(crate) final_line_end: bool,
@@ -158,7 +160,7 @@ pub(crate) struct Text {
     pub(crate) form: Form,
     /// Whether edit mode may change it: its text writes back to the same
     /// bytes, and it has no character that a RichEdit takes as a line
-    /// break, which shows as �.
+    /// break, which shows as �, or changes ([`is_changed`]).
     pub(crate) editable: bool,
 }
 
@@ -166,8 +168,28 @@ pub(crate) struct Text {
 /// page cannot hold one of its characters.
 pub(crate) type CodePageBytes = dyn Fn(CodePage, &str) -> Option<Vec<u8>>;
 
+/// The encoding of `bytes`, a whole file, as the Viewer detects it from the
+/// first [`SNIFF_BYTES`]. When those are all ASCII, which reads the same as
+/// ANSI, the bytes from the first other one on decide, because ANSI letters
+/// read as UTF-8 would all be the same �, and so equal.
+fn detect_whole(bytes: &[u8]) -> Detected {
+    let detected = detect_encoding(bytes);
+    if detected.encoding != Encoding::Utf8 || byte_order_mark(bytes).is_some() {
+        return detected;
+    }
+    let first = &bytes[..bytes.len().min(SNIFF_BYTES)];
+    let valid = std::str::from_utf8(first).map_or_else(|error| error.valid_up_to(), str::len);
+    match bytes.iter().position(|byte| !byte.is_ascii()) {
+        Some(at) if at >= valid && !starts_as_utf8(&bytes[at..]) => Detected {
+            encoding: Encoding::CodePage(CodePage::Ansi),
+            data_start: 0,
+        },
+        _ => detected,
+    }
+}
+
 /// Reads `bytes`, a whole file, as text: in `chosen`, or else in the
-/// encoding that the Viewer detects; `None` when it has more lines than
+/// encoding that [`detect_whole`] finds; `None` when it has more lines than
 /// [`LINE_COUNT_LIMIT`], which are counted before they are made. `code_page`
 /// decodes and `encode` encodes a code page, which only Windows does.
 pub(crate) fn read_text(
@@ -179,7 +201,7 @@ pub(crate) fn read_text(
     let mark = byte_order_mark(bytes);
     let detected = match chosen {
         Some(encoding) => chosen_encoding(mark, encoding),
-        None => detect_encoding(bytes),
+        None => detect_whole(bytes),
     };
     let start = usize::try_from(detected.data_start)
         .unwrap_or(usize::MAX)
@@ -204,6 +226,7 @@ pub(crate) fn read_text(
     }
     let editable = !breaks
         && bytes.len() as u64 <= EDIT_LIMIT
+        && !lines.iter().any(|line| line.contains(is_changed))
         && encoded(&lines, form, encode).as_deref() == Some(bytes);
     Some(Text {
         lines,
@@ -232,13 +255,21 @@ fn breaks_line(c: char) -> bool {
     matches!(c, '\0' | '\u{0B}' | '\u{0C}' | '\u{2028}' | '\u{2029}')
 }
 
-/// `text`'s lines, split at CR LF, LF and CR; the line end that most of
-/// them had, CR LF when none had one or it ties with another, and LF when
-/// LF and CR tie; and whether the last line had one.
+/// A character that a RichEdit gives back as a tab (U+0007) or not at all,
+/// so an edit of its line, which is read back whole, would lose it.
+fn is_changed(c: char) -> bool {
+    matches!(
+        c,
+        '\u{07}' | '\u{FFF9}'..='\u{FFFC}' | '\u{FFFE}' | '\u{FFFF}'
+    )
+}
+
+/// `text`'s lines, split at CR LF, LF and CR; the first line end, CR LF
+/// when there is none; and whether the last line had one.
 pub(crate) fn split_lines(text: &str) -> (Vec<String>, LineEnd, bool) {
     let bytes = text.as_bytes();
     let mut lines = Vec::new();
-    let (mut crlf, mut lf, mut cr) = (0usize, 0usize, 0usize);
+    let mut line_end = None;
     let (mut start, mut i) = (0, 0);
     while i < bytes.len() {
         match bytes[i] {
@@ -247,17 +278,17 @@ pub(crate) fn split_lines(text: &str) -> (Vec<String>, LineEnd, bool) {
             b'\r' => {
                 lines.push(text[start..i].to_owned());
                 if bytes.get(i + 1) == Some(&b'\n') {
-                    crlf += 1;
+                    line_end.get_or_insert(LineEnd::CrLf);
                     i += 2;
                 } else {
-                    cr += 1;
+                    line_end.get_or_insert(LineEnd::Cr);
                     i += 1;
                 }
                 start = i;
             }
             b'\n' => {
                 lines.push(text[start..i].to_owned());
-                lf += 1;
+                line_end.get_or_insert(LineEnd::Lf);
                 i += 1;
                 start = i;
             }
@@ -268,14 +299,7 @@ pub(crate) fn split_lines(text: &str) -> (Vec<String>, LineEnd, bool) {
     if start < text.len() {
         lines.push(text[start..].to_owned());
     }
-    let line_end = if lf > crlf && lf >= cr {
-        LineEnd::Lf
-    } else if cr > crlf && cr > lf {
-        LineEnd::Cr
-    } else {
-        LineEnd::CrLf
-    };
-    (lines, line_end, final_line_end)
+    (lines, line_end.unwrap_or(LineEnd::CrLf), final_line_end)
 }
 
 /// The bytes that Save writes for `lines` in `form`; `None` when the code
@@ -417,7 +441,7 @@ pub(crate) fn match_lines(
         if x < i || y < j {
             continue;
         }
-        let part = diff::diff(&a[i..x], &b[j..y], cancelled)?;
+        let part = diff::diff(&a[i..x], &b[j..y], Effort::LINES, cancelled)?;
         for hunk in fold_frequent(part, &a[i..x], &frequent) {
             hunks.push(diff::Hunk {
                 a: hunk.a.start + i..hunk.a.end + i,
@@ -537,11 +561,19 @@ pub(crate) fn count_differences(differs: impl Iterator<Item = bool>) -> usize {
     count
 }
 
-/// The longest line, in bytes, whose words [`word_marks`] matches. Their
-/// match takes memory and time in proportion to the line, and the window's
-/// thread also asks for it, so the one line of a minified file of 32 MB
-/// would stall the window.
+/// The longest line, in bytes, whose words [`word_marks`] matches. Splitting
+/// a line into words takes memory and time in proportion to it, and the
+/// window's thread also asks for it, so the one line of a minified file of
+/// 32 MB would stall the window.
 const WORD_MARKS_LIMIT: usize = 64 * 1024;
+
+/// What the match of two lines' words may take, because the window's thread
+/// marks the caret's row at every move, and long lines of few different
+/// words would take it the steps of a whole file.
+const WORD_EFFORT: Effort = Effort {
+    chain: 16,
+    edit_steps: 1 << 20,
+};
 
 /// The marks of a row that differs, the same in the sides and in the
 /// two-line list: the words that differ when both sides have a line, else
@@ -579,7 +611,7 @@ fn word_marks<'a>(left: &'a str, right: &'a str, matching: Matching) -> [Vec<Ran
     };
     let (left_texts, right_texts) = (texts(left, &left_words), texts(right, &right_words));
     let [a, b] = keys(&left_texts, &right_texts, matching);
-    let hunks = diff::diff(&a, &b, &|| false).unwrap_or_default();
+    let hunks = diff::diff(&a, &b, WORD_EFFORT, &|| false).unwrap_or_default();
     let mut marks = [Vec::new(), Vec::new()];
     for hunk in hunks {
         for (side, range, words) in [(0, hunk.a, &left_words), (1, hunk.b, &right_words)] {
@@ -1646,13 +1678,31 @@ mod tests {
         }
         let mixed = read_text(b"a\nb\nc\r\nd", None, &latin1, &latin1_bytes).expect("few lines");
         assert_eq!(mixed.lines, strings(&["a", "b", "c", "d"]));
-        assert_eq!(mixed.form.line_end, LineEnd::Lf);
+        assert!(!mixed.editable);
         assert!(!mixed.form.final_line_end);
         // A form feed would break a RichEdit's row, so it shows as � and
         // the file is not edited.
         let feed = read_text(b"a\x0Cb\n", None, &latin1, &latin1_bytes).expect("few lines");
         assert_eq!(feed.lines, strings(&["a\u{FFFD}b"]));
         assert!(!feed.editable);
+        // A RichEdit gives a bell back as a tab, so an edit would lose it.
+        let bell = read_text(b"a\x07b\n", None, &latin1, &latin1_bytes).expect("few lines");
+        assert_eq!(bell.lines, strings(&["a\u{07}b"]));
+        assert!(!bell.editable);
+    }
+
+    /// Reported defect: the letters of two ANSI files that are ASCII up to
+    /// where the Viewer detects read as � each, so the files showed as equal.
+    #[test]
+    fn ansi_letters_far_into_a_file_differ() {
+        let read = |letter: u8| {
+            let mut bytes = vec![b'a'; SNIFF_BYTES];
+            bytes.extend([letter, b' ']);
+            read_text(&bytes, None, &latin1, &latin1_bytes).expect("few lines")
+        };
+        let [acute, grave] = [read(0xE9), read(0xE8)];
+        assert!(acute.lines[0].ends_with("\u{E9} "));
+        assert!(grave.lines[0].ends_with("\u{E8} "));
     }
 
     #[test]

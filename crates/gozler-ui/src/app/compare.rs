@@ -6,18 +6,20 @@
 //! what happens, runs the effects it returns, and gives the controls what
 //! the worker of [`super::work::compare`] built.
 
-use super::dialogs::ViewerFind;
+use super::dialogs::{ViewerFind, ask_query};
+use super::viewer::placement;
 use super::work::CopyNotice;
 pub(super) use super::work::compare::Source;
 use super::work::compare::{
     Find, Found, Job, Look, Options, Outcome, Progress, Rendering, Saved, Searched, Unsaved, retire,
 };
-use crate::core::captions::{ButtonIcon, DialogCaptions};
+use crate::core::captions::{BoxButton, ButtonIcon, DialogCaptions};
 use crate::core::clipboard::folder_of;
 use crate::core::compare::rtf::{self, Rtf, Style};
 use crate::core::compare::{self, Chosen, Matching, Needle};
 use crate::core::compare_window::session::{
-    Answer, Caret, Effect, Event, Fresh, Request, RowOptions, SaveFile, SavedFile, Session, Settled,
+    Answer, Caret, Effect, Event, Fresh, Request, RowOptions, SaveFile, SavedFile, Session,
+    Settled, Written,
 };
 use crate::core::compare_window::{
     CompareCommand, CompareKey, CompareSizes, DEFAULT_ZOOM, KeyFocus, MenuState, Note,
@@ -26,7 +28,7 @@ use crate::core::compare_window::{
 };
 use crate::core::ids::{ControlId, DialogId, IconId};
 use crate::core::layout::{
-    Dip, Px, Rect, Size, WHEEL_DELTA, box_height, button_height, image_button_width,
+    Dip, Px, Rect, Size, box_height, button_height, image_button_width, wheel_steps,
 };
 use crate::core::panel::Side;
 use crate::core::settings::{CompareState, Placement};
@@ -37,16 +39,16 @@ use crate::win::compare::{RichText, SIDE_SCROLLED, palette, rtf_font};
 use crate::win::controls::{
     Button, CheckBox, Edit, Label, ProgressBar, StatusBar, Tooltip, set_accessible_name,
 };
-use crate::win::dialog::{DialogEnd, choose, error_box, info_box, run_modal};
+use crate::win::dialog::{choose, error_box, info_box};
 use crate::win::gdi::{Font, TextMeter};
 use crate::win::locale::WindowsNumbers;
 use crate::win::menu::Menu;
 use crate::win::notify::Command;
 use crate::win::shell::{FileType, accept_files, pick_file, save_dialog};
-use crate::win::viewer::caption_height;
 use crate::win::wake::OpenWaker;
 use crate::win::window::{self, Message, WindowProc};
 use crate::win::{self, Hwnd};
+use gozler_fileops::names::fold;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::os::windows::ffi::OsStrExt;
@@ -126,17 +128,29 @@ enum Stage {
     Shown,
 }
 
-/// What shows of the comparison that runs, so a quick one, such as after
-/// a check box, shows only its result.
+/// The work of a window that the status bar names.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Running {
-    /// No comparison runs, or it has run less than
-    /// [`crate::core::work::BUSY`].
-    Hidden,
-    /// The progress bar and "Comparing…".
-    Progress,
-    /// Cancel too, once the comparison has run [`crate::core::work::SLOW`].
-    Cancel,
+enum Activity {
+    /// With the progress bar.
+    Comparing,
+    Searching,
+    Saving,
+}
+
+/// Work that has run [`crate::core::work::BUSY`], so it shows; a quick
+/// one, such as a comparison after a check box, shows only its result.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Running {
+    activity: Activity,
+    /// It has run [`crate::core::work::SLOW`].
+    slow: bool,
+}
+
+impl Running {
+    /// Whether Cancel shows; a save that started always ends.
+    fn cancels(self) -> bool {
+        self.slow && self.activity != Activity::Saving
+    }
 }
 
 /// Where the windows' question about a held sign-out is.
@@ -181,10 +195,11 @@ impl CompareWindows {
             self.registered.set(true);
         }
         let state = self.shared.state.get();
+        let last = self.opened().last().and_then(|each| each.hwnd.get());
         let comparison = Rc::new(CompareWindow::new(
             Rc::downgrade(&self.shared),
             main,
-            self.placement(state.placement),
+            placement(last, state.placement),
             strings,
             state,
         ));
@@ -266,6 +281,8 @@ impl CompareWindows {
             comparison.strings.replace(strings.clone());
             if let Some(hwnd) = comparison.hwnd.get() {
                 comparison.apply_strings(hwnd);
+                // The rows of hidden lines say how many in words.
+                comparison.send(hwnd, Event::Look);
             }
         }
     }
@@ -275,25 +292,6 @@ impl CompareWindows {
         for comparison in self.opened() {
             comparison.apply_glyphs();
         }
-    }
-
-    /// Where a new window opens, as a new Viewer does: at `saved`, or below
-    /// and to the right of the last one opened by its caption's height.
-    fn placement(&self, saved: Option<Placement>) -> Option<Placement> {
-        let last = self.opened().last().and_then(|each| each.hwnd.get());
-        let Some((last, hwnd)) = last.and_then(|hwnd| Some((hwnd.placement()?, hwnd))) else {
-            return saved;
-        };
-        let size = saved.unwrap_or(last);
-        let step = caption_height(hwnd.dpi()).0;
-        let (left, top) = (last.left + step, last.top + step);
-        Some(Placement {
-            left,
-            top,
-            right: left + (size.right - size.left),
-            bottom: top + (size.bottom - size.top),
-            maximized: false,
-        })
     }
 
     fn opened(&self) -> Vec<Rc<CompareWindow>> {
@@ -689,10 +687,15 @@ struct CompareWindow {
     session: RefCell<Session>,
     stage: Cell<Stage>,
     notice: RefCell<Option<Notice>>,
-    running: Cell<Running>,
+    /// What shows of the work that runs (`refresh`).
+    running: Cell<Option<Running>>,
     /// When the comparison that runs started, which one that replaces it
     /// keeps; `None` once none runs (`refresh`).
     compare_started: Cell<Option<Instant>>,
+    /// The same for Find; `None` once its result came or it was cancelled.
+    find_started: Cell<Option<Instant>>,
+    /// The same for the saves that run one after another.
+    save_started: Cell<Option<Instant>>,
     /// The notice shows in the sides' place, because no comparison shows.
     message_shown: Cell<bool>,
     /// Where the last question about changes left the window.
@@ -742,8 +745,10 @@ impl CompareWindow {
             session: RefCell::new(session),
             stage: Cell::new(Stage::First),
             notice: RefCell::new(None),
-            running: Cell::new(Running::Hidden),
+            running: Cell::new(None),
             compare_started: Cell::new(None),
+            find_started: Cell::new(None),
+            save_started: Cell::new(None),
             message_shown: Cell::new(false),
             settled: Cell::new(None),
             scroll: Cell::new([(0, 0); 2]),
@@ -866,6 +871,7 @@ impl CompareWindow {
                     if let Some(work) = self.work.borrow_mut().as_mut() {
                         work.save(files);
                     }
+                    self.started(hwnd, &self.save_started);
                 }
                 Effect::Renamed(side) => {
                     let path = (self.session.borrow().showing())
@@ -912,24 +918,33 @@ impl CompareWindow {
         if self.hwnd.get() != Some(hwnd) {
             return;
         }
-        let (comparing, shows) = {
+        let (comparing, saving, shows) = {
             let session = self.session.borrow();
-            (session.comparing(), session.showing().is_some())
+            (
+                session.comparing(),
+                session.saving(),
+                session.showing().is_some(),
+            )
         };
         let message = !shows && self.notice.borrow().is_some();
-        let ran = (self.compare_started.get())
-            .filter(|_| comparing)
-            .map(|started| started.elapsed());
-        let running = match ran {
-            Some(ran) if ran >= crate::core::work::SLOW => Running::Cancel,
-            Some(ran) if ran >= crate::core::work::BUSY => Running::Progress,
-            _ => Running::Hidden,
-        };
-        let progress_changed = self.running.replace(running) != running;
         if !comparing {
-            hwnd.kill_timer(PROGRESS_TIMER);
             self.compare_started.set(None);
         }
+        if !saving {
+            self.save_started.set(None);
+        }
+        if [
+            &self.compare_started,
+            &self.find_started,
+            &self.save_started,
+        ]
+        .into_iter()
+        .all(|started| started.get().is_none())
+        {
+            hwnd.kill_timer(PROGRESS_TIMER);
+        }
+        let running = self.running_now();
+        let progress_changed = self.running.replace(running) != running;
         let message_changed = self.message_shown.replace(message) != message;
         self.show_message();
         let encodings_changed = self.apply_encodings();
@@ -940,6 +955,34 @@ impl CompareWindow {
         self.apply_controls();
         self.apply_title(hwnd);
         self.show_status();
+    }
+
+    /// Keeps in `since` when work started, and starts the timer that shows
+    /// it. Work that replaces work that runs, or follows it, keeps its
+    /// start, so what shows already stays.
+    fn started(&self, hwnd: Hwnd, since: &Cell<Option<Instant>>) {
+        if since.get().is_none() {
+            since.set(Some(Instant::now()));
+        }
+        hwnd.set_timer(PROGRESS_TIMER, 100);
+    }
+
+    /// What has run long enough to show: the comparison first, then Find,
+    /// then the saves.
+    fn running_now(&self) -> Option<Running> {
+        [
+            (Activity::Comparing, &self.compare_started),
+            (Activity::Searching, &self.find_started),
+            (Activity::Saving, &self.save_started),
+        ]
+        .into_iter()
+        .find_map(|(activity, started)| {
+            let ran = started.get()?.elapsed();
+            (ran >= crate::core::work::BUSY).then_some(Running {
+                activity,
+                slow: ran >= crate::core::work::SLOW,
+            })
+        })
     }
 
     /// The controls that show the session and the saved state: the extra
@@ -1120,16 +1163,31 @@ impl CompareWindow {
             options: self.options(request.rows),
             progress,
         });
-        // A comparison that replaces one that runs keeps its start, so the
-        // progress that shows already stays; `refresh` clears the start
-        // once none runs.
-        if self.compare_started.get().is_none() {
-            self.compare_started.set(Some(Instant::now()));
-        }
-        hwnd.set_timer(PROGRESS_TIMER, 100);
+        self.started(hwnd, &self.compare_started);
     }
 
-    /// Esc: stops the comparison that runs; `false` when none runs.
+    /// `Esc` and Cancel: stops the comparison that runs, or else a slow
+    /// Find; `false` when neither runs.
+    fn cancel(&self, hwnd: Hwnd) -> bool {
+        self.cancel_compare(hwnd) || self.cancel_find(hwnd)
+    }
+
+    /// Stops the Find that runs, once Cancel shows for it.
+    fn cancel_find(&self, hwnd: Hwnd) -> bool {
+        let shows = (self.running.get())
+            .is_some_and(|running| running.activity == Activity::Searching && running.cancels());
+        if !shows {
+            return false;
+        }
+        if let Some(work) = self.work.borrow_mut().as_mut() {
+            work.cancel_find();
+        }
+        self.find_started.set(None);
+        self.refresh(hwnd);
+        true
+    }
+
+    /// Stops the comparison that runs; `false` when none runs.
     fn cancel_compare(&self, hwnd: Hwnd) -> bool {
         if !self.session.borrow().comparing() {
             return false;
@@ -1232,7 +1290,7 @@ impl CompareWindow {
                         strings.text("compare.window").to_owned(),
                     )
                 };
-                error_box(self.main.or(Some(hwnd)), &text, &title);
+                error_box(Some(hwnd), &text, &title);
             }
             Some(CopyNotice::Finished) | None => {}
         }
@@ -1243,7 +1301,7 @@ impl CompareWindow {
     fn copy_text(&self, text: Option<String>) {
         let Some(text) = text else { return };
         if let Some(work) = self.work.borrow_mut().as_mut() {
-            work.clipboard.copy_text(text);
+            work.clipboard.copy_text(None, text);
         }
     }
 
@@ -1326,6 +1384,9 @@ impl CompareWindow {
                         .borrow()
                         .format("compare.identical", &[&names[0], &names[1]]);
                     hwnd.kill_timer(SHOW_TIMER);
+                    hwnd.kill_timer(PROGRESS_TIMER);
+                    // A long comparison showed the window.
+                    hwnd.hide();
                     info_box(hwnd, &text, &title);
                     hwnd.destroy();
                     return;
@@ -1900,6 +1961,7 @@ impl CompareWindow {
             (c.next, "compare.next"),
             (c.previous, "compare.previous"),
             (c.find, "compare.find"),
+            (c.find_next, "compare.find_next"),
             (c.save, "compare.save_button"),
             (c.cancel, "button.cancel"),
         ];
@@ -1935,8 +1997,13 @@ impl CompareWindow {
         let numbers = self.numbers.borrow();
         let session = self.session.borrow();
         let mut status = String::new();
-        if self.running.get() != Running::Hidden {
-            status = strings.text("compare.comparing").to_owned();
+        if let Some(running) = self.running.get() {
+            let key = match running.activity {
+                Activity::Comparing => "compare.comparing",
+                Activity::Searching => "status.searching",
+                Activity::Saving => "compare.saving",
+            };
+            status = strings.text(key).to_owned();
         } else if let Some(showing) = session.showing() {
             let view = showing.view();
             let index = view.rows.difference_index(caret);
@@ -1956,6 +2023,12 @@ impl CompareWindow {
                         .iter()
                         .any(|size| *size > compare::EDIT_LIMIT))
                 .then_some(Note::EditLarge),
+                ((session.editing() || !session.can_edit())
+                    && Side::BOTH.into_iter().any(|side| {
+                        showing.sizes()[side.index()] <= compare::EDIT_LIMIT
+                            && showing.text(side).is_some_and(|text| !text.editable)
+                    }))
+                .then_some(Note::EditChanges),
             ];
             texts.extend(
                 notes
@@ -2143,8 +2216,11 @@ impl CompareWindow {
                 (c.list.hwnd(), layout.list),
             ],
             &[
-                (c.progress.hwnd(), running != Running::Hidden),
-                (c.cancel.hwnd(), running == Running::Cancel),
+                (
+                    c.progress.hwnd(),
+                    running.is_some_and(|running| running.activity == Activity::Comparing),
+                ),
+                (c.cancel.hwnd(), running.is_some_and(Running::cancels)),
                 (c.message.hwnd(), message),
                 (c.sides()[0].hwnd(), !message),
                 (c.sides()[1].hwnd(), !message),
@@ -2231,8 +2307,8 @@ impl CompareWindow {
             C::PreviousDifference => self.go_to_difference(false),
             C::NextInLine => self.go_to_mark(true),
             C::PreviousInLine => self.go_to_mark(false),
-            C::FindNext => self.find(false, fresh),
-            C::FindPrevious => self.find(true, fresh),
+            C::FindNext => self.find(hwnd, false, fresh),
+            C::FindPrevious => self.find(hwnd, true, fresh),
             _ => {}
         }
     }
@@ -2396,7 +2472,7 @@ impl CompareWindow {
         };
         match key {
             CompareKey::Cancel => {
-                if !self.cancel_compare(hwnd) {
+                if !self.cancel(hwnd) {
                     self.close(hwnd);
                 }
             }
@@ -2481,16 +2557,19 @@ impl CompareWindow {
             C::Text => self.send(hwnd, Event::View { hex: false }),
             C::Hex => self.send(hwnd, Event::View { hex: true }),
             C::OnlyDifferences => {
-                self.save_state(|state| state.only_differences = !state.only_differences);
+                let on = !self.state.get().only_differences;
+                self.save_state(|state| state.only_differences = on);
                 self.send_options(hwnd);
             }
             C::TwoLineList => {
-                self.save_state(|state| state.two_line_list = !state.two_line_list);
+                let on = !self.state.get().two_line_list;
+                self.save_state(|state| state.two_line_list = on);
                 self.layout(hwnd);
                 self.show_list();
             }
             C::AboveEachOther => {
-                self.save_state(|state| state.above_each_other = !state.above_each_other);
+                let on = !self.state.get().above_each_other;
+                self.save_state(|state| state.above_each_other = on);
                 self.layout(hwnd);
                 self.apply_commands();
             }
@@ -2593,14 +2672,17 @@ impl CompareWindow {
         self.layout(hwnd);
     }
 
-    /// Keeps a change of the state for the next window, which the main
-    /// window saves.
-    fn save_state(&self, change: impl FnOnce(&mut CompareState)) {
-        let mut state = self.state.get();
-        change(&mut state);
-        self.state.set(state);
+    /// Changes the window's state, and the state for the next window, which
+    /// the main window saves. Another window can have changed that one since
+    /// this window opened, so `change` sets only what the person changed.
+    fn save_state(&self, change: impl Fn(&mut CompareState)) {
+        let changed = |mut state: CompareState| {
+            change(&mut state);
+            state
+        };
+        self.state.set(changed(self.state.get()));
         if let Some(shared) = self.shared.upgrade() {
-            shared.state.set(state);
+            shared.state.set(changed(shared.state.get()));
             shared.changed.set(true);
         }
         if let Some(main) = self.main {
@@ -2617,7 +2699,7 @@ impl CompareWindow {
             _ => vec![changed.to_vec()],
         };
         let title = text::without_access_key(self.strings.borrow().text("compare.save"));
-        let (question, labels, cancel) = {
+        let (question, choices, cancel) = {
             let session = self.session.borrow();
             let strings = self.strings.borrow();
             let names: Vec<String> = (changed.iter())
@@ -2632,20 +2714,19 @@ impl CompareWindow {
                 [one, ..] => strings.format("compare.save_question", &[one]),
                 [] => String::new(),
             };
-            let mut labels = Vec::new();
+            let mut choices = Vec::new();
             for group in &groups {
                 let key = match group.as_slice() {
                     [Side::Left] => "compare.save_left",
                     [Side::Right] => "compare.save_right",
                     _ => "compare.save_both",
                 };
-                labels.push(strings.text(key).to_owned());
-                labels.push(strings.text(&format!("{key}_as")).to_owned());
+                choices.push(BoxButton::new(&strings, key));
+                choices.push(BoxButton::new(&strings, &format!("{key}_as")));
             }
-            labels.push(strings.text("compare.dont_save").to_owned());
-            (question, labels, strings.text("button.cancel").to_owned())
+            choices.push(BoxButton::new(&strings, "compare.dont_save"));
+            (question, choices, BoxButton::new(&strings, "button.cancel"))
         };
-        let choices: Vec<&str> = labels.iter().map(String::as_str).collect();
         let Some(index) = choose(hwnd, &title, &question, &choices, &cancel) else {
             return Answer::Cancel;
         };
@@ -2655,7 +2736,7 @@ impl CompareWindow {
         let mut files = Vec::new();
         for &side in saved {
             let chosen = if index % 2 == 1 {
-                match self.save_as(hwnd, side) {
+                match self.save_as_other(hwnd, side, &files) {
                     Some(path) => Some(path),
                     None => return Answer::Cancel,
                 }
@@ -2670,13 +2751,37 @@ impl CompareWindow {
             };
             // The save's worker encodes the text, so the window's thread
             // does not wait in proportion to a side.
+            let (path, expected) = match chosen {
+                Some(path) => (path, None),
+                None => (showing.paths()[side.index()].clone(), showing.stamp(side)),
+            };
             files.push(SaveFile {
                 side,
-                path: chosen.unwrap_or_else(|| showing.paths()[side.index()].clone()),
+                path,
+                expected,
                 text: Arc::clone(&texts[side.index()]),
             });
         }
         Answer::Save(files)
+    }
+
+    /// [`Self::save_as`], which asks again while the person chooses the file
+    /// of one of `others`, because the later save would replace the earlier.
+    fn save_as_other(&self, hwnd: Hwnd, side: Side, others: &[SaveFile]) -> Option<Vec<u16>> {
+        loop {
+            let path = self.save_as(hwnd, side)?;
+            if others.iter().all(|other| fold(&other.path) != fold(&path)) {
+                return Some(path);
+            }
+            let (text, title) = {
+                let strings = self.strings.borrow();
+                (
+                    strings.format("compare.same_name", &[&name_of(&path)]),
+                    text::without_access_key(strings.text("compare.save_as")),
+                )
+            };
+            error_box(Some(hwnd), &text, &title);
+        }
     }
 
     /// Save as… for `side`: the file the person chose. The dialog opens in
@@ -2710,14 +2815,17 @@ impl CompareWindow {
         let mut failures = Vec::new();
         let files = (saved.into_iter())
             .map(|(side, path, result)| {
-                let written = result.is_ok();
-                if let Err(failure) = result {
-                    failures.push((side, path.clone(), failure));
-                }
+                let written = match result {
+                    Ok(stamp) => Written::Saved(stamp),
+                    Err(failure) => {
+                        failures.push((side, path.clone(), failure));
+                        Written::Failed
+                    }
+                };
                 SavedFile {
                     side,
                     path,
-                    saved: written,
+                    written,
                 }
             })
             .collect();
@@ -2733,7 +2841,13 @@ impl CompareWindow {
             let text = {
                 let strings = self.strings.borrow();
                 let name = name_of(&path);
+                // Save's question offers Save as… for the side.
+                let save_as = text::without_access_key(strings.text(match side {
+                    Side::Left => "compare.save_left_as",
+                    Side::Right => "compare.save_right_as",
+                }));
                 match failure {
+                    Unsaved::Changed => strings.format("compare.changed_since", &[&name, &save_as]),
                     Unsaved::Withheld => strings.format("compare.withheld", &[&name]),
                     Unsaved::Unencodable { encoding, first } => match first {
                         Some((line, character)) => strings.format(
@@ -2756,15 +2870,7 @@ impl CompareWindow {
                             Some(kept) => {
                                 strings.format("compare.save_kept", &[&kept.to_string_lossy()])
                             }
-                            // Save's question offers Save as… for the side.
-                            None => {
-                                let save_as = match side {
-                                    Side::Left => "compare.save_left_as",
-                                    Side::Right => "compare.save_right_as",
-                                };
-                                let choice = text::without_access_key(strings.text(save_as));
-                                strings.format("compare.save_elsewhere", &[&choice])
-                            }
+                            None => strings.format("compare.save_elsewhere", &[&save_as]),
                         };
                         format!("{text}\n\n{next}")
                     }
@@ -2778,15 +2884,8 @@ impl CompareWindow {
     /// `None` for Cancel.
     fn ask_query(&self, hwnd: Hwnd) -> Option<Query> {
         let shared = self.shared.upgrade()?;
-        let last = shared.query.borrow().clone().unwrap_or_default();
-        let dialog = ViewerFind::without_hex(last);
         let captions = DialogCaptions::new(DialogId::ViewerFind, &self.strings.borrow());
-        if run_modal(hwnd, DialogId::ViewerFind, &captions, &dialog).ok()? != DialogEnd::Ok {
-            return None;
-        }
-        let query = dialog.chosen();
-        shared.query.replace(Some(query.clone()));
-        Some(query)
+        ask_query(hwnd, &captions, &shared.query, ViewerFind::without_hex)
     }
 
     /// The query that Find looked for last, in any compare window.
@@ -2797,11 +2896,14 @@ impl CompareWindow {
     /// Find next, or with `backward` Find previous: the worker looks for
     /// the last query from the selection of the side with the caret, then
     /// in the other side, through the rows that `fresh` proves.
-    fn find(&self, backward: bool, fresh: Fresh) {
+    fn find(&self, hwnd: Hwnd, backward: bool, fresh: Fresh) {
         let Some(c) = self.controls() else {
             return;
         };
-        let Some(needle) = self.last_query().as_ref().and_then(Needle::new) else {
+        let Some(query) = self.last_query() else {
+            return;
+        };
+        let Some(needle) = Needle::new(&query) else {
             return;
         };
         let side = self.active.get();
@@ -2829,6 +2931,7 @@ impl CompareWindow {
             };
             Find {
                 needle,
+                looked_for: query.text,
                 backward,
                 side,
                 row,
@@ -2842,12 +2945,15 @@ impl CompareWindow {
         if let Some(work) = self.work.borrow_mut().as_mut() {
             work.find(find);
         }
+        self.started(hwnd, &self.find_started);
     }
 
     /// Selects the match that the worker's Find found, or says why none.
     /// A match in rows that changed meanwhile shows nothing, because it was
     /// found in other text.
     fn on_found(&self, hwnd: Hwnd, found: Found) {
+        self.find_started.set(None);
+        self.refresh(hwnd);
         let Some(c) = self.controls() else {
             return;
         };
@@ -2865,14 +2971,23 @@ impl CompareWindow {
                 let control = c.sides()[side.index()];
                 let start = control.row_start(row).unwrap_or(0);
                 self.active.set(side);
-                control.hwnd().focus();
+                if Hwnd::focused()
+                    .is_some_and(|focused| focused == hwnd || hwnd.is_parent_of(focused))
+                {
+                    control.hwnd().focus();
+                } else {
+                    // The person works in another window meanwhile, so the
+                    // side takes the focus once they come back. Without it,
+                    // a RichEdit may not scroll to its caret.
+                    self.focused.set(Some(control.hwnd()));
+                    self.go_to_row(row);
+                }
                 control.select(start + columns.start..start + columns.end);
                 self.sync_from(side);
                 self.show_list();
             }
-            Found::Nothing => {
-                let query = self.last_query().unwrap_or_default();
-                let text = (self.strings.borrow()).format("viewer.not_found", &[&query.text]);
+            Found::Nothing(looked_for) => {
+                let text = (self.strings.borrow()).format("viewer.not_found", &[&looked_for]);
                 info_box(hwnd, &text, &title);
             }
             Found::Failed { path, error } => {
@@ -3070,7 +3185,7 @@ impl CompareWindow {
         } else if c.encodings.clicked(event) {
             self.encoding_menu(hwnd);
         } else if c.cancel.clicked(event) {
-            self.cancel_compare(hwnd);
+            self.cancel(hwnd);
         } else if let Some(index) = (1..4).find(|index| c.options[*index].clicked(event)) {
             let checked = c.options[index].is_checked();
             self.save_state(|state| match index {
@@ -3097,7 +3212,7 @@ impl CompareWindow {
     fn apply_colors(&self, hwnd: Hwnd) {
         self.apply_glyphs();
         self.show_list();
-        self.send(hwnd, Event::Colours);
+        self.send(hwnd, Event::Look);
     }
 }
 
@@ -3184,7 +3299,7 @@ impl WindowProc for CompareWindow {
                 if let Some(c) = self.controls() {
                     c.progress.set_measured(done, total);
                 }
-                if self.running.get() != Running::Cancel {
+                if self.running.get() != self.running_now() {
                     self.refresh(hwnd);
                 }
                 Some(LRESULT(0))
@@ -3230,9 +3345,8 @@ impl WindowProc for CompareWindow {
                 Some(LRESULT(1))
             }
             Message::MouseWheel { delta, .. } if window::ctrl_held() => {
-                let turned = self.zoom_wheel.get() + delta;
-                self.zoom_wheel.set(turned % WHEEL_DELTA);
-                let steps = turned / WHEEL_DELTA;
+                let (steps, rest) = wheel_steps(self.zoom_wheel.get(), 1, delta);
+                self.zoom_wheel.set(rest);
                 if steps != 0 {
                     self.set_zoom(hwnd, zoomed(self.state.get().zoom, steps));
                 }
@@ -3273,7 +3387,7 @@ impl WindowProc for CompareWindow {
                 regional_format: true,
             } => {
                 self.numbers.replace(WindowsNumbers::new());
-                self.show_status();
+                self.send(hwnd, Event::Look);
                 None
             }
             // Every top-level window is asked, in the main window's process

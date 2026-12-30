@@ -8,7 +8,7 @@ use crate::core::compare::{
     self, Chosen, LINES_LIMIT, MARKS_LIMIT, Matching, Needle, SHOWN_LIMIT, Shown, ShownRows, Text,
 };
 use crate::core::compare_window::session::{
-    AlignInput, Compared, Content, Fresh, HexFound, SaveFile, View,
+    AlignInput, Compared, Content, Fresh, HexFound, SaveFile, Stamp, View,
 };
 use crate::core::compare_window::{Note, fold_text};
 use crate::core::open::{Entries, compare_command};
@@ -16,13 +16,14 @@ use crate::core::panel::Side;
 use crate::core::text::Strings;
 use crate::core::viewer::{Encoding, HEX_ROW_BYTES, Mode, choose_mode, hex_row, offset_digits};
 use crate::core::work::{Replacement, Retirement};
-use crate::win::compare::{SaveFailure, exists, open_shared, save_file};
+use crate::win::compare::{SaveFailure, exists, open_shared, save_file, stamp, stamp_of};
 use crate::win::locale::{WindowsNumbers, code_page_encoded, code_page_text};
 use crate::win::shell::Session;
 use crate::win::wake::OpenWaker;
 use crate::win::work::{OffThread, Task, spawn};
 use gozler_client::CancelToken;
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::ops::Range;
@@ -169,11 +170,14 @@ pub(in crate::app) struct Rendering {
     pub(in crate::app) prints: [Vec<u64>; 2],
 }
 
-/// Each file that Save wrote, or why not.
-pub(in crate::app) type Saved = Vec<(Side, Vec<u16>, Result<(), Unsaved>)>;
+/// Each file that Save wrote, with its stamp when it could be read back, or
+/// why it was not written.
+pub(in crate::app) type Saved = Vec<(Side, Vec<u16>, Result<Option<Stamp>, Unsaved>)>;
 
 /// Why Save did not write a file.
 pub(in crate::app) enum Unsaved {
+    /// Another program changed the file since the worker read or wrote it.
+    Changed,
     /// The file's code page cannot hold a character of its text: the first
     /// one, with the index of its line, when a single character fails.
     Unencodable {
@@ -201,6 +205,8 @@ pub(in crate::app) enum Searched {
 /// proves to be the rows that show.
 pub(in crate::app) struct Find {
     pub(in crate::app) needle: Needle,
+    /// The text of `needle` as the person typed it.
+    pub(in crate::app) looked_for: String,
     pub(in crate::app) backward: bool,
     pub(in crate::app) side: Side,
     pub(in crate::app) row: usize,
@@ -220,7 +226,8 @@ pub(in crate::app) enum Found {
         row: usize,
         columns: Range<usize>,
     },
-    Nothing,
+    /// No match for this text.
+    Nothing(String),
     /// A Hex file could not be read for its rows.
     Failed {
         path: Vec<u16>,
@@ -252,6 +259,11 @@ impl Work {
     /// Starts `find` in place of the Find that runs.
     pub(in crate::app) fn find(&mut self, find: Find) {
         self.finding.replace(find);
+        retire(self.finding.take_retired());
+    }
+
+    pub(in crate::app) fn cancel_find(&mut self) {
+        self.finding.cancel();
         retire(self.finding.take_retired());
     }
 
@@ -387,7 +399,8 @@ fn compare_files(
 ) -> Outcome {
     let mut files = Vec::with_capacity(2);
     for path in &paths {
-        let opened = open_shared(path, worker).and_then(|file| Ok((file.metadata()?.len(), file)));
+        let opened =
+            open_shared(path, worker).and_then(|file| Ok((stamp(&file.metadata()?), file)));
         match opened {
             Ok(opened) => files.push(opened),
             Err(error) => {
@@ -398,14 +411,14 @@ fn compare_files(
             }
         }
     }
-    let sizes = [files[0].0, files[1].0];
+    let stamps = [files[0].0, files[1].0];
     let files = [&files[0].1, &files[1].1];
-    progress.start(sizes[0] + sizes[1]);
-    if sizes.iter().any(|size| *size > LINES_LIMIT) {
+    progress.start(stamps[0].size + stamps[1].size);
+    if stamps.iter().any(|stamp| stamp.size > LINES_LIMIT) {
         return compare_hex(
             paths,
             files,
-            sizes,
+            stamps,
             Some(Note::LargeBytes),
             options,
             progress,
@@ -414,20 +427,20 @@ fn compare_files(
     }
     let mut contents = [Vec::new(), Vec::new()];
     for side in 0..2 {
-        match read_all(files[side], sizes[side], progress, cancel) {
+        match read_all(files[side], stamps[side].size, progress, cancel) {
             Ok(Some(bytes)) => contents[side] = bytes,
             Ok(None) => return Outcome::Cancelled,
             Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
                 // The file grew, and Hex compares up to the lengths.
-                let sizes = [0, 1].map(|side| {
+                let stamps = [0, 1].map(|side| {
                     files[side]
                         .metadata()
-                        .map_or(sizes[side], |meta| meta.len())
+                        .map_or(stamps[side], |meta| stamp(&meta))
                 });
                 return compare_hex(
                     paths,
                     files,
-                    sizes,
+                    stamps,
                     Some(Note::LargeBytes),
                     options,
                     progress,
@@ -450,10 +463,10 @@ fn compare_files(
         .any(|(bytes, chosen)| chosen.is_none() && choose_mode(bytes) == Mode::Hex)
     {
         let note = Some(Note::NotText);
-        return compare_hex(paths, files, sizes, note, options, progress, cancel);
+        return compare_hex(paths, files, stamps, note, options, progress, cancel);
     }
     if hex {
-        return compare_hex(paths, files, sizes, None, options, progress, cancel);
+        return compare_hex(paths, files, stamps, None, options, progress, cancel);
     }
     let identical = contents[0] == contents[1];
     let texts = [0, 1].map(|side| {
@@ -469,7 +482,7 @@ fn compare_files(
         return compare_hex(
             paths,
             files,
-            sizes,
+            stamps,
             Some(Note::ManyLines),
             options,
             progress,
@@ -482,7 +495,7 @@ fn compare_files(
     };
     let compared = Compared {
         paths,
-        sizes,
+        stamps,
         content: Content::Text([Arc::new(left), Arc::new(right)]),
         view,
         identical,
@@ -540,12 +553,13 @@ type ReadFailure = (usize, io::Error);
 fn compare_hex(
     paths: [Vec<u16>; 2],
     files: [&File; 2],
-    sizes: [u64; 2],
+    stamps: [Stamp; 2],
     note: Option<Note>,
     options: &Options,
     progress: &Progress,
     cancel: &CancelToken,
 ) -> Outcome {
+    let sizes = stamps.map(|stamp| stamp.size);
     let failed = |(side, error): ReadFailure| Outcome::Failed {
         path: paths[side].clone(),
         error,
@@ -564,7 +578,7 @@ fn compare_hex(
         // Hex compares every byte, and a longer file's rest differs.
         identical: found.differences == 0,
         paths,
-        sizes,
+        stamps,
         content: Content::Hex(Arc::new(found)),
         view,
     };
@@ -671,11 +685,50 @@ fn hex_view(
         options.only_differences,
         SHOWN_LIMIT,
     );
-    let look = &options.look;
-    let mut sides = [0, 1].map(|_| Vec::with_capacity(shown.rows.len()));
     let mut readers = [0, 1].map(|side| RowReader::new(files[side]));
     let length = sizes[0].max(sizes[1]);
     let digits = offset_digits(length);
+    let built = render_rows(shown, options, cancel, |rows, differs| {
+        let mut bytes: [Option<Vec<u8>>; 2] = [None, None];
+        let mut texts = [Cow::Borrowed(""), Cow::Borrowed("")];
+        for (side, row) in rows.into_iter().enumerate() {
+            if let Some(row) = row {
+                let read = readers[side].row(row).map_err(|error| (side, error))?;
+                texts[side] = Cow::Owned(hex_row(length, row * row_bytes, &read));
+                bytes[side] = Some(read);
+            }
+        }
+        let marks = if differs {
+            compare::hex_marks(bytes[0].as_deref(), bytes[1].as_deref(), digits)
+        } else {
+            [Vec::new(), Vec::new()]
+        };
+        Ok::<_, ReadFailure>((texts, marks))
+    })?;
+    Ok(built.map(|(rows, rendering)| {
+        let view = View {
+            rows: Arc::new(rows),
+            differences: found.differences,
+        };
+        (view, rendering)
+    }))
+}
+
+/// The two sides' texts of a row, and the parts of each that are marked.
+type RowTexts<'a> = ([Cow<'a, str>; 2], [Vec<Range<usize>>; 2]);
+
+/// Builds the rows of `shown`, up to where their marks pass
+/// [`MARKS_LIMIT`]; `None` when cancelled. `row` gives the texts and the
+/// marks of a row from each side's line, or its hex row, and whether the two
+/// differ.
+fn render_rows<'a, E>(
+    shown: ShownRows,
+    options: &Options,
+    cancel: &CancelToken,
+    mut row: impl FnMut([Option<u64>; 2], bool) -> Result<RowTexts<'a>, E>,
+) -> Result<Option<(ShownRows, Rendering)>, E> {
+    let look = &options.look;
+    let mut sides = [0, 1].map(|_| Vec::with_capacity(shown.rows.len()));
     let mut marked = 0;
     let mut cut = None;
     for (index, each) in shown.rows.iter().enumerate() {
@@ -688,30 +741,14 @@ fn hex_view(
                 right,
                 differs,
             } => {
-                let mut bytes: [Option<Vec<u8>>; 2] = [None, None];
-                for (side, row) in [(0, left), (1, right)] {
-                    if let Some(row) = row {
-                        let read = readers[side].row(*row).map_err(|error| (side, error))?;
-                        bytes[side] = Some(read);
-                    }
-                }
-                let marks = if *differs {
-                    compare::hex_marks(bytes[0].as_deref(), bytes[1].as_deref(), digits)
-                } else {
-                    [Vec::new(), Vec::new()]
-                };
+                let (texts, marks) = row([*left, *right], *differs)?;
                 marked += marks[0].len() + marks[1].len();
                 if marked > MARKS_LIMIT && index > 0 {
                     cut = Some(index);
                     break;
                 }
                 for side in 0..2 {
-                    let row = [left, right][side];
-                    let text = match (row, &bytes[side]) {
-                        (Some(row), Some(bytes)) => hex_row(length, row * row_bytes, bytes),
-                        _ => String::new(),
-                    };
-                    sides[side].push(row_rtf(&text, Style::Text, &marks[side]));
+                    sides[side].push(row_rtf(&texts[side], Style::Text, &marks[side]));
                 }
             }
             Shown::Fold { .. } => {
@@ -726,11 +763,7 @@ fn hex_view(
         Some(rows) => shown.cut(rows),
         None => shown,
     };
-    let view = View {
-        rows: Arc::new(shown),
-        differences: found.differences,
-    };
-    Ok(Some((view, render(&sides, options))))
+    Ok(Some((shown, render(&sides, options))))
 }
 
 /// The patches that turn what the sides' controls show into `sides`, the
@@ -794,57 +827,25 @@ fn realign(
     let differences = compare::count_differences(rows.iter().map(|row| row.differs));
     let shown = compare::shown_rows(&rows, options.only_differences, SHOWN_LIMIT);
     drop(rows);
-    let look = &options.look;
-    let mut sides = [0, 1].map(|_| Vec::with_capacity(shown.rows.len()));
-    let mut marked = 0;
-    let mut cut = None;
-    for (index, each) in shown.rows.iter().enumerate() {
-        if cancel.is_cancelled() {
-            return None;
-        }
-        match each {
-            Shown::Row {
-                left,
-                right,
-                differs,
-            } => {
-                let line = |side: usize, row: &Option<u64>| {
-                    row.and_then(|row| lines[side].get(usize::try_from(row).ok()?))
-                        .map(String::as_str)
-                };
-                let texts = [line(0, left), line(1, right)];
-                let marks = if *differs {
-                    compare::row_marks(texts, options.matching)
-                } else {
-                    [Vec::new(), Vec::new()]
-                };
-                marked += marks[0].len() + marks[1].len();
-                if marked > MARKS_LIMIT && index > 0 {
-                    cut = Some(index);
-                    break;
-                }
-                for side in 0..2 {
-                    let text = texts[side].unwrap_or("");
-                    sides[side].push(row_rtf(text, Style::Text, &marks[side]));
-                }
-            }
-            Shown::Fold { .. } => {
-                let text = fold_text(&look.strings, &look.numbers, each.hidden().unwrap_or(0));
-                let row = row_rtf(&text, Style::Muted, &[]);
-                sides[0].push(row.clone());
-                sides[1].push(row);
-            }
-        }
-    }
-    let shown = match cut {
-        Some(rows) => shown.cut(rows),
-        None => shown,
-    };
+    let Ok(built) = render_rows(shown, options, cancel, |rows, differs| {
+        let texts = [0, 1].map(|side| {
+            let line = usize::try_from(rows[side]?).ok()?;
+            lines[side].get(line).map(String::as_str)
+        });
+        let marks = if differs {
+            compare::row_marks(texts, options.matching)
+        } else {
+            [Vec::new(), Vec::new()]
+        };
+        let texts = texts.map(|text| Cow::Borrowed(text.unwrap_or("")));
+        Ok::<_, Infallible>((texts, marks))
+    });
+    let (rows, rendering) = built?;
     let view = View {
-        rows: Arc::new(shown),
+        rows: Arc::new(rows),
         differences,
     };
-    Some((view, render(&sides, options)))
+    Some((view, rendering))
 }
 
 /// Find's search through the rows that show, on the window's worker,
@@ -852,6 +853,7 @@ fn realign(
 fn search(find: Find, worker: &OffThread, cancel: &CancelToken) -> Found {
     let Find {
         needle,
+        looked_for,
         backward,
         side,
         row,
@@ -919,7 +921,7 @@ fn search(find: Find, worker: &OffThread, cancel: &CancelToken) -> Found {
             };
         }
     }
-    Found::Nothing
+    Found::Nothing(looked_for)
 }
 
 /// Encodes every file, then writes them, unless one cannot be encoded: the
@@ -928,20 +930,42 @@ fn search(find: Find, worker: &OffThread, cancel: &CancelToken) -> Found {
 /// window's thread.
 fn save(files: Vec<SaveFile>, worker: &OffThread, _cancel: &CancelToken) -> Saved {
     let encoded: Vec<_> = (files.into_iter())
-        .map(|file| (file.side, file.path, encode(&file.text)))
+        .map(|file| (file.side, file.path, file.expected, encode(&file.text)))
         .collect();
-    let refused = encoded.iter().any(|(_, _, bytes)| bytes.is_err());
+    let refused = encoded.iter().any(|(_, _, _, bytes)| bytes.is_err());
     encoded
         .into_iter()
-        .map(|(side, path, bytes)| {
+        .map(|(side, path, expected, bytes)| {
             let saved = match bytes {
                 Ok(_) if refused => Err(Unsaved::Withheld),
-                Ok(bytes) => save_file(&path, &bytes, worker).map_err(Unsaved::Write),
+                Ok(bytes) => write(&path, expected, &bytes, worker),
                 Err(unencodable) => Err(unencodable),
             };
             (side, path, saved)
         })
         .collect()
+}
+
+/// Writes `bytes` to the file at `path`, unless it is there and is not
+/// `expected`; the new file's stamp, `None` when it could not be read.
+fn write(
+    path: &[u16],
+    expected: Option<Stamp>,
+    bytes: &[u8],
+    worker: &OffThread,
+) -> Result<Option<Stamp>, Unsaved> {
+    if let Some(expected) = expected {
+        match stamp_of(path, worker) {
+            Ok(now) if now != expected => return Err(Unsaved::Changed),
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(Unsaved::Write(error.into()));
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+    save_file(path, bytes, worker).map_err(Unsaved::Write)?;
+    // Windows gives the replaced file the new file's own write time.
+    Ok(stamp_of(path, worker).ok())
 }
 
 /// The bytes that Save writes for `text`.

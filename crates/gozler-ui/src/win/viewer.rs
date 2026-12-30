@@ -4,9 +4,10 @@
 use super::Hwnd;
 use super::clipboard::CopyFailure;
 use super::gdi::{Font, muted_text, paint_buffered, system_brush, system_color};
+pub(crate) use super::wake::{AREA_CLICKED, AREA_DOUBLE_CLICKED, AREA_FOCUSED, AREA_PAINT};
 use super::window::offer_key;
 use crate::core::layout::{Dpi, Px};
-use crate::core::viewer::{Encoding, char_offset};
+use crate::core::viewer::{Encoding, FILLER};
 use crate::core::viewer_window::{Found, ScrollBar, ShownRow};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -31,22 +32,6 @@ use windows::core::{PCWSTR, w};
 pub(crate) mod work;
 
 const AREA_CLASS: PCWSTR = w!("gozler.ui.viewer_area");
-
-/// The private message with which the area tells its Viewer that it got
-/// the focus, so the Viewer shows the caret again.
-pub(crate) const AREA_FOCUSED: u32 = super::wake::WAKE + 13;
-
-/// The private message with which the area asks its Viewer to paint it;
-/// the Viewer answers 1 when it painted.
-pub(crate) const AREA_PAINT: u32 = super::wake::WAKE + 9;
-
-/// The private message with which the area tells its Viewer that the left
-/// button went down; the Viewer reads the pointer and Shift itself.
-pub(crate) const AREA_CLICKED: u32 = super::wake::WAKE + 10;
-
-/// The private message with which the area tells its Viewer of a
-/// double-click.
-pub(crate) const AREA_DOUBLE_CLICKED: u32 = super::wake::WAKE + 12;
 
 /// Starts buffered painting on the window's thread, which
 /// [`paint_buffered`] uses; it ends with the process, as COM does. When it
@@ -171,6 +156,35 @@ pub(crate) struct AreaText<'a> {
     pub(crate) inset: (Px, Px),
 }
 
+/// What a row draws for its character `column`: nothing for a wide
+/// character's [`FILLER`], because that character takes both cells, and a
+/// blank for one that a sideways scroll left first in the row.
+fn drawn((column, c): (usize, char)) -> Option<char> {
+    match c {
+        FILLER if column == 0 => Some(' '),
+        FILLER => None,
+        c => Some(c),
+    }
+}
+
+/// The pixels that each UTF-16 unit of `row`'s drawn text advances by, in
+/// cells of `cell` pixels: two for a wide character, which a [`FILLER`]
+/// follows.
+fn advances(row: &str, cell: i32) -> Vec<i32> {
+    let mut advances = Vec::new();
+    let mut chars = row.chars().enumerate().peekable();
+    while let Some(next) = chars.next() {
+        let Some(c) = drawn(next) else {
+            continue;
+        };
+        let wide = chars.peek().is_some_and(|&(_, after)| after == FILLER);
+        advances.push(if wide { 2 * cell } else { cell });
+        // The second unit of a surrogate pair.
+        advances.extend(std::iter::repeat_n(0, c.len_utf16() - 1));
+    }
+    advances
+}
+
 /// Paints the area for its `WM_PAINT`: `text`'s rows from the top, and the
 /// window colour around them.
 pub(crate) fn paint_area(area: Hwnd, text: &AreaText) {
@@ -215,9 +229,25 @@ pub(crate) fn paint_area(area: Hwnd, text: &AreaText) {
                 right: size.width.0,
                 bottom: top + height,
             };
-            let units: Vec<u16> = row.encode_utf16().collect();
-            let split = row.char_indices().nth(*muted).map_or(row.len(), |(i, _)| i);
-            let muted_units = row[..split].encode_utf16().count();
+            let shown: String = row.chars().enumerate().filter_map(drawn).collect();
+            let units: Vec<u16> = shown.encode_utf16().collect();
+            // The UTF-16 units before a column of the row.
+            let unit = |column| -> usize {
+                let before = row.chars().enumerate().take(column);
+                before.filter_map(drawn).map(char::len_utf16).sum()
+            };
+            // Only a row with wide characters says where each unit goes, so
+            // that Windows still joins the letters of every other row.
+            let advances = if row.contains(FILLER) {
+                advances(row, cell)
+            } else {
+                Vec::new()
+            };
+            let spacing = |from: usize| {
+                let rest = advances.get(from..).filter(|rest| !rest.is_empty());
+                rest.map(<[i32]>::as_ptr)
+            };
+            let muted_units = unit(*muted);
             // The muted part, and the row's ground over the whole line.
             SetTextColor(dc, system_color(muted_text()));
             let _ = ExtTextOutW(
@@ -228,7 +258,7 @@ pub(crate) fn paint_area(area: Hwnd, text: &AreaText) {
                 Some(&raw const line),
                 PCWSTR(units.as_ptr()),
                 muted_units as u32,
-                None,
+                spacing(0),
             );
             SetTextColor(dc, system_color(COLOR_WINDOWTEXT));
             let rest = &units[muted_units..];
@@ -240,14 +270,14 @@ pub(crate) fn paint_area(area: Hwnd, text: &AreaText) {
                 Some(&raw const line),
                 PCWSTR(rest.as_ptr()),
                 rest.len() as u32,
-                None,
+                spacing(muted_units),
             );
             for selected in selected.iter().filter(|selected| !selected.is_empty()) {
                 // The selected characters again, on the selection colour
                 // over their cells, as an edit control shows a selection;
                 // the opaque cell after the text shows the line end it holds.
-                let unit = |char| row[..char_offset(row, char)].encode_utf16().count();
-                let picked = &units[unit(selected.start)..unit(selected.end)];
+                let first = unit(selected.start);
+                let picked = &units[first..unit(selected.end)];
                 let cells = RECT {
                     left: x + cell * selected.start as i32,
                     right: x + cell * selected.end as i32,
@@ -263,7 +293,7 @@ pub(crate) fn paint_area(area: Hwnd, text: &AreaText) {
                     Some(&raw const cells),
                     PCWSTR(picked.as_ptr()),
                     picked.len() as u32,
-                    None,
+                    spacing(first),
                 );
                 SetBkColor(dc, system_color(COLOR_WINDOW));
             }

@@ -34,9 +34,9 @@ pub(crate) struct RowOptions {
     pub(crate) matching: Matching,
     /// Show only differences, with its extra lines.
     pub(crate) only_differences: Option<u32>,
-    /// Counts the changes of the system colours, which the rows' marks
-    /// are drawn in.
-    colours: u32,
+    /// Counts the changes of the system colours, the language and the
+    /// number format, which the rows' marks and folds show.
+    look: u32,
 }
 
 impl RowOptions {
@@ -44,7 +44,7 @@ impl RowOptions {
     /// and spaces do not apply to Hex.
     fn builds_as(self, other: RowOptions, mode: Mode) -> bool {
         self.only_differences == other.only_differences
-            && self.colours == other.colours
+            && self.look == other.look
             && (mode == Mode::Hex || self.matching == other.matching)
     }
 }
@@ -90,11 +90,22 @@ pub(crate) enum Content {
     Hex(Arc<HexFound>),
 }
 
+/// What tells whether another program changed a file since the worker read
+/// or wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    /// In bytes.
+    pub(crate) size: u64,
+    /// The last-write time, as Windows counts it.
+    pub(crate) written: u64,
+}
+
 /// Two files compared, as the worker gives them.
 #[derive(Debug)]
 pub(crate) struct Compared {
     pub(crate) paths: [Vec<u16>; 2],
-    pub(crate) sizes: [u64; 2],
+    /// Read before the files' bytes, so a change meanwhile shows.
+    pub(crate) stamps: [Stamp; 2],
     pub(crate) content: Content,
     pub(crate) view: View,
     /// Whether the files hold the same bytes, which the options that
@@ -111,6 +122,9 @@ pub(crate) struct Showing {
     /// The encodings that its comparison asked for.
     chosen: [Option<Encoding>; 2],
     sizes: [u64; 2],
+    /// Each file as the worker last read or wrote it; `None` when it could
+    /// not be read back after a save.
+    stamps: [Option<Stamp>; 2],
     content: Content,
     view: View,
     /// The options that the rows of `view` were built with.
@@ -126,8 +140,14 @@ impl Showing {
         &self.paths
     }
 
+    /// The sizes that were compared.
     pub(crate) fn sizes(&self) -> [u64; 2] {
         self.sizes
+    }
+
+    /// What a save of `side` to its own file expects there.
+    pub(crate) fn stamp(&self, side: Side) -> Option<Stamp> {
+        self.stamps[side.index()]
     }
 
     pub(crate) fn view(&self) -> &View {
@@ -188,6 +208,7 @@ impl Showing {
         self.paths.swap(0, 1);
         self.chosen.swap(0, 1);
         self.sizes.swap(0, 1);
+        self.stamps.swap(0, 1);
         if let Content::Text(texts) = &mut self.content {
             texts.swap(0, 1);
         }
@@ -276,6 +297,9 @@ pub(crate) enum Answer {
 pub(crate) struct SaveFile {
     pub(crate) side: Side,
     pub(crate) path: Vec<u16>,
+    /// The file that the save replaces, which another program must not have
+    /// changed; `None` replaces any, as for Save as…, where Windows asked.
+    pub(crate) expected: Option<Stamp>,
     /// The side's text when the person answered, which the worker encodes;
     /// typing meanwhile changes the session's copy.
     pub(crate) text: Arc<Text>,
@@ -286,7 +310,14 @@ pub(crate) struct SaveFile {
 pub(crate) struct SavedFile {
     pub(crate) side: Side,
     pub(crate) path: Vec<u16>,
-    pub(crate) saved: bool,
+    pub(crate) written: Written,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Written {
+    /// With the new file's stamp, `None` when it could not be read.
+    Saved(Option<Stamp>),
+    Failed,
 }
 
 /// Where the question about changes left the window.
@@ -395,8 +426,8 @@ pub(crate) enum Event {
         matching: Matching,
         only_differences: Option<u32>,
     },
-    /// The system colours changed.
-    Colours,
+    /// The system colours, the language or the number format changed.
+    Look,
     /// `Esc` or Cancel while a comparison runs.
     Cancel,
     /// The person typed in `side`, which changed its control's `rows`.
@@ -504,6 +535,16 @@ impl Saves {
         }
     }
 
+    /// A save wrote `side`'s file at `path`, so the waiting saves of the
+    /// side to that file replace it as it is now.
+    fn wrote(&mut self, side: Side, path: &[u16], stamp: Option<Stamp>) {
+        for file in self.waiting.iter_mut().flat_map(|(_, files)| files) {
+            if file.side == side && file.path == path && file.expected.is_some() {
+                file.expected = stamp;
+            }
+        }
+    }
+
     fn swap(&mut self) {
         if let Some(batch) = &mut self.running {
             batch.marks.swap(0, 1);
@@ -551,7 +592,7 @@ impl Session {
             rows: RowOptions {
                 matching,
                 only_differences,
-                colours: 0,
+                look: 0,
             },
             editing: false,
             panes: None,
@@ -663,7 +704,7 @@ impl Session {
                 self.rows.matching = matching;
                 self.rows.only_differences = only_differences;
             }
-            Event::Colours => self.rows.colours = self.rows.colours.wrapping_add(1),
+            Event::Look => self.rows.look = self.rows.look.wrapping_add(1),
             Event::Cancel => {
                 if self.comparing() {
                     self.job = Job::Idle;
@@ -1046,7 +1087,7 @@ impl Session {
         };
         let Compared {
             paths,
-            sizes,
+            stamps,
             content,
             view,
             ..
@@ -1055,7 +1096,8 @@ impl Session {
             paths,
             hex: request.hex,
             chosen: request.encodings,
-            sizes,
+            sizes: stamps.map(|stamp| stamp.size),
+            stamps: stamps.map(Some),
             content,
             view,
             rows: request.rows,
@@ -1103,7 +1145,7 @@ impl Session {
             Job::Aligning { .. } => {
                 self.job = Job::Idle;
                 if let Some(showing) = &self.showing {
-                    self.rows.colours = showing.rows.colours;
+                    self.rows.look = showing.rows.look;
                     if self.rows.only_differences != showing.rows.only_differences {
                         self.rows.only_differences = showing.rows.only_differences;
                         effects.push(Effect::OnlyDifferences(self.rows.only_differences));
@@ -1251,18 +1293,20 @@ impl Session {
             } else {
                 file.side
             };
-            if !file.saved {
+            let Written::Saved(stamp) = file.written else {
                 failed = true;
                 continue;
-            }
+            };
             if let Some(mark) = batch.marks[side.index()] {
                 self.history.forget_through(side, mark);
             }
-            if let Some(showing) = &mut self.showing
-                && showing.paths[side.index()] != file.path
-            {
-                showing.paths[side.index()] = file.path;
-                effects.push(Effect::Renamed(side));
+            self.saves.wrote(side, &file.path, stamp);
+            if let Some(showing) = &mut self.showing {
+                showing.stamps[side.index()] = stamp;
+                if showing.paths[side.index()] != file.path {
+                    showing.paths[side.index()] = file.path;
+                    effects.push(Effect::Renamed(side));
+                }
             }
         }
         if !failed {
@@ -1367,7 +1411,7 @@ mod tests {
             case_sensitive: bool,
             only: Option<u32>,
         },
-        Colours,
+        Look,
         Compare {
             swapped: bool,
         },
@@ -1408,7 +1452,7 @@ mod tests {
                     case_sensitive: a % 2 == 0,
                     only: [None, Some(0), Some(1)][usize::from(b % 3)],
                 },
-                10 => Step::Colours,
+                10 => Step::Look,
                 11 => Step::Compare {
                     swapped: a % 2 == 0,
                 },
@@ -1439,6 +1483,10 @@ mod tests {
     struct World {
         session: Session,
         disk: HashMap<Vec<u16>, Vec<String>>,
+        /// The save that wrote each file last, which stands in for its
+        /// last-write time.
+        written: HashMap<Vec<u16>, u64>,
+        writes: u64,
         controls: [Vec<u16>; 2],
         caret: usize,
         job: Option<Pending>,
@@ -1455,6 +1503,8 @@ mod tests {
                 disk: [(wide("A"), left), (wide("B"), right)]
                     .into_iter()
                     .collect(),
+                written: HashMap::new(),
+                writes: 0,
                 controls: [Vec::new(), Vec::new()],
                 caret: 0,
                 job: None,
@@ -1569,12 +1619,20 @@ mod tests {
             self.send(event);
         }
 
+        fn stamp(&self, path: &[u16]) -> Stamp {
+            Stamp {
+                size: self.disk.get(path).map_or(0, |lines| lines.len() as u64),
+                written: self.written.get(path).copied().unwrap_or(0),
+            }
+        }
+
         fn compared(&self, request: &Request) -> Compared {
             let paths = request.paths.clone();
             let lines = paths
                 .each_ref()
                 .map(|path| self.disk.get(path).cloned().unwrap_or_default());
-            let sizes = lines.each_ref().map(|lines| lines.len() as u64);
+            let stamps = paths.each_ref().map(|path| self.stamp(path));
+            let sizes = stamps.map(|stamp| stamp.size);
             let identical = lines[0] == lines[1];
             if request.hex {
                 let differs = |row: &u64| {
@@ -1593,7 +1651,7 @@ mod tests {
                 return Compared {
                     view: hex_view(sizes, &found, request.rows),
                     paths,
-                    sizes,
+                    stamps,
                     content: Content::Hex(Arc::new(found)),
                     identical,
                 };
@@ -1607,7 +1665,7 @@ mod tests {
             };
             Compared {
                 paths,
-                sizes,
+                stamps,
                 content: Content::Text(lines.map(|lines| {
                     Arc::new(Text {
                         lines,
@@ -1658,13 +1716,23 @@ mod tests {
             let saved = files
                 .into_iter()
                 .map(|file| {
-                    if !fail {
+                    let written = if fail {
+                        Written::Failed
+                    } else {
+                        assert!(
+                            (file.expected)
+                                .is_none_or(|expected| expected == self.stamp(&file.path)),
+                            "a save takes a file for changed that only Gozler wrote"
+                        );
+                        self.writes += 1;
+                        self.written.insert(file.path.clone(), self.writes);
                         self.disk.insert(file.path.clone(), file.text.lines.clone());
-                    }
+                        Written::Saved(Some(self.stamp(&file.path)))
+                    };
                     SavedFile {
                         side: file.side,
                         path: file.path,
-                        saved: !fail,
+                        written,
                     }
                 })
                 .collect();
@@ -1686,16 +1754,18 @@ mod tests {
                         .expect("questions are about shown lines");
                     let files = (sides.iter())
                         .map(|&side| {
-                            let path = if kind == 3 {
+                            let (path, expected) = if kind == 3 {
                                 self.named += 1;
-                                wide(&format!("N{}", self.named))
+                                (wide(&format!("N{}", self.named)), None)
                             } else {
-                                showing.paths()[side.index()].clone()
+                                let own = showing.paths()[side.index()].clone();
+                                (own, showing.stamp(side))
                             };
                             let texts = showing.texts().expect("changes are in Text");
                             SaveFile {
                                 side,
                                 path,
+                                expected,
                                 text: Arc::clone(&texts[side.index()]),
                             }
                         })
@@ -1769,7 +1839,7 @@ mod tests {
                     },
                     only_differences: only,
                 }),
-                Step::Colours => self.send(Event::Colours),
+                Step::Look => self.send(Event::Look),
                 Step::Compare { swapped } => {
                     let paths = if swapped {
                         [wide("B"), wide("A")]

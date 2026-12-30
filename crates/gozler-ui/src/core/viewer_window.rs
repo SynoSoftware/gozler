@@ -12,7 +12,7 @@
 
 use super::commands::{Key, Keystroke, Mark, MenuNode};
 use super::glyph::Glyph;
-use super::layout::{Dip, Dpi, Px, Rect, Size};
+use super::layout::{Dip, Dpi, Px, Rect, Size, WheelStep, wheel_steps};
 use super::text::{self, Numbers, Strings, menu_label};
 use super::viewer::{
     self, CODE_PAGES, CodePage, CodePageText, Detected, Encoding, HEX_ROW_BYTES, LINE_BYTES, Mode,
@@ -29,10 +29,6 @@ pub(crate) const BLOCK_BYTES: usize = SNIFF_BYTES;
 
 /// How many of the blocks read last the Viewer keeps.
 const KEPT_BLOCKS: usize = 16;
-
-/// The wheel delta of one row: a notch of 120 scrolls three rows, as
-/// Windows does by default.
-const WHEEL_ROW: i32 = 40;
 
 const HEX_ROW: u64 = HEX_ROW_BYTES as u64;
 
@@ -187,12 +183,12 @@ impl Row {
         }
         let end = self.end();
         let first = if line == from.line {
-            viewer::column_of(&self.line.text, from.char)
+            viewer::column_of(&self.line.text, from.char, self.line.columns)
         } else {
             0
         };
         let last = if line == to.line {
-            viewer::column_of(&self.line.text, to.char).min(end)
+            viewer::column_of(&self.line.text, to.char, self.line.columns).min(end)
         } else {
             end + usize::from(self.breaks())
         };
@@ -289,7 +285,8 @@ struct LineRows {
     /// How many characters at the start of each row show in the gray text
     /// colour: a hex row's offset.
     muted: usize,
-    /// The characters of each row but the last.
+    /// The columns of each wrapped row but the last, or 0 while the line
+    /// does not wrap.
     columns: usize,
     /// The line without its terminator, before its tabs expand; empty in
     /// Hex.
@@ -341,7 +338,7 @@ pub(crate) struct Document {
     after: After,
     task: Task,
     decoded: Option<Rc<LineRows>>,
-    /// The wheel's turn not yet scrolled, less than a row.
+    /// The wheel's turn not yet scrolled, as [`wheel_steps`] keeps it.
     wheel: i32,
     selection: Selection,
     /// The caret in Text, after `F6` or a move with Shift.
@@ -429,6 +426,10 @@ pub(crate) struct FindIn {
     /// Where the search starts: a forward search finds a match that starts
     /// there or later, a backward one a match that starts before it.
     pub(crate) from: u64,
+    /// The characters of the line piece at `from` that lie before the start,
+    /// which only the reading thread can count in bytes; 0 when `from` is
+    /// the start.
+    pub(crate) chars: usize,
     pub(crate) backward: bool,
     /// The first byte that a match of text may start at: after the byte
     /// order mark in Text.
@@ -869,7 +870,7 @@ impl Document {
                         line,
                         rows: Vec::new(),
                         muted: 0,
-                        columns: self.columns,
+                        columns: 0,
                         text: String::new(),
                         broken: false,
                     });
@@ -879,7 +880,7 @@ impl Document {
                     line,
                     rows: vec![viewer::hex_row(len, line, &bytes)],
                     muted: viewer::offset_text(len, line).len(),
-                    columns: self.columns,
+                    columns: 0,
                     text: String::new(),
                     broken: false,
                 })
@@ -889,9 +890,10 @@ impl Document {
                 let bytes = self.blocks.bytes(line..end)?;
                 let decoded = viewer::decode_piece(self.detected.encoding, &bytes, code_page);
                 let text = viewer::without_terminator(&decoded);
-                let expanded = viewer::expand_tabs(text);
+                let columns = self.row_width();
+                let expanded = viewer::expand_tabs(text, columns);
                 let rows = if self.wrap {
-                    wrapped(expanded, self.columns)
+                    wrapped(expanded, columns)
                 } else {
                     vec![expanded]
                 };
@@ -899,7 +901,7 @@ impl Document {
                     line,
                     rows,
                     muted: 0,
-                    columns: self.columns,
+                    columns,
                     text: text.to_owned(),
                     broken: text.len() != decoded.len(),
                 })
@@ -1092,11 +1094,15 @@ impl Document {
         };
     }
 
-    /// The mouse wheel turned by `delta`, positive away from the person.
-    pub(crate) fn wheel(&mut self, delta: i32) {
-        self.wheel = self.wheel.saturating_add(delta);
-        let rows = self.wheel / WHEEL_ROW;
-        self.wheel -= rows * WHEEL_ROW;
+    /// The mouse wheel turned by `delta`, positive away from the person,
+    /// while Windows scrolls `step` at a notch.
+    pub(crate) fn wheel(&mut self, step: WheelStep, delta: i32) {
+        let notch = match step {
+            WheelStep::Lines(lines) => i32::try_from(lines).unwrap_or(i32::MAX),
+            WheelStep::Page => i32::try_from(self.height).unwrap_or(i32::MAX),
+        };
+        let (rows, rest) = wheel_steps(self.wheel, notch, delta);
+        self.wheel = rest;
         if rows > 0 {
             self.up(rows.unsigned_abs() as usize);
         } else if rows < 0 {
@@ -1226,9 +1232,9 @@ impl Document {
         let Caret { point: caret, goal } = caret;
         let line = Rc::clone(self.line_rows(caret.line, code_page)?);
         let count = line.text.chars().count();
-        let column = viewer::column_of(&line.text, caret.char);
+        let column = viewer::column_of(&line.text, caret.char, line.columns);
         let row = self.row_of(column, line.rows.len());
-        let goal = goal.unwrap_or(column - row * self.row_width());
+        let goal = goal.unwrap_or(column - row * line.columns);
         let to = match motion {
             Motion::Left if caret.char > 0 => TextPoint {
                 char: caret.char - 1,
@@ -1292,16 +1298,23 @@ impl Document {
     /// `goal` of that row, before its last character if the row is full,
     /// so the caret stays in the row.
     fn point_in_row(&self, line: &LineRows, row: usize, goal: usize) -> TextPoint {
-        let width = self.row_width();
-        let end = if row + 1 >= line.rows.len() {
-            viewer::column_of(&line.text, usize::MAX)
+        let width = line.columns;
+        let last = row + 1 >= line.rows.len();
+        let end = if last {
+            viewer::column_of(&line.text, usize::MAX, width)
         } else {
             (row + 1) * width - 1
         };
         let column = (row * width + goal).min(end);
+        let mut char = viewer::index_at_column(&line.text, column, width);
+        // A wide character that did not fit leaves the row's last column
+        // empty, and the place there is the next row's first.
+        if !last && viewer::column_of(&line.text, char, width) >= (row + 1) * width {
+            char = char.saturating_sub(1);
+        }
         TextPoint {
             line: line.line,
-            char: viewer::index_at_column(&line.text, column),
+            char,
         }
     }
 
@@ -1356,7 +1369,7 @@ impl Document {
             return Ok(false);
         };
         let line = Rc::clone(self.line_rows(caret.line, code_page)?);
-        let column = viewer::column_of(&line.text, caret.char);
+        let column = viewer::column_of(&line.text, caret.char, line.columns);
         if self.sideways() {
             if column < self.left {
                 self.left = column;
@@ -1391,7 +1404,7 @@ impl Document {
             if row.at.line != caret.line {
                 return None;
             }
-            let column = viewer::column_of(&row.line.text, caret.char);
+            let column = viewer::column_of(&row.line.text, caret.char, row.line.columns);
             if self.row_of(column, row.line.rows.len()) != row.at.row {
                 return None;
             }
@@ -1461,7 +1474,8 @@ impl Document {
         };
         let column = (row.start() + self.skip() + column).min(row.end().saturating_sub(1));
         let line = &row.line.text;
-        let word = viewer::word_at(line, viewer::index_under_column(line, column));
+        let under = viewer::index_under_column(line, column, row.line.columns);
+        let word = viewer::word_at(line, under);
         let point = |char| TextPoint {
             line: row.at.line,
             char,
@@ -1494,7 +1508,7 @@ impl Document {
         let column = (row.start() + self.skip() + column).min(row.end());
         Some(TextPoint {
             line: row.at.line,
-            char: viewer::index_at_column(&row.line.text, column),
+            char: viewer::index_at_column(&row.line.text, column, row.line.columns),
         })
     }
 
@@ -1606,28 +1620,41 @@ impl Document {
     /// first byte; backward from that match's start, else from the page's
     /// end.
     pub(crate) fn find_in(&self, backward: bool) -> FindIn {
-        let from = match &self.found {
+        let (from, chars) = match &self.found {
             Some((bytes, selection)) if *selection == self.selection => {
                 if backward {
-                    bytes.start
+                    (bytes.start, 0)
                 } else {
-                    bytes.end
+                    (bytes.end, 0)
                 }
             }
             _ if backward => match self.after {
-                After::Row(at) => at.line,
-                After::End => self.blocks.len,
+                After::Row(at) => (at.line, self.chars_before(at)),
+                After::End => (self.blocks.len, 0),
             },
-            _ => self.top.line,
+            _ => (self.top.line, self.chars_before(self.top)),
         };
         FindIn {
             mode: self.mode,
             detected: self.detected,
             len: self.blocks.len,
             from,
+            chars,
             backward,
             start: self.start(),
         }
+    }
+
+    /// How many characters of its line lie before the row `at`, by the
+    /// page's rows of that line; 0 while the page has none, and in Hex.
+    fn chars_before(&self, at: RowAt) -> usize {
+        self.rows
+            .iter()
+            .find(|row| row.at.line == at.line)
+            .map_or(0, |row| {
+                let columns = row.line.columns;
+                viewer::index_under_column(&row.line.text, at.row * columns, columns)
+            })
     }
 
     /// Selects `found`, a match of Find, and shows it: its line at the top
@@ -1648,6 +1675,15 @@ impl Document {
                 if self.sideways() && (column < self.left || column >= self.left + self.columns) {
                     self.left = column.saturating_sub(self.columns / 4);
                 }
+                // The reading thread's column does not count the columns
+                // that wide characters skip; the page's rows of the line do.
+                let column = self
+                    .rows
+                    .iter()
+                    .find(|row| row.at.line == start.line)
+                    .map_or(column, |row| {
+                        viewer::column_of(&row.line.text, start.char, row.line.columns)
+                    });
                 let at = RowAt {
                     line: start.line,
                     row: match self.row_width() {
@@ -2070,18 +2106,7 @@ impl ViewerCommand {
             ViewerCommand::ZoomIn => "viewer.zoom_in",
             ViewerCommand::ZoomOut => "viewer.zoom_out",
             ViewerCommand::ZoomReset => "viewer.zoom_reset",
-            ViewerCommand::Encoding(Encoding::CodePage(CodePage::Ansi)) => "viewer.ansi",
-            ViewerCommand::Encoding(Encoding::CodePage(CodePage::Oem)) => "viewer.oem",
-            ViewerCommand::Encoding(Encoding::Utf8) => "viewer.utf8",
-            ViewerCommand::Encoding(Encoding::Utf16Le) => "viewer.utf16_le",
-            ViewerCommand::Encoding(Encoding::Utf16Be) => "viewer.utf16_be",
-            ViewerCommand::Encoding(Encoding::CodePage(CodePage::Number(number))) => {
-                let (_, name, script) = CODE_PAGES
-                    .iter()
-                    .find(|(each, ..)| *each == number)
-                    .expect("the menu offers only the listed code pages");
-                return strings.format("viewer.code_page", &[strings.text(script), name]);
-            }
+            ViewerCommand::Encoding(encoding) => return encoding_label(strings, encoding),
         };
         strings.text(key).to_owned()
     }
@@ -2141,12 +2166,6 @@ pub(crate) fn menu_bar(strings: &Strings) -> Vec<MenuNode> {
         children,
         aligned_right: false,
     };
-    let code_pages = CODE_PAGES
-        .iter()
-        .map(|(number, ..)| {
-            C::Encoding(Encoding::CodePage(CodePage::Number(*number))).item(strings)
-        })
-        .collect();
     vec![
         menu(
             "menu.file",
@@ -2194,17 +2213,47 @@ pub(crate) fn menu_bar(strings: &Strings) -> Vec<MenuNode> {
         ),
         menu(
             "viewer.encoding",
-            vec![
-                C::Encoding(Encoding::CodePage(CodePage::Ansi)).item(strings),
-                C::Encoding(Encoding::CodePage(CodePage::Oem)).item(strings),
-                C::Encoding(Encoding::Utf8).item(strings),
-                C::Encoding(Encoding::Utf16Le).item(strings),
-                C::Encoding(Encoding::Utf16Be).item(strings),
-                MenuNode::Separator,
-                menu("viewer.other_code_pages", code_pages),
-            ],
+            encoding_items(strings, |encoding| C::Encoding(encoding).item(strings)),
         ),
     ]
+}
+
+/// An encoding's label in the Encoding menu, the Viewer's and the compare
+/// window's.
+pub(crate) fn encoding_label(strings: &Strings, encoding: Encoding) -> String {
+    let key = match encoding {
+        Encoding::CodePage(CodePage::Ansi) => "viewer.ansi",
+        Encoding::CodePage(CodePage::Oem) => "viewer.oem",
+        Encoding::Utf8 => "viewer.utf8",
+        Encoding::Utf16Le => "viewer.utf16_le",
+        Encoding::Utf16Be => "viewer.utf16_be",
+        Encoding::CodePage(CodePage::Number(number)) => {
+            let (_, name, script) = CODE_PAGES
+                .iter()
+                .find(|(each, ..)| *each == number)
+                .expect("the menu offers only the listed code pages");
+            return strings.format("viewer.code_page", &[strings.text(script), name]);
+        }
+    };
+    strings.text(key).to_owned()
+}
+
+/// The entries of an Encoding menu, in the order of [`Encoding::all`], with
+/// the code pages in their own submenu; `item` makes an encoding's entry.
+pub(crate) fn encoding_items(
+    strings: &Strings,
+    item: impl Fn(Encoding) -> MenuNode,
+) -> Vec<MenuNode> {
+    let (code_pages, main): (Vec<_>, Vec<_>) = Encoding::all()
+        .partition(|encoding| matches!(encoding, Encoding::CodePage(CodePage::Number(_))));
+    let mut items: Vec<MenuNode> = main.into_iter().map(&item).collect();
+    items.push(MenuNode::Separator);
+    items.push(MenuNode::Submenu {
+        text: strings.text("viewer.other_code_pages").to_owned(),
+        children: code_pages.into_iter().map(&item).collect(),
+        aligned_right: false,
+    });
+    items
 }
 
 /// What the Viewer's menus show of its state.
@@ -2278,12 +2327,6 @@ pub(crate) enum ViewerKey {
 const KEYS: &[(Keystroke, ViewerKey)] = {
     use ViewerCommand as C;
     use ViewerKey::{Cancel, Command};
-    const fn shift(key: Key) -> Keystroke {
-        Keystroke {
-            shift: true,
-            ..Keystroke::plain(key)
-        }
-    }
     const fn go(motion: Motion, extend: bool) -> ViewerKey {
         ViewerKey::Move { motion, extend }
     }
@@ -2306,7 +2349,7 @@ const KEYS: &[(Keystroke, ViewerKey)] = {
         (Keystroke::ctrl(Key::Letter(b'F')), Command(C::Find)),
         (Keystroke::plain(Key::Function(7)), Command(C::Find)),
         (Keystroke::plain(Key::Function(3)), Command(C::FindNext)),
-        (shift(Key::Function(3)), Command(C::FindPrevious)),
+        (Keystroke::shift(Key::Function(3)), Command(C::FindPrevious)),
         (Keystroke::plain(Key::Function(6)), Command(C::Caret)),
         (Keystroke::plain(Key::Digit(b'1')), Command(C::Text)),
         (Keystroke::plain(Key::Digit(b'3')), Command(C::Hex)),
@@ -2335,21 +2378,21 @@ const KEYS: &[(Keystroke, ViewerKey)] = {
             Command(C::Encoding(Encoding::Utf16Le)),
         ),
         (Keystroke::plain(Key::Up), go(Motion::Up, false)),
-        (shift(Key::Up), go(Motion::Up, true)),
+        (Keystroke::shift(Key::Up), go(Motion::Up, true)),
         (Keystroke::plain(Key::Down), go(Motion::Down, false)),
-        (shift(Key::Down), go(Motion::Down, true)),
+        (Keystroke::shift(Key::Down), go(Motion::Down, true)),
         (Keystroke::plain(Key::PageUp), go(Motion::PageUp, false)),
-        (shift(Key::PageUp), go(Motion::PageUp, true)),
+        (Keystroke::shift(Key::PageUp), go(Motion::PageUp, true)),
         (Keystroke::plain(Key::PageDown), go(Motion::PageDown, false)),
-        (shift(Key::PageDown), go(Motion::PageDown, true)),
+        (Keystroke::shift(Key::PageDown), go(Motion::PageDown, true)),
         (Keystroke::plain(Key::Left), go(Motion::Left, false)),
-        (shift(Key::Left), go(Motion::Left, true)),
+        (Keystroke::shift(Key::Left), go(Motion::Left, true)),
         (Keystroke::plain(Key::Right), go(Motion::Right, false)),
-        (shift(Key::Right), go(Motion::Right, true)),
+        (Keystroke::shift(Key::Right), go(Motion::Right, true)),
         (Keystroke::plain(Key::Home), go(Motion::Home, false)),
-        (shift(Key::Home), go(Motion::Home, true)),
+        (Keystroke::shift(Key::Home), go(Motion::Home, true)),
         (Keystroke::plain(Key::End), go(Motion::End, false)),
-        (shift(Key::End), go(Motion::End, true)),
+        (Keystroke::shift(Key::End), go(Motion::End, true)),
         (Keystroke::ctrl(Key::Home), go(Motion::FileStart, false)),
         (
             Keystroke::ctrl_shift(Key::Home),
@@ -2403,6 +2446,23 @@ mod tests {
             .iter()
             .map(|row| row.text().to_owned())
             .collect()
+    }
+
+    /// A wide character takes two columns and moves to the next row when
+    /// only one is left, so the end of a wrapped line of them shows, and the
+    /// caret stays in its row beside the column left empty.
+    #[test]
+    fn a_wide_character_takes_two_columns_and_wraps_whole() {
+        let line = "ab\u{6F22}c";
+        let document = open(line.as_bytes(), true, 3, 5);
+        assert_eq!(texts(&document), ["ab ", "\u{6F22}\u{10FFFD}c"]);
+        assert_eq!(viewer::column_of(line, 2, 3), 3);
+        assert_eq!(viewer::column_of(line, 3, 3), 5);
+        for column in [2, 3, 4] {
+            assert_eq!(viewer::index_at_column(line, column, 3), 2, "{column}");
+        }
+        let end_of_first_row = document.point_in_row(&document.rows[0].line, 0, 2);
+        assert_eq!(end_of_first_row, TextPoint { line: 0, char: 1 });
     }
 
     #[test]

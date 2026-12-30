@@ -5,15 +5,15 @@
 //! the blocks that the reader of [`super::work::viewers`] admits, and asks
 //! for the next block that the page or a move waits for, one at a time.
 
-use super::dialogs::ViewerFind;
+use super::dialogs::{ViewerFind, ask_query};
 use super::work::viewers::Reader;
 use crate::core::captions::{self, DialogCaptions};
 use crate::core::clipboard::Publication;
 use crate::core::commands::Keystroke;
 use crate::core::ids::{ControlId, DialogId, IconId};
 use crate::core::layout::{
-    Px, Rect, Size, WHEEL_DELTA, image_button_width, status_last_part, viewer_message,
-    viewer_message_width,
+    Px, Rect, Size, image_button_width, status_last_part, viewer_message, viewer_message_width,
+    wheel_steps,
 };
 use crate::core::open::Entries;
 use crate::core::settings::{Placement, ViewerState};
@@ -28,7 +28,7 @@ use crate::core::viewer_window::{
 use crate::core::work::{Waiting, waiting};
 use crate::win::clipboard;
 use crate::win::controls::{Button, Label, StatusBar};
-use crate::win::dialog::{DialogEnd, error_box, info_box, run_modal};
+use crate::win::dialog::{error_box, info_box};
 use crate::win::folder::Removal;
 use crate::win::gdi::{Font, TextMeter};
 use crate::win::locale::{WindowsNumbers, code_page_text};
@@ -112,7 +112,8 @@ impl Viewers {
             self.registered.set(true);
         }
         let state = self.shared.state.get();
-        let placement = self.placement(state.placement);
+        let last = self.opened().last().and_then(|viewer| viewer.hwnd.get());
+        let placement = placement(last, state.placement);
         let viewer = Rc::new(Viewer {
             hwnd: Cell::new(None),
             shared: Rc::downgrade(&self.shared),
@@ -196,31 +197,31 @@ impl Viewers {
         }
     }
 
-    /// Where a new Viewer opens: at `saved`, the size and place the last
-    /// Viewer left, or, while a Viewer is open, at the saved size below and
-    /// to the right of the last one opened by its caption's height, and not
-    /// maximized, so the two never cover each other exactly.
-    fn placement(&self, saved: Option<Placement>) -> Option<Placement> {
-        let last = self.opened().last().and_then(|viewer| viewer.hwnd.get());
-        let Some((last, hwnd)) = last.and_then(|hwnd| Some((hwnd.placement()?, hwnd))) else {
-            return saved;
-        };
-        let size = saved.unwrap_or(last);
-        let step = caption_height(hwnd.dpi()).0;
-        let (left, top) = (last.left + step, last.top + step);
-        Some(Placement {
-            left,
-            top,
-            right: left + (size.right - size.left),
-            bottom: top + (size.bottom - size.top),
-            maximized: false,
-        })
-    }
-
     /// A copy of the list, so a Viewer that closes meanwhile can leave it.
     fn opened(&self) -> Vec<Rc<Viewer>> {
         self.shared.open.borrow().clone()
     }
+}
+
+/// Where a new Viewer or compare window opens: at `saved`, the size and
+/// place the last one of its kind left, or, while `last`, the one of its
+/// kind opened last, shows, at the saved size below and to the right of it
+/// by its caption's height, and not maximized, so the two never cover each
+/// other exactly.
+pub(super) fn placement(last: Option<Hwnd>, saved: Option<Placement>) -> Option<Placement> {
+    let Some((last, hwnd)) = last.and_then(|hwnd| Some((hwnd.placement()?, hwnd))) else {
+        return saved;
+    };
+    let size = saved.unwrap_or(last);
+    let step = caption_height(hwnd.dpi()).0;
+    let (left, top) = (last.left + step, last.top + step);
+    Some(Placement {
+        left,
+        top,
+        right: left + (size.right - size.left),
+        bottom: top + (size.bottom - size.top),
+        maximized: false,
+    })
 }
 
 /// A Viewer's controls, created in Tab order. The message and Retry come
@@ -516,14 +517,20 @@ impl Viewer {
         self.show();
     }
 
+    /// The window's title, which the area takes as its window text too: the
+    /// area draws none, and a screen reader takes its name from it.
     fn apply_title(&self, hwnd: Hwnd) {
         let file = (self.index.get(), self.files.borrow().len());
-        hwnd.set_text(&title(
+        let title = title(
             &self.strings.borrow(),
             &*self.numbers.borrow(),
             &self.name.borrow(),
             file,
-        ));
+        );
+        hwnd.set_text(&title);
+        if let Some(c) = self.controls.get() {
+            c.area.set_text(&title);
+        }
     }
 
     /// Gives the menus and Retry their icons, at the window's DPI, in the
@@ -1055,15 +1062,8 @@ impl Viewer {
     /// person chose, or `None` for Cancel.
     fn ask_query(&self, hwnd: Hwnd) -> Option<Query> {
         let shared = self.shared.upgrade()?;
-        let last = shared.query.borrow().clone().unwrap_or_default();
-        let dialog = ViewerFind::new(last);
         let captions = DialogCaptions::new(DialogId::ViewerFind, &self.strings.borrow());
-        if run_modal(hwnd, DialogId::ViewerFind, &captions, &dialog).ok()? != DialogEnd::Ok {
-            return None;
-        }
-        let query = dialog.chosen();
-        shared.query.replace(Some(query.clone()));
-        Some(query)
+        ask_query(hwnd, &captions, &shared.query, ViewerFind::new)
     }
 
     /// `F3` and `Shift+F3`: looks for what Find looked for last, or asks
@@ -1433,18 +1433,17 @@ impl WindowProc for Viewer {
                 Some(LRESULT(1))
             }
             Message::MouseWheel { delta, .. } if window::ctrl_held() => {
-                let turned = self.zoom_wheel.get() + delta;
-                self.zoom_wheel.set(turned % WHEEL_DELTA);
-                let steps = turned / WHEEL_DELTA;
+                let (steps, rest) = wheel_steps(self.zoom_wheel.get(), 1, delta);
+                self.zoom_wheel.set(rest);
                 if steps != 0 {
                     self.set_zoom(hwnd, zoomed(self.zoom.get(), steps));
                 }
                 Some(LRESULT(0))
             }
-            Message::MouseWheel { delta, .. } => {
+            Message::MouseWheel { delta, step, .. } => {
                 if let Some(document) = self.shown.borrow_mut().document_mut() {
                     document.resume();
-                    document.wheel(delta);
+                    document.wheel(step, delta);
                 }
                 self.pump();
                 Some(LRESULT(0))
@@ -1464,7 +1463,6 @@ impl WindowProc for Viewer {
                         R::Top => document.home(),
                         R::Bottom => document.end(),
                         R::To(position) => document.jump(position.0),
-                        R::Wheel(delta) => document.wheel(delta),
                     }
                 }
                 self.pump();

@@ -211,27 +211,33 @@ pub(crate) fn choose_mode(first: &[u8]) -> Mode {
 }
 
 /// The encoding of a text file from its first bytes: the byte order mark if
-/// there is one, else UTF-8 when the first [`SNIFF_BYTES`] are valid UTF-8,
+/// there is one, else UTF-8 when they are valid UTF-8 ([`starts_as_utf8`]),
 /// else ANSI. `first` is as much of the file as the caller read, up to
-/// [`SNIFF_BYTES`]; a character cut off by the end of exactly
-/// [`SNIFF_BYTES`] bytes does not make the text invalid, because the file
-/// goes on.
+/// [`SNIFF_BYTES`].
 pub(crate) fn detect_encoding(first: &[u8]) -> Detected {
     let first = &first[..first.len().min(SNIFF_BYTES)];
     if let Some(detected) = byte_order_mark(first) {
         return detected;
     }
-    let utf8 = match std::str::from_utf8(first) {
-        Ok(_) => true,
-        Err(e) => e.error_len().is_none() && first.len() == SNIFF_BYTES,
-    };
     Detected {
-        encoding: if utf8 {
+        encoding: if starts_as_utf8(first) {
             Encoding::Utf8
         } else {
             Encoding::CodePage(CodePage::Ansi)
         },
         data_start: 0,
+    }
+}
+
+/// Whether the first [`SNIFF_BYTES`] of `bytes`, which start at a
+/// character, are valid UTF-8. A character cut off by the end of exactly
+/// [`SNIFF_BYTES`] bytes does not make them invalid, because the file goes
+/// on.
+pub(crate) fn starts_as_utf8(bytes: &[u8]) -> bool {
+    let first = &bytes[..bytes.len().min(SNIFF_BYTES)];
+    match std::str::from_utf8(first) {
+        Ok(_) => true,
+        Err(e) => e.error_len().is_none() && first.len() == SNIFF_BYTES,
     }
 }
 
@@ -284,13 +290,50 @@ pub(crate) fn without_terminator(line: &str) -> &str {
         .unwrap_or(line)
 }
 
+/// Follows each wide character in [`expand_tabs`]'s text, for its second
+/// column, so that one character of that text stays one column. A code point
+/// from the private use area; the window draws none for it.
+pub(crate) const FILLER: char = '\u{10FFFD}';
+
+/// Whether Windows draws `c` about two columns of Consolas wide: the common
+/// East Asian Wide and Fullwidth ranges and emoji.
+fn is_wide(c: char) -> bool {
+    c >= '\u{1100}'
+        && matches!(u32::from(c),
+            0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xA960..=0xA97F
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1B000..=0x1B16F
+            | 0x1F300..=0x1F64F
+            | 0x1F900..=0x1F9FF
+            | 0x20000..=0x3FFFD)
+}
+
 /// Each character of `line` with the column where it starts and the
-/// columns it takes: one, or for a tab those that reach the next multiple of
-/// [`TAB_COLUMNS`]. A column is one character.
-fn cells(line: &str) -> impl Iterator<Item = (char, usize, usize)> + '_ {
-    line.chars().scan(0, |column, c| {
+/// columns it takes: one, two for a wide character, or for a tab those that
+/// reach the next multiple of [`TAB_COLUMNS`]. In rows of `wrap` columns, 0
+/// for a line that does not wrap, a wide character that would start in a
+/// row's last column starts in the next row.
+fn cells(line: &str, wrap: usize) -> impl Iterator<Item = (char, usize, usize)> + '_ {
+    line.chars().scan(0, move |column, c| {
         let width = if c == '\t' {
             TAB_COLUMNS - *column % TAB_COLUMNS
+        } else if is_wide(c) {
+            if wrap > 1 && *column % wrap == wrap - 1 {
+                *column += 1;
+            }
+            2
         } else {
             1
         };
@@ -300,42 +343,60 @@ fn cells(line: &str) -> impl Iterator<Item = (char, usize, usize)> + '_ {
     })
 }
 
-/// `line` with each tab replaced by the spaces of its [`cells`].
-pub(crate) fn expand_tabs(line: &str) -> String {
+/// `line` as one character for each column of its [`cells`]: spaces for a
+/// tab and for a column that a wide character skips, and [`FILLER`] after a
+/// wide character.
+pub(crate) fn expand_tabs(line: &str, wrap: usize) -> String {
     let mut out = String::with_capacity(line.len());
-    for (c, _, width) in cells(line) {
-        if c == '\t' {
-            out.extend(std::iter::repeat_n(' ', width));
-        } else {
-            out.push(c);
+    let mut column = 0;
+    for (c, at, width) in cells(line, wrap) {
+        out.extend(std::iter::repeat_n(' ', at - column));
+        column = at + width;
+        match c {
+            '\t' => out.extend(std::iter::repeat_n(' ', width)),
+            // The file's own would read as a wide character's second column.
+            FILLER => out.push(REPLACEMENT),
+            c => {
+                out.push(c);
+                out.extend(std::iter::repeat_n(FILLER, width - 1));
+            }
         }
     }
     out
 }
 
-/// The column where the character `index` of `line` starts once its tabs
-/// expand; an `index` past the end gives the line's width.
-pub(crate) fn column_of(line: &str, index: usize) -> usize {
-    cells(line).take(index).map(|(_, _, width)| width).sum()
+/// The column where the character `index` of `line` starts in rows of
+/// `wrap` columns, as [`cells`] places it; an `index` past the end gives the
+/// line's width.
+pub(crate) fn column_of(line: &str, index: usize, wrap: usize) -> usize {
+    let mut end = 0;
+    for (i, (_, at, width)) in cells(line, wrap).enumerate() {
+        if i == index {
+            return at;
+        }
+        end = at + width;
+    }
+    end
 }
 
-/// The place between characters of `line` nearest to `column` once its
-/// tabs expand: a column inside a tab goes to its nearer side, and one past
-/// the end to the end.
-pub(crate) fn index_at_column(line: &str, column: usize) -> usize {
-    match cells(line)
+/// The place between characters of `line` nearest to `column` of rows of
+/// `wrap` columns: a column inside a tab or a wide character goes to its
+/// nearer side, and one past the end to the end.
+pub(crate) fn index_at_column(line: &str, column: usize, wrap: usize) -> usize {
+    match cells(line, wrap)
         .enumerate()
         .find(|(_, (_, at, width))| column < at + width)
     {
-        Some((index, (_, at, width))) => index + usize::from((column - at) * 2 > width),
+        // A column that a wide character skipped lies before it.
+        Some((index, (_, at, width))) => index + usize::from(column.saturating_sub(at) * 2 > width),
         None => line.chars().count(),
     }
 }
 
-/// The character of `line` whose cell holds `column` once its tabs expand;
-/// a column past the end gives the line's last character.
-pub(crate) fn index_under_column(line: &str, column: usize) -> usize {
-    cells(line)
+/// The character of `line` whose cell holds `column` of rows of `wrap`
+/// columns; a column past the end gives the line's last character.
+pub(crate) fn index_under_column(line: &str, column: usize, wrap: usize) -> usize {
+    cells(line, wrap)
         .position(|(_, at, width)| column < at + width)
         .unwrap_or_else(|| line.chars().count().saturating_sub(1))
 }
@@ -417,6 +478,37 @@ pub(crate) fn text_between(
     text.drain(..char_offset(&text, skip));
     text.push_str(tail);
     text
+}
+
+/// How many bytes of `bytes`, which start a line piece, hold its first
+/// `chars` characters as [`decode_piece`] shows them, or all of `bytes`.
+pub(crate) fn bytes_of_chars(
+    encoding: Encoding,
+    bytes: &[u8],
+    chars: usize,
+    code_page: &CodePageText,
+) -> usize {
+    let decoded = |len: usize| decode_piece(encoding, &bytes[..len], code_page);
+    // The longest prefix that decodes to at most `chars` characters.
+    let longest = |chars: usize| {
+        let (mut low, mut high) = (0, bytes.len());
+        while low < high {
+            let middle = high - (high - low) / 2;
+            if decoded(middle).chars().count() <= chars {
+                low = middle;
+            } else {
+                high = middle - 1;
+            }
+        }
+        low
+    };
+    let mut len = longest(chars);
+    // Windows can leave out a two-byte character's first byte at the end of
+    // a prefix, which would start the search inside that character.
+    while len > 0 && decoded(len - 1) == decoded(len) {
+        len -= 1;
+    }
+    len
 }
 
 /// The byte offset of the character `index` of `text`, or its length.
@@ -781,7 +873,8 @@ pub(crate) fn found_in_text(
         let from = usize::try_from(line - base).unwrap_or(end).min(end);
         let before = decode_piece(encoding, &bytes[from..end], code_page);
         let char = before.chars().count();
-        (TextPoint { line, char }, column_of(&before, char))
+        // The reading thread does not know the window's wrap width.
+        (TextPoint { line, char }, column_of(&before, char, 0))
     };
     let (start, column) = point(found.start);
     let (end, _) = point(found.end);
@@ -896,8 +989,8 @@ mod tests {
 
     #[test]
     fn a_tab_moves_to_the_next_multiple_of_8_columns() {
-        assert_eq!(expand_tabs("a\tb"), "a       b");
-        assert_eq!(expand_tabs("12345678\tx"), "12345678        x");
+        assert_eq!(expand_tabs("a\tb", 0), "a       b");
+        assert_eq!(expand_tabs("12345678\tx", 0), "12345678        x");
         assert_eq!(without_terminator("end\r\n"), "end");
         assert_eq!(without_terminator("end\r"), "end");
         assert_eq!(without_terminator("end\n\n"), "end\n");
@@ -909,12 +1002,12 @@ mod tests {
     #[test]
     fn a_column_inside_a_tab_maps_to_its_nearer_side() {
         // "a\tb": a in column 0, the tab in 1 to 7, b in 8.
-        assert_eq!(column_of("a\tb", 2), 8);
-        assert_eq!(index_at_column("a\tb", 4), 1);
-        assert_eq!(index_at_column("a\tb", 5), 2);
-        assert_eq!(index_at_column("a\tb", 20), 3);
-        assert_eq!(index_under_column("a\tb", 7), 1);
-        assert_eq!(index_under_column("a\tb", 20), 2);
+        assert_eq!(column_of("a\tb", 2, 0), 8);
+        assert_eq!(index_at_column("a\tb", 4, 0), 1);
+        assert_eq!(index_at_column("a\tb", 5, 0), 2);
+        assert_eq!(index_at_column("a\tb", 20, 0), 3);
+        assert_eq!(index_under_column("a\tb", 7, 0), 1);
+        assert_eq!(index_under_column("a\tb", 20, 0), 2);
     }
 
     #[test]

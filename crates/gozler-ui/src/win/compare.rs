@@ -5,18 +5,21 @@
 
 use super::Hwnd;
 use super::controls::{child, send};
-use super::gdi::{high_contrast, system_color};
+use super::folder::verbatim_wide;
+use super::gdi::{high_contrast, muted_text, system_color};
 use super::notify::{ControlEvent, Notification};
+pub(crate) use super::wake::SIDE_SCROLLED;
 use super::work::OffThread;
 use crate::core::compare::EditedRows;
 use crate::core::compare::rtf::{Font as RtfFont, Palette, Rgb};
+use crate::core::compare_window::session::Stamp;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Write as _};
 use std::ops::Range;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Foundation::{
@@ -24,15 +27,14 @@ use windows::Win32::Foundation::{
     ERROR_UNABLE_TO_MOVE_REPLACEMENT_2, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
-    COLOR_WINDOWTEXT,
+    COLOR_BTNFACE, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING,
     MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_IGNORE_ACL_ERRORS,
     REPLACEFILE_IGNORE_MERGE_ERRORS, ReplaceFileW,
 };
-use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::SystemServices::MK_CONTROL;
 use windows::Win32::UI::Controls::RichEdit::{
@@ -59,11 +61,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_VSCROLL, WS_HSCROLL, WS_TABSTOP, WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
-
-/// The private message with which a side tells its window that it may
-/// have scrolled, by any means, so the other side and the line numbers
-/// follow it.
-pub(crate) const SIDE_SCROLLED: u32 = super::wake::WAKE + 14;
 
 /// Where an edit of a side can change its text: not in the `before` units
 /// before the selection that the edit replaces, nor in the `after` units
@@ -695,8 +692,8 @@ fn load_rich_edit() -> windows::core::Result<()> {
     if LOADED.get() {
         return Ok(());
     }
-    // SAFETY: a system library, which Windows finds among its known DLLs.
-    unsafe { LoadLibraryW(w!("Msftedit.dll")) }?;
+    // SAFETY: loads a system library from System32.
+    unsafe { LoadLibraryExW(w!("Msftedit.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }?;
     LOADED.set(true);
     Ok(())
 }
@@ -799,7 +796,7 @@ pub(crate) fn palette() -> Palette {
     };
     let window = rgb(system_color(COLOR_WINDOW));
     let text = rgb(system_color(COLOR_WINDOWTEXT));
-    let muted = rgb(system_color(COLOR_GRAYTEXT));
+    let muted = rgb(system_color(muted_text()));
     if high_contrast() {
         let highlight = rgb(system_color(COLOR_HIGHLIGHT));
         let highlight_text = rgb(system_color(COLOR_HIGHLIGHTTEXT));
@@ -888,6 +885,19 @@ pub(crate) fn exists(path: &[u16], _worker: &OffThread) -> bool {
     std::fs::metadata(PathBuf::from(OsString::from_wide(path))).is_ok()
 }
 
+/// The size and the last-write time that `metadata` tells.
+pub(crate) fn stamp(metadata: &Metadata) -> Stamp {
+    Stamp {
+        size: metadata.len(),
+        written: metadata.last_write_time(),
+    }
+}
+
+/// The [`stamp`] of the file at `path` now.
+pub(crate) fn stamp_of(path: &[u16], _worker: &OffThread) -> io::Result<Stamp> {
+    std::fs::metadata(PathBuf::from(OsString::from_wide(path))).map(|metadata| stamp(&metadata))
+}
+
 /// Why Save failed.
 pub(crate) struct SaveFailure {
     pub(crate) error: io::Error,
@@ -896,23 +906,38 @@ pub(crate) struct SaveFailure {
     pub(crate) kept: Option<PathBuf>,
 }
 
+impl From<io::Error> for SaveFailure {
+    fn from(error: io::Error) -> SaveFailure {
+        SaveFailure { error, kept: None }
+    }
+}
+
+/// The most characters of a file's name that its new file's name starts
+/// with, so that its suffix stays within the 255 units of a name.
+const TEMPORARY_NAME: usize = 100;
+
 /// Writes `bytes` to `path` as Save does (DESIGN.md: Compare by content):
 /// into a new file in the same folder, which then replaces the file there,
-/// keeping its attributes, or takes its name when there is none.
+/// keeping its attributes, or takes its name when there is none. The file
+/// that a symbolic link leads to is replaced, and the link stays.
 pub(crate) fn save_file(
     path: &[u16],
     bytes: &[u8],
     _worker: &OffThread,
 ) -> Result<(), SaveFailure> {
     static SAVES: AtomicU32 = AtomicU32::new(0);
-    let path = PathBuf::from(OsString::from_wide(path));
-    let name = path.file_name().ok_or_else(|| SaveFailure {
-        error: io::Error::from(io::ErrorKind::InvalidInput),
-        kept: None,
-    })?;
+    let mut path = PathBuf::from(OsString::from_wide(path));
+    // ReplaceFileW fails on a symbolic link.
+    if std::fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_symlink()) {
+        path = std::fs::canonicalize(&path)?;
+    }
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?
+        .to_string_lossy();
     let temporary = path.with_file_name(format!(
         "{}.{}-{}.gozler-save",
-        name.to_string_lossy(),
+        name.chars().take(TEMPORARY_NAME).collect::<String>(),
         std::process::id(),
         SAVES.fetch_add(1, Ordering::Relaxed)
     ));
@@ -925,7 +950,7 @@ pub(crate) fn save_file(
         file.sync_all()
     })();
     let moved = written
-        .map_err(|error| SaveFailure { error, kept: None })
+        .map_err(SaveFailure::from)
         .and_then(|()| replace(&path, &temporary));
     if let Err(SaveFailure { kept: None, .. }) = moved {
         let _ = std::fs::remove_file(&temporary);
@@ -935,8 +960,18 @@ pub(crate) fn save_file(
 
 /// Puts `temporary` in the place of `path`.
 fn replace(path: &Path, temporary: &Path) -> Result<(), SaveFailure> {
-    let wide = |path: &Path| -> Vec<u16> { path.as_os_str().encode_wide().chain([0]).collect() };
-    let (target, source) = (wide(path), wide(temporary));
+    // The verbatim form takes a path of 260 characters or more, which
+    // `std::fs` opened, and Windows completes no path in that form.
+    let wide = |path: &Path| -> io::Result<Vec<u16>> {
+        let absolute: Vec<u16> = std::path::absolute(path)?
+            .as_os_str()
+            .encode_wide()
+            .collect();
+        let mut wide = verbatim_wide(&absolute);
+        wide.push(0);
+        Ok(wide)
+    };
+    let (target, source) = (wide(path)?, wide(temporary)?);
     let failure = |error, kept: bool| SaveFailure {
         error: super::shell::io_error(error),
         kept: kept.then(|| temporary.to_path_buf()),

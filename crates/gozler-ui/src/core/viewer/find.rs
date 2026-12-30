@@ -13,9 +13,14 @@ use std::ops::Range;
 pub(crate) const CONTEXT: usize = 4;
 
 /// The bytes that Find reads before a part in a code page of two-byte
-/// characters. Text holds a byte that cannot lead a character, such as a
-/// space, an ASCII letter or a line end, far more often than this.
-const LEAD_CONTEXT: u64 = 256;
+/// characters, to reach a byte that cannot lead one, such as an ASCII
+/// character or a line end. In GB2312 every byte of a Chinese character can
+/// lead, so only a paragraph's end or punctuation in ASCII is such a byte.
+const LEAD_CONTEXT: u64 = 4096;
+
+/// The same look-back before a match, for the character before it: shorter,
+/// because Find walks it again for each match.
+const WORD_CONTEXT: usize = 256;
 
 /// What Find looks for, as the person typed it in the Find dialog.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -264,9 +269,9 @@ impl Pattern {
             .min(at);
         let from = if self.leads.contains(&true) {
             // The character before `at` ends at `at - 1`, so the decode
-            // starts at a character start before that byte, looked for as
-            // far back as a part's start is, so each match costs as much.
-            let floor = at.saturating_sub(LEAD_CONTEXT as usize).max(text_start);
+            // starts at a character start before that byte, looked for no
+            // further back than [`WORD_CONTEXT`], so each match costs as much.
+            let floor = at.saturating_sub(WORD_CONTEXT).max(text_start);
             self.character_start(bytes, floor, at.saturating_sub(1).max(floor))
         } else {
             // An even count keeps UTF-16 code units whole.
