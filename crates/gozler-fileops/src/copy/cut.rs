@@ -1,12 +1,15 @@
 //! Which file at a destination is one that a copy began and did not finish.
 //!
-//! A copy that takes longer than [`MARK_AFTER`] gives its destination the last
-//! write time [`UNFINISHED`](crate::conflicts::UNFINISHED), as robocopy does,
-//! until the source's time replaces it at the end. A shorter one gets no mark,
-//! because each call per file slows a copy of many small files. What a crash
-//! cuts of it is known by its bytes ([`is_cut`]), which only Continue and a
-//! retry read, as they read those of a copy that a move did not get to delete
-//! the source of ([`is_whole`]).
+//! A copy gives its destination the last write time
+//! [`UNFINISHED`](crate::conflicts::UNFINISHED), as robocopy does, until the
+//! source's time replaces it at the end. The Windows engine does so once the
+//! copy takes longer than [`MARK_AFTER`]. A shorter one gets no mark, because
+//! each call per file slows a copy of many small files. What a crash cuts of it
+//! is known by its bytes ([`is_cut`]), which only Continue and a retry read, as
+//! they read those of a copy that a move did not get to delete the source of
+//! ([`is_whole`]). The ring marks each file at once, because it gives the file
+//! its size rounded up to whole sectors, and [`is_cut`] knows only one of the
+//! source's size.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +22,8 @@ use super::streams::has_same_streams;
 use crate::retry::retry;
 use crate::win32::ERROR_REQUEST_ABORTED;
 
-/// How long a copy runs before its destination gets the mark.
+/// How long a copy of the Windows engine runs before its destination gets the
+/// mark.
 pub(super) const MARK_AFTER: Duration = Duration::from_secs(1);
 
 /// The size from which a Replace writes the new file beside the old one. The

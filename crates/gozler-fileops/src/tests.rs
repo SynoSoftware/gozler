@@ -30,7 +30,7 @@ use crate::delete::{Disposition, Stayed, walk::Deleting};
 use crate::identity::Identity;
 use crate::io_threads::IoThreads;
 use crate::listing::{FILES_PER_ITEM, LISTING_WORDS};
-use crate::location::Reach;
+use crate::location::{Location, Reach};
 use crate::names::Names;
 use crate::operation::{Found, Pause, Progress};
 use crate::place::{Below, Target, replace_with};
@@ -911,6 +911,35 @@ fn synchronization_refuses_overlapping_roots_and_enters_no_link() {
     assert_eq!(fs::read(outside).expect("no link is entered"), b"outside");
 }
 
+/// A copy of a link is a link, and a link never goes where a folder stands, so
+/// a synchronization that hands its roots to the copy as they are copies
+/// nothing from a folder that the person linked.
+#[test]
+fn synchronization_enters_roots_that_are_links() {
+    let scratch = Scratch::new("sync-links");
+    scratch.write(r"real\a.txt", b"new");
+    let copied = scratch.write(r"store\a.txt", b"old one");
+    fs::create_dir(scratch.path("destination")).expect("destination folder");
+    let source = scratch.path("linked");
+    junction(&source, &scratch.path("real"));
+    junction(&scratch.path(r"destination\linked"), &scratch.path("store"));
+    let watched = Watched::new(&scratch.saved());
+    let reserved = watched.queue.reserve_id();
+    let id = reserved.id();
+    watched.queue.synchronize_reserved(
+        reserved,
+        source,
+        Destination::Folder(scratch.path("destination")),
+        true,
+        SpeedSettings::automatic(),
+    );
+    watched.wait(id, |state| matches!(state, State::Prepared(_)));
+    watched.queue.submit(id).expect("prepared");
+    let outcome = watched.ended(id);
+    assert_eq!((outcome.end, outcome.listed), (End::Complete, Vec::new()));
+    assert_eq!(fs::read(copied).expect("the copy"), b"new");
+}
+
 #[test]
 fn synchronization_continue_compares_again_without_replaying_deletions() {
     let scratch = Scratch::new("sync-continue");
@@ -963,14 +992,9 @@ fn synchronization_continue_compares_again_without_replaying_deletions() {
     assert!(arrived.exists());
 }
 
-/// After a crash, a Mirror that the person had started copies on without a
-/// question, and asks before it deletes, because the folder can hold other
-/// entries by now.
-#[test]
-fn a_started_mirror_copies_on_after_a_crash_and_asks_before_it_deletes() {
-    let scratch = Scratch::new("mirror-continue");
-    scratch.write(r"source\new.txt", b"new");
-    let extra = scratch.write(r"destination\extra.txt", b"extra");
+/// Continues a Mirror of `source` into `destination` that the person had
+/// started before a crash, until it shows its comparison.
+fn continued_mirror(scratch: &Scratch) -> (Watched, OperationId) {
     let request = Request::Synchronize {
         source: scratch.path("source"),
         destination: scratch.path("destination"),
@@ -995,6 +1019,18 @@ fn a_started_mirror_copies_on_after_a_crash_and_asks_before_it_deletes() {
         matches!(state, State::Compared(_) | State::Ended(_))
     });
     assert!(matches!(state, State::Compared(_)), "{state:?}");
+    (watched, id)
+}
+
+/// After a crash, a Mirror that the person had started copies on without a
+/// question, and asks before it deletes, because the folder can hold other
+/// entries by now.
+#[test]
+fn a_started_mirror_copies_on_after_a_crash_and_asks_before_it_deletes() {
+    let scratch = Scratch::new("mirror-continue");
+    scratch.write(r"source\new.txt", b"new");
+    let extra = scratch.write(r"destination\extra.txt", b"extra");
+    let (watched, id) = continued_mirror(&scratch);
     let copied = scratch.path(r"destination\new.txt");
     assert_eq!(fs::read(copied).expect("copied"), b"new");
     assert!(extra.exists());
@@ -1002,6 +1038,29 @@ fn a_started_mirror_copies_on_after_a_crash_and_asks_before_it_deletes() {
     watched.queue.synchronize(id).expect("compared");
     assert!(watched.ended(id).succeeded);
     assert!(!extra.exists());
+}
+
+/// The person who cancels at that comparison must still learn which files the
+/// copy before it could not read.
+#[test]
+fn a_cancel_at_the_comparison_lists_what_the_copy_could_not_read() {
+    let scratch = Scratch::new("mirror-cancel");
+    let held = scratch.write(r"source\held.txt", b"held");
+    scratch.write(r"destination\extra.txt", b"extra");
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&held)
+        .expect("hold the source");
+    let (watched, id) = continued_mirror(&scratch);
+    watched.queue.cancel(id);
+    let outcome = watched.ended(id);
+    assert_eq!(outcome.end, End::Cancelled);
+    assert_eq!(
+        rows(&outcome.listed),
+        [failed(&held, ERROR_SHARING_VIOLATION)]
+    );
+    drop(holder);
 }
 
 fn with_policy(mut request: Request, chosen: Option<Policy>) -> Request {
@@ -2124,6 +2183,34 @@ fn a_retry_finishes_a_file_whose_source_continue_could_not_open() {
     assert_eq!(fs::read(&copy).expect("the copy"), b"the whole file");
 }
 
+/// Continue while the destination is away lists every file as refused. A retry
+/// that then takes the file which the crash left for the person's newer one
+/// keeps the damaged file.
+#[test]
+fn a_retry_finishes_a_file_after_a_continue_without_its_destination() {
+    let scratch = Scratch::new("continue-refused");
+    let text = b"the whole file";
+    let source = scratch.write(r"src\a.txt", text);
+    set_modified(&source, SystemTime::now() - Duration::from_secs(3600));
+    let started = system_time();
+    // The crash came before the file got its mark.
+    let copy = scratch.write(r"out\a.txt", &[0; 14]);
+    let out = scratch.path("out");
+    let request = copy_to(&out, Policy::UpdateNewer, vec![source]);
+    save(&scratch, &request, Some(Policy::UpdateNewer), started);
+    fs::rename(&out, scratch.path("away")).expect("unplug");
+    fs::write(&out, b"no folder").expect("what refuses the copy");
+    let outcome = resume(&scratch);
+    assert!(matches!(outcome.end, End::Refused(_)), "{:?}", outcome.end);
+    fs::remove_file(&out).expect("no file");
+    fs::rename(scratch.path("away"), &out).expect("plug in");
+
+    let watched = Watched::new(&scratch.saved());
+    let id = watched.queue.operations()[0].id;
+    assert_eq!(retried(&watched, id, Retry::Again), []);
+    assert_eq!(fs::read(&copy).expect("the copy"), text);
+}
+
 /// A version that does not know retries must not find one among the
 /// operations, because it would copy the files into the destination itself,
 /// and a damaged one must cost only itself.
@@ -3062,14 +3149,9 @@ fn a_link_at_the_destination_is_never_written_through() {
             b"the link's target",
             "{case}"
         );
-        if rule.choice != Some(Policy::Skip) {
-            assert_eq!(listed, [], "{case}");
-            assert!(!fs::symlink_metadata(&link).expect("a copy").is_symlink());
-            assert!(fs::read(&link).expect("the copy") == fs::read(&source).expect("source"));
-        } else {
-            assert_eq!(rows(&listed), [skipped(&source)], "{case}");
-            assert!(fs::symlink_metadata(&link).expect("the link").is_symlink());
-        }
+        assert_eq!(listed, [], "{case}");
+        assert!(!fs::symlink_metadata(&link).expect("a copy").is_symlink());
+        assert!(fs::read(&link).expect("the copy") == fs::read(&source).expect("source"));
     }
 }
 
@@ -3374,6 +3456,37 @@ fn a_cancelled_copy_leaves_no_partial_file() {
     }
 }
 
+/// When a drive goes away and comes back, the next run goes on with the file
+/// that the ring was copying. Were the file deleted, or left without its mark,
+/// that run would copy it from its start, or list it as someone else's.
+#[test]
+fn a_ring_copy_whose_drive_goes_away_leaves_its_file_to_resume() {
+    const ERROR_NOT_READY: u32 = 21;
+    let scratch = Scratch::new("went-away");
+    let source = scratch.path("big.bin");
+    (fs::File::create(&source).and_then(|file| file.set_len(STOPPABLE as u64)))
+        .expect("a source without a write of its bytes");
+    let out = scratch.path("out");
+    fs::create_dir(&out).expect("a destination");
+    let [_, (_, ring)] = stoppable_plans();
+    let gone = Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt");
+    let reach = Arc::new(Reach::new(vec![Location::unread(gone)]));
+    let fixture = Fixture::default();
+    let losing = Arc::clone(&reach);
+    *fixture.progress.at_first_report.lock().expect("no hook") = Some(Box::new(move || {
+        losing.loses(ERROR_NOT_READY);
+    }));
+    let copying = Copying {
+        reach: &reach,
+        ..fixture.copying(ring, first_run(None))
+    };
+    let copied = copy_with(std::slice::from_ref(&source), &out, &copying);
+    assert!(reach.is_lost(), "no report");
+    assert_eq!(copied.listed, []);
+    let left = fs::metadata(out.join("big.bin")).expect("the unfinished file");
+    assert_eq!(left.last_write_time(), UNFINISHED as u64);
+}
+
 /// A small Replace deletes the old file first. When the person cancels it then,
 /// the result has to name the file that is no longer there.
 #[test]
@@ -3508,94 +3621,34 @@ fn a_paused_copy_waits_until_resumed_or_cancelled() {
             }
         }
     }
-}
 
-#[test]
-fn cancelling_a_native_pause_removes_its_output_after_the_name_is_replaced() {
-    let scratch = Scratch::new("pause-replaced");
-    let source = scratch.write("source.bin", &vec![7u8; STOPPABLE]);
-    let destination = scratch.path("copied.bin");
-    let renamed = scratch.path("owned.bin");
-    let from = verbatim(&source.as_os_str().encode_wide().collect::<Vec<_>>());
-    let to = verbatim(&destination.as_os_str().encode_wide().collect::<Vec<_>>());
-    let options = gozler_winfs::CopyOptions {
-        source: gozler_winfs::CopySource::File,
-        unbuffered: false,
-        sparse: false,
-        unreserved: false,
-        io_desired_size: None,
-        overwrite: false,
-        resume: false,
-        mark: UNFINISHED,
-    };
-    match gozler_winfs::copy_file(&from, &to, options, &mut |_| {
-        gozler_winfs::CopyAction::Pause
-    })
-    .expect("the native copy pauses or completes")
-    {
-        gozler_winfs::CopyState::Paused(owned) => {
-            fs::rename(&destination, &renamed).expect("the paused output can be renamed");
-            fs::write(&destination, b"replacement").expect("its old name can be reused");
-            let deletion = owned
-                .reopen(Access::Delete)
-                .expect("open the retained output for deletion");
-            crate::delete::Disposition::default()
-                .delete_entry(&deletion)
-                .expect("delete the owned output");
-            drop((deletion, owned));
-            assert!(!renamed.exists());
-            assert_eq!(
-                fs::read(destination).expect("the replacement survives"),
-                b"replacement"
-            );
-        }
-        gozler_winfs::CopyState::Complete => {
-            assert_eq!(
-                fs::read(destination).expect("the finished copy"),
-                fs::read(source).expect("the source")
-            );
-        }
-    }
-}
-
-#[test]
-fn native_pause_preserves_output_and_resumes_a_paused_file() {
-    let scratch = Scratch::new("native-pause");
-    let source = scratch.write("source.bin", &vec![7; STOPPABLE]);
-    let destination = scratch.path("copied.bin");
-    let from = verbatim(&source.as_os_str().encode_wide().collect::<Vec<_>>());
-    let to = verbatim(&destination.as_os_str().encode_wide().collect::<Vec<_>>());
-    let mut options = gozler_winfs::CopyOptions {
-        source: gozler_winfs::CopySource::File,
-        unbuffered: false,
-        sparse: false,
-        unreserved: false,
-        io_desired_size: None,
-        overwrite: false,
-        resume: false,
-        mark: UNFINISHED,
-    };
-    let mut paused_at = 0;
-    let result = gozler_winfs::copy_file(&from, &to, options, &mut |bytes| {
-        paused_at = bytes;
-        gozler_winfs::CopyAction::Pause
-    });
-    assert!(paused_at > 0 && paused_at <= STOPPABLE as u64);
-    assert!(destination.exists());
-    if let gozler_winfs::CopyState::Paused(destination) =
-        result.expect("the native copy pauses or completes")
-    {
-        drop(destination);
-        options.resume = true;
-        gozler_winfs::copy_file(&from, &to, options, &mut |_| {
-            gozler_winfs::CopyAction::Continue
-        })
-        .expect("the native copy resumes its existing output");
-    }
-    assert_eq!(
-        fs::read(destination).expect("the copy"),
-        fs::read(source).expect("the source")
+    // Another program can take the name during the pause. The cancel deletes
+    // the copy where it is now, and not the file of that program.
+    let [(_, windows), _] = stoppable_plans();
+    let out = scratch.path("out-taken");
+    fs::create_dir(&out).expect("a destination");
+    let (copy, renamed) = (out.join("big.bin"), out.join("renamed.bin"));
+    let fixture = Fixture::default();
+    let (copied, taken) = pause_at_first_report(
+        &fixture.progress,
+        |pause| {
+            let copying = Copying {
+                pause,
+                ..fixture.copying(windows, first_run(None))
+            };
+            copy_with(std::slice::from_ref(&source), &out, &copying)
+        },
+        |pause| {
+            let taken = fs::rename(&copy, &renamed).and_then(|()| fs::write(&copy, b"theirs"));
+            fixture.cancel.store(true, Ordering::Relaxed);
+            pause.wake();
+            taken
+        },
     );
+    taken.expect("another file takes the name");
+    assert_eq!(copied.listed, []);
+    assert!(!renamed.exists(), "the paused copy stays");
+    assert_eq!(fs::read(&copy).expect("their file"), b"theirs");
 }
 
 /// A paused delete holds between entries. Cancelled while paused, it leaves
@@ -3677,11 +3730,10 @@ fn modified(path: &Path) -> SystemTime {
         .expect("a time")
 }
 
-/// Writes `request` to the saved file as a crash leaves it, with the time
-/// its first run started.
 /// No write of the saved file waits for the disk, so a power cut just after
-/// one can leave the file without its bytes. Without the file from the write
-/// before, Continue would then be offered for nothing.
+/// one can leave the file without its bytes, and a crash inside a write can
+/// leave no file. Without the file from the write before, Continue would then
+/// be offered for nothing.
 #[test]
 fn a_saved_file_without_its_bytes_gives_way_to_the_one_before() {
     let scratch = Scratch::new("saved-before");
@@ -3701,8 +3753,12 @@ fn a_saved_file_without_its_bytes_gives_way_to_the_one_before() {
     assert_eq!(interrupted(), 0);
     fs::write(scratch.saved(), [0u8; 64]).expect("the file without its bytes");
     assert_eq!(interrupted(), 1);
+    fs::remove_file(scratch.saved()).expect("no file");
+    assert_eq!(interrupted(), 1);
 }
 
+/// Writes `request` to the saved file as a crash leaves it, with the time
+/// its first run started.
 fn save(scratch: &Scratch, request: &Request, choice: Option<Policy>, started: i64) {
     let request = with_policy(request.clone(), choice);
     let saved = Saved::new(&request, started, &small_blocks()).expect("saved");
@@ -4686,6 +4742,70 @@ fn a_move_on_one_volume_renames_and_merges() {
     assert!(folder.join("clash.txt").exists() && !folder.join("only.txt").exists());
 }
 
+/// A rename that replaces a selected entry before its turn loses it, and the
+/// result says that the move is complete.
+#[test]
+fn a_merging_move_replaces_no_selected_entry() {
+    let scratch = Scratch::new("move-merges");
+    fs::create_dir(scratch.path("two")).expect("the linked folder");
+    junction(&scratch.path("link"), &scratch.path("two"));
+    // Two files, the selected entries, the destination, the entry that stays,
+    // and where the files are then.
+    let cases = [
+        (
+            [r"one\app\app\x.txt", r"one\app\app\app\x.txt"],
+            &[r"one\app\app"][..],
+            "one",
+            r"one\app\app\app",
+            [r"one\app\x.txt", r"one\app\app\app\x.txt"],
+        ),
+        (
+            [r"two\app\app\x.txt", r"two\app\app\app\x.txt"],
+            &[r"two\app\app"][..],
+            "link",
+            r"two\app\app\app",
+            [r"two\app\x.txt", r"two\app\app\app\x.txt"],
+        ),
+        (
+            [r"three\a\b\a\x.txt", r"three\a\b\a\b\a\x.txt"],
+            &[r"three\a\b\a"][..],
+            "three",
+            r"three\a\b\a\b\a",
+            [r"three\a\x.txt", r"three\a\b\a\b\a\x.txt"],
+        ),
+        (
+            [r"four\x\a.txt", r"four\out\x\a.txt"],
+            &[r"four\x", r"four\out\x\a.txt"][..],
+            r"four\out",
+            r"four\x\a.txt",
+            [r"four\x\a.txt", r"four\out\a.txt"],
+        ),
+    ];
+    let watched = Watched::new(&scratch.saved());
+    for (files, selected, destination, stays, places) in cases {
+        for file in files {
+            scratch.write(file, file.as_bytes());
+        }
+        let outcome = watched.run(
+            Request::Move {
+                policy: Policy::Replace,
+                sources: selected.iter().map(|path| scratch.path(path)).collect(),
+                destination: Destination::Folder(scratch.path(destination)),
+                left_out: Vec::new(),
+            },
+            None,
+        );
+        assert_eq!(
+            rows(&outcome.listed),
+            [failed(&scratch.path(stays), ERROR_ALREADY_EXISTS)]
+        );
+        for (file, place) in files.iter().zip(places) {
+            let text = fs::read(scratch.path(place)).expect(place);
+            assert_eq!(text, file.as_bytes(), "{place}");
+        }
+    }
+}
+
 /// A crash leaves its operation in the saved file, and so does a queue
 /// dropped while an operation runs, as at Exit: each is offered as
 /// interrupted at the next start. An operation the person cancelled is
@@ -4805,8 +4925,8 @@ fn policy_is_captured_before_delayed_source_intake() {
     assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"keep this");
 }
 
-/// Recovery must be saved before the first mutation; a failed write cannot
-/// silently start a transfer which Exit would have no way to continue.
+/// Without the saved file a copy still runs. Only a batch rename needs it, for
+/// its temporary names.
 #[test]
 fn an_unwritable_recovery_file_stops_only_a_batch_rename() {
     let scratch = Scratch::new("recovery-write");

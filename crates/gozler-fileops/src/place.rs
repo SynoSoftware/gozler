@@ -18,7 +18,8 @@ use gozler_winfs::{
 use crate::conflicts::{Policy, time_there};
 use crate::copy::is_folder_path;
 use crate::delete::{Disposition, remove};
-use crate::listing::{is_folder, join, read_names, read_names_with};
+use crate::identity::join;
+use crate::listing::{is_folder, read_names, read_names_with};
 use crate::names::{Found, Holder, Kind, Names, fold};
 use crate::operation::{Initialization, Left, Pause, Skipped};
 use crate::receive::{left, plain};

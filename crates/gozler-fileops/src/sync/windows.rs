@@ -18,9 +18,9 @@ use super::{Comparison, ComparisonEntry, SyncAction};
 use crate::conflicts::time_there;
 use crate::delete::{Disposition, remove};
 use crate::fit::{Claim, signed};
-use crate::identity::{Identity, PathTrie};
+use crate::identity::{BACKSLASH, Identity, PathTrie, folder_of, join, name_of};
 use crate::io_threads::IoThreads;
-use crate::listing::{self, BACKSLASH, LISTING_WORDS, Listings, folder_of, join, name_of};
+use crate::listing::{self, LISTING_WORDS, Listings};
 use crate::location::Location;
 use crate::names::fold;
 use crate::operation::{self, Destination, End, Listed, Pause, Reason, Refusal, Request, Total};
@@ -34,12 +34,11 @@ use crate::tree::same_entry;
 use crate::volumes::{VolumeClass, read_volume};
 use crate::waits::{Paths, Plan};
 use crate::win32::{
-    ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_OPERATION_ABORTED,
+    ERROR_ALREADY_EXISTS, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_OPERATION_ABORTED,
     ERROR_REPARSE_POINT_ENCOUNTERED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, is_gone, is_name_surrogate,
 };
 
-const ERROR_DIRECTORY: u32 = 267;
 const ERROR_FILE_INVALID: u32 = 1006;
 
 pub(crate) struct Roots {
@@ -942,7 +941,7 @@ impl Roots {
         nodes: &[Node],
         proceed: &impl Fn() -> Result<(), u32>,
     ) -> Result<HashMap<Identity, Total>, u32> {
-        let mut totals = HashMap::<Identity, Total>::new();
+        let mut totals = HashMap::<&[u16], Total>::new();
         for node in nodes {
             proceed()?;
             let name = node
@@ -950,11 +949,13 @@ impl Roots {
                 .split(|&c| c == BACKSLASH)
                 .next()
                 .expect("a relative path has a name");
-            let total = totals.entry(self.source.resolved.child(name)).or_default();
+            let total = totals.entry(name).or_default();
             total.items += 1;
             total.bytes += node.size;
         }
-        Ok(totals)
+        Ok((totals.into_iter())
+            .map(|(name, total)| (self.source.resolved.child(name), total))
+            .collect())
     }
 }
 

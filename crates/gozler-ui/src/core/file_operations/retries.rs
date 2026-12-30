@@ -227,14 +227,14 @@ fn key(path: &Path) -> Vec<u16> {
 }
 
 #[cfg(windows)]
-fn units(path: &Path) -> Vec<u16> {
+pub(crate) fn units(path: &Path) -> Vec<u16> {
     std::os::windows::ffi::OsStrExt::encode_wide(path.as_os_str()).collect()
 }
 
 /// As on Windows, for CI's compile check, the only build of this crate
 /// elsewhere.
 #[cfg(not(windows))]
-fn units(path: &Path) -> Vec<u16> {
+pub(crate) fn units(path: &Path) -> Vec<u16> {
     path.to_string_lossy().encode_utf16().collect()
 }
 
@@ -259,7 +259,8 @@ pub(super) fn doing(how: Retry) -> &'static str {
 /// The file or the number of items that `retry` was given.
 pub(super) fn subject(words: &Words, retry: &Retrying) -> String {
     entries(
-        words,
+        words.strings,
+        words.numbers,
         retry.files.len(),
         retry.files.first().map(|one| &*one.path),
     )
@@ -352,6 +353,10 @@ impl Tried {
 /// words of their own.
 const NEVER: &str = "operations_page.try_never";
 
+/// Says that Retry takes none of a delete's files, as [`is_unknown`] says
+/// why.
+const UNKNOWN: &str = "operations_page.try_unknown";
+
 /// Whether `entry` failed in a delete and Retry does not take it, because it
 /// could not tell it from another item that got its name.
 pub(super) fn is_unknown(request: &Request, entry: &Listed) -> bool {
@@ -364,7 +369,7 @@ pub(super) fn is_unknown(request: &Request, entry: &Listed) -> bool {
 fn refusal(request: &Request, entry: &Listed) -> &'static str {
     match failed::Cause::of(request, entry.reason) {
         _ if request.can_retry(entry, Retry::Replace) => "operations_page.try_kept",
-        _ if is_unknown(request, entry) => "operations_page.try_unknown",
+        _ if is_unknown(request, entry) => UNKNOWN,
         failed::Cause::Another => "operations_page.try_another",
         failed::Cause::TooLarge => "operations_page.try_too_large",
         failed::Cause::Link => "operations_page.try_link",
@@ -594,7 +599,7 @@ impl Tries {
     /// it takes some, or will.
     pub(super) fn never(&self) -> Option<&'static str> {
         (self.can(Retry::Again) == 0 && self.later == 0).then(|| match self.refusal {
-            Some("operations_page.try_unknown") => "operations_page.unknown_tip",
+            Some(UNKNOWN) => "operations_page.unknown_tip",
             why => why.unwrap_or(NEVER),
         })
     }
@@ -881,7 +886,7 @@ impl Retrial {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use gozler_fileops::Policy;
+    use gozler_fileops::{Policy, Shortfalls};
 
     /// The Retry of the files at `paths`, which were in use.
     pub(crate) fn in_use(paths: &[PathBuf]) -> Arc<Retrial> {

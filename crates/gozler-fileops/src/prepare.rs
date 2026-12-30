@@ -21,9 +21,8 @@ use crate::at_once::Drives;
 use crate::conflicts::{Before, Policy, Rule};
 use crate::copy::{Source, TargetVolume};
 use crate::fit::{Arrival, Claim, NoFit, Space, fit};
-use crate::identity::Identity;
+use crate::identity::{BACKSLASH, Identity, join, name_of};
 use crate::io_threads::IoThreads;
-use crate::listing::{BACKSLASH, join, name_of};
 use crate::location::Location;
 use crate::names::fold;
 use crate::operation::{
@@ -754,11 +753,11 @@ pub(crate) fn synchronize(
         destination: target.clone(),
         mirror: *mirror,
     };
-    let copy = copy_into(source, &target);
     // Both only read, so on a share neither waits for the other's round trips.
     let (compared, copy) = gozler_winfs::threads::scope(|scope| {
         let copy = scope.spawn(|| {
             let _entered = io.enter();
+            let copy = copy_into(&behind_link(source), &behind_link(&target));
             prepare(&copy, preparing)
         });
         let compared = prepare(&resolved, preparing);
@@ -784,6 +783,17 @@ pub(crate) fn synchronize(
         resolved: Some(resolved),
         ..ready?
     })
+}
+
+/// The folder that the root `path` of a synchronization leads to when it is a
+/// link. The comparison enters such a root, and a copy takes a link that it is
+/// given as the entry itself.
+fn behind_link(path: &Path) -> PathBuf {
+    let folder = (path.is_symlink().then(|| std::fs::canonicalize(path))).and_then(Result::ok);
+    match folder {
+        Some(folder) => plain(&folder.as_os_str().encode_wide().collect::<Vec<_>>()),
+        None => path.to_owned(),
+    }
 }
 
 /// The copy that synchronizes `source` with `destination`, which is there. A

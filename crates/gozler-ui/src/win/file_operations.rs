@@ -6,6 +6,7 @@
 use super::controls::{ProgressBar, child, send};
 use super::gdi::TextMeter;
 use super::notify::Notification;
+pub(crate) use super::wake::QUEUE_CHANGED;
 use super::{Hwnd, place_children};
 use crate::core::file_operations::{Gap, Taskbar};
 use crate::core::layout::{Px, Rect};
@@ -22,10 +23,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_NO, LoadCursorW, SetCursor, WINDOW_EX_STYLE, WS_TABSTOP,
 };
 use windows::core::w;
-
-/// The message the file operations' queue posts to the main window after
-/// an operation's state changed.
-pub(crate) const QUEUE_CHANGED: u32 = super::wake::WAKE + 5;
 
 /// One line of a path that loses its middle when it is too long
 /// (`SS_PATHELLIPSIS`), so its drive and its last part stay. It notifies its

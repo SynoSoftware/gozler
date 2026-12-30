@@ -26,8 +26,9 @@ use gozler_winfs::{Access, Reparse, WinError, open_entry};
 
 use super::{Disposition, Stayed, remove, remove_once};
 use crate::again::Branch;
+use crate::identity::{join, name_of};
 use crate::io_threads::IoThreads;
-use crate::listing::{FILES_PER_ITEM, LISTING_WORDS, file_size, is_folder, join, list, name_of};
+use crate::listing::{FILES_PER_ITEM, LISTING_WORDS, file_size, is_folder, list};
 use crate::names::fold;
 use crate::operation::{Listed, Pause, Progress, Reason};
 use crate::pool::{Lane, Pool};

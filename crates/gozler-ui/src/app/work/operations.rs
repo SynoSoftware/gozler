@@ -1,29 +1,24 @@
-//! Operation follower calculations, report preparation and command paths.
+//! Operation follower calculations and command paths.
 
 use crate::app::main_window::TransferStart;
 use crate::core::fetch::List;
 use crate::core::multi_rename::{self, Known, Row};
 use crate::core::open::Entries;
-use crate::core::operations::{Followed, Following, PreparedFailure, Reporting};
+use crate::core::operations::{Followed, Following};
 use crate::core::panel::{CommandPlace, Side};
 use crate::core::work::{Id, Replacement, Retirement, Waiting};
+use crate::win::code_text;
 use crate::win::wake::OpenWaker;
 use crate::win::work::Task;
 use gozler_client::CancelToken;
 use gozler_core::proto::ResultItem;
 use std::ffi::OsString;
-use std::io;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::Instant;
 
 struct Follow {
     input: Following,
-    numbers: crate::win::locale::WindowsNumbers,
-}
-
-struct Report {
-    input: Reporting,
     numbers: crate::win::locale::WindowsNumbers,
 }
 
@@ -133,13 +128,8 @@ pub(in crate::app) struct PreparedPaths {
 
 pub(in crate::app) struct Work {
     following: Task<Follow, Followed>,
-    reporting: Task<Report, PreparedFailure>,
     paths: Vec<(PathPurpose, Task<PreparingPaths, PreparedPaths>)>,
     retired: Retirement,
-}
-
-fn windows_text(code: u32) -> String {
-    crate::win::error_text(&io::Error::from_raw_os_error(code as i32))
 }
 
 impl Work {
@@ -149,13 +139,7 @@ impl Work {
                 waker.clone(),
                 Replacement::Finish,
                 |follow: &Follow| follow.input.items(),
-                |follow, _| follow.input.run(&follow.numbers, &windows_text),
-            ),
-            reporting: Task::pass(
-                waker.clone(),
-                Replacement::Finish,
-                |report: &Report| report.input.items(),
-                |report, _| report.input.run(&report.numbers, &windows_text),
+                |follow, _| follow.input.run(&follow.numbers, &code_text),
             ),
             paths: List::ALL
                 .into_iter()
@@ -198,31 +182,6 @@ impl Work {
     pub(in crate::app) fn take_followed(&mut self) -> Option<Followed> {
         let answer = self.following.take().map(|(_, answer)| answer);
         let retired = self.following.take_retired();
-        self.retired.append(retired);
-        answer
-    }
-
-    pub(in crate::app) fn prepare_report(
-        &mut self,
-        input: Reporting,
-        numbers: crate::win::locale::WindowsNumbers,
-    ) {
-        assert!(
-            !self.reporting.is_running(),
-            "the modal queue prepares one report at a time"
-        );
-        self.reporting.replace(Report { input, numbers });
-        let retired = self.reporting.take_retired();
-        self.retired.append(retired);
-    }
-
-    pub(in crate::app) fn preparing_report(&self) -> bool {
-        self.reporting.is_running()
-    }
-
-    pub(in crate::app) fn take_report(&mut self) -> Option<PreparedFailure> {
-        let answer = self.reporting.take().map(|(_, answer)| answer);
-        let retired = self.reporting.take_retired();
         self.retired.append(retired);
         answer
     }
@@ -282,7 +241,6 @@ impl Work {
 
     pub(super) fn tick(&mut self, now: Instant) -> bool {
         let mut active = self.following.tick(now).is_some();
-        active |= self.reporting.tick(now).is_some();
         for (_, task) in &mut self.paths {
             active |= task.tick(now).is_some();
         }
@@ -291,7 +249,6 @@ impl Work {
 
     pub(super) fn take_retired(&mut self) -> Retirement {
         self.retired.append(self.following.take_retired());
-        self.retired.append(self.reporting.take_retired());
         for (_, task) in &mut self.paths {
             self.retired.append(task.take_retired());
         }
@@ -300,9 +257,7 @@ impl Work {
 
     pub(super) fn close(&mut self) -> Retirement {
         self.following.cancel();
-        self.reporting.cancel();
         self.retired.append(self.following.close_delivery());
-        self.retired.append(self.reporting.close_delivery());
         for (_, task) in &mut self.paths {
             task.cancel();
             self.retired.append(task.close_delivery());
@@ -321,7 +276,7 @@ fn prepare_paths(input: PreparingPaths, cancel: &CancelToken) -> PreparedPaths {
                 let (folder, names) = panel.listing();
                 Some(Known::new(folder, names))
             }
-            Entries::Ready(_) | Entries::Results(_) => None,
+            Entries::Ready(_) | Entries::Results(_) | Entries::Failed(..) => None,
         };
         let entries = (input.entries.dragged().into_iter())
             .take_while(|_| !cancel.is_cancelled())

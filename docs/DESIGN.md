@@ -1904,7 +1904,7 @@ The View menu shows only the other mode: Commander (`Alt+F12`) in Search, and Se
    | a path ending in `\`, or any path while several entries are selected | a folder; it is created, with its missing parents, when it does not exist, as Total Commander does |
    | any other path while one entry is selected | the entry's new full path: it is copied or moved under that name. `F6` with a new name in the same folder renames, as Norton Commander's RenMov does, and the focus and the selection go with the renamed entry, also to a name that Replace takes from an entry already there. A name that differs only in case renames the entry in place |
    | a relative path | joined to the active panel's folder, so `report-old.pdf` copies the file beside itself |
-   | a path that Windows refuses when the operation runs | the operation's failure dialog gives Windows' reason (see "File operations") |
+   | a path that Windows refuses when the operation runs | the Failures tab of the File operations page lists the entry with Windows' reason (see "File operations") |
 
 3. **Then the operation goes on as every operation does,** with its accepted policy, on the File operations page (see "File operations").
 4. **The engine** takes a missing destination folder: prepare opens the nearest folder above it that exists, and takes from it the identity, the volume, the disks and the free space that it checks. The missing folders below it are new: they have no conflicts, and the run creates them before it writes into them. A second operation into the same new folder runs, and is not refused. For one entry copied to a full path, prepare checks conflicts under the new name, and the run writes the entry under that name; the saved operation records the new name, so Continue after a crash writes the same file, and a saved file without it, from an earlier version, loads as before. The missing-folder rule applies to every copy and move, so Search's Copy to folder… also creates a chosen folder that was deleted after it was chosen, as Total Commander does.
@@ -1916,7 +1916,7 @@ The dialog of Copy and Move says what it does before it does it.
 for the page, and the engine's `Queue::facts` gives the numbers.
 
 - **One question serves every choice.** The dialog asks the engine off the window's thread when it opens, and again for another destination, 0.2 seconds after the last key. A newer question cancels the older. Another rule or tick only adds up the same facts again. The old lines stay until the new ones are there, or until 0.3 seconds have passed (`core::work::BUSY`); then they say "Counting…".
-- **Replaces** counts the files at the destination that go, and for a copy those that the rule leaves there: "82 older files, 6 newer stay". A newer file that goes puts a warning icon before the line. For a move, **Not moved** counts the files that stay at the source.
+- **Replaces** counts the files at the destination that go, and for a copy those that the rule leaves there: "82 older files, 6 newer stay, 2 of another size stay". Replace older files does not name the files of the same date and size, because they are the same. A newer file that goes puts a warning icon before the line. For a move, **Not moved** counts the files that stay at the source.
 - **Uses** is what the drive loses, not what is copied, with its share of the whole drive: "88.3 GB, 4% of D:". When it does not fit, it says how much is too much, after what the queue already takes. A move on one drive uses nothing.
 - **A number says how exact it is:** "Over 12,000 older files" is a lower bound, "Up to 1.8 GB" an upper one, and "Older files, number not known" shows when the index holds one of the drives not or not yet.
 - **An item that can't go is left out in the dialog's own list,** so no second question comes. The list shows for several items, with the size of each and what is at the destination. An item that is too large for the drive, or for which no room is left, has no check box; a warning icon and the reason stand in its row, so there is nothing to press that would do nothing. It goes again once another rule, folder or tick makes room, unless the person unticked it (`Ticks`). The operation lists it on the Failures tab with that reason; what the person unticked is not sent.
@@ -2279,12 +2279,12 @@ its own scheduler and process-exit lifetime.
 - **The status bar shows one transfer summary.** Its progress covers all accepted work in the current queue, retaining finished contributions until a new queue starts. While a location does not answer, the bar follows the queue from left to right: what was done, the skipped transfers' piece in yellow, what is done after it in green, and the rest empty (`Batch::gap`). The yellow piece is as long as the work it stands for, but at least 5% of the bar, and it has that length when the size is not known, because no folder is read to find it. When nothing else can run, all that is left is yellow. The percent counts only finished work, the tooltip names the location, and a transfer that goes on keeps its place, so the bar does not jump. The yellow piece is a second native bar over the first (`GapBar`). The bar is up to 220 px wide at 96 DPI, and gives way to the percent and the rates down to 64 px. Unknown or mixed totals remain indeterminate. **It names what really moves:** a transfer that is paused, or that waits for a location that does not answer, comes first only when nothing moves, and then it shows no speed and no time left. A transfer that starts keeps the summary of the transfers that ended before it, or none, until it has run 0.3 seconds (`core::work::BUSY`), and its Pause and Cancel show from 3 seconds (`core::work::SLOW`), so a fast copy shows only its result; Cancel all and the page cancel it meanwhile. The summary is plain status and has no buttons: native static controls and a progress bar show the operation's icon (`Glyph::CopyTo` for a Copy, because the clipboard icon `Glyph::Copy` reads as copying to the clipboard), the activity with its name, "Copying Music and 2 more", the bar, the percent, the time left and the byte and file rates, and their widths follow "Held width" below. The activity is a link. A click on the summary opens the File operations page; a right click opens the context menu of what the displayed transfer can do (`core::file_operations::menu_nodes`): Pause or Resume and Cancel, which appear from 3 seconds on as above, and Report, which opens the page, once only files that were left alone remain. Those actions act on the displayed operation id. The summary's controls and its progress bar let the mouse through (`HTTRANSPARENT`), so the status bar sends the click (`NM_CLICK`, `NM_DBLCLK`, `NM_RCLICK`) and the window tests the click's point against the summary's own place (`Transfer::entry`), which leaves the indexing entry beside it out. Completed work has no disabled Pause or Cancel placeholders. After the last transfer ended, the summary counts the files that a rule or a move left alone, such as "Copy 156 kept", until they are cleared. Export, service fixes and Delete keep their separate status object beside it. Only the status engine separates those shared objects. File > Cancel targets its displayed operation. The taskbar combines running progress, and shows it once the status bar shows a running transfer or Delete, so a fast operation never shows it there either. It is yellow (`TBPF_PAUSED`) while everything left is paused or waits for a location that does not answer.
 - **The status bar warns of what is not done.** After the summary stand a yellow warning icon and two links, "34 items failed, 3 more so far · 1 operation interrupted". It says "item", because an entry can be a folder or a link. Before a warning is cut the rates go, the bar gets shorter and a long activity is cut down to 120 px at 96 DPI, with the whole text in the tooltip. Then the warnings take their short form, "37 failed · 1 interrupted". It counts the failed files of every ended operation, of a delete too and of the operations that an earlier start left, the files that running operations could not do so far, and the interrupted operations, so a copy that runs for hours tells of its failures at once. It stays until the files are done or cleared, whatever starts meanwhile. A click on the first opens Failures, and one on the second the queue. Clear stands after the first link, an icon button with Clear's icon, and a right click on a warning offers Show and, on the first, Clear. Clear there does what Clear on the list of operations does for the ended operations that the warning counts: it asks "Clear 204 items from the list?" with all that they still list, also the items that a rule left alone, and takes them off (`Step::Clear`), except what an unfinished retry has. It is off, and its tooltip says why, while only running operations have failures. They stand last, and their texts have a held width, so a count moves nothing beside it. `Page::warnings` words them from the counts that the page's tabs show too.
 - **When an operation ends,** panels refresh and taken entries are released, whether or not the person looked at its files. Successful and cancelled transfers disappear from the status bar; files that failed or were left alone remain there until they are cleared. Successful item counts exclude skipped or failed source entries; recovery and unfinished-output cleanup errors do not subtract successfully processed items. Reports hold shared immutable outcomes; Clear releases that report and its status contribution, and removes it from the engine, so it does not come back at the next start.
-- **A failure does not stop other possible work.** The page lists what an operation could not do (see "What the queue and its failed files say"), also after a refusal and a full disk. A failed delete is told as a failed copy is. A new folder that failed says so in a dialog only, because it is no operation of the page and the person waits for it in the panel. The list of that dialog starts in the order the entries failed; a click on Item sorts it by path, a click on Reason by reason, then by path, and a second click reverses the order. The pass that prepares the list works these orders out off the window's thread. Long paths have info tips with the full path and reason.
+- **A failure does not stop other possible work.** The page lists what an operation could not do (see "What the queue and its failed files say"), also after a refusal and a full disk. A failed delete is told as a failed copy is. A new folder that failed says so in one message box only, with the folder's name and Windows' reason, because it is no operation of the page and the person waits for it in the panel.
 - **Failed files are told once,** so the person learns of them without looking (`core::file_operations::unseen`, which `MainWindow::tell_failures` asks at each step of the queue, when the window comes to the front, and every 250 ms while something waits to be told):
   - Once nothing goes on by itself any more, the page opens on Failures with the operations that failed, and a page that is open turns to them. It does so once, not while a dialog, a menu, a drag or a rename is open, and only after two seconds without a key, a click or a movement of the mouse, because its lists would take keys that were meant for a panel. Until then the tab never changes by itself. A paused or edited transfer, or one that waits for a location that does not answer, does not hold it back.
   - While another program is in front, a Windows notification and a red taskbar button (`TBPF_ERROR`) say it instead, also when the page is open. A click on the notification opens that tab. What fails later replaces the notification with one that counts everything. Both go when the window comes to the front; without a click the page then opens by the rule above.
   - The notification needs an icon in the notification area. Without "Keep running in the notification area" the icon shows for the notification only, and goes when that closes or the window comes to the front (`app::work::tray`).
-  - Nothing is told of a new folder, which has its dialog, of files that a rule or a move left alone, after a Cancel, which the person chose, and of an operation that ended before this start.
+  - Nothing is told of a new folder, which has its message box, of files that a rule or a move left alone, after a Cancel, which the person chose, and of an operation that ended before this start.
 - **Exit while an operation runs** asks first; the question says how many operations run and offers to stop them and exit. Close, when Gozler keeps running in the notification area, only hides the window, and the operations go on.
 
 ### What the queue and its failed files say
@@ -2335,7 +2335,7 @@ its own scheduler and process-exit lifetime.
 - **Every button that is off says why in its tooltip.** Windows gives a disabled control no mouse, so the tooltip is of a place of the page behind it (`Controls::offs`).
 - **The row of buttons is one stop of the `Tab` key,** at the first that is on and never first at Cancel all, and the arrow keys go through it. The tabs are a stop only when there are several. A row's menu has Files at once for each drive of its operation, because only the mouse reaches the drive cards.
 - **A press does nothing while the one before it is not in the queue yet,** so a double-click asks once. When the search for the programs that hold the files is slow, the head says so in place of the result, because the page covers the status bar.
-- **An operation's row shows its retry,** "Retrying 38%", and so do the head and the status bar, which name what the retry has, "Retrying report.txt" or "Retrying 3 items", and not the whole copy. Pause, Resume, Cancel, Continue and Dismiss act on the retries of the row, and Clear on the files that no unfinished retry has. When the retry ends, the row, the head and the footer say what it came to, "191 done, 13 failed again", and after a Cancel also how many were not tried. Several retries of one press count together. That stays until the next retry starts or the page opens again, because beside the files of a later copy it would read as the result of that copy. Its failures are told as those of an operation are.
+- **An operation's row shows its retry,** "Retrying 38%", and so do the head and the status bar, which name what the retry has, "Retrying report.txt" or "Retrying 3 items", and not the whole copy. Pause, Resume, Cancel, Continue and Dismiss act on the retries of the row, and Clear on the files that no unfinished retry has. When the retry ends, the row and the footer say what it came to, "191 done, 13 failed again", and after a Cancel also how many were not tried. Several retries of one press count together. That stays until the next retry starts or the page opens again, because beside the files of a later copy it would read as the result of that copy. Its failures are told as those of an operation are.
 
 ### The drive cards
 
@@ -2447,6 +2447,10 @@ Destination are explicit folder roots. Commander mode fills them from its actual
 folder panels, from active to other; Search selections never stand in for a
 folder tree. Changes go one way, from Source to Destination. Delete extra
 files (Mirror) starts unchecked. Browse uses the standard Windows folder picker.
+A folder that the dialog opened with or that Browse gave is used as it is,
+because a real folder's name can end in a dot. Any other text follows "Names the
+person types", and a relative path is in the active panel's folder; a name that
+Windows refuses shows its reason below the list, and nothing is compared.
 
 Compare reads both complete trees under device admission. It reads them at the
 same time, each on a thread of its own, and one after the other only when both
@@ -2505,14 +2509,17 @@ are disabled only once the commit has run 3 seconds (`core::work::SLOW`), so
 a quick one never dims them.
 
 Synchronization uses Update changed files and includes empty folders. A link
-is compared, copied and deleted as a link and never entered. On a FAT or exFAT
+is compared, copied and deleted as a link and never entered. Only a chosen
+folder that is itself a link is entered, by the comparison and by the copy
+(`prepare::behind_link`). On a FAT or exFAT
 destination a file of the same size is unchanged when its time is the source's
 as the drive rounds it (`conflicts::time_there`, which every copy and move uses
 too), and with a FAT or FAT32 drive at one end also when it is exactly one
-hour apart; the comparison and the run use the same rule. A folder that Windows cannot list is shown as "No access" and listed as
-failed, and all others are synchronized. When it is at the source, Mirror
-deletes nothing at all: any extra can be what the folder holds now, under its
-old name. Folders that are hidden and system folders at once, such as
+hour apart; the comparison and the run use the same rule. A folder that Windows
+cannot list is shown as "No access", which the comparison's summary counts when
+there is one, and listed as failed, and all others are synchronized. When it is
+at the source, Mirror deletes nothing at all: any extra can be what the folder
+holds now, under its old name. Folders that are hidden and system folders at once, such as
 `System Volume Information`, are Windows' own and do not stop Mirror.
 
 A source folder that tells capitals apart, as Linux programs make it, can hold
@@ -2718,7 +2725,9 @@ requires that Gozler never does.
   location that it named while the run stood still. When one of them opens, the operation runs again as Continue does. Each is tried on a thread of its own, because one can hang while another is back. The run leaves aside the entries on a location that is still closed (`prepare::Aside`), and then waits for that one. When every root opens, the file itself failed and is listed. A
   synchronization
   compares again and waits for approval, because the approval to delete was for
-  the folders as they were.
+  the folders as they were. The operation keeps its place in the queue, and a
+  cancel before its next run lists what failed until then
+  (`queue::Earlier`).
 - **A drive that does not answer from the start waits in the same way.**
   Prepare reads the selected entries of each drive on a thread of its own
   (`receive::read_volumes`). When one drive is read and another has stood still
@@ -2733,7 +2742,7 @@ requires that Gozler never does.
 A crash, a power loss or a forced exit does not mean the person changed their mind, but the person must know what happened.
 
 - **The engine saves each running operation** before it changes a file. The window gives it the file `%LOCALAPPDATA%\Gozler\operations.json`, or the same name in the `--data-dir` folder.
-- **A power cut does not empty the saved file.** No write of it waits for the disk, because a flush would hold up the start and the end of every operation (owner decision of 2026-12-26). Each write instead keeps the file that it replaces as `operations.json.bak`, with one more rename. When `operations.json` is no JSON at the next start, the one before it is read. That one can name an operation that has ended since, which Continue finds done.
+- **A power cut does not empty the saved file.** No write of it waits for the disk, because a flush would hold up the start and the end of every operation (owner decision of 2026-12-26). Each write instead keeps the file that it replaces as `operations.json.bak`, with one more rename. When `operations.json` is missing or no JSON at the next start, the one before it is read. That one can name an operation that has ended since, which Continue finds done.
 - **At the next start,** saved transfers are available as Interrupted on the File operations page, with Continue and Dismiss; startup never opens the page automatically.
 - **The files that an operation did not finish survive Exit.** An operation that ended and still lists entries is loaded with them at the next start, and the status bar shows its report again until the person clears it. It does not count as one that just ended: no dialog opens, and no clipboard or drop source hears of it (`Operation::restored`).
 - **A copy or move to a new name is saved without `destination`,** under `named`, so v0.4.0, which knows no new name and needs `destination`, leaves it out instead of continuing it under the entry's old name, which Replace would overwrite.
@@ -3120,11 +3129,14 @@ failure, never a copy that nothing waited for or counted.
    else's file, never deleted (D13): the operation's choice applies (Keep
    both takes the next free number, Replace writes over it), and with Skip
    the file is listed as skipped. The default replaces only an older file.
-   While a copy runs for more than a second, the file has the last write time
-   1980-03-24 (`conflicts::UNFINISHED`), as robocopy's has, until the source's
-   time replaces it at the end. So any later copy knows a file that was not
-   finished, also when Continue never runs. The mark is one more operation, so a
-   shorter copy gets none (see "Few operations per file").
+   Until the source's time replaces it at the end, an unfinished file has the
+   last write time 1980-03-24 (`conflicts::UNFINISHED`), as robocopy's has. So
+   any later copy knows a file that was not finished, also when Continue never
+   runs. The Windows engine sets this mark when a copy has run for a second. The
+   mark is one more operation, so a shorter copy gets none (see "Few operations
+   per file"). The ring marks each file at once, because it first gives the file
+   its size rounded up to whole sectors, and without the mark Continue knows only
+   a cut file that has the source's size.
    Otherwise the error is a failure. A file of one of two selected entries with one name never
    replaces the other's copy (Conflicts).
 6. **Replace** clears the read-only, hidden and system attributes of the
@@ -3361,7 +3373,9 @@ attributes and the last write time.
   what it made.
 - **A server can refuse a step,** as a Windows server refuses such a write that
   is not a whole number of its disk's sectors. `CopyFile2` then copies that
-  file and the rest of the operation.
+  file, and when it can, also the rest of the operation. When it is refused too,
+  the folder refused the file and not the server, so the other files keep the
+  short copy.
 
 Rules that TinyTorrent2's `Payload.cpp` and the copiers learned:
 
@@ -3490,8 +3504,9 @@ All profiles, where the share profile does not say otherwise:
   `Zone.Identifier`. A compare that fails gives the file to the Windows
   engine. The compare is part of the copy: it shows the file and its
   progress, counts a beat for each block, and stops for Pause and Cancel
-  after a block. A Replace that is cancelled in it leaves the old file, which
-  nothing changed yet. Every unfinished file resumes on the ring, also one
+  after a block. Cancel also ends a read that the drive does not answer. A
+  Replace that is cancelled in it leaves the old file, which nothing changed
+  yet. Every unfinished file resumes on the ring, also one
   the Windows engine wrote, except the files the ring hands to the Windows
   engine (below), which `CopyFile2` copies again from the start, because it
   cannot start inside a file; for a network end that costs no time, as the
@@ -3579,10 +3594,13 @@ saved before 2026-12-24, when the person could still choose them.
   into folders that merge: a folder of that name at the destination makes
   the move enter both, rename each child into the existing folder, merge
   child folders the same way, and delete each emptied source folder.
-  A folder that merges into the folder that holds it, as `C:\app\app` moved
-  to `C:\` does, has itself at the place of its child of the same name. That
-  child stays, listed, and the folder with it: merged into the folder, its
-  files would meet those that have not moved yet (`moves::Run::merge`).
+  A selected entry that has not moved yet can stand at the place of another,
+  at any depth: `C:\app\app` moved to `C:\` merges into the folder that
+  holds it, and has itself at the place of its child `app`. Nothing replaces
+  such an entry and nothing merges into it, because its files would be lost
+  or would meet those that have not moved yet. The entry that wanted the
+  place stays, listed, and so do the folders that hold it
+  (`moves::Run::is_unmoved`).
   Prepare counts each merge as it does for a copy (D5). A share can hold
   folders of more than one drive, which its path does not show. Windows then
   refuses the rename (`ERROR_NOT_SAME_DEVICE`), the entry is listed, and Retry
@@ -3694,19 +3712,21 @@ after recovery checks for completed and unfinished outputs.
 | --- | --- | --- |
 | Copy | Cancel or a failure | the files copied so far and the folders made; the files in progress are deleted. A Continue that is cancelled before it reaches an unfinished file leaves that file |
 | Copy | Exit, power loss or a crash | the files copied so far and the folders made, and the files in progress, unfinished at their final names or, for a large Replace, at `name.gozler-part` beside the old file, until Continue resumes them; Dismiss leaves them, and the Interrupted row says so. At Exit the queue's `close()` cancels the run without stopping `CopyFile2`, which deletes its file when stopped, so a Windows-engine file keeps growing until the process ends |
+| Copy | A drive or share that went away | the files copied so far and the folders made, and the files that the ring was copying, unfinished as after Exit, which the next run resumes. `CopyFile2` deletes the file that it was copying when it still reaches the destination, except one whose copy was paused and cannot go on |
 | Move on one volume | anything | each entry in one place: a rename is complete or did not happen |
 | Move across volumes | Cancel or a failure | each file in one place: moved, or still at its source |
 | Move across volumes | Exit, power loss or a crash | each file in one place, except the file in progress, which is whole at its source and unfinished at the destination, and the files whose source delete had not run, which are at both: at most the 64 that wait and one for each thread that deletes |
 | Delete | anything | the entries not yet deleted |
 
-An unfinished file has the time 1980-03-24 when its copy ran for more than a
-second, and otherwise the time it was last written, because both engines set the
-source's time last. So a copy that compares size and date, Gozler's or
-robocopy's, never takes it for complete. The mark also counts when it is one
-hour off (`conflicts::is_mark`), as a FAT drive shows it after a daylight
-saving change. One without the mark that no Continue
-finishes can stay as a newer file under Update newer. A Replace of a file below
-32 MiB that stops has already deleted or cut the file it replaces (Copy, step 6).
+An unfinished file has the time 1980-03-24 when the ring copied it, or when the
+Windows engine's copy ran for more than a second or was paused. Otherwise it has
+the time it was last written, because both engines set the source's time last. So
+a copy that compares size and date, Gozler's or robocopy's, never takes it for
+complete. The mark also counts when it is one hour off (`conflicts::is_mark`),
+as a FAT drive shows it after a daylight saving change. One without the mark
+that no Continue finishes can stay as a newer file under Update newer. A Replace
+of a file below 32 MiB that stops has already deleted or cut the file it
+replaces (Copy, step 6).
 
 ### The interface
 
@@ -3851,8 +3871,8 @@ Resume requests fresh admission. Cancelled work cleans up at once, without
 fresh admission. Never-started work needs no worker.
 The ring pauses between blocks; CopyFile2 pauses through its native return;
 other workers pause between entries. Shared destination initialization
-publishes before releasing its initializer's grant; waiting consumers are
-idle and reacquire their gate before returning.
+publishes before releasing its initializer's grant, so it does not pause;
+waiting consumers are idle and reacquire their gate before returning.
 
 **The current file** is the file the operation most recently started, with
 its destination, its bytes copied and its size; for a delete, the entry
@@ -4039,7 +4059,8 @@ every doubt a file stays on it.
   to that moment (`Before::unfinished`), so the next retry finishes a file
   written in it instead of keeping it as the person's newer one. A file that
   Continue was to resume but could not, such as one whose source is locked,
-  is listed with the time from the first start to then, for the same reason.
+  is listed with the time from the first start to then, for the same reason, and
+  so is every row of a Continue that the destination refused.
   Dismiss doesn't delete the file, because it can be the person's, and the
   drive can be gone.
 
@@ -4147,8 +4168,8 @@ commitment before further changes. Copy/Move retain the recovery rules below.
   its old meaning, as `AGENTS.md` asks of the wire.
 
 **Rename and new folder** retain their existing engine calls. Same-volume
-moves and standalone rename require admission; standalone rename refuses an
-unreadable source identity. Ordinary Delete and New folder bypass admission.
+moves, standalone rename, ordinary Delete and New folder bypass admission;
+standalone rename refuses an unreadable source identity.
 Rename uses MoveFileExW without replacement and New folder uses
 CreateDirectoryW, so an existing name is refused.
 

@@ -50,7 +50,7 @@ impl MainWindow {
             model.failure_notification(&Words {
                 strings: model.strings(),
                 numbers: &*numbers,
-                windows: &|code| win::error_text(&std::io::Error::from_raw_os_error(code as i32)),
+                windows: &win::code_text,
             })
         };
         if let Some(tray) = &mut self.created().work.borrow_mut().tray {

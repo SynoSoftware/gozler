@@ -1,4 +1,6 @@
-//! One preview, one effect pass and serialized accepted source calls.
+//! One preview, one effect pass, and a free reader for each accepted source
+//! call. A source can extract its files inside the call or hang there, while
+//! the source of the next drop stays frozen until its own setup is answered.
 
 use crate::core::drop_target::{Dragged, DropEffect, DropKeys, DropMenu, SourceEffects};
 use crate::core::work::{INLINE_ITEMS, Id, Replacement, Retirement, Waiting};
@@ -41,11 +43,12 @@ pub(crate) enum Answer {
     Read(OperationId, Vec<PathBuf>),
 }
 
+type Reader = Task<Call, Answer>;
+
 pub(in crate::app) struct Work {
     preview: Task<DropData, Arc<Dragged>>,
     effect: Task<Evaluation, Evaluated>,
-    calls: Task<Call, Answer>,
-    pending: LinkedList<Call>,
+    readers: Vec<Reader>,
     finishing: Task<LinkedList<Completion>, ()>,
     completion: CompletionSender,
     completions: Receiver<Completion>,
@@ -78,17 +81,8 @@ impl Work {
                 },
             )
             .background(),
-            calls: Task::new(waker.clone(), Replacement::Finish, call),
-            pending: LinkedList::new(),
-            finishing: Task::new(
-                waker.clone(),
-                Replacement::Finish,
-                |completions: LinkedList<Completion>, worker, _| {
-                    for completion in completions {
-                        completion.run(worker);
-                    }
-                },
-            ),
+            readers: Vec::new(),
+            finishing: finisher(waker.clone()),
             completion,
             completions,
             waker,
@@ -140,7 +134,7 @@ impl Work {
     }
 
     pub(in crate::app) fn setup(&mut self, id: OperationId, data: DropData, effect: DropEffect) {
-        self.pending.push_back(Call::Setup(
+        self.start(Call::Setup(
             id,
             Setup {
                 data,
@@ -148,29 +142,30 @@ impl Work {
                 completion: self.completion.clone(),
             },
         ));
-        self.start();
     }
 
+    /// Call only after the operation's setup answered, because the two run
+    /// on different readers.
     pub(in crate::app) fn read(&mut self, id: OperationId, data: DropData) {
-        self.pending.push_back(Call::Read(id, data));
-        self.start();
+        self.start(Call::Read(id, data));
     }
 
-    fn start(&mut self) {
-        if !self.calls.is_running()
-            && let Some(call) = self.pending.pop_front()
-        {
-            self.calls.submit(call, |_, _| {
-                unreachable!("accepted calls wait in their FIFO")
-            });
-        }
+    fn start(&mut self, input: Call) {
+        let free = self.readers.iter().position(|reader| !reader.is_running());
+        let at = free.unwrap_or_else(|| {
+            self.readers
+                .push(Task::new(self.waker.clone(), Replacement::Finish, call));
+            self.readers.len() - 1
+        });
+        self.readers[at].submit(input, |_, _| unreachable!("the reader is free"));
     }
 
+    /// One answer; several can have arrived.
     pub(in crate::app) fn take(&mut self) -> Option<Answer> {
-        let answer = self.calls.take().map(|(_, answer)| answer);
-        self.start();
         self.finish_sources();
-        answer
+        self.readers
+            .iter_mut()
+            .find_map(|reader| reader.take().map(|(_, answer)| answer))
     }
 
     fn finish_sources(&mut self) {
@@ -196,7 +191,9 @@ impl Work {
     pub(in crate::app) fn take_retired(&mut self) -> Retirement {
         let mut retired = self.preview.take_retired();
         retired.append(self.effect.take_retired());
-        retired.append(self.calls.take_retired());
+        for reader in &mut self.readers {
+            retired.append(reader.take_retired());
+        }
         retired.append(self.finishing.take_retired());
         retired
     }
@@ -207,39 +204,41 @@ impl Work {
         self.finish_sources();
         let mut retired = self.preview.close_delivery();
         retired.append(self.effect.close_delivery());
-        self.calls.cancel();
-        let calls = std::mem::replace(
-            &mut self.calls,
-            Task::new(self.waker.clone(), Replacement::Finish, call),
-        );
-        let pending = std::mem::take(&mut self.pending);
-        retired.push(pending, INLINE_ITEMS + 1);
+        let mut readers = std::mem::take(&mut self.readers);
+        for reader in &mut readers {
+            reader.cancel();
+        }
         let (sender, receiver) = CompletionSender::new(self.waker.clone());
         let old_sender = std::mem::replace(&mut self.completion, sender);
         let completions = std::mem::replace(&mut self.completions, receiver);
         drop(old_sender);
-        let replacement = Task::new(
-            self.waker.clone(),
-            Replacement::Finish,
-            |batch: LinkedList<Completion>, worker, _| {
-                for completion in batch {
-                    completion.run(worker);
-                }
-            },
-        );
-        let finishing = std::mem::replace(&mut self.finishing, replacement);
+        let finishing = std::mem::replace(&mut self.finishing, finisher(self.waker.clone()));
         move |worker| {
             drop(retired);
             finishing.finish(worker);
             for completion in completions.try_iter() {
                 completion.run(worker);
             }
-            calls.finish_current(worker);
-            for completion in completions.try_iter() {
-                completion.run(worker);
+            for reader in readers {
+                reader.finish_current(worker);
+                for completion in completions.try_iter() {
+                    completion.run(worker);
+                }
             }
         }
     }
+}
+
+fn finisher(waker: OpenWaker) -> Task<LinkedList<Completion>, ()> {
+    Task::new(
+        waker,
+        Replacement::Finish,
+        |batch: LinkedList<Completion>, worker, _| {
+            for completion in batch {
+                completion.run(worker);
+            }
+        },
+    )
 }
 
 fn call(call: Call, worker: &OffThread, _cancel: &CancelToken) -> Answer {

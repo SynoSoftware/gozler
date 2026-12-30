@@ -1,5 +1,5 @@
 //! Taken entries: the paths that the window leaves out of the panels and
-//! shows blank in the search results, because a delete, a move or a batch
+//! strikes through in the search results, because a delete, a move or a batch
 //! rename has them.
 //!
 //! This is a display rule on the path text the window gave; the safety rule
@@ -19,10 +19,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use crate::identity::BACKSLASH;
 use crate::names::fold_into;
 use crate::operation::OperationId;
-
-const BACKSLASH: u16 = b'\\' as u16;
 
 /// The folded full paths of the sources of every waiting, running or ended
 /// delete, move or batch rename that is still in the queue. The window takes a snapshot

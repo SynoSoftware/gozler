@@ -19,6 +19,7 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::System::Ole;
 use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
@@ -35,10 +36,8 @@ pub(crate) fn listen(window: Hwnd) {
     let _ = unsafe { AddClipboardFormatListener(window.0) };
 }
 
-/// `CF_HDROP` and `CF_UNICODETEXT`, which the windows crate has only in a
-/// feature for OLE.
-const CF_HDROP: u32 = 15;
-const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = Ole::CF_HDROP.0 as u32;
+const CF_UNICODETEXT: u32 = Ole::CF_UNICODETEXT.0 as u32;
 
 /// `DROPEFFECT_COPY` and `DROPEFFECT_MOVE`, as the effect formats hold
 /// them.
@@ -137,6 +136,22 @@ impl Drop for Open {
         // SAFETY: only a successful OpenClipboard constructs this thread-local guard.
         let _ = unsafe { CloseClipboard() };
     }
+}
+
+/// Opens the clipboard on this thread, and tries again while another program
+/// holds it open, as Copy does; `None` when every try failed.
+fn open_retrying(_worker: &super::work::OffThread) -> Option<Open> {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(crate::core::clipboard::RETRY_AFTER);
+        }
+        // SAFETY: plain values; the guard closes the clipboard on this
+        // thread, which opened it.
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return Some(Open);
+        }
+    }
+    None
 }
 
 pub(crate) fn sequence() -> u32 {
@@ -310,52 +325,42 @@ pub(crate) enum Contents {
     Busy,
 }
 
-/// The clipboard's text, up to its first NUL, or else its files. Retries
-/// while another program holds the clipboard open, as Copy does. Runs off
+/// The clipboard's text, up to its first NUL, or else its files. Runs off
 /// the window's thread, because the program that owns the clipboard can
 /// make the read wait.
-pub(crate) fn read(_worker: &super::work::OffThread) -> Contents {
-    for attempt in 0..5 {
-        if attempt > 0 {
-            std::thread::sleep(crate::core::clipboard::RETRY_AFTER);
-        }
-        // SAFETY: plain values; the guard closes the clipboard on this
-        // thread, which opened it.
-        if unsafe { OpenClipboard(None) }.is_err() {
-            continue;
-        }
-        let _open = Open;
-        // SAFETY: the clipboard is open on this thread, so its blocks stay
-        // valid until it closes. The text block stays locked while its
-        // units are read, within the size Windows gives it.
-        return unsafe {
-            if let Ok(data) = GetClipboardData(CF_UNICODETEXT) {
-                let block = HGLOBAL(data.0);
-                let units = GlobalLock(block).cast::<u16>();
-                if units.is_null() {
-                    return Contents::Empty;
-                }
-                let units = std::slice::from_raw_parts(units, GlobalSize(block) / 2);
-                let end = units
-                    .iter()
-                    .position(|&unit| unit == 0)
-                    .unwrap_or(units.len());
-                let text = String::from_utf16_lossy(&units[..end]);
-                let _ = GlobalUnlock(block);
-                Contents::Text(text)
-            } else if let Ok(data) = GetClipboardData(CF_HDROP) {
-                let paths = super::shell::drop_paths(HDROP(data.0));
-                Contents::Files(
-                    (paths.iter())
-                        .map(|path| PathBuf::from(OsString::from_wide(path)))
-                        .collect(),
-                )
-            } else {
-                Contents::Empty
+pub(crate) fn read(worker: &super::work::OffThread) -> Contents {
+    let Some(_open) = open_retrying(worker) else {
+        return Contents::Busy;
+    };
+    // SAFETY: the clipboard is open on this thread, so its blocks stay
+    // valid until it closes. The text block stays locked while its units are
+    // read, within the size Windows gives it.
+    unsafe {
+        if let Ok(data) = GetClipboardData(CF_UNICODETEXT) {
+            let block = HGLOBAL(data.0);
+            let units = GlobalLock(block).cast::<u16>();
+            if units.is_null() {
+                return Contents::Empty;
             }
-        };
+            let units = std::slice::from_raw_parts(units, GlobalSize(block) / 2);
+            let end = units
+                .iter()
+                .position(|&unit| unit == 0)
+                .unwrap_or(units.len());
+            let text = String::from_utf16_lossy(&units[..end]);
+            let _ = GlobalUnlock(block);
+            Contents::Text(text)
+        } else if let Ok(data) = GetClipboardData(CF_HDROP) {
+            let paths = super::shell::drop_paths(HDROP(data.0));
+            Contents::Files(
+                (paths.iter())
+                    .map(|path| PathBuf::from(OsString::from_wide(path)))
+                    .collect(),
+            )
+        } else {
+            Contents::Empty
+        }
     }
-    Contents::Busy
 }
 
 mod work;

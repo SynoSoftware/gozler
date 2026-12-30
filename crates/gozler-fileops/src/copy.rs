@@ -30,7 +30,7 @@ use gozler_core::links::{ReparseTarget, parse_reparse_data};
 use gozler_winfs::{
     Access, CopyAction, CopyOptions, CopySource, CopyState, Entry, EntryStat, Existing,
     FileIdentity, Reparse, RingOpen, WinError, copy_file, create_symlink, free_space, hold_entry,
-    open_entry, open_ring_source, path_attributes, rename, system_time, windows_build,
+    open_entry, open_ring_source, path_attributes, rename, windows_build,
 };
 
 use crate::at_once::{Drives, Kept, Pace};
@@ -38,12 +38,9 @@ use crate::conflicts::{
     Before, Decision, Policy, Rule, Run, Trace, UNFINISHED, Wanted, decide, listed_name,
 };
 use crate::delete::{Disposition, remove};
-use crate::identity::Identity;
+use crate::identity::{BACKSLASH, Identity, join, name_of};
 use crate::io_threads::IoThreads;
-use crate::listing::{
-    BACKSLASH, FILES_PER_ITEM, LISTING_WORDS, Listings, file_size, is_folder, join, kind, list,
-    name_of,
-};
+use crate::listing::{FILES_PER_ITEM, LISTING_WORDS, Listings, file_size, is_folder, kind, list};
 use crate::location::Reach;
 use crate::names::{Holder, Kind, Names, fold, fold_into};
 use crate::operation::{End, Left, Listed, Lookup, NoRoom, Pause, Progress, Reason, Shortfalls};
@@ -623,8 +620,6 @@ struct File {
     target: Arc<Target>,
     final_name: Vec<u16>,
     write: Write,
-    /// [`Before::unfinished`], of a file that Continue resumes.
-    unfinished: Option<(i64, i64)>,
     size: u64,
     last_write: i64,
     attributes: u32,
@@ -714,15 +709,9 @@ impl File {
         (self.target.left(&self.path, name, size)).listed(reason)
     }
 
-    /// The file listed with the error that kept it from being copied. The
-    /// unfinished copy that Continue was to resume is still there, and
-    /// without its time a retry would take it for the person's newer file.
+    /// The file listed with the error that kept it from being copied.
     fn failed(&self, error: u32) -> Listed {
-        let mut listed = self.listed(Reason::Failed(error));
-        if let Some(to) = &mut listed.to {
-            to.before.unfinished = self.unfinished;
-        }
-        listed
+        self.listed(Reason::Failed(error))
     }
 
     /// Where the copy is written first when it is not at its final name.
@@ -797,8 +786,8 @@ struct Walk<'a> {
     /// Set once, by [`Walk::test_seeks`]: the plan from there on when no end
     /// of unknown kind seeks, and `None` when one does.
     tested: OnceLock<Option<CopyPlan>>,
-    /// A drive refused a step of the short copy ([`Short::Refused`]), so
-    /// `CopyFile2` copies the other files.
+    /// A drive refused a step of the short copy ([`Short::Refused`]) of a file
+    /// that `CopyFile2` then copied, so `CopyFile2` copies the others too.
     refuses_short: AtomicBool,
 }
 
@@ -1456,23 +1445,12 @@ impl Walk<'_> {
             last_write: entry.last_write,
             ..self.wanted(&incoming, kind(entry.attributes, reparse_tag))
         };
-        // A retry's rows get theirs from the retry (`Rerun::merge`).
-        let unfinished = match self.copying.rule.run {
-            Run::Continue { started, ended } => {
-                started.map(|started| (started, ended.unwrap_or_else(system_time)))
-            }
-            _ => None,
-        };
         let is_file = !is_name_surrogate(reparse_tag);
         let (decision, replace) = match self.decision(&incoming, &entry, wanted) {
             Ok(decided) => decided,
             Err(_) if self.cancelled() => return None,
             Err(error) => {
-                let mut listed = listed(Reason::Failed(error));
-                if let Some(to) = &mut listed.to {
-                    to.before.unfinished = unfinished;
-                }
-                self.list_entry(listed, folder);
+                self.list_entry(listed(Reason::Failed(error)), folder);
                 return None;
             }
         };
@@ -1526,14 +1504,12 @@ impl Walk<'_> {
             self.list_entry(listed(reason), folder);
             return None;
         }
-        let resumes = matches!(write, Write::Resume | Write::Arrived { is_own: true });
         Some(File {
             path: incoming.path,
             from: incoming.from,
             target: Arc::clone(incoming.target),
             final_name,
             write,
-            unfinished: unfinished.filter(|_| resumes),
             size: entry.size,
             last_write: entry.last_write,
             attributes: entry.attributes,
@@ -2142,6 +2118,25 @@ impl Walk<'_> {
         }
     }
 
+    /// Deletes what a copy that was paused and then failed left at `to`, through
+    /// `output`, its handle from the pause, so that a file which another program
+    /// put at the name since stays.
+    fn remove_paused(&self, output: Entry, access: Access, to: &[u16]) {
+        let removed = output
+            .reopen(access)
+            .map_err(|error| error.code)
+            .and_then(|entry| self.destination.delete_entry(&entry));
+        // A resumed `CopyFile2` that fails can have deleted it already, and the
+        // name then leaves with this last handle.
+        drop(output);
+        if let Err(error) = removed
+            && path_attributes(to).is_ok_and(|attributes| attributes.is_some())
+            && !self.copying.reach.loses(error)
+        {
+            self.add(Listed::new(plain(to), Reason::CleanupFailed(error)));
+        }
+    }
+
     /// Deletes the source of a file that a move found done, once the bytes of
     /// the copy show that it is whole; otherwise lists the source as kept, or
     /// the error that stopped the read. `original` is the source as
@@ -2419,6 +2414,9 @@ impl Attempt<'_, '_> {
         let began = Instant::now();
         let mut marked = false;
         let mut attempts = 0;
+        // The output of a paused call. The resumed one opens it beside this
+        // handle, which only reads attributes.
+        let mut paused = None;
         let mut copy = || {
             attempts += 1;
             if copying.moving && !options.resume && !std::mem::take(&mut self.is_fresh) {
@@ -2433,6 +2431,7 @@ impl Attempt<'_, '_> {
                 }
                 return made;
             }
+            let mut refused_short = false;
             if is_short && !options.resume && !walk.refuses_short.load(Ordering::Relaxed) {
                 let unbuffered = !copying.local.destination;
                 match short::copy(&file.from, to, file.size, unbuffered) {
@@ -2444,7 +2443,17 @@ impl Attempt<'_, '_> {
                         return Ok(());
                     }
                     Ok(Short::Special) => {}
-                    Ok(Short::Refused) => walk.refuses_short.store(true, Ordering::Relaxed),
+                    Ok(Short::Refused) => refused_short = true,
+                    Ok(Short::Partial { error, cleanup }) => {
+                        if !copying.reach.loses(error) && !copying.reach.loses(cleanup) {
+                            walk.add(Listed::new(plain(to), Reason::CleanupFailed(cleanup)));
+                        }
+                        return Err(if walk.cancelled() {
+                            ERROR_REQUEST_ABORTED
+                        } else {
+                            error
+                        });
+                    }
                     Err(_) if walk.cancelled() => return Err(ERROR_REQUEST_ABORTED),
                     Err(error) => return Err(error),
                 }
@@ -2474,23 +2483,18 @@ impl Attempt<'_, '_> {
                 match copy_file(&file.from, to, options, &mut on_chunk) {
                     Ok(CopyState::Paused(destination)) => {
                         self.original = self.original.take().map(Original::let_go);
+                        paused = Some(destination);
                         copying.pause.wait(copying.cancel);
                         if walk.cancelled() && !closing() {
-                            let removed = destination
-                                .reopen(Access::delete(file.attributes))
-                                .map_err(|error| error.code)
-                                .and_then(|entry| walk.destination.delete_entry(&entry));
-                            if let Err(error) = removed {
-                                walk.add(Listed::new(plain(to), Reason::CleanupFailed(error)));
-                            }
                             return Err(ERROR_REQUEST_ABORTED);
                         }
-                        // The resumed call owns the output again.
-                        drop(destination);
                         options.resume = true;
                         options.overwrite = false;
                     }
                     Ok(CopyState::Complete) => {
+                        if refused_short {
+                            walk.refuses_short.store(true, Ordering::Relaxed);
+                        }
                         begun.set(true);
                         self.report(file.size);
                         current.set_done(file.size);
@@ -2529,10 +2533,18 @@ impl Attempt<'_, '_> {
         // A name that exists at the first attempt was taken since the
         // check above, so what stands there is not this copy's.
         let taken = attempts == 1 && matches!(copied, Err(ERROR_ALREADY_EXISTS));
-        if copied.is_err() {
+        if let Err(error) = copied {
             copying.progress.unstart(file.size);
             if name_was_free && !taken {
                 walk.remove_residue(to);
+            }
+            if let Some(output) = paused {
+                // At Exit, and when a location went away, the next run resumes
+                // it.
+                let stays = closing() || (copying.reach.loses(error) && !walk.cancelled());
+                if !stays {
+                    walk.remove_paused(output, Access::delete(file.attributes), to);
+                }
             }
         }
         copied.map(|()| Made {

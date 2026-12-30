@@ -274,10 +274,10 @@ fn hand_over(
         progress,
         ..
     } = *execution;
-    let request = execution.request.ok_or(ERROR_INVALID_DATA)?;
     let started = rule.run.started().unwrap_or_else(system_time);
-    let orders = Orders::new(retry, request, (rule.run, started), execution.settings)
-        .ok_or(ERROR_INVALID_DATA)?;
+    let run = (rule.run, started);
+    let orders =
+        Orders::new(retry, execution.request, run, execution.settings).ok_or(ERROR_INVALID_DATA)?;
     let mut active = Some(pause.enter(cancel));
     channel.send(&ToAdministrator::Orders(Box::new(orders)))?;
     let mut told_cancel = false;
@@ -585,7 +585,7 @@ fn carry_out(ordered: &Ordered, controls: &Controls) -> Report {
                         start,
                         &Execution {
                             settings,
-                            request: Some(&request),
+                            request: &request,
                             retry: Some(&retry),
                             cancel,
                             closing: &AtomicBool::new(false),

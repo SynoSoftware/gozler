@@ -14,16 +14,23 @@ use crate::win32::{
 /// One read and one write carry a file up to this size.
 const LONGEST: u64 = 64 * 1024;
 
-/// How a short copy ended when nothing failed.
+/// How a short copy ended.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Short {
     Whole,
     /// The file has more than its bytes, its date and its attributes, or it
     /// changed since it was listed. Nothing is at the destination.
     Special,
-    /// A drive does not take one of the steps, so it takes none of the next
-    /// files either. Nothing is at the destination.
+    /// A drive does not take one of the steps, or the folder refuses the file.
+    /// `CopyFile2` tells which: when it can copy the file, the drive takes no
+    /// other short copy either. Nothing is at the destination.
     Refused,
+    /// It failed with `error`, and a part of the file stays at the destination,
+    /// because its delete failed too, with `cleanup`.
+    Partial {
+        error: u32,
+        cleanup: u32,
+    },
 }
 
 /// Whether the listing shows nothing in `file` that a short copy would lose.
@@ -41,7 +48,7 @@ fn is_ordinary(attributes: u32) -> bool {
 /// Copies the file `from`, of `size` bytes, to `to`, where nothing may be. A
 /// copy to a share is written `unbuffered`, so that a full server refuses the
 /// bytes before the copy counts as whole. A copy that fails deletes what it
-/// made.
+/// made, or says that it could not ([`Short::Partial`]).
 pub(super) fn copy(from: &[u16], to: &[u16], size: u64, unbuffered: bool) -> Result<Short, u32> {
     let source = open_entry(from, Access::Read, Reparse::Follow).map_err(|error| error.code)?;
     let basic = source.basic_info().map_err(|error| error.code)?;
@@ -77,11 +84,16 @@ pub(super) fn copy(from: &[u16], to: &[u16], size: u64, unbuffered: bool) -> Res
     };
     let written = (copy.write(&bytes[..read]).map_err(|error| error.code))
         .and_then(|()| set_basic(&copy, basic));
-    match written {
-        Ok(()) => Ok(Short::Whole),
+    let Err(error) = written else {
+        return Ok(Short::Whole);
+    };
+    match copy.delete_classic() {
+        Ok(()) => refused(error),
         // What stays there would make `CopyFile2` find the name taken.
-        Err(error) if copy.delete_classic().is_err() => Err(error),
-        Err(error) => refused(error),
+        Err(cleanup) => Ok(Short::Partial {
+            error,
+            cleanup: cleanup.code,
+        }),
     }
 }
 

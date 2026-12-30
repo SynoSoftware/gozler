@@ -1,19 +1,16 @@
 //! Owns the UI's Queue client and the File operations page. Engine wakes reach
 //! the main window; only that window accepts snapshots and runs lifecycle
-//! decisions. The failure dialog of a new folder reads its outcome on demand.
+//! decisions.
 
 mod drives;
 mod page;
 
 use super::work::{QueueAccepted, QueueClient, QueueEngine};
-use crate::core::captions::{DialogCaptions, DialogItem};
 use crate::core::drives::Card;
 use crate::core::file_operations::cost::Cost;
 use crate::core::file_operations::page::{Sheet, Step, front};
 use crate::core::file_operations::retries::{self, Chosen, LocalDrives, Retrial};
-use crate::core::file_operations::{self, Failure, QueueAction, Taskbar};
-use crate::core::header_sort::HeaderSort;
-use crate::core::ids::{ControlId, DialogId};
+use crate::core::file_operations::{self, QueueAction, Taskbar};
 use crate::core::layout::column_sizing::cell_width;
 use crate::core::layout::{Px, Rect};
 use crate::core::operations::{Presentation, QueueStep, Source, SourceStep};
@@ -21,8 +18,7 @@ use crate::core::text::Strings;
 use crate::core::work::Retirement;
 use crate::win::Hwnd;
 use crate::win::clipboard::ClipboardFiles;
-use crate::win::controls::{Edit, ListColumn, ListView};
-use crate::win::dialog::{self, DialogMessage, DialogProc, Opened};
+use crate::win::controls::{Edit, ListView};
 use crate::win::drop_target::DropSource;
 use crate::win::file_operations::{QUEUE_CHANGED, TaskbarProgress};
 use crate::win::gdi::{Font, TextMeter};
@@ -39,9 +35,6 @@ use std::sync::Arc;
 /// Between two rows that a list scrolls while something is held at its edge:
 /// a long list scrolls quickly, and a short hold moves it a row or two.
 pub(super) const DRAG_SCROLL_MS: u32 = 100;
-
-/// Item and Reason, in the failure dialog.
-const REPORT_COLUMNS: usize = 2;
 
 /// `path` as the cell in `column` of `list` has room for it, without its
 /// middle. The list measures the whole path when it fits its columns.
@@ -518,128 +511,5 @@ impl FileOperations {
     /// The page, if it was made.
     fn made(&self) -> Option<&Rc<Page>> {
         self.page.get().and_then(Option::as_ref)
-    }
-}
-
-/// Shows what failed in an ended operation: the failure dialog, or a
-/// message box when nothing is listed. It runs its own message loop, and
-/// gives back the failure.
-pub(super) fn show_failure(owner: Hwnd, strings: &Strings, failure: Failure) -> Failure {
-    if failure.rows.is_empty() {
-        // A refusal, or a full disk before any entry failed, lists
-        // nothing, so the message stands alone.
-        let text = format!("{}\n\n{}", failure.instruction, failure.body);
-        dialog::error_box(Some(owner), &text, &failure.title);
-        return failure;
-    }
-    let mut captions = DialogCaptions::new(DialogId::FileOperationsFailed, strings);
-    captions.title.clone_from(&failure.title);
-    let dialog = FailureDialog {
-        failure,
-        sort: Cell::new(None),
-        list: OnceCell::new(),
-        columns: [
-            strings.text("file_operations.column_item").to_owned(),
-            strings.text("file_operations.column_reason").to_owned(),
-        ],
-    };
-    let _ = dialog::run_modal(owner, DialogId::FileOperationsFailed, &captions, &dialog);
-    dialog.failure
-}
-
-/// The failure dialog (DESIGN.md: File operations): what went wrong, how many
-/// items were done, and each entry that failed or was skipped with its reason.
-struct FailureDialog {
-    failure: Failure,
-    columns: [String; REPORT_COLUMNS],
-    /// `None` until the person clicks a header.
-    sort: Cell<Option<HeaderSort>>,
-    list: OnceCell<ListView>,
-}
-
-impl FailureDialog {
-    /// The path and the reason that the list's row `row` shows.
-    fn row(&self, row: usize) -> Option<&[String; 2]> {
-        let entry = self.failure.orders.entry(self.sort.get(), row)?;
-        self.failure.rows.get(entry)
-    }
-
-    fn sort(&self, column: usize) {
-        let Some(list) = self.list.get() else {
-            return;
-        };
-        let orders = &self.failure.orders;
-        let shown = self.sort.get();
-        let sort = HeaderSort::clicked(shown, column);
-        let focused =
-            (list.focused()).and_then(|row| orders.row(sort, orders.entry(shown, row as usize)?));
-        self.sort.set(Some(sort));
-        list.show_sorted(REPORT_COLUMNS, sort, focused);
-    }
-}
-
-impl DialogProc for FailureDialog {
-    fn init(&self, dialog: Hwnd) -> Opened {
-        let mut fonts = Vec::new();
-        if let Some(instruction) = dialog::item(dialog, ControlId::FailedInstruction.id()) {
-            instruction.set_text(&self.failure.instruction);
-            if let Ok(font) = Font::of(instruction).and_then(|font| font.instruction()) {
-                instruction.set_font(&font);
-                fonts.push(font);
-            }
-        }
-        if let Some(body) = dialog::item(dialog, ControlId::FailedBody.id()) {
-            body.set_text(&self.failure.body);
-        }
-        if let Some(list) = ListView::of_dialog(dialog, ControlId::FailedList.id()) {
-            for (index, header) in self.columns.iter().enumerate() {
-                list.insert_column(
-                    index,
-                    &ListColumn {
-                        header,
-                        width: Px(0),
-                        right_aligned: false,
-                    },
-                );
-            }
-            list.auto_fit();
-            let _ = self.list.set(list);
-            list.set_count(self.failure.rows.len() as u64);
-            list.show_info_tips();
-        }
-        Opened {
-            focus: DialogItem::Cancel.id(),
-            fonts,
-        }
-    }
-
-    fn message(&self, _: Hwnd, message: DialogMessage) -> bool {
-        match message {
-            DialogMessage::ColumnClicked { id, column } if id == ControlId::FailedList.id() => {
-                self.sort(column);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn list_cell(&self, id: u16, row: u64, column: usize) -> Option<String> {
-        if id != ControlId::FailedList.id() {
-            return None;
-        }
-        let text = self.row(usize::try_from(row).ok()?)?.get(column)?;
-        Some(match self.list.get() {
-            Some(list) if column == 0 => compact_cell(*list, column, text),
-            _ => text.clone(),
-        })
-    }
-
-    /// The entry's whole path and reason, which the row can show cut off.
-    fn info_tip(&self, id: u16, row: usize) -> Option<String> {
-        let [path, reason] = self.row(row).filter(|_| id == ControlId::FailedList.id())?;
-        Some(format!(
-            "{path}
-{reason}"
-        ))
     }
 }

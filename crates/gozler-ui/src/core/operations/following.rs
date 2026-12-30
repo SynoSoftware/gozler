@@ -72,47 +72,6 @@ pub(crate) struct Followed {
     pub(crate) job_moment: u64,
 }
 
-pub(crate) struct Reporting {
-    pub(crate) operation: Operation,
-    pub(crate) strings: Strings,
-}
-
-pub(crate) struct PreparedFailure {
-    pub(crate) id: OperationId,
-    pub(crate) outcome: Arc<Outcome>,
-    pub(crate) strings: Strings,
-    pub(crate) failure: Option<Failure>,
-}
-
-impl Reporting {
-    pub(crate) fn items(&self) -> usize {
-        1 + operation_items(&self.operation)
-    }
-
-    pub(crate) fn run(
-        self,
-        numbers: &dyn Numbers,
-        windows_text: &dyn Fn(u32) -> String,
-    ) -> PreparedFailure {
-        let State::Ended(outcome) = self.operation.state else {
-            unreachable!("a retained report belongs to an ended operation");
-        };
-        let failure = file_operations::failure(
-            &self.strings,
-            numbers,
-            &self.operation.request,
-            &outcome,
-            windows_text,
-        );
-        PreparedFailure {
-            id: self.operation.id,
-            outcome,
-            strings: self.strings,
-            failure,
-        }
-    }
-}
-
 pub(crate) struct Keepers {
     pub(crate) searches: [Option<Arc<HashSet<OperationId>>>; 3],
     pub(crate) panels: PanelKeeps,
@@ -229,7 +188,7 @@ impl Following {
             }
         });
         let mut seen = if self.received {
-            self.operations.accept(&self.snapshot, self.now)
+            self.operations.accept(&self.snapshot)
         } else {
             Seen {
                 queue: Vec::new(),

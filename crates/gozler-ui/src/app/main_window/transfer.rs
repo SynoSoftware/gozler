@@ -274,11 +274,6 @@ impl MainWindow {
     }
 }
 
-/// Windows' text for the error `code`.
-fn error_text(code: u32) -> String {
-    win::error_text(&std::io::Error::from_raw_os_error(code as i32))
-}
-
 struct Transfer<'a> {
     main: &'a MainWindow,
     strings: Strings,
@@ -312,7 +307,7 @@ impl Transfer<'_> {
         let words = Words {
             strings: &self.strings,
             numbers: &*numbers,
-            windows: &error_text,
+            windows: &win::code_text,
         };
         read(&self.plan.borrow(), &words)
     }

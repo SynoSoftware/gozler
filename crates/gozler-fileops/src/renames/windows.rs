@@ -18,11 +18,11 @@ use gozler_winfs::{
     Access, Existing, FileIdentity, Reparse, create_folder, open_entry, path_attributes, rename,
 };
 
-use super::{BACKSLASH, Decision, Entry, Folder, InUse, Step, plan};
+use super::{Decision, Entry, Folder, InUse, Step, plan};
 use crate::conflicts::Run;
 use crate::copy::is_folder_path;
-use crate::identity::Identity;
-use crate::listing::{LISTING_WORDS, join};
+use crate::identity::{BACKSLASH, Identity, folder_of, join, name_of};
+use crate::listing::LISTING_WORDS;
 use crate::names::{Holder, Names, fold, numbered_name};
 use crate::operation::{
     self, Found, Left, Listed, Pause, Place, Prepared, Progress, Reason, Refusal, Rename, Renamed,
@@ -33,12 +33,9 @@ use crate::receive::{failure, find_listed, left, open_destination, plain, verbat
 use crate::waits::Plan;
 use crate::win32::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, FILE_ATTRIBUTE_DIRECTORY,
+    ERROR_INVALID_NAME, ERROR_NOT_SAME_DEVICE, ERROR_PATH_NOT_FOUND, FILE_ATTRIBUTE_DIRECTORY,
 };
 
-/// `ERROR_INVALID_NAME`: a new name that names no entry, or one above the
-/// root.
-const ERROR_INVALID_NAME: u32 = 123;
 /// How many names the run tries for one entry whose names others keep
 /// taking.
 const NAME_TRIES: u32 = 1_000;
@@ -503,15 +500,7 @@ fn root_length(path: &[u16]) -> usize {
 
 /// `name` in the folder that holds `path`.
 fn sibling(path: &[u16], name: &[u16]) -> Vec<u16> {
-    join(split_name(path).0, name)
-}
-
-/// A path's folder and its name.
-fn split_name(path: &[u16]) -> (&[u16], &[u16]) {
-    match path.iter().rposition(|&unit| unit == BACKSLASH) {
-        Some(cut) => (&path[..cut], &path[cut + 1..]),
-        None => (&[], path),
-    }
+    join(folder_of(path), name)
 }
 
 /// The asked relative name with its last name replaced by `name`.
@@ -707,7 +696,7 @@ pub(crate) fn run(
 /// another entry took that name, as a swap's does, to the first free
 /// numbered one. Returns the path it got.
 fn rename_back(at: &[u16], original: &[u16], is_folder: bool) -> Result<Vec<u16>, u32> {
-    let (folder, name) = split_name(original);
+    let (folder, name) = (folder_of(original), name_of(original));
     let mut number = 1;
     let next = || {
         number += 1;

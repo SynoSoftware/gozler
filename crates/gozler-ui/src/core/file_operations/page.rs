@@ -366,7 +366,7 @@ fn doing_key(operation: &Operation, running: &Running) -> &'static str {
 
 /// The file, the folder or the number of items that an operation works on.
 pub(super) fn subject(words: &Words, request: &Request) -> String {
-    let what = |count, one| entries(words, count, one);
+    let what = |count, one| entries(words.strings, words.numbers, count, one);
     match request {
         Request::Copy { sources, .. }
         | Request::Move { sources, .. }
@@ -382,10 +382,15 @@ pub(super) fn subject(words: &Words, request: &Request) -> String {
 }
 
 /// The name of the `one` entry, or how many of them there are.
-pub(super) fn entries(words: &Words, count: usize, one: Option<&Path>) -> String {
+pub(super) fn entries(
+    strings: &Strings,
+    numbers: &dyn Numbers,
+    count: usize,
+    one: Option<&Path>,
+) -> String {
     match (count, one) {
         (1, Some(path)) => name_of(&text_of(path)).to_owned(),
-        _ => words.count("file_operations.size_items", count as u64, &[]),
+        _ => strings.count("file_operations.size_items", count as u64, numbers, &[]),
     }
 }
 
@@ -1599,7 +1604,9 @@ impl Page {
         .filter(|(_, count)| *count > 0)
         .map(|(key, count)| words.count(key, count, &[]))
         .collect();
-        if counted.is_empty() && cancelled == 0 && self.tallies.is_empty() {
+        // A retry that cleared an old report counts as nothing here, but it
+        // ended.
+        if ended().next().is_none() && self.tallies.is_empty() {
             return None;
         }
         let moved: u64 = (ended())
@@ -2360,7 +2367,19 @@ fn has_whole(now: &Now) -> bool {
     now.batch.count() > 1 || now.deletes.count() > 1 || now.listed.iter().any(is_blocked)
 }
 
-/// The word for the state of `operation`.
+/// Every word that [`state_key`] returns, which the page measures.
+pub(crate) const STATES: [&str; 8] = [
+    "operations_page.is_blocked",
+    "file_operations.paused",
+    "file_operations.waiting",
+    "operations_page.is_running",
+    "file_operations.interrupted",
+    "file_operations.cancelled",
+    "operations_page.finished",
+    "file_operations.preparing",
+];
+
+/// The word for the state of `operation`, one of [`STATES`].
 fn state_key(operation: &Operation) -> &'static str {
     match retries::state(operation) {
         _ if is_blocked(operation) => "operations_page.is_blocked",
@@ -3005,10 +3024,9 @@ pub(super) fn asked(words: &Words, title: String, instruction: String, body: Str
         instruction,
         body: QuestionBody::Text(body),
         footer: None,
-        confirm: words.text("button.yes"),
-        cancel: words.text("button.no"),
+        confirm: BoxButton::new(words.strings, "button.yes"),
+        cancel: BoxButton::new(words.strings, "button.no"),
         guard: Guard::Warning,
-        elevates: false,
     }
 }
 

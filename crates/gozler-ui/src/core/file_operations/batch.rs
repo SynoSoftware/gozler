@@ -96,7 +96,15 @@ impl Batch {
         self.follow(deletes.collect());
     }
 
-    fn follow(&mut self, counted: Vec<&Operation>) {
+    fn follow(&mut self, mut counted: Vec<&Operation>) {
+        // What an earlier queue left did not end in this one. A retry of it
+        // did, and one that was seen here can become `restored` later.
+        counted.retain(|op| {
+            !op.restored
+                || !op.retries.is_empty()
+                || !matches!(op.state, State::Ended(_))
+                || self.seen.contains(&op.id)
+        });
         self.loose = Total::default();
         let new: HashSet<_> = counted
             .iter()

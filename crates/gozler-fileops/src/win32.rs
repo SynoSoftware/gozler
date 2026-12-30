@@ -22,6 +22,8 @@ pub(crate) const ERROR_DIR_NOT_EMPTY: u32 = 145;
 pub(crate) const ERROR_BROKEN_PIPE: u32 = 109;
 pub(crate) const ERROR_ALREADY_EXISTS: u32 = 183;
 pub(crate) const ERROR_FILE_TOO_LARGE: u32 = 223;
+/// "The directory name is invalid", for a file where a folder must be.
+pub(crate) const ERROR_DIRECTORY: u32 = 267;
 pub(crate) const ERROR_OPERATION_ABORTED: u32 = 995;
 pub(crate) const ERROR_PROCESS_ABORTED: u32 = 1067;
 pub(crate) const ERROR_CANCELLED: u32 = 1223;

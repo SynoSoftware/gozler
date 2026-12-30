@@ -14,9 +14,8 @@ pub(crate) mod windows;
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::identity::{BACKSLASH, folder_of};
 use crate::names::{Names, fold, numbered_name};
-
-const BACKSLASH: u16 = b'\\' as u16;
 
 /// What a batch rename does with a new name that an entry outside the batch
 /// holds, or one that the batch does not move away.
@@ -138,7 +137,7 @@ pub(crate) fn plan(entries: &[Entry], folders: &[Folder], in_use: InUse) -> Plan
         match stuck {
             Stuck::Circle(index) => {
                 let entry = &entries[index];
-                let folder = parent(&entry.from);
+                let folder = folder_of(&entry.from);
                 let names = folders.iter().find(|f| f.key == folder).map(|f| &f.names);
                 let next = used.entry(folder).or_insert(0);
                 let temporary = loop {
@@ -188,15 +187,6 @@ pub(crate) fn plan(entries: &[Entry], folders: &[Folder], in_use: InUse) -> Plan
         temporaries,
         steps: order.steps,
     }
-}
-
-/// The folder part of a folded path.
-fn parent(path: &[u16]) -> &[u16] {
-    let at = path
-        .iter()
-        .rposition(|&unit| unit == BACKSLASH)
-        .unwrap_or(0);
-    &path[..at]
 }
 
 /// Why no entry can be renamed now.

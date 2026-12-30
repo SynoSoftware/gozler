@@ -358,7 +358,7 @@ fn common_folder(paths: impl IntoIterator<Item = impl AsRef<str>>) -> Option<Str
 
 /// The parent folder of a Windows path, without its last `\`; a drive's
 /// root keeps its `\`.
-fn parent_of(path: &str) -> &str {
+pub fn parent_of(path: &str) -> &str {
     match path.trim_end_matches('\\').rfind('\\') {
         Some(cut) if path[..cut].ends_with(':') => &path[..=cut],
         Some(cut) => &path[..cut],
@@ -905,8 +905,8 @@ pub(crate) struct Progress {
     /// Counted in `items`, although an earlier run of the operation counted
     /// them already.
     known: AtomicU64,
-    /// [`Running::failures`]. A snapshot takes only the outer [`Arc`], so the
-    /// lock is never held for the length of the list.
+    /// [`Running::failures`]. A snapshot takes only the outer [`Arc`]. While one
+    /// holds it, the next failure copies the list, of pointers, under the lock.
     failures: Mutex<Arc<Vec<Arc<Listed>>>>,
     /// Every entry that a run listed, failed or not.
     listed: AtomicU64,
@@ -1147,7 +1147,9 @@ impl Pause {
 }
 
 /// The initializer keeps its device grant until publication; consumers
-/// waiting for it are idle and reacquire their gate before returning.
+/// waiting for it are idle and reacquire their gate before returning. So the
+/// initializer does not wait for a pause: another part of the operation could
+/// get the grant and wait for the publication, and neither would go on.
 #[derive(Debug)]
 pub(crate) struct Initialization<T> {
     ready: OnceLock<T>,

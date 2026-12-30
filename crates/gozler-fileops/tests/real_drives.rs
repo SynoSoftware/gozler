@@ -25,14 +25,13 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use gozler_fileops::{Request, SyncAction};
 
-use common::{Busy, Saved, compare, copy, files_below, move_to, msys, run};
+use common::{Busy, FakeDrive, Saved, compare, copy, files_below, free_drives, move_to, run};
 
 /// Few for each folder: the folders set the time of a synchronization, and
 /// the files only that of filling the drive.
@@ -66,42 +65,20 @@ const COPY_ROUNDS: usize = 3;
 
 /// The fake drive that offers the files, which ends when dropped.
 struct Fake {
-    process: Child,
+    _process: FakeDrive,
     root: PathBuf,
 }
 
 impl Fake {
     fn start(program: &str, files: u64, size: &str, folders: u64) -> Fake {
-        let drive = ('G'..='X')
-            .map(|letter| format!("{letter}:"))
-            .find(|drive| !Path::new(&format!(r"{drive}\")).exists())
-            .expect("a free drive letter");
-        let mut process = Command::new(program)
-            .args(["disk", "type=nvme", &drive, &format!("size={size}")])
-            .args([format!("files={files}"), format!("folders={folders}")])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start FakeDrive");
-        let mut lines = BufReader::new(process.stdout.take().expect("piped")).lines();
-        let is_ready = lines
-            .by_ref()
-            .any(|line| line.is_ok_and(|line| line.starts_with("Ready")));
-        // It waits when nothing reads the table that it prints.
-        std::thread::spawn(move || lines.for_each(drop));
-        let fake = Fake {
-            process,
+        let drive = free_drives().next().expect("a free drive letter");
+        let mut command = Command::new(program);
+        (command.args(["disk", "type=nvme", &drive, &format!("size={size}")]))
+            .args([format!("files={files}"), format!("folders={folders}")]);
+        Fake {
+            _process: FakeDrive::start(&mut command),
             root: PathBuf::from(format!(r"{drive}\")),
-        };
-        assert!(is_ready, "FakeDrive did not start");
-        fake
-    }
-}
-
-impl Drop for Fake {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        }
     }
 }
 
@@ -147,29 +124,15 @@ fn entries(folder: &Path) -> Vec<PathBuf> {
 }
 
 fn robocopy(from: &Path, to: &Path, option: Option<&str>) {
-    let code = (Command::new("robocopy").args([from, to]))
-        .args(["/e", "/mt:16", "/r:0", "/w:0"])
-        .args(["/nfl", "/ndl", "/njh", "/njs", "/np"])
-        .args(option)
-        .stdout(Stdio::null())
-        .status()
-        .expect("start robocopy")
-        .code();
+    let status = common::robocopy(from, to, option).status();
+    let code = status.expect("start robocopy").code();
     // A code from 8 says that a file failed.
     assert!(code.is_some_and(|code| code < 8), "robocopy: {code:?}");
 }
 
-/// The rsync `program` of MSYS2 takes what `from` holds to `to`.
-fn rsync(program: &str, from: &Path, to: &Path, option: Option<&str>) {
-    // The slash at its end makes rsync take what the source holds.
-    let from = format!("{}/", msys(from));
-    let status = Command::new(program)
-        .args(["-rt", "--whole-file"])
-        .args(option)
-        .args([from, msys(to)])
-        .stdout(Stdio::null())
-        .status()
-        .expect("start rsync");
+fn rsync(from: &Path, to: &Path, option: Option<&str>) {
+    let status = common::rsync(from, to, option).status();
+    let status = status.expect("start rsync");
     assert!(status.success(), "rsync: {status}");
 }
 
@@ -237,7 +200,7 @@ fn a_synchronization_leaves_the_right_files_on_real_drives() {
     let (Ok(program), Ok(drive)) = (std::env::var("FAKEDRIVE"), std::env::var("REAL_DRIVE")) else {
         panic!("set FAKEDRIVE to fakedrive.exe, and REAL_DRIVE to a folder on the drive");
     };
-    let rsync_program = std::env::var("RSYNC").ok();
+    let has_rsync = std::env::var_os("RSYNC").is_some();
     let fake = Fake::start(&program, FILES, "64", FOLDERS);
     let name = format!("gozler-real-drives-{}", std::process::id());
     let scratch = Scratch::new(Path::new(&drive).join(&name));
@@ -257,7 +220,7 @@ fn a_synchronization_leaves_the_right_files_on_real_drives() {
         Some(("Gozler", Tool::Gozler, false, "gozler")),
         Some(("Gozler, compares first", Tool::Gozler, true, "compared")),
         Some(("robocopy /mt:16", Tool::Robocopy, false, "robocopy")),
-        (rsync_program.is_some()).then_some(("rsync", Tool::Rsync, false, "rsync")),
+        has_rsync.then_some(("rsync", Tool::Rsync, false, "rsync")),
     ];
     let destinations: Vec<_> = (tools.into_iter().flatten())
         .map(|(label, tool, compares, folder)| (label, tool, compares, filled(folder)))
@@ -300,10 +263,7 @@ fn a_synchronization_leaves_the_right_files_on_real_drives() {
             }
             Tool::Gozler => common::synchronize(&saved.0, &source, to, mirror),
             Tool::Robocopy => robocopy(&source, to, mirror.then_some("/purge")),
-            Tool::Rsync => {
-                let program = rsync_program.as_deref().expect("its row needs RSYNC");
-                rsync(program, &source, to, mirror.then_some("--delete"));
-            }
+            Tool::Rsync => rsync(&source, to, mirror.then_some("--delete")),
         })
     };
 
@@ -323,7 +283,17 @@ fn a_synchronization_leaves_the_right_files_on_real_drives() {
                 }
                 prepare(case, to);
                 times.push(synchronize(*tool, *compares, to, mirror));
-                assert_eq!(files_below(to), FILES, "{title}: the files of {to:?}");
+                let mut found = Vec::new();
+                files_in(to, to, &mut found);
+                found.sort();
+                assert!(found == files, "{title}: the files of {to:?}");
+                if matches!(case, Case::Missing) {
+                    let read = |path: PathBuf| fs::read(path).expect("read a file");
+                    for file in &chosen {
+                        let same = read(source.join(file)) == read(to.join(file));
+                        assert!(same, "{title}: {file:?} differs");
+                    }
+                }
             }
         }
         println!("\n{title:<32} Seconds (processor busy), in turn");
@@ -347,7 +317,7 @@ fn a_copy_on_a_real_drive_is_whole() {
         panic!("set FAKEDRIVE to fakedrive.exe, and REAL_DRIVE to a folder on the drive");
     };
     let real_source = std::env::var("REAL_SOURCE").ok();
-    let rsync_program = std::env::var("RSYNC").ok();
+    let has_rsync = std::env::var_os("RSYNC").is_some();
     let saved = Saved::new("gozler-real-copies");
     for (title, work, files, size, folders) in COPIES {
         if !is_wanted(title) {
@@ -369,7 +339,7 @@ fn a_copy_on_a_real_drive_is_whole() {
 
         let (mut gozler, mut robocopies, mut rsyncs) = (Vec::new(), Vec::new(), Vec::new());
         let rounds = [Tool::Gozler, Tool::Robocopy].into_iter().cycle();
-        let last = rsync_program.is_some().then_some(Tool::Rsync);
+        let last = has_rsync.then_some(Tool::Rsync);
         for (turn, tool) in rounds.take(2 * COPY_ROUNDS).chain(last).enumerate() {
             let to = Scratch::new(scratch.0.join(format!("copy-{turn}")));
             let from = match work {
@@ -394,9 +364,8 @@ fn a_copy_on_a_real_drive_is_whole() {
                     robocopy(&from, &to.0, option);
                 }
                 Tool::Rsync => {
-                    let program = rsync_program.as_deref().expect("its turn needs RSYNC");
                     let option = matches!(work, Work::Move).then_some("--remove-source-files");
-                    rsync(program, &from, &to.0, option);
+                    rsync(&from, &to.0, option);
                 }
             });
             match tool {
@@ -459,7 +428,7 @@ fn a_comparison_of_an_indexed_folder_shows_every_entry() {
     let saved = Saved::new("gozler-indexed");
     let mut differing = Vec::new();
     for (at, source) in sources.split(';').map(Path::new).enumerate() {
-        let (mut gozler, mut robocopy) = (Vec::new(), Vec::new());
+        let (mut gozler, mut robocopies) = (Vec::new(), Vec::new());
         let mut previews = Vec::new();
         for turn in at..at + 2 * ROUNDS {
             if turn % 2 == 0 {
@@ -470,16 +439,7 @@ fn a_comparison_of_an_indexed_folder_shows_every_entry() {
                 };
                 gozler.push(timed(|| previews.push(compare(&saved.0, request))));
             } else {
-                robocopy.push(timed(|| {
-                    let code = (Command::new("robocopy").args([source, &empty.0]))
-                        .args(["/l", "/e", "/mt:16", "/r:0", "/w:0"])
-                        .args(["/nfl", "/ndl", "/njh", "/njs", "/np"])
-                        .stdout(Stdio::null())
-                        .status()
-                        .expect("start robocopy")
-                        .code();
-                    assert!(code.is_some_and(|code| code < 8), "robocopy: {code:?}");
-                }));
+                robocopies.push(timed(|| robocopy(source, &empty.0, Some("/l"))));
             }
         }
         let mut on_disk = BTreeSet::new();
@@ -491,7 +451,7 @@ fn a_comparison_of_an_indexed_folder_shows_every_entry() {
             on_disk.len()
         );
         println!("  Gozler                         {}", seconds(&gozler));
-        println!("  robocopy /l /mt:16             {}", seconds(&robocopy));
+        println!("  robocopy /l /mt:16             {}", seconds(&robocopies));
         for preview in previews {
             let added: BTreeSet<String> = (preview.with_action(SyncAction::Add).iter())
                 .map(|&at| preview.entry(at).expect("its own index").path.clone())

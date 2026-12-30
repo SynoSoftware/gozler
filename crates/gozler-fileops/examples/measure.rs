@@ -46,8 +46,8 @@ mod measure {
         SpeedSettings, State,
     };
     use gozler_winfs::{
-        CopyAction, CopyOptions, CopySource, Existing, copy_file, empty_standby_list, free_space,
-        is_elevated, own_process_cycles, process_cycles, rename, volume_storage,
+        CopyAction, CopyOptions, CopySource, copy_file, empty_standby_list, free_space,
+        is_elevated, own_process_cycles, process_cycles, volume_storage,
     };
 
     const KIB: u64 = 1024;
@@ -551,9 +551,8 @@ mod measure {
     }
 
     /// The small tree on 16 threads with `CopyFile2`, each file to its final
-    /// name or to a temporary name renamed when complete, as the engine's
-    /// workers write it (D10).
-    fn copy_small_directly(fixtures: &Fixtures, out: &Path, temporary: bool) -> Ran {
+    /// name.
+    fn copy_small_directly(fixtures: &Fixtures, out: &Path) -> Ran {
         let root = out.join("small");
         for folder in &fixtures.small_folders {
             fs::create_dir_all(root.join(folder)).expect("create a folder");
@@ -568,15 +567,7 @@ mod measure {
                             break;
                         };
                         let (from, to) = (fixtures.small.join(file), root.join(file));
-                        if temporary {
-                            let mut partial = to.clone().into_os_string();
-                            partial.push(".gozler-partial");
-                            let partial = PathBuf::from(partial);
-                            windows_copy(&from, &partial, false, None);
-                            rename(&long(&partial), &long(&to), Existing::Refuse).expect("rename");
-                        } else {
-                            windows_copy(&from, &to, false, None);
-                        }
+                        windows_copy(&from, &to, false, None);
                     }
                 });
             }
@@ -675,7 +666,7 @@ mod measure {
             amount: Amount::Bytes(small_bytes),
             cases: vec![
                 context.copy_case(
-                    "Gozler copy, Windows engine, 16 workers",
+                    "Gozler copy, Automatic",
                     small.clone(),
                     false,
                     move |sources, out| engine.copy(sources, out, SpeedSettings::automatic()),
@@ -684,13 +675,7 @@ mod measure {
                     "CopyFile2 on 16 threads, to the final name",
                     small.clone(),
                     false,
-                    move |_, out| copy_small_directly(fixtures, out, false),
-                ),
-                context.copy_case(
-                    "CopyFile2 on 16 threads, to a temporary name and renamed (D10)",
-                    small.clone(),
-                    false,
-                    move |_, out| copy_small_directly(fixtures, out, true),
+                    move |_, out| copy_small_directly(fixtures, out),
                 ),
             ],
         };
@@ -782,27 +767,19 @@ mod measure {
 
         let mut rows = vec![delete, copy_small, copy_big];
         for (folder, size) in fixtures.sized.iter().zip(SIZED) {
-            let sources = vec![folder.clone()];
-            let mut row = Row {
+            let settings = settings_with(|s| {
+                s.large_file_limit = LargeFileLimit::from_mib(1024).expect("in range");
+            });
+            rows.push(Row {
                 fixture: format!("{SIZED_COUNT} files of {} MiB", size / MIB),
                 amount: Amount::Bytes(SIZED_COUNT * size),
-                cases: Vec::new(),
-            };
-            for (name, limit) in [
-                ("Gozler copy, Windows engine buffered, 16 workers", 1024),
-                ("Gozler copy, Windows engine unbuffered, one at a time", 1),
-            ] {
-                let settings = settings_with(|s| {
-                    s.large_file_limit = LargeFileLimit::from_mib(limit).expect("in range");
-                });
-                row.cases.push(context.copy_case(
-                    name,
-                    sources.clone(),
+                cases: vec![context.copy_case(
+                    "Gozler copy, large files from 1024 MiB",
+                    vec![folder.clone()],
                     false,
                     move |sources, out| engine.copy(sources, out, settings),
-                ));
-            }
-            rows.push(row);
+                )],
+            });
         }
 
         let dev = vec![fixtures.dev.clone()];
@@ -820,7 +797,7 @@ mod measure {
                     move |sources, out| engine.copy(sources, out, ring_settings()),
                 ),
                 context.copy_case(
-                    "Gozler copy, Windows engine (CopyFile2, unbuffered)",
+                    "Gozler copy, Automatic",
                     dev.clone(),
                     true,
                     move |sources, out| engine.copy(sources, out, SpeedSettings::automatic()),
@@ -843,7 +820,7 @@ mod measure {
             amount: Amount::Bytes(small_bytes),
             cases: vec![
                 context.copy_case(
-                    "Gozler copy, Windows engine, 16 workers",
+                    "Gozler copy, Automatic",
                     small.clone(),
                     false,
                     move |sources, out| engine.copy(sources, out, SpeedSettings::automatic()),
@@ -852,7 +829,7 @@ mod measure {
                     "CopyFile2 on 16 threads, to the final name",
                     small,
                     false,
-                    move |_, out| copy_small_directly(fixtures, out, false),
+                    move |_, out| copy_small_directly(fixtures, out),
                 ),
             ],
         };
@@ -862,7 +839,7 @@ mod measure {
             amount: Amount::Bytes(BIG),
             cases: vec![
                 context.copy_case(
-                    "Gozler copy, Windows engine unbuffered, ioDesiredSize 32 MiB (Automatic)",
+                    "Gozler copy, Automatic",
                     big.clone(),
                     false,
                     move |sources, out| engine.copy(sources, out, SpeedSettings::automatic()),

@@ -4,6 +4,7 @@
 //! the move rename each child into it, merge child folders the same way,
 //! and delete each emptied source folder.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,9 +14,10 @@ use gozler_winfs::{Access, Entry, Reparse, open_entry, rename};
 use crate::conflicts::{Before, Decision, Rule, Wanted, decide, listed_name};
 use crate::copy::Source;
 use crate::delete::{Disposition, remove};
-use crate::listing::{LISTING_WORDS, file_size, join, kind, list, name_of};
+use crate::identity::{Identity, join};
+use crate::listing::{LISTING_WORDS, file_size, kind, list};
 use crate::location::Reach;
-use crate::names::{Kind, fold};
+use crate::names::fold;
 use crate::operation::{Left, Listed, Pause, Progress, Reason};
 use crate::place::{Placed, Placing, Target, place};
 use crate::retry::retry_also;
@@ -44,17 +46,23 @@ pub(crate) struct Renamed {
     pub(crate) reached: Vec<PathBuf>,
 }
 
-/// Moves `sources` into `destination` by renaming them.
-/// `Source::own_folder` marks an entry already in the destination, which is
-/// left alone.
+/// Moves `sources` into `destination`, which `identity` names, by renaming
+/// them. `Source::own_folder` marks an entry already in the destination, which
+/// is left alone.
 pub(crate) fn move_by_rename(
     sources: Vec<Source>,
     destination: &Arc<Target>,
+    identity: &Identity,
     moving: &Moving<'_>,
 ) -> Renamed {
     let _active = moving.pause.enter(moving.cancel);
+    let stands_at = |source: &Source| {
+        let below = (source.selected.identity.below(identity)).filter(|_| !source.own_folder)?;
+        Some(fold(&join(&destination.verbatim, below)))
+    };
     let mut run = Run {
         moving,
+        unmoved: sources.iter().filter_map(stands_at).collect(),
         listed: Vec::new(),
         page: vec![0u64; LISTING_WORDS],
         disposition: Disposition::default(),
@@ -65,6 +73,9 @@ pub(crate) fn move_by_rename(
     for source in sources {
         moving.pause.wait(moving.cancel);
         let moved = !run.stopped() && run.selected(&source, destination);
+        if moved && let Some(path) = stands_at(&source) {
+            run.unmoved.remove(&path);
+        }
         // An entry that the stop met half done, or failed on, is not
         // complete either.
         if !moved && run.stopped() {
@@ -97,6 +108,9 @@ struct Moved<'a> {
 
 struct Run<'a> {
     moving: &'a Moving<'a>,
+    /// The selected entries that stand below the destination and have not
+    /// moved, by their folded paths as [`Target::verbatim`] spells them.
+    unmoved: HashSet<Vec<u16>>,
     listed: Vec<Listed>,
     page: Vec<u64>,
     disposition: Disposition,
@@ -108,6 +122,12 @@ struct Run<'a> {
 impl Run<'_> {
     fn stopped(&self) -> bool {
         self.moving.cancel.load(Ordering::Relaxed) || self.moving.reach.is_lost()
+    }
+
+    /// Whether the entry `name` of `target` is a selected one that has not moved
+    /// yet.
+    fn is_unmoved(&self, target: &Target, name: &[u16]) -> bool {
+        !self.unmoved.is_empty() && self.unmoved.contains(&fold(&join(&target.verbatim, name)))
     }
 
     fn list_entry(&mut self, entry: Left, reason: Reason) {
@@ -194,6 +214,15 @@ impl Run<'_> {
             decide(&mut names, moved.name, wanted, self.moving.rule)
         };
         match decision {
+            // Of two selected entries neither replaces the other. A folder that
+            // merged into one that has not moved would meet the entries that
+            // are still in that one, so it stays too.
+            Decision::Merge { .. } | Decision::Write { replace: true, .. }
+                if self.is_unmoved(target, moved.name) =>
+            {
+                self.fail(left(), ERROR_ALREADY_EXISTS);
+                false
+            }
             Decision::Write { name, replace } => {
                 let choice = self.moving.rule.choice;
                 let given = name.clone();
@@ -247,8 +276,8 @@ impl Run<'_> {
                     }
                 }
             }
-            Decision::Merge { .. } if wanted.kind == Kind::Folder => self.merge(target, moved),
-            Decision::Merge { .. } | Decision::Mismatch => {
+            Decision::Merge { .. } => self.merge(target, moved),
+            Decision::Mismatch => {
                 self.fail(left(), ERROR_ALREADY_EXISTS);
                 false
             }
@@ -279,6 +308,10 @@ impl Run<'_> {
             self.moving.cancel,
             || {
                 Target::existing(into.clone(), &mut self.page, || {
+                    // `Initialization` says why a shared one does not wait.
+                    if !moved.shared {
+                        self.moving.pause.wait(self.moving.cancel);
+                    }
                     self.moving.cancel.load(Ordering::Relaxed)
                 })
             },
@@ -318,16 +351,17 @@ impl Run<'_> {
         let listed_all = list(
             children_of,
             &mut page,
-            || false,
+            || {
+                self.moving.pause.wait(self.moving.cancel);
+                self.stopped()
+            },
             |child| children.push(child),
         );
         self.page = page;
-        // A folder that merges into the folder that holds it has itself at
-        // the place of its child of the same name. Merged into it, that
-        // child's entries would meet those that have not moved yet, so the
-        // child stays, and this folder with it.
-        let own = name_of(moved.from);
-        let meets_itself = fold(&join(&into.verbatim, own)) == fold(moved.from);
+        // `children` can then be only a part of the folder.
+        if self.stopped() {
+            return false;
+        }
         let mut emptied = true;
         if let Err(error) = listed_all {
             self.fail(left(), error);
@@ -347,12 +381,6 @@ impl Run<'_> {
                 }
             };
             let path = join(moved.path, &child.name);
-            if meets_itself && fold(&child.name) == fold(own) {
-                let size = file_size(child.attributes, child.size);
-                self.fail(into.left(&path, &child.name, size), ERROR_ALREADY_EXISTS);
-                emptied = false;
-                continue;
-            }
             let opened = children_of
                 .open_child(&child.name, Access::Inspect, Reparse::Open)
                 .and_then(|entry| Ok((entry.attribute_tag()?, entry)));

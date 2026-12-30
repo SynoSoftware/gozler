@@ -38,7 +38,7 @@ impl MainWindow {
             press.question(&Words {
                 strings: model.strings(),
                 numbers: &*numbers,
-                windows: &|code| win::error_text(&std::io::Error::from_raw_os_error(code as i32)),
+                windows: &win::code_text,
             })
         };
         match question {

@@ -23,17 +23,17 @@ pub(crate) use drive_row::{DriveMetrics, DriveRow};
 #[cfg(windows)]
 pub(crate) use layout::{FactRects, Labels, Layout, LineRects, Metrics, Parts, SilentParts};
 
-use super::captions::{Guard, Question, QuestionBody};
+use super::captions::{BoxButton, Guard, Question, QuestionBody};
 use super::commands::{Mark, MenuNode};
 use super::glyph::Glyph;
 use super::header_sort::HeaderSort;
 use super::panel::same_folder;
 use super::text::{Numbers, Strings, bytes, name_of, without_access_key};
-use super::unlock::Words;
+use super::unlock::{ACCESS_DENIED, Words};
 use gozler_fileops::names::fold;
 use gozler_fileops::{
-    Destination, End, InUse, Listed, Lookup, NoFit, NoRoom, Operation, OperationId, Outcome,
-    Reason, Refusal, Request, Running, Shortfalls, Skipped, SourcesFolder, State, Total, Wait,
+    Destination, End, InUse, Listed, Lookup, NoFit, Operation, OperationId, Outcome, Reason,
+    Refusal, Request, Running, Skipped, SourcesFolder, State, Total, Wait, parent_of,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -194,67 +194,6 @@ impl Rows {
     }
 }
 
-/// The listed entries in the ascending order of each column of their list,
-/// Item and Reason, worked out off the window's thread, so a click on a
-/// header only picks one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Orders([Order; 2]);
-
-/// One column's order: the entry at each place, and each entry's place.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Order {
-    entries: Vec<usize>,
-    places: Vec<usize>,
-}
-
-impl Orders {
-    /// `texts` are the [`reason_texts`] of `listed`.
-    fn of(listed: &[Listed], texts: &HashMap<Reason, String>) -> Orders {
-        let folded = |text: &str| fold(&text.encode_utf16().collect::<Vec<u16>>());
-        let paths: Vec<Vec<u16>> = (listed.iter())
-            .map(|entry| folded(&entry.path.to_string_lossy()))
-            .collect();
-        let mut by_item: Vec<usize> = (0..listed.len()).collect();
-        by_item.sort_by(|&a, &b| paths[a].cmp(&paths[b]));
-        let mut words: Vec<Vec<u16>> = texts.values().map(|text| folded(text)).collect();
-        words.sort_unstable();
-        // Two reasons with the same text get one rank, so they make one group.
-        let ranks: HashMap<Reason, usize> = (texts.iter())
-            .map(|(&reason, text)| {
-                let text = folded(text);
-                (reason, words.partition_point(|word| *word < text))
-            })
-            .collect();
-        // The stable sort keeps each reason's entries in the order of their
-        // paths without comparing a path again.
-        let mut by_reason = by_item.clone();
-        by_reason.sort_by_key(|&entry| ranks[&listed[entry].reason]);
-        Orders([by_item, by_reason].map(|entries| {
-            let mut places = vec![0; entries.len()];
-            for (place, &entry) in entries.iter().enumerate() {
-                places[entry] = place;
-            }
-            Order { entries, places }
-        }))
-    }
-
-    /// The entry that `row` shows; unsorted, the entries show in the order
-    /// the operation listed them.
-    pub(crate) fn entry(&self, sort: Option<HeaderSort>, row: usize) -> Option<usize> {
-        let Some(sort) = sort else {
-            return Some(row);
-        };
-        let entries = &self.0.get(sort.column)?.entries;
-        Some(entries[sort.place(row, entries.len())?])
-    }
-
-    /// The row that shows `entry`.
-    pub(crate) fn row(&self, sort: HeaderSort, entry: usize) -> Option<usize> {
-        let places = &self.0.get(sort.column)?.places;
-        sort.place(*places.get(entry)?, places.len())
-    }
-}
-
 pub(crate) fn is_transfer(request: &Request) -> bool {
     request.is_transfer()
 }
@@ -352,7 +291,7 @@ impl Gap {
 pub(crate) enum Taskbar {
     None,
     Measured(Measure),
-    /// Only deletes run, which have no total.
+    /// No running operation knows its total.
     Moving,
     /// Every running operation is paused or waits for a location that does
     /// not answer.
@@ -471,22 +410,16 @@ pub(crate) fn move_step(rows: &Rows, id: OperationId, up: bool) -> Option<Option
     }
 }
 
-/// The nodes of a context menu of `groups` of actions, with a separator
-/// between the groups.
-pub(crate) fn menu_nodes(strings: &Strings, groups: &[Vec<QueueAction>]) -> Vec<MenuNode> {
-    let mut nodes = Vec::new();
-    for (index, group) in groups.iter().enumerate() {
-        if index > 0 {
-            nodes.push(MenuNode::Separator);
-        }
-        nodes.extend(group.iter().map(|action| MenuNode::Item {
+/// The nodes of a context menu of `actions`.
+pub(crate) fn menu_nodes(strings: &Strings, actions: &[QueueAction]) -> Vec<MenuNode> {
+    (actions.iter())
+        .map(|action| MenuNode::Item {
             id: action.id(),
             text: strings.text(action.label()).to_owned(),
             mark: Mark::None,
             glyph: Some(action.glyph()),
-        }));
-    }
-    nodes
+        })
+        .collect()
 }
 
 /// The icon of an operation of the kind of `request`.
@@ -879,30 +812,6 @@ fn card(
     }
 }
 
-fn operation_title(strings: &Strings, numbers: &dyn Numbers, request: &Request) -> String {
-    let sources = match request {
-        Request::Copy { sources, .. } | Request::Move { sources, .. } => sources.as_slice(),
-        _ => return strings.text(kind_of(request).name).to_owned(),
-    };
-    let name = match sources {
-        [one] => name_of(&text_of(one)).to_owned(),
-        _ => strings.count(
-            "file_operations.size_items",
-            sources.len() as u64,
-            numbers,
-            &[],
-        ),
-    };
-    let title = strings.format(
-        "file_operations.running_label",
-        &[strings.text(kind_of(request).name), &name],
-    );
-    match request.policy() {
-        Some(policy) => joined_parts(strings, [title, policy_name(strings, policy).to_owned()]),
-        None => title,
-    }
-}
-
 fn held(running: &Running) -> Option<&'static str> {
     if running.paused {
         Some("file_operations.paused")
@@ -953,32 +862,15 @@ pub(crate) fn transfer_caption(
             Some(running.paused),
         ),
         StatusOperation::Pending { request, phase, .. } => (request, phase.text(), None),
-        StatusOperation::Ended { .. } | StatusOperation::Summary { .. } => return None,
+        StatusOperation::Summary { .. } => return None,
     };
     let kind = kind_of(request).name;
     let active =
         matches!(operation, StatusOperation::Running { running, .. } if running.is_active());
     let activity = if active {
-        let sources = match &**request {
-            Request::Copy { sources, .. } | Request::Move { sources, .. } => sources.as_slice(),
-            _ => &[],
-        };
-        let name = match sources {
-            [one] => name_of(&text_of(one)).to_owned(),
-            _ => strings.count(
-                "file_operations.size_items",
-                sources.len() as u64,
-                numbers,
-                &[],
-            ),
-        };
-        let name = match &**request {
-            Request::Synchronize { destination, .. } => name_of(&text_of(destination)).to_owned(),
-            _ => name,
-        };
         strings.format(
             "file_operations.running_label",
-            &[strings.text(state), &name],
+            &[strings.text(state), &page::subject(words, request)],
         )
     } else {
         strings.format(
@@ -1228,11 +1120,6 @@ pub(crate) enum StatusOperation {
         request: Arc<Request>,
         running: Running,
     },
-    Ended {
-        id: OperationId,
-        request: Arc<Request>,
-        outcome: Arc<Outcome>,
-    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1261,34 +1148,20 @@ impl StatusOperation {
             Self::Summary { completion, .. } => {
                 completion.end == End::Complete && completion.failed == 0
             }
-            Self::Ended { outcome, .. } => {
-                outcome.end == End::Complete && outcome.listed.is_empty()
-            }
             Self::Pending { .. } | Self::Running { .. } => false,
         }
     }
 
     pub(crate) fn id(&self) -> OperationId {
         match self {
-            StatusOperation::Summary { id, .. } => *id,
-            StatusOperation::Running { id, .. }
-            | StatusOperation::Ended { id, .. }
+            StatusOperation::Summary { id, .. }
+            | StatusOperation::Running { id, .. }
             | StatusOperation::Pending { id, .. } => *id,
         }
     }
 
     pub(crate) fn can_cancel(&self) -> bool {
-        matches!(
-            self,
-            StatusOperation::Running { .. }
-                | StatusOperation::Pending {
-                    phase: Pending::Preparing
-                        | Pending::Asking
-                        | Pending::Waiting
-                        | Pending::Review,
-                    ..
-                }
-        )
+        matches!(self, Self::Pending { .. } | Self::Running { .. })
     }
 
     /// Whether it ended and its line says how gozlerd's answer about the
@@ -1296,7 +1169,6 @@ impl StatusOperation {
     pub(crate) fn reports_lookup(&self) -> bool {
         match self {
             Self::Summary { completion, .. } => completion.lookup.is_some(),
-            Self::Ended { outcome, .. } => outcome.shortfalls.lookup.is_some(),
             Self::Pending { .. } | Self::Running { .. } => false,
         }
     }
@@ -1313,37 +1185,24 @@ impl StatusOperation {
                         | Completed::Renames
                 );
             }
-            Self::Running { request, .. }
-            | Self::Ended { request, .. }
-            | Self::Pending { request, .. } => request,
+            Self::Running { request, .. } | Self::Pending { request, .. } => request,
         };
         is_transfer(request)
     }
 
-    /// The newest of the running `operations`, else the newest that ended
-    /// and is not `reported`, such as one whose failures the window is about
-    /// to report, else `ended`, the one reported last. A delete or a move
-    /// stays in the queue after its report while a list keeps it, so only
-    /// `ended` tells which operation ended last. The status bar's warning
-    /// counts interrupted work.
+    /// What runs or waits among `operations`, else `ended`, the one that
+    /// ended last. An ended operation can stay in the queue while a list
+    /// keeps it, so only `ended` tells which one that was. The status bar's
+    /// warning counts interrupted work.
     pub(crate) fn of(
         operations: &[Operation],
         ended: Option<&LastEnded>,
-        reported: &HashSet<OperationId>,
     ) -> Option<StatusOperation> {
-        let newest = |running: bool| {
-            (operations.iter()).find(|operation| match &operation.state {
-                State::Running(current) => running && current.is_active(),
-                State::Ended(_) => !running && !reported.contains(&operation.id),
-                _ => false,
+        let active = || {
+            operations.iter().find(|operation| {
+                matches!(&operation.state, State::Running(running) if running.is_active())
             })
         };
-        let ended_status =
-            |id, request: &Arc<Request>, outcome: &Arc<Outcome>| StatusOperation::Ended {
-                id,
-                request: Arc::clone(request),
-                outcome: Arc::clone(outcome),
-            };
         let pending = || {
             operations.iter().find(|operation| {
                 matches!(
@@ -1355,7 +1214,7 @@ impl StatusOperation {
                 )
             })
         };
-        let current = newest(true)
+        let current = active()
             .or_else(|| {
                 operations.iter().find(|operation| {
                     matches!(&operation.state, State::Running(running) if running.paused && !running.yielded)
@@ -1371,8 +1230,7 @@ impl StatusOperation {
                 operations
                     .iter()
                     .find(|op| matches!(op.state, State::Running(_)))
-            })
-            .or_else(|| newest(false));
+            });
         if let Some(operation) = current {
             return Some(match &operation.state {
                 State::Running(running) => StatusOperation::Running {
@@ -1380,7 +1238,6 @@ impl StatusOperation {
                     request: Arc::clone(&operation.request),
                     running: running.clone(),
                 },
-                State::Ended(outcome) => ended_status(operation.id, &operation.request, outcome),
                 state => StatusOperation::Pending {
                     id: operation.id,
                     request: Arc::clone(&operation.request),
@@ -1401,9 +1258,9 @@ impl StatusOperation {
 }
 
 /// The middle group's line for `operation`, with the bar beside a running
-/// one: "Copying Projects to D:\Backup · 38%", or "Copied 3,310 items to
-/// D:\Backup". A refused operation, and one the full disk stopped, show no
-/// line, because their message box already said why.
+/// one: "Deleting Projects · 6,240 deleted", or "Deleted 3,310 items
+/// (1.2 GB)". One that was refused, or that a full disk stopped, says only
+/// that it couldn't finish, because its files are listed with the reason.
 pub(crate) fn status_line(
     strings: &Strings,
     numbers: &dyn Numbers,
@@ -1430,14 +1287,12 @@ pub(crate) fn status_line(
             let (text, bar) = running_line(strings, numbers, request, running, speed);
             (text, Some(bar))
         }
-        StatusOperation::Ended {
-            request, outcome, ..
-        } => (ended_line(strings, numbers, request, outcome), None),
     }
 }
 
-/// A running operation's line: what it does, how far it is, and whether it
-/// is paused.
+/// The line of a delete or a new folder that runs, because the transfer
+/// summary shows every other operation: what it does, how far it is, and
+/// whether it is paused.
 fn running_line(
     strings: &Strings,
     numbers: &dyn Numbers,
@@ -1460,13 +1315,9 @@ fn running_line(
         strings,
         [
             if running.is_active() {
-                if running.phase == gozler_fileops::RunningPhase::Comparing {
-                    strings.text("sync.comparing").to_owned()
-                } else {
-                    doing_line(strings, numbers, request)
-                }
+                doing_line(strings, numbers, request)
             } else {
-                operation_title(strings, numbers, request)
+                strings.text(kind_of(request).name).to_owned()
             },
             progress,
         ]
@@ -1477,49 +1328,19 @@ fn running_line(
     (text, measure.map_or(Bar::Moving, Bar::Measured))
 }
 
-/// The middle group's lines at their widest, running and ended, with
-/// `total` items, which the layout sizes the group for. The paths are
-/// short samples, because the window shortens a long one to fit.
-pub(crate) fn status_widest(
-    strings: &Strings,
-    numbers: &dyn Numbers,
-    total: u64,
-) -> [Vec<String>; 2] {
-    let one = || vec![PathBuf::from(r"C:\Users\Projects")];
-    let several = || vec![PathBuf::new(); 2];
-    let destination = || Destination::Folder(PathBuf::from(r"D:\Backup"));
+/// The [`running_line`]s at their widest, with `total` items, which the
+/// layout sizes the middle group for. The path is a short sample, because
+/// the window shortens a long one to fit.
+pub(crate) fn status_widest(strings: &Strings, numbers: &dyn Numbers, total: u64) -> Vec<String> {
     let requests = [
-        Request::Copy {
-            policy: gozler_fileops::Policy::default(),
-            sources: one(),
-            destination: destination(),
-            left_out: Vec::new(),
-        },
-        Request::Move {
-            policy: gozler_fileops::Policy::default(),
-            sources: several(),
-            destination: destination(),
-            left_out: Vec::new(),
-        },
-        Request::Delete { sources: several() },
-        Request::Rename {
-            entries: vec![gozler_fileops::Rename::new(PathBuf::new(), PathBuf::new()); 2],
-            in_use: gozler_fileops::InUse::Number,
-        },
-        Request::Move {
-            policy: gozler_fileops::Policy::default(),
-            sources: one(),
-            destination: Destination::Named {
-                folder: PathBuf::from(r"C:\Users"),
-                name: "Projects 2026".into(),
-            },
-            left_out: Vec::new(),
+        Request::Delete {
+            sources: vec![PathBuf::new(); 2],
         },
         Request::NewFolder {
             path: PathBuf::from(r"D:\Backup\Projects 2026"),
         },
     ];
-    let running = requests.iter().flat_map(|request| {
+    let lines = requests.iter().flat_map(|request| {
         let measured = Some(Total {
             items: total,
             bytes: total,
@@ -1541,35 +1362,15 @@ pub(crate) fn status_widest(
             running_line(strings, numbers, request, &running, None).0
         })
     });
-    let skipped = Listed::new(PathBuf::new(), Reason::Skipped(Skipped::Exists));
-    let ended = requests.iter().flat_map(|request| {
-        // One skipped item is enough for the failed part's widest form:
-        // its count is the same digits as the done count's.
-        [(End::Complete, 0), (End::Complete, 1), (End::Cancelled, 1)].map(|(end, failed)| {
-            let outcome = Outcome {
-                succeeded: end == End::Complete && failed == 0,
-                end,
-                items: total,
-                completed: total.saturating_sub(failed as u64),
-                bytes: 0,
-                listed: vec![skipped.clone(); failed],
-                shortfalls: Shortfalls::default(),
-                renamed: Vec::new(),
-            };
-            ended_line(strings, numbers, request, &outcome)
-        })
-    });
-    [running.collect(), ended.collect()]
+    lines.collect()
 }
 
 /// What a running operation does: "Copying Projects to D:\Backup",
 /// "Deleting 12 items".
 fn doing_line(strings: &Strings, numbers: &dyn Numbers, request: &Request) -> String {
-    let items =
-        |count: usize| strings.count("file_operations.size_items", count as u64, numbers, &[]);
-    let what = |sources: &[PathBuf]| match sources {
-        [one] => name_of(&text_of(one)).to_owned(),
-        _ => items(sources.len()),
+    let what = |sources: &[PathBuf]| {
+        let one = sources.first().map(PathBuf::as_path);
+        page::entries(strings, numbers, sources.len(), one)
     };
     if let Some((path, name)) = renamed(request) {
         return strings.format("file_operations.status_renaming", &[name_of(&path), &name]);
@@ -1595,10 +1396,8 @@ fn doing_line(strings: &Strings, numbers: &dyn Numbers, request: &Request) -> St
             strings.format("file_operations.status_deleting", &[&what(sources)])
         }
         Request::Rename { entries, .. } => {
-            let what = match entries.as_slice() {
-                [one] => name_of(&text_of(&one.path)).to_owned(),
-                _ => items(entries.len()),
-            };
+            let one = entries.first().map(|entry| entry.path.as_path());
+            let what = page::entries(strings, numbers, entries.len(), one);
             strings.format("file_operations.status_renaming_items", &[&what])
         }
         Request::NewFolder { path } => {
@@ -1612,15 +1411,6 @@ fn doing_line(strings: &Strings, numbers: &dyn Numbers, request: &Request) -> St
 
 /// What an ended operation did, with the count of the items it finished
 /// and, after them, how many failed or were skipped.
-fn ended_line(
-    strings: &Strings,
-    numbers: &dyn Numbers,
-    request: &Request,
-    outcome: &Outcome,
-) -> String {
-    completion_line(strings, numbers, &Completion::of(request, outcome))
-}
-
 fn completion_line(strings: &Strings, numbers: &dyn Numbers, completion: &Completion) -> String {
     let lookup = completion.lookup.map(|lookup| match lookup {
         Lookup::Slow(waited) => {
@@ -1693,16 +1483,6 @@ fn completion_line(strings: &Strings, numbers: &dyn Numbers, completion: &Comple
     joined_parts(strings, std::iter::once(line).chain(failed).chain(lookup))
 }
 
-/// The parent folder of a Windows path, without its last `\`; a drive's
-/// root keeps its `\`.
-fn parent_of(path: &str) -> &str {
-    match path.trim_end_matches('\\').rfind('\\') {
-        Some(cut) if path[..cut].ends_with(':') => &path[..=cut],
-        Some(cut) => &path[..cut],
-        None => path,
-    }
-}
-
 /// The Delete question (DESIGN.md: File operations): the one entry's name, or
 /// the count, because Select all reaches rows the person never saw.
 pub(crate) fn delete_question(
@@ -1720,10 +1500,9 @@ pub(crate) fn delete_question(
         instruction,
         body: QuestionBody::Text(strings.count("file_operations.delete_body", count, numbers, &[])),
         footer: None,
-        confirm: strings.text("file_operations.delete_button").to_owned(),
-        cancel: strings.text("button.cancel").to_owned(),
+        confirm: BoxButton::new(strings, "file_operations.delete_button"),
+        cancel: BoxButton::new(strings, "button.cancel"),
         guard: Guard::CancelFirst,
-        elevates: false,
     }
 }
 
@@ -1789,93 +1568,28 @@ pub(crate) fn exit_question(
         instruction,
         body: QuestionBody::Text(body),
         footer: None,
-        confirm: strings.text("file_operations.exit_button").to_owned(),
-        cancel: strings.text("button.cancel").to_owned(),
+        confirm: BoxButton::new(strings, "file_operations.exit_button"),
+        cancel: BoxButton::new(strings, "button.cancel"),
         guard: Guard::CancelFirst,
-        elevates: false,
     })
 }
 
-/// What the failure dialog shows (DESIGN.md: File operations): each entry that
-/// failed or was skipped, with its reason, and how many items were done, so the
-/// person knows that the result is partial.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Failure {
-    pub(crate) title: String,
-    pub(crate) instruction: String,
-    pub(crate) body: String,
-    /// Each entry's path and reason.
-    pub(crate) rows: Vec<[String; 2]>,
-    pub(crate) orders: Orders,
-}
-
-/// Windows' `ERROR_ACCESS_DENIED`.
-const ACCESS_DENIED: u32 = 5;
-
-/// The failure dialog of an operation that ended as `outcome`, or `None`
-/// when nothing failed or was skipped. A cancelled operation shows what
-/// failed before the cancel. `windows_text` words a Windows error code.
-pub(crate) fn failure(
-    strings: &Strings,
-    numbers: &dyn Numbers,
-    request: &Request,
-    outcome: &Outcome,
-    windows_text: &dyn Fn(u32) -> String,
-) -> Option<Failure> {
-    if !reports(outcome) {
+/// Why `operation`, a new folder that ended with something to report, did
+/// not create its folder: "Couldn't create Projects." and the reason.
+pub(crate) fn new_folder_failure(words: &Words, operation: &Operation) -> Option<String> {
+    let (Request::NewFolder { path }, State::Ended(outcome)) =
+        (&*operation.request, &operation.state)
+    else {
         return None;
-    }
-    // The body says why the whole operation stopped or did not start, so its
-    // rows name no entry for that reason again.
-    let listed: Vec<Listed> = (outcome.listed.iter())
-        .filter(|entry| {
-            !matches!(
-                entry.reason,
-                Reason::NoSpace | Reason::LeftOut(_) | Reason::Refused(_)
-            )
-        })
-        .cloned()
-        .collect();
-    let words = |reason| reason_text(strings, numbers, reason, windows_text);
-    let texts = reason_texts(&listed, &words);
-    let rows: Vec<[String; 2]> = (listed.iter())
-        .map(|listed| [text_of(&listed.path), texts[&listed.reason].clone()])
-        .collect();
-    let count = rows.len() as u64;
-    let done = strings.count("file_operations.done", outcome.items, numbers, &[]);
-    let (instruction, body) = match &outcome.end {
-        End::Complete | End::Cancelled => (
-            strings.count("file_operations.failed", count, numbers, &[]),
-            joined_sentences([done, strings.text("file_operations.failed_body").to_owned()]),
-        ),
-        End::DiskFull(no_room) => (
-            strings.text("file_operations.disk_full").to_owned(),
-            joined_sentences([no_room_text(strings, numbers, no_room), done]),
-        ),
-        End::Refused(refusal) => (
-            strings.text("file_operations.not_started").to_owned(),
-            refusal_text(strings, numbers, *refusal, windows_text),
-        ),
     };
-    Some(Failure {
-        title: strings.text(kind_of(request).name).to_owned(),
-        instruction,
-        body,
-        orders: Orders::of(&listed, &texts),
-        rows,
-    })
-}
-
-/// The text of each reason in `listed`, asked for once, because a long list
-/// holds few reasons and Windows formats each text anew.
-fn reason_texts(listed: &[Listed], words: &dyn Fn(Reason) -> String) -> HashMap<Reason, String> {
-    let mut texts = HashMap::new();
-    for entry in listed {
-        texts
-            .entry(entry.reason)
-            .or_insert_with_key(|&reason| words(reason));
-    }
-    texts
+    let reason = match outcome.end {
+        End::Refused(refusal) => Reason::Refused(refusal),
+        End::DiskFull(_) => Reason::NoSpace,
+        End::Complete | End::Cancelled => outcome.listed.first()?.reason,
+    };
+    let reason = reason_text(words.strings, words.numbers, reason, words.windows);
+    let name = page::entries(words.strings, words.numbers, 1, Some(path));
+    Some((words.strings).format("message.new_folder_failed", &[&name, &reason]))
 }
 
 pub(super) fn reason_text(
@@ -1957,25 +1671,6 @@ pub(crate) fn reports(outcome: &Outcome) -> bool {
     !(matches!(outcome.end, End::Complete | End::Cancelled) && outcome.listed.is_empty())
 }
 
-fn joined_sentences(sentences: impl IntoIterator<Item = String>) -> String {
-    sentences.into_iter().collect::<Vec<_>>().join(" ")
-}
-
-/// Which file found the destination disk full and how much room it needs,
-/// with the free space only when it is less, as [`NoRoom::free`] says why.
-fn no_room_text(strings: &Strings, numbers: &dyn Numbers, no_room: &NoRoom) -> String {
-    let path = text_of(&no_room.path);
-    let name = name_of(&path);
-    let size = bytes(strings, numbers, no_room.size);
-    match no_room.free.filter(|&free| free < no_room.size) {
-        Some(free) => strings.format(
-            "file_operations.disk_full_needs_free",
-            &[name, &size, &bytes(strings, numbers, free)],
-        ),
-        None => strings.format("file_operations.disk_full_needs", &[name, &size]),
-    }
-}
-
 /// Why the engine did not start an operation.
 pub(crate) fn refusal_text(
     strings: &Strings,
@@ -2021,111 +1716,31 @@ pub(crate) fn refusal_text(
 mod tests {
     use super::*;
     use crate::core::text::tests::{English, english};
-    use gozler_fileops::Destination;
+    use gozler_fileops::{Destination, Shortfalls};
 
-    /// After Hide the middle group's line is the only sign that an
-    /// operation finished, so it counts what the operation did, apart from
+    /// An ended operation's line counts what the operation did, apart from
     /// what failed or was skipped (DESIGN.md: File operations).
     #[test]
     fn an_ended_operation_counts_what_it_did_and_what_failed() {
-        let ended = StatusOperation::Ended {
-            id: OperationId::for_tests(1),
-            request: Arc::new(Request::Copy {
-                policy: gozler_fileops::Policy::default(),
-                sources: vec![PathBuf::from(r"C:\f\a"), PathBuf::from(r"C:\f\b")],
-                destination: Destination::Folder(PathBuf::from(r"D:\Backup")),
-                left_out: Vec::new(),
-            }),
-            outcome: Arc::new(Outcome {
-                end: End::Complete,
-                items: 3_311,
-                completed: 3_310,
-                succeeded: false,
-                bytes: 0,
-                listed: vec![Listed::new(PathBuf::from(r"C:\f\a\x"), Reason::Failed(5))],
-                shortfalls: Shortfalls::default(),
-                renamed: Vec::new(),
-            }),
+        let request = Request::Copy {
+            policy: gozler_fileops::Policy::default(),
+            sources: vec![PathBuf::from(r"C:\f\a"), PathBuf::from(r"C:\f\b")],
+            destination: Destination::Folder(PathBuf::from(r"D:\Backup")),
+            left_out: Vec::new(),
+        };
+        let outcome = Outcome {
+            end: End::Complete,
+            items: 3_311,
+            completed: 3_310,
+            succeeded: false,
+            bytes: 0,
+            listed: vec![Listed::new(PathBuf::from(r"C:\f\a\x"), Reason::Failed(5))],
+            shortfalls: Shortfalls::default(),
+            renamed: Vec::new(),
         };
         assert_eq!(
-            status_line(&english(), &English, &ended, None),
-            (
-                r"Copied 3,310 items to D:\Backup · 1 failed or skipped".to_owned(),
-                None
-            )
-        );
-    }
-
-    /// A reason beside another entry's path sends the person to the wrong
-    /// file, and the focus must stay on the entry that had it.
-    #[test]
-    fn a_sort_by_reason_groups_each_reason_and_keeps_its_paths() {
-        let (in_use, denied) = (Reason::Failed(32), Reason::Failed(5));
-        let entry = |path, reason| Listed::new(PathBuf::from(path), reason);
-        let listed = [
-            entry(r"C:\c", in_use),
-            entry(r"C:\B", denied),
-            entry(r"C:\a", in_use),
-        ];
-        let texts = HashMap::from([
-            (in_use, "The file is in use".to_owned()),
-            (denied, "Access is denied".to_owned()),
-        ]);
-        let orders = Orders::of(&listed, &texts);
-        let by_reason = HeaderSort::clicked(None, 1);
-        let shown = |sort| -> Vec<usize> {
-            (0..listed.len())
-                .map(|row| {
-                    let entry = orders.entry(Some(sort), row).expect("a shown row");
-                    assert_eq!(orders.row(sort, entry), Some(row));
-                    entry
-                })
-                .collect()
-        };
-        assert_eq!(shown(by_reason), [1, 2, 0]);
-        assert_eq!(shown(HeaderSort::clicked(Some(by_reason), 1)), [0, 2, 1]);
-        assert_eq!(orders.entry(Some(by_reason), 3), None);
-    }
-
-    /// A full disk names the file that did not fit, so a copy that stops
-    /// says why the free space the panel shows was not enough. A free space
-    /// read after other files' partial copies were deleted can exceed the
-    /// file's size, and "only" would then be false.
-    #[test]
-    fn a_full_disk_names_the_file_and_the_room_it_needs() {
-        let body = |free| {
-            let outcome = Outcome {
-                end: End::DiskFull(NoRoom {
-                    path: PathBuf::from(r"Y:\backup\image.mrimg"),
-                    size: 198_572_310_960,
-                    free,
-                }),
-                items: 2,
-                completed: 2,
-                succeeded: false,
-                bytes: 0,
-                listed: Vec::new(),
-                shortfalls: Shortfalls::default(),
-                renamed: Vec::new(),
-            };
-            let request = Request::Copy {
-                policy: gozler_fileops::Policy::default(),
-                sources: vec![PathBuf::from(r"Y:\backup")],
-                destination: Destination::Folder(PathBuf::from(r"C:\b")),
-                left_out: Vec::new(),
-            };
-            failure(&english(), &English, &request, &outcome, &|_| String::new())
-                .expect("a full disk reports")
-                .body
-        };
-        assert_eq!(
-            body(Some(117_706_141_696)),
-            "image.mrimg needs 184 GB, but the destination has only 109 GB free. \
-             2 items are done."
-        );
-        assert_eq!(
-            body(Some(200 << 30)),
-            "image.mrimg needs 184 GB. 2 items are done."
+            completion_line(&english(), &English, &Completion::of(&request, &outcome)),
+            r"Copied 3,310 items to D:\Backup · 1 failed or skipped"
         );
     }
 
@@ -2137,8 +1752,8 @@ mod tests {
     #[test]
     fn a_move_to_a_new_name_in_its_own_folder_is_a_rename() {
         use gozler_fileops::Policy;
-        let move_to = |folder: &str, policy| {
-            Arc::new(Request::Move {
+        let line = |folder: &str, end, policy| {
+            let request = Request::Move {
                 policy,
                 sources: vec![PathBuf::from(r"C:\f\report.pdf")],
                 destination: Destination::Named {
@@ -2146,24 +1761,9 @@ mod tests {
                     name: "report-old.pdf".into(),
                 },
                 left_out: Vec::new(),
-            })
-        };
-        let ended = |folder, end, policy| StatusOperation::Ended {
-            id: OperationId::for_tests(1),
-            request: move_to(folder, policy),
-            outcome: Arc::new(Outcome {
-                succeeded: end == End::Complete,
-                end,
-                items: 1,
-                completed: 1,
-                bytes: 0,
-                listed: Vec::new(),
-                shortfalls: Shortfalls::default(),
-                renamed: Vec::new(),
-            }),
-        };
-        let line = |folder, end, policy| {
-            status_line(&english(), &English, &ended(folder, end, policy), None).0
+            };
+            let outcome = Outcome::new(end, 1, 0, Vec::new(), Shortfalls::default());
+            completion_line(&english(), &English, &Completion::of(&request, &outcome))
         };
         assert_eq!(
             line(r"C:\F\", End::Complete, Policy::UpdateNewer),
@@ -2197,73 +1797,11 @@ mod tests {
                 )],
                 in_use,
             };
-            let ended = StatusOperation::Ended {
-                id: OperationId::for_tests(1),
-                request: Arc::new(request),
-                outcome: Arc::new(Outcome {
-                    succeeded: true,
-                    end: End::Complete,
-                    items: 1,
-                    completed: 1,
-                    bytes: 0,
-                    listed: Vec::new(),
-                    shortfalls: Shortfalls::default(),
-                    renamed: Vec::new(),
-                }),
-            };
-            status_line(&english(), &English, &ended, None).0
+            let outcome = Outcome::new(End::Complete, 1, 0, Vec::new(), Shortfalls::default());
+            completion_line(&english(), &English, &Completion::of(&request, &outcome))
         };
         assert_eq!(line(InUse::Fail), "Renamed report.pdf to report-old.pdf");
         assert_eq!(line(InUse::Number), "Renamed 1 item");
-    }
-
-    /// An operation stays in the queue until the window reports it, and a
-    /// delete or a move also after its report while a list keeps it. The
-    /// middle group shows the operation that ended last: the one not yet
-    /// reported, else the one reported last, whatever their ids.
-    #[test]
-    fn the_status_shows_the_operation_that_ended_last() {
-        let outcome = Arc::new(Outcome {
-            end: End::Complete,
-            items: 1,
-            completed: 1,
-            succeeded: true,
-            bytes: 0,
-            listed: Vec::new(),
-            shortfalls: Shortfalls::default(),
-            renamed: Vec::new(),
-        });
-        let request = Arc::new(Request::Delete {
-            sources: vec![PathBuf::from(r"C:\f\a")],
-        });
-        let queued = |id| Operation {
-            id: OperationId::for_tests(id),
-            request: Arc::clone(&request),
-            folder: SourcesFolder::Pending,
-            state: State::Ended(Arc::clone(&outcome)),
-            restored: false,
-            asks: false,
-            editable: false,
-            devices: Vec::new(),
-            retries: Vec::new(),
-        };
-        let last = |id| {
-            (
-                OperationId::for_tests(id),
-                Completion::of(&request, &outcome),
-            )
-        };
-        let shown = |queued_id, reported: &[u64], ended| {
-            let reported = reported.iter().map(|&id| OperationId::for_tests(id));
-            StatusOperation::of(
-                &[queued(queued_id)],
-                Some(&last(ended)),
-                &reported.collect(),
-            )
-            .map(|status| status.id())
-        };
-        assert_eq!(shown(2, &[], 1), Some(OperationId::for_tests(2)));
-        assert_eq!(shown(7, &[7], 5), Some(OperationId::for_tests(5)));
     }
 
     /// A recovery-file error does not undo a successfully copied item.

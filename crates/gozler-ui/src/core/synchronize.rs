@@ -148,10 +148,16 @@ pub(crate) fn summary(strings: &Strings, numbers: &dyn Numbers, comparison: &Com
         count(SyncAction::Conflict),
     ]
     .map(|count| numbers.integer(count));
-    strings.format(
+    let mut summary = strings.format(
         "sync.summary",
         &counts.iter().map(String::as_str).collect::<Vec<_>>(),
-    )
+    );
+    let unreadable = count(SyncAction::Unreadable);
+    if unreadable > 0 {
+        let label = action(strings, SyncAction::Unreadable);
+        summary += &format!(" · {label} {}", numbers.integer(unreadable));
+    }
+    summary
 }
 
 #[cfg(test)]
@@ -179,6 +185,20 @@ mod tests {
         assert_eq!(
             summary(&english(), &English, &comparison),
             "Add 0 · Replace 0 · Unchanged 0 · Extra 3 · Conflicts 0"
+        );
+    }
+
+    /// Without the count, the person could start and not know that a part
+    /// was never compared.
+    #[test]
+    fn the_summary_counts_what_could_not_be_read() {
+        let comparison = Comparison::new(vec![
+            entry("a", SyncAction::Add),
+            entry("b", SyncAction::Unreadable),
+        ]);
+        assert_eq!(
+            summary(&english(), &English, &comparison),
+            "Add 1 · Replace 0 · Unchanged 0 · Extra 0 · Conflicts 0 · No access 1"
         );
     }
 

@@ -4,7 +4,9 @@
 #![allow(dead_code)]
 
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -161,8 +163,73 @@ pub(crate) fn files_below(folder: &Path) -> u64 {
         .sum()
 }
 
+/// The drives of a FakeDrive process, which end when dropped.
+pub(crate) struct FakeDrive(pub(crate) Child);
+
+impl FakeDrive {
+    /// Starts `command`, the program with its drives, and waits until they are
+    /// there.
+    pub(crate) fn start(command: &mut Command) -> FakeDrive {
+        let mut process = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start FakeDrive");
+        let mut lines = BufReader::new(process.stdout.take().expect("piped")).lines();
+        let drives = FakeDrive(process);
+        let is_ready = lines
+            .by_ref()
+            .any(|line| line.is_ok_and(|line| line.starts_with("Ready")));
+        assert!(is_ready, "FakeDrive did not start");
+        // It waits when nothing reads the table that it prints.
+        std::thread::spawn(move || lines.for_each(drop));
+        drives
+    }
+}
+
+impl Drop for FakeDrive {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The free names for a fake drive, such as `G:`.
+pub(crate) fn free_drives() -> impl Iterator<Item = String> {
+    ('G'..='X')
+        .map(|letter| format!("{letter}:"))
+        .filter(|drive| !Path::new(&format!(r"{drive}\")).exists())
+}
+
+/// Robocopy, which copies what `from` holds to `to`.
+pub(crate) fn robocopy(from: &Path, to: &Path, option: Option<&str>) -> Command {
+    let mut command = Command::new("robocopy");
+    (command.args([from, to]))
+        .args(["/e", "/mt:16", "/r:0", "/w:0"])
+        .args(["/nfl", "/ndl", "/njh", "/njs", "/np"])
+        .args(option)
+        .stdout(Stdio::null());
+    command
+}
+
+/// The rsync of MSYS2 that `RSYNC` names, which copies what `from` holds to
+/// `to`.
+pub(crate) fn rsync(from: &Path, to: &Path, option: Option<&str>) -> Command {
+    let mut from = msys(from);
+    // Without the slash it copies the folder itself.
+    if !from.ends_with('/') {
+        from.push('/');
+    }
+    let mut command = Command::new(std::env::var_os("RSYNC").expect("set RSYNC to rsync.exe"));
+    (command.args(["-rt", "--whole-file"]))
+        .args(option)
+        .args([from, msys(to)])
+        .stdout(Stdio::null());
+    command
+}
+
 /// `path` as the rsync of MSYS2 names it: the drive `G:` is `/g`.
-pub(crate) fn msys(path: &Path) -> String {
+fn msys(path: &Path) -> String {
     let path = path.to_string_lossy().replace('\\', "/");
     match path.split_once(':') {
         Some((letter, rest)) => format!("/{}{rest}", letter.to_lowercase()),

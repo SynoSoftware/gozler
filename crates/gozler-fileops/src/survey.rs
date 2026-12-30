@@ -5,32 +5,24 @@
 //!
 //! [`Counting`]: crate::totals::Counting
 //!
-//! Measure, which counts a folder outside the queue, is the one walk that
-//! counts.
-//!
 //! The conflicts come from the same rules the run applies ([`classify`]),
 //! and a file that Continue finds done needs no space: otherwise a 100 GB
 //! copy that crashed at 90 GB on a drive with 120 GB free could not
 //! continue.
 
-use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-
-use gozler_winfs::{Access, Entry, Reparse, open_entry};
 
 use crate::conflicts::{Clash, Policy, Rule, Run, Wanted, classify};
 use crate::copy::{Source, TargetVolume};
 use crate::facts::{Asking, compare, uses};
 use crate::fit::{Amount, Arrival, Need, signed};
-use crate::listing::{LISTING_WORDS, is_folder, join, kind, list};
+use crate::listing::{LISTING_WORDS, kind};
 use crate::names::{Holder, Names};
 use crate::operation::{Pause, Total};
-use crate::receive::{Destination, Selected, verbatim};
+use crate::receive::{Destination, Selected};
 use crate::totals::{Index, PATIENCE, totals};
-use crate::tree::same_entry;
 
 /// How long the comparison of merging folders may count, in milliseconds: less
 /// than [`PATIENCE`], so that the answer arrives within it.
@@ -218,116 +210,5 @@ fn replaced_size(names: &Names, name: &[u16], rule: Rule) -> u64 {
     match names.get(name) {
         Some(Holder::Found(found)) if rule.choice != Some(Policy::KeepBoth) => found.size,
         _ => 0,
-    }
-}
-
-/// What Measure counts.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Measured {
-    /// Files and folders below the folder.
-    pub items: u64,
-    pub bytes: u64,
-}
-
-/// Counts the items and bytes below the folder `path`, without following
-/// links, as Space does on a folder in a volume that gozlerd does not
-/// index. Stops early with what it counted when `cancel` is set. Fails
-/// when the folder cannot be opened.
-pub fn measure(path: &Path, cancel: &AtomicBool) -> Result<Measured, u32> {
-    let path: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let path = verbatim(&path);
-    let mut walk = Walk {
-        cancel,
-        page: vec![0u64; LISTING_WORDS],
-        measured: Measured::default(),
-    };
-    let entry = open_entry(&path, Access::Inspect, Reparse::Follow).map_err(|error| error.code)?;
-    let tag = entry.attribute_tag().map_err(|error| error.code)?;
-    walk.count_folder(&entry, &path, tag.reparse_tag);
-    Ok(walk.measured)
-}
-
-struct Walk<'a> {
-    cancel: &'a AtomicBool,
-    page: Vec<u64>,
-    measured: Measured,
-}
-
-impl Walk<'_> {
-    /// Counts everything below a folder.
-    fn count_folder(&mut self, entry: &Entry, verbatim: &[u16], reparse_tag: u32) {
-        // A subfolder opens when it is taken from the stack, so only the
-        // folders above it stay open, through their children's handles.
-        let mut stack = self
-            .children(entry, verbatim, reparse_tag)
-            .unwrap_or_default();
-        while let Some((child, verbatim)) = stack.pop() {
-            if self.cancel.load(Ordering::Relaxed) {
-                return;
-            }
-            self.measured.items += 1;
-            let tag = child.listed.reparse_tag.unwrap_or(0);
-            if !is_folder(child.listed.attributes, tag) {
-                self.measured.bytes += child.listed.size;
-                continue;
-            }
-            let children =
-                (child.entry().ok()).and_then(|folder| self.children(&folder, &verbatim, tag));
-            stack.extend(children.into_iter().flatten());
-        }
-    }
-
-    /// The children of a folder, each with its path. A folder whose reparse
-    /// tag is not a name surrogate, such as a OneDrive folder, is listed
-    /// through its filter, as the run lists it. `None` when it cannot be
-    /// listed.
-    fn children(
-        &mut self,
-        folder: &Entry,
-        verbatim: &[u16],
-        reparse_tag: u32,
-    ) -> Option<Vec<(Child, Vec<u16>)>> {
-        let source = folder.reopen(Access::List).ok()?;
-        let view = if reparse_tag == 0 {
-            None
-        } else {
-            let view = open_entry(verbatim, Access::List, Reparse::Follow).ok()?;
-            same_entry(&source, &view).ok()?;
-            Some(view)
-        };
-        let parent = Arc::new(view.unwrap_or(source));
-        let mut children = Vec::new();
-        let cancel = self.cancel;
-        let listed = list(
-            &parent,
-            &mut self.page,
-            || cancel.load(Ordering::Relaxed),
-            |child| {
-                if let Ok(child) = child {
-                    let path = join(verbatim, &child.name);
-                    children.push((
-                        Child {
-                            listed: child,
-                            parent: Arc::clone(&parent),
-                        },
-                        path,
-                    ));
-                }
-            },
-        );
-        listed.ok()?;
-        Some(children)
-    }
-}
-
-/// A listed child, which opens relative to its folder's handle.
-struct Child {
-    listed: gozler_core::layout::FolderEntry,
-    parent: Arc<Entry>,
-}
-
-impl Child {
-    fn entry(&self) -> Result<Entry, gozler_winfs::WinError> {
-        (self.parent).open_child(&self.listed.name, Access::Inspect, Reparse::Open)
     }
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::core::text::tests::{English, english};
-use gozler_fileops::{NoFit, NoRoom, Policy};
+use gozler_fileops::{NoFit, NoRoom, Policy, Shortfalls};
 
 fn windows(code: u32) -> String {
     format!("Windows says {code}")

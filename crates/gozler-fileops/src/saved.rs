@@ -42,6 +42,7 @@ use crate::settings::{
     CopyWorkers, Count, DeleteWorkers, Engine, LargeFileLimit, RingBlock, RingBuffer, RingHardDisk,
     RingSsd, SettingError, SpeedSettings,
 };
+use crate::taken::units;
 
 #[cfg(windows)]
 pub(crate) use report::name as report_name;
@@ -421,20 +422,9 @@ impl SavedPath {
 }
 
 #[cfg(windows)]
-fn units(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().collect()
-}
-
-#[cfg(windows)]
 fn from_units(units: &[u16]) -> PathBuf {
     use std::os::windows::ffi::OsStringExt;
     PathBuf::from(std::ffi::OsString::from_wide(units))
-}
-
-#[cfg(not(windows))]
-fn units(path: &Path) -> Vec<u16> {
-    path.to_string_lossy().encode_utf16().collect()
 }
 
 #[cfg(not(windows))]
@@ -728,18 +718,17 @@ pub(crate) struct Loaded {
     pub(crate) retries: Vec<RestoredRetry>,
 }
 
-/// Reads the saved file and the reports it names. A missing file holds
-/// nothing, and an entry that does not parse or restore is left out, so one
-/// damaged entry does not lose the others. A file that is no JSON at all
-/// gives way to the one before it ([`previous`]).
+/// Reads the saved file and the reports it names. An entry that does not
+/// parse or restore is left out, so one damaged entry does not lose the
+/// others. A file that is missing, or is no JSON at all, gives way to the one
+/// before it ([`previous`]), and without that one nothing is loaded.
 pub(crate) fn read(path: &Path) -> Loaded {
-    let Ok(text) = std::fs::read(path) else {
-        return Loaded::default();
-    };
     type Values = SavedFile<serde_json::Value, serde_json::Value, serde_json::Value>;
-    let parse = |text: &[u8]| serde_json::from_slice::<Values>(text).ok();
-    let before = || parse(&std::fs::read(previous(path)).ok()?);
-    let Some(file) = parse(&text).or_else(before) else {
+    let parse = |path: &Path| {
+        let text = std::fs::read(path).ok()?;
+        serde_json::from_slice::<Values>(&text).ok()
+    };
+    let Some(file) = parse(path).or_else(|| parse(&previous(path))) else {
         return Loaded::default();
     };
     let folder = folder(path);
@@ -808,7 +797,8 @@ pub(crate) fn remove_report(path: &Path, report: &str) {
 
 /// Writes `text` to a temporary file, then renames it over `path`, so a
 /// crash leaves the old file or the new one, never a part. The file at
-/// `path` becomes `kept` first, when that is given.
+/// `path` becomes `kept` first, when that is given, so a crash between the
+/// two renames leaves only `kept`.
 fn replace(path: &Path, text: &[u8], kept: Option<&Path>) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");

@@ -110,10 +110,7 @@ fn scope(status: &DaemonStatus, folder: &Identity) -> Option<String> {
         path.eq_ignore_ascii_case(&guid)
     };
     let volume = status.volumes.iter().find(same_volume)?;
-    // A daemon before Include settings indexes every entry.
-    if (status.include.as_ref())
-        .is_some_and(|include| !include.rules_for(&volume.guid).keeps_everything())
-    {
+    if !status.include.rules_for(&volume.guid).keeps_everything() {
         return None;
     }
     let below = String::from_utf16(folder.below_volume()).ok()?;
@@ -203,8 +200,8 @@ mod gozlerd {
     use gozler_core::types::{SortDir, SortKey, SortSpec};
 
     use super::{Index, LARGEST, Largest, scope, subfolders, sums};
-    use crate::identity::Identity;
-    use crate::listing::{BACKSLASH, is_folder};
+    use crate::identity::{BACKSLASH, Identity};
+    use crate::listing::is_folder;
     use crate::names::fold;
     use crate::operation::Total;
     use crate::receive::Selected;
@@ -523,12 +520,12 @@ mod tests {
             link_reconciles_dropped: 0,
             unread_links: None,
             unread_folders: 0,
-            memory: None,
+            memory: Default::default(),
             writes: None,
         }
     }
 
-    fn status(include: Option<IndexSettings>) -> DaemonStatus {
+    fn status(include: IndexSettings) -> DaemonStatus {
         DaemonStatus {
             volumes: vec![
                 volume(r"\\?\Volume{c}\", &[r"C:\"]),
@@ -553,7 +550,7 @@ mod tests {
     /// prefixes; a wrong prefix finds no folder, and the total reads 0.
     #[test]
     fn a_folder_is_named_by_its_volume_mount() {
-        let status = status(None);
+        let status = status(IndexSettings::default());
         let scope = |path| scope(&status, &identity(path)).unwrap_or_default();
         assert_eq!(scope(r"\\?\Volume{c}\Users\ana"), r"C:\Users\ana");
         assert_eq!(scope(r"\\?\Volume{c}\"), r"C:\");
@@ -570,8 +567,8 @@ mod tests {
             exclude_hidden: true,
             ..IndexSettings::default()
         };
-        assert_eq!(scope(&status(Some(hidden_left_out)), &users), None);
-        let every_entry = status(Some(IndexSettings::default()));
+        assert_eq!(scope(&status(hidden_left_out), &users), None);
+        let every_entry = status(IndexSettings::default());
         assert_eq!(scope(&every_entry, &users).as_deref(), Some(r"C:\Users"));
     }
 

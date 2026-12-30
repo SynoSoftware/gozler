@@ -62,18 +62,12 @@ impl Caption {
         self.cancel.is_some()
     }
 
-    /// The actions that the entry's context menu offers, in its order; a
-    /// separator goes between the groups.
-    pub(crate) fn menu(&self) -> Vec<Vec<QueueAction>> {
-        let actions: Vec<_> = [self.pause, self.cancel, self.report]
+    /// The actions that the entry's context menu offers, in its order.
+    pub(crate) fn menu(&self) -> Vec<QueueAction> {
+        [self.pause, self.cancel, self.report]
             .into_iter()
             .flatten()
-            .collect();
-        if actions.is_empty() {
-            Vec::new()
-        } else {
-            vec![actions]
-        }
+            .collect()
     }
 }
 
@@ -354,14 +348,11 @@ mod tests {
             report: None,
             summary_tip: String::new(),
         };
-        assert_eq!(
-            caption.menu(),
-            vec![vec![QueueAction::Pause, QueueAction::Cancel]]
-        );
+        assert_eq!(caption.menu(), [QueueAction::Pause, QueueAction::Cancel]);
         caption.pause = None;
         caption.cancel = None;
         caption.report = Some(QueueAction::Report);
-        assert_eq!(caption.menu(), vec![vec![QueueAction::Report]]);
+        assert_eq!(caption.menu(), [QueueAction::Report]);
         caption.report = None;
         assert!(caption.menu().is_empty());
     }

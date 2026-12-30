@@ -18,17 +18,20 @@
 mod common;
 
 use std::ffi::c_void;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command};
 use std::ptr;
 use std::time::{Duration, Instant};
 
 use gozler_fileops::{Engine, Request, SpeedSettings};
 use gozler_winfs::{own_process_calls, own_process_cycles, process_cycles};
 
-use common::{Busy, Saved, copy, files_below, move_to, msys, run_with, synchronize};
+use common::{
+    Busy, FakeDrive, Saved, copy, files_below, free_drives, move_to, robocopy, rsync, run_with,
+    synchronize,
+};
 
 const SMALL: u64 = 10_000;
 const LARGE: u64 = 20;
@@ -195,18 +198,15 @@ const CASES: [Case; 10] = [
 
 /// The fake drives of one case, which end with it.
 struct Fakes {
-    process: Child,
+    process: FakeDrive,
     from: PathBuf,
     to: PathBuf,
 }
 
 impl Fakes {
     fn start(program: &str, case: &Case) -> Fakes {
-        let mut free = ('G'..='X').map(|letter| format!("{letter}:"));
-        let mut letter = || {
-            free.find(|drive| !PathBuf::from(format!(r"{drive}\")).exists())
-                .expect("a free drive letter")
-        };
+        let mut free = free_drives();
+        let mut letter = || free.next().expect("a free drive letter");
         let from = letter();
         let to = if case.share {
             r"\\gozler-test\in".to_owned()
@@ -229,38 +229,19 @@ impl Fakes {
                 _ = command.args([format!("like={from}"), format!("files={extras}")]);
             }
         }
-        let mut process = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("start FakeDrive");
-        let mut lines = BufReader::new(process.stdout.take().expect("piped")).lines();
-        let is_ready = lines
-            .by_ref()
-            .any(|line| line.is_ok_and(|line| line.starts_with("Ready")));
-        // It waits when nothing reads the table that it prints.
-        std::thread::spawn(move || lines.for_each(drop));
-        let fakes = Fakes {
-            process,
+        Fakes {
+            process: FakeDrive::start(&mut command),
             from: PathBuf::from(format!(r"{from}\")),
             to: PathBuf::from(format!(r"{to}\")),
-        };
-        assert!(is_ready, "FakeDrive did not start");
-        fakes
+        }
     }
 
     /// Whether every file arrived whole.
     fn are_right(mut self) -> bool {
-        let mut input = self.process.stdin.take().expect("piped");
+        let process = &mut self.process.0;
+        let mut input = process.stdin.take().expect("piped");
         writeln!(input, "quit").expect("FakeDrive still runs");
-        self.process.wait().expect("it ends").success()
-    }
-}
-
-impl Drop for Fakes {
-    fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        process.wait().expect("it ends").success()
     }
 }
 
@@ -329,40 +310,33 @@ enum Tool {
     /// the comparison that `Gozler` shows the person first.
     AtOnce,
     Robocopy,
-    /// Of MSYS2, whose name for the drive `G:` is `/g/`.
+    /// Of MSYS2, when `RSYNC` names it.
     Rsync,
 }
 
 impl Tool {
     /// Starts another program on `case`; `None` for Gozler, which runs here.
     fn command(self, case: &Case, fakes: &Fakes) -> Option<Command> {
-        let mut command;
+        let (from, to) = (&fakes.from, &fakes.to);
         match self {
-            Tool::Gozler(_) | Tool::AtOnce => return None,
+            Tool::Gozler(_) | Tool::AtOnce => None,
             Tool::Robocopy => {
-                command = Command::new("robocopy");
-                (command.args([&fakes.from, &fakes.to]))
-                    .args(["/e", "/mt:16", "/r:0", "/w:0"])
-                    .args(["/nfl", "/ndl", "/njh", "/njs", "/np"])
-                    .args(match case.work {
-                        Work::Copy | Work::Synchronize | Work::Update => None,
-                        Work::Move => Some("/move"),
-                        Work::Mirror(_) => Some("/purge"),
-                    });
+                let option = match case.work {
+                    Work::Copy | Work::Synchronize | Work::Update => None,
+                    Work::Move => Some("/move"),
+                    Work::Mirror(_) => Some("/purge"),
+                };
+                Some(robocopy(from, to, option))
             }
             Tool::Rsync => {
-                command = Command::new(std::env::var("RSYNC").unwrap_or_default());
-                (command.args(["-rt", "--whole-file"]))
-                    .args(match case.work {
-                        Work::Copy | Work::Synchronize | Work::Update => None,
-                        Work::Move => Some("--remove-source-files"),
-                        Work::Mirror(_) => Some("--delete"),
-                    })
-                    .args([msys(&fakes.from), msys(&fakes.to)]);
+                let option = match case.work {
+                    Work::Copy | Work::Synchronize | Work::Update => None,
+                    Work::Move => Some("--remove-source-files"),
+                    Work::Mirror(_) => Some("--delete"),
+                };
+                Some(rsync(from, to, option))
             }
         }
-        command.stdout(Stdio::null());
-        Some(command)
     }
 }
 

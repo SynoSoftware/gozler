@@ -11,7 +11,7 @@ use crate::core::commands::{Key, Keystroke, Mark, MenuNode};
 use crate::core::drives::{Card, FilesChoice, FilesMenu, Measure};
 use crate::core::file_operations::failed::{Column, Lists};
 use crate::core::file_operations::page::{
-    Change, Command, Fact, Line, NUMBERS, Place, Sheet, Tab, Value, columns,
+    Change, Command, Fact, Line, NUMBERS, Place, STATES, Sheet, Tab, Value, columns,
 };
 use crate::core::file_operations::retries::{Chosen, Tries};
 use crate::core::file_operations::{
@@ -131,7 +131,8 @@ pub(crate) enum PageAction {
     FilesAtOnce(Disk, FilesChoice),
     /// Shows this file in its folder in Commander.
     Show(PathBuf),
-    CopyPaths(Vec<PathBuf>),
+    /// Copies the paths of these rows of the files.
+    CopyPaths(Arc<Lists>, Vec<usize>),
     Log(String),
 }
 
@@ -478,10 +479,6 @@ pub(super) struct Page {
     pub(super) retired: RefCell<Retirement>,
 }
 
-fn windows_text(code: u32) -> String {
-    win::error_text(&std::io::Error::from_raw_os_error(code as i32))
-}
-
 impl Page {
     /// Creates the hidden page in `owner`.
     pub(super) fn open(
@@ -787,7 +784,7 @@ impl Page {
         use_words(&Words {
             strings: &strings,
             numbers: &*numbers,
-            windows: &windows_text,
+            windows: &win::code_text,
         })
     }
 
@@ -891,21 +888,15 @@ impl Page {
             note: ui.width(&items(888_888)),
             size: ui.width("888.8 GB"),
             labels: Labels {
-                left: widest(&[
+                left: widest(&STATES).max(widest(&[
                     "operations_page.selected",
-                    "operations_page.is_running",
-                    "operations_page.is_blocked",
-                    "operations_page.finished",
-                    "file_operations.interrupted",
-                    "file_operations.cancelled",
-                    "file_operations.waiting",
                     "file_operations.from",
                     "file_operations.to",
                     "operations_page.folder",
                     "operations_page.items",
                     "operations_page.waits",
                     "operations_page.not_done",
-                ]),
+                ])),
                 right: widest(&["operations_page.existing", "operations_page.replaces"]),
                 rule: widest(&[
                     "operations_page.existing",
@@ -913,7 +904,11 @@ impl Page {
                     "operations_page.waits",
                     "operations_page.not_done",
                 ]),
-                sizes: widest(&["operations_page.uses", "operations_page.done"]),
+                sizes: widest(&[
+                    "operations_page.uses",
+                    "operations_page.done",
+                    "operations_page.left",
+                ]),
                 files: widest(&[
                     "operations_page.existing",
                     "operations_page.this_file",
@@ -1665,13 +1660,6 @@ impl Page {
         Some((lists, (!rows.is_empty()).then_some(rows)))
     }
 
-    /// The paths of the selected files; `None` when none is selected.
-    fn chosen_paths(&self) -> Option<Vec<PathBuf>> {
-        let rows = selected_rows(self.controls().files);
-        let paths = self.lists()?.paths(&rows);
-        (!paths.is_empty()).then_some(paths)
-    }
-
     /// Whether the person chose other files than the list shows: another
     /// group or grouping, another tab or another text to find.
     fn is_turning(&self) -> bool {
@@ -1873,8 +1861,12 @@ impl Page {
         if from != c.queue.hwnd() {
             let mut items = Vec::new();
             let mut states = Vec::new();
-            let paths = self.chosen_paths().filter(|_| from == c.files.hwnd());
-            if let Some(paths) = &paths {
+            // The list can change while the menu is open.
+            let files = match from == c.files.hwnd() {
+                true => (self.chosen()).and_then(|(lists, rows)| Some((lists, rows?))),
+                false => None,
+            };
+            if let Some((_, rows)) = &files {
                 let show = self
                     .strings
                     .borrow()
@@ -1888,7 +1880,7 @@ impl Page {
                 items.push(item(SHOW, &show, None));
                 items.push(item(COPY_PATHS, &copy, Some(Glyph::Copy)));
                 items.push(MenuNode::Separator);
-                states.extend([(SHOW, paths.len() == 1, false), (COPY_PATHS, true, false)]);
+                states.extend([(SHOW, rows.len() == 1, false), (COPY_PATHS, true, false)]);
             }
             let tries = self.with_sheet(tries).unwrap_or_default();
             for (id, (how, caption, glyph)) in (FIRST_BUTTON..).zip(RETRIES) {
@@ -1910,11 +1902,17 @@ impl Page {
             );
             match Menu::track_popup(hwnd, &items, point, &states, None) {
                 Some(SHOW) => {
-                    if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
+                    let path = (files.as_ref())
+                        .and_then(|(lists, rows)| Some(lists.paths(rows).next()?.to_owned()));
+                    if let Some(path) = path {
                         self.post(PageAction::Show(path));
                     }
                 }
-                Some(COPY_PATHS) => self.post(PageAction::CopyPaths(paths.unwrap_or_default())),
+                Some(COPY_PATHS) => {
+                    if let Some((lists, rows)) = files {
+                        self.post(PageAction::CopyPaths(lists, rows));
+                    }
+                }
                 Some(id) => match RETRIES.get(usize::from(id.saturating_sub(FIRST_BUTTON))) {
                     Some((how, ..)) => self.press(Press::Retry(*how)),
                     None => self.press(Press::Clear),

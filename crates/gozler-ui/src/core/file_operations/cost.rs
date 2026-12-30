@@ -192,7 +192,13 @@ impl Cost {
     fn with_staying(&self, words: &Words, mut parts: Vec<String>, moves: bool) -> String {
         if !moves {
             parts.extend(match self.policy {
-                Policy::UpdateNewer => counted(words, &[(self.stays.newer, "cost.newer_stay")]),
+                Policy::UpdateNewer => counted(
+                    words,
+                    &[
+                        (self.stays.newer, "cost.newer_stay"),
+                        (self.stays.resized, "cost.other_stay"),
+                    ],
+                ),
                 Policy::Skip => counted(words, &[(total(self.stays), "cost.files_stay")]),
                 Policy::UpdateChanged | Policy::Replace | Policy::KeepBoth => Vec::new(),
             });

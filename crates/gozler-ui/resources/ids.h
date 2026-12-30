@@ -331,14 +331,6 @@
 #define IDC_COMMAND_SHORTCUT_LABEL 1902
 #define IDC_COMMAND_SHORTCUT_KEY 1903
 
-// An operation's failures: what went wrong, how many items were done, and
-// each entry that failed or was skipped with its reason. A delete that
-// Windows denied also offers Retry as administrator.
-#define IDD_FILE_OPERATIONS_FAILED 114
-#define IDC_FAILED_INSTRUCTION 3101
-#define IDC_FAILED_BODY 3102
-#define IDC_FAILED_LIST 3103
-
 // Copy and Move: the destination as text, the rule, which of the entries go
 // and what that costs.
 #define IDD_TRANSFER 116

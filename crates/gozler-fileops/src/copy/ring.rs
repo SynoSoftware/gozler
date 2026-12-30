@@ -15,8 +15,9 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::Instant;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use gozler_winfs::{
     AlignedBuffer, BasicInfo, Completion, Entry, Existing, IoRing, RingOpen, RingWaker, WinError,
@@ -26,8 +27,8 @@ use gozler_winfs::{
 use super::streams::{finish_streams, has_other_streams};
 use super::{Ended, Handed, Made, Original, Snapshot, Walk, Write};
 use crate::conflicts::UNFINISHED;
+use crate::identity::join;
 use crate::io_threads::IoThreads;
-use crate::listing::join;
 use crate::operation::{CurrentFile, Listed, Reason};
 use crate::place::{Placed, place, remove_replaced};
 use crate::pool::{Lane, Later, wait_until};
@@ -47,9 +48,10 @@ use crate::win32::{
 /// volumes.
 const PAGE: u64 = 4096;
 
-/// How long the loop waits before it looks for a cancel again. A file sent to
-/// a share of which nothing ends for this long has stalled.
+/// How long the loop and the compare wait before they look for a cancel again.
+/// A file sent to a share of which nothing ends for this long has stalled.
 const WAIT_MS: u32 = 100;
+const WAIT: Duration = Duration::from_millis(WAIT_MS as u64);
 
 pub(super) struct Ring {
     pub(super) plan: RingPlan,
@@ -476,7 +478,9 @@ impl Ring {
                 self.keep(walk, &mut job)?;
                 job.intact = None;
             }
-            // This handle's writes would otherwise date the file.
+            // Before the file gets its size, for the reason that `cut` gives.
+            // Without a time set through it, this handle's writes would date
+            // the file.
             let _ = job.destination.set_last_write(UNFINISHED);
             if compare {
                 // Nothing the compare did not confirm stays, so a hole of the
@@ -537,11 +541,15 @@ impl Ring {
         let current = progress.start_file(&job.handed.file.path, Some(path), job.size);
         job.current = Some(Arc::clone(&current));
         let written = &mut job.written;
-        let mut compared = |kept: u64| {
-            progress.add_bytes(kept - *written);
-            *written = kept;
-            current.set_done(kept);
-            pause.wait(walk.copying.cancel);
+        let mut compared = |kept: Option<u64>| {
+            // Without a block there is no `wait`, whose beat would hide from
+            // the queue that the drive does not answer.
+            if let Some(kept) = kept {
+                progress.add_bytes(kept - *written);
+                *written = kept;
+                current.set_done(kept);
+                pause.wait(walk.copying.cancel);
+            }
             if walk.stopped() {
                 return Err(WinError {
                     code: ERROR_REQUEST_ABORTED,
@@ -562,13 +570,14 @@ impl Ring {
     /// open without write sharing from before this compare to the end of the
     /// copy, so every byte kept still equals the source when the copy ends.
     /// Each file is read on a thread of its own, a block ahead. `compared`
-    /// gets the bytes kept so far after each block, and its error ends the
-    /// compare.
+    /// gets the bytes kept so far after each block, and `None` each time that
+    /// no read ends for [`WAIT`]. Its error ends the compare, also a read
+    /// that the drive does not answer.
     fn kept(
         [source, destination]: [&Entry; 2],
         block: usize,
         io: &IoThreads,
-        compared: &mut dyn FnMut(u64) -> Result<(), WinError>,
+        compared: &mut dyn FnMut(Option<u64>) -> Result<(), WinError>,
     ) -> Result<u64, WinError> {
         let (source_size, destination_size) = (source.stat()?.size, destination.stat()?.size);
         let end = source_size.min(destination_size);
@@ -582,45 +591,58 @@ impl Ring {
             buffers.push((free, taken));
         }
         gozler_winfs::threads::scope(|scope| {
+            // Carries nothing: it closes when both readers have ended.
+            let (running, ended) = mpsc::channel::<()>();
             let mut readers = Vec::new();
             for ((free, taken), file) in buffers.into_iter().zip([source, destination]) {
                 let (sender, filled) = mpsc::channel();
+                let running = running.clone();
                 scope.spawn(move || {
+                    let _running = running;
                     let _entered = io.enter();
                     read_blocks(file, end, block, &taken, &sender);
                 });
                 readers.push((free, filled));
             }
-            let [(source_free, source), (destination_free, destination)] = &readers[..] else {
-                unreachable!("two readers");
-            };
-            let next = |filled: &mpsc::Receiver<Filled>| {
-                filled
-                    .recv()
-                    .expect("a reader sends every block below the end")
-            };
-            let mut kept = 0u64;
-            while kept < end {
-                let want = (source_size - kept).min(block as u64);
-                if kept + want > destination_size {
-                    break;
+            drop(running);
+            let mut compare = || -> Result<u64, WinError> {
+                let [(source_free, source), (destination_free, destination)] = &readers[..] else {
+                    unreachable!("two readers");
+                };
+                let mut kept = 0u64;
+                while kept < end {
+                    let want = (source_size - kept).min(block as u64);
+                    if kept + want > destination_size {
+                        break;
+                    }
+                    let (from, from_read) = next_block(source, compared)?;
+                    let (to, to_read) = next_block(destination, compared)?;
+                    let len = want as usize;
+                    let same = from_read >= len && to_read >= len && from[..len] == to[..len];
+                    // A reader that ended no longer takes buffers back.
+                    let _ = (source_free.send(from), destination_free.send(to));
+                    if !same {
+                        break;
+                    }
+                    kept += want;
+                    compared(Some(kept))?;
                 }
-                let (from, from_read) = next(source)?;
-                let (to, to_read) = next(destination)?;
-                let len = want as usize;
-                let same = from_read >= len && to_read >= len && from[..len] == to[..len];
-                // A reader that ended no longer takes buffers back.
-                let _ = (source_free.send(from), destination_free.send(to));
-                if !same {
-                    break;
-                }
-                kept += want;
-                compared(kept)?;
-            }
-            // Dropping the channels here ends both readers before the
-            // scope joins them.
+                Ok(kept)
+            };
+            let mut found = compare();
+            // Without the channels each reader ends after the read that it is
+            // in.
             drop(readers);
-            Ok(kept)
+            while ended.recv_timeout(WAIT) == Err(RecvTimeoutError::Timeout) {
+                if let Err(error) = compared(None) {
+                    found = Err(error);
+                    // Again at each turn, because a reader can have begun one
+                    // more read since the last.
+                    source.cancel_io();
+                    destination.cancel_io();
+                }
+            }
+            found
         })
     }
 
@@ -694,10 +716,10 @@ impl Ring {
 
     /// Ends a file the ring could not copy: takes back its progress and
     /// deletes the file it wrote through its own handle, then closes both
-    /// handles. A file of the person's that it did not change yet stays, and
-    /// at Exit any file stays for Continue to resume. Returns the file when
-    /// the Windows engine is to copy it; after a cancel or a full disk it is
-    /// done here.
+    /// handles. A file of the person's that it did not change yet stays. At
+    /// Exit, and when a location went away, any file stays for the next run to
+    /// resume. Returns the file when the Windows engine is to copy it; after a
+    /// cancel or a full disk it is done here.
     fn give_up(&self, walk: &Walk, job: Job, error: u32) -> Option<Handed> {
         let Job {
             handed,
@@ -716,12 +738,13 @@ impl Ring {
         }
         // Also stops the copy when a location went away.
         let is_lost = walk.copying.reach.loses(error);
+        let is_closing = walk.copying.closing.load(Ordering::Relaxed);
+        let stays = intact.is_some() || is_closing || (is_lost && !walk.cancelled());
         // The cancel's `CancelSynchronousIo` may abort the delete once.
         let never = AtomicBool::new(false);
         let aborted = |code| code == ERROR_OPERATION_ABORTED;
         let delete = || walk.destination.delete_entry(&destination);
-        if intact.is_none()
-            && !walk.copying.closing.load(Ordering::Relaxed)
+        if !stays
             && let Err(error) = retry_also(&never, aborted, delete)
             && !is_lost
         {
@@ -747,11 +770,13 @@ impl Ring {
             return None;
         }
         if walk.stopped() {
-            if intact.is_none()
-                && handed.file.write == Write::Replace
-                && walk.cancelled()
-                && !walk.copying.closing.load(Ordering::Relaxed)
-            {
+            // `made` and not `write` knows of a file that took the name after
+            // the listing and was replaced.
+            let is_old_gone = intact.is_none()
+                && made.replaced
+                && handed.file.write != Write::Resume
+                && handed.file.beside().is_none();
+            if is_old_gone && walk.cancelled() && !is_closing {
                 walk.list_lost(&handed.file, handed.folder.as_deref());
             }
             if let Some(folder) = &handed.folder {
@@ -882,6 +907,23 @@ fn open_in_place(cancel: &AtomicBool, path: &[u16], open: RingOpen) -> Result<In
 
 /// One block of a compared file, with the bytes read into it.
 type Filled = Result<(AlignedBuffer, usize), WinError>;
+
+/// The next block that [`read_blocks`] sends, for [`Ring::kept`] and with its
+/// `compared`.
+fn next_block(
+    filled: &mpsc::Receiver<Filled>,
+    compared: &mut dyn FnMut(Option<u64>) -> Result<(), WinError>,
+) -> Filled {
+    loop {
+        match filled.recv_timeout(WAIT) {
+            Ok(read) => return read,
+            Err(RecvTimeoutError::Timeout) => compared(None)?,
+            Err(RecvTimeoutError::Disconnected) => {
+                unreachable!("a reader sends every block below the end")
+            }
+        }
+    }
+}
 
 /// Reads `file` from its start in blocks below `end`, each into a buffer
 /// from `free`, and sends it to `filled`, until the end, an error, or the
@@ -1227,7 +1269,7 @@ impl Loop<'_, '_> {
                 }
             } else {
                 match self.io.write_sync(&destination, offset, at, len) {
-                    Ok(()) => self.written(chunk, len),
+                    Ok(bytes) => self.written(chunk, bytes),
                     Err(error) => self.write_failed(chunk, error.code),
                 }
             }

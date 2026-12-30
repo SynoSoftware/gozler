@@ -51,6 +51,25 @@ impl DragIn {
         self.evaluated = None;
         true
     }
+
+    /// Keeps `answer` when it is the latest evaluation's, and gives whether
+    /// it is.
+    fn accept(&mut self, answer: Option<(Id, Evaluated)>) -> bool {
+        let Some((id, answer)) = answer else {
+            return false;
+        };
+        let Some((_, key)) = self.evaluation.take_if(|(current, _)| *current == id) else {
+            return false;
+        };
+        self.evaluated = Some((key, answer));
+        true
+    }
+
+    fn effect(&self) -> Option<DropEffect> {
+        self.evaluated
+            .as_ref()
+            .and_then(|(_, answer)| answer.effect)
+    }
 }
 
 impl MainWindow {
@@ -90,12 +109,11 @@ impl MainWindow {
     }
 
     pub(super) fn finish_drops(&self) {
-        let (preview, effect, answer, retired) = {
+        let (preview, effect, retired) = {
             let mut work = self.created().work.borrow_mut();
             (
                 work.drops.take_preview(),
                 work.drops.take_effect(),
-                work.drops.take(),
                 work.drops.take_retired(),
             )
         };
@@ -112,24 +130,23 @@ impl MainWindow {
                     drag.dragged = Some(paths);
                     drag.preview = None;
                 }
-                if let Some((id, answer)) = effect
-                    && drag
-                        .evaluation
-                        .as_ref()
-                        .is_some_and(|(current, _)| *current == id)
-                {
-                    let (_, key) = drag.evaluation.take().expect("the evaluation matched");
-                    drag.evaluated = Some((key, answer));
-                }
+                drag.accept(effect);
                 drag.over
             })
         };
         if let Some((point, keys, allowed)) = over {
             self.drag_over(point, keys, allowed);
         }
+        loop {
+            let answer = self.created().work.borrow_mut().drops.take();
+            let Some(answer) = answer else { return };
+            self.accept_drop(answer);
+        }
+    }
+
+    fn accept_drop(&self, answer: Answer) {
         match answer {
-            Some(Answer::Setup(id, prepared)) => {
-                let mut prepared = prepared;
+            Answer::Setup(id, mut prepared) => {
                 let exists = {
                     let mut dropping = self.dropping.borrow_mut();
                     if let Some(drop) = dropping.get_mut(&id) {
@@ -153,8 +170,7 @@ impl MainWindow {
                     }
                 }
             }
-            Some(Answer::Read(id, paths)) => self.finish_drop(id, paths),
-            None => {}
+            Answer::Read(id, paths) => self.finish_drop(id, paths),
         }
     }
 
@@ -202,10 +218,7 @@ impl DropHandler for MainWindow {
         if let Some(drag) = self.drag_in.borrow().as_ref()
             && drag.landed
         {
-            return drag
-                .evaluated
-                .as_ref()
-                .and_then(|(_, answer)| answer.effect);
+            return drag.effect();
         }
         let accepts = !self.modal_running.get() && self.file_operations.get().is_some();
         let list = List::ALL.into_iter().find(|list| {
@@ -226,10 +239,7 @@ impl DropHandler for MainWindow {
             let mut drag_in = self.drag_in.borrow_mut();
             let drag = drag_in.as_mut()?;
             if drag.landed {
-                return drag
-                    .evaluated
-                    .as_ref()
-                    .and_then(|(_, answer)| answer.effect);
+                return drag.effect();
             }
             let effect = match (over.as_ref(), drag.dragged.as_ref()) {
                 (Some(over), Some(dragged)) => {
@@ -245,24 +255,30 @@ impl DropHandler for MainWindow {
                         .as_ref()
                         .is_some_and(|(prior, _)| *prior == key)
                     {
-                        drag.evaluated
-                            .as_ref()
-                            .and_then(|(_, answer)| answer.effect)
-                    } else {
-                        if !drag
-                            .evaluation
-                            .as_ref()
-                            .is_some_and(|(_, prior)| *prior == key)
-                        {
-                            let id = self.created().work.borrow_mut().drops.evaluate(Evaluation {
-                                dragged: Arc::clone(dragged),
-                                folder: over.folder.clone(),
-                                keys,
-                                allowed,
-                            });
-                            drag.evaluation = Some((id, key));
-                        }
+                        drag.effect()
+                    } else if drag
+                        .evaluation
+                        .as_ref()
+                        .is_some_and(|(_, prior)| *prior == key)
+                    {
                         None
+                    } else {
+                        let mut work = self.created().work.borrow_mut();
+                        let id = work.drops.evaluate(Evaluation {
+                            dragged: Arc::clone(dragged),
+                            folder: over.folder.clone(),
+                            keys,
+                            allowed,
+                        });
+                        drag.evaluation = Some((id, key));
+                        // The answer for a short drag is there at once. OLE
+                        // takes this call's effect for the pointer and for a
+                        // drop, so a later answer would come too late.
+                        if drag.accept(work.drops.take_effect()) {
+                            drag.effect()
+                        } else {
+                            None
+                        }
                     }
                 }
                 _ => None,
@@ -290,7 +306,7 @@ impl DropHandler for MainWindow {
         {
             return effect;
         }
-        let window = self.controls().search.list.hwnd().parent();
+        let window = self.hwnd();
         match (scrolling, edge) {
             (None, Some(_)) => window.set_timer(Timer::DropScroll.id(), DRAG_SCROLL_MS),
             (Some(_), None) => window.kill_timer(Timer::DropScroll.id()),

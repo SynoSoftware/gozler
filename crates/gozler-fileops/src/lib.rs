@@ -11,7 +11,7 @@
 //! Synchronization compares complete trees under device admission, releases
 //! its grants for preview, and reacquires them after explicit commit. Direct
 //! Sync/Mirror commands give that consent before comparison and apply it
-//! without a preview, while refusing file/folder conflicts.
+//! without a preview. A file/folder conflict is listed, and the rest is done.
 //! Mirror verifies required output before deleting unchanged approved extras;
 //! recovery always compares again rather than restoring deletion approval.
 //!
@@ -105,7 +105,7 @@ pub use operation::{
     Access, Current, Destination, Device, End, Hold, LeftOut, Listed, Lookup, NoRoom, Operation,
     OperationId, OrderRefused, Outcome, Place, Prepared, Reason, Refusal, Rename, Renamed, Request,
     Retried, Retrying, Running, RunningPhase, Shortfalls, Skipped, SourcesFolder, State, Total,
-    Wait,
+    Wait, parent_of,
 };
 #[cfg(windows)]
 pub use queue::{
@@ -117,8 +117,6 @@ pub use settings::{
     CopyWorkers, Count, DeleteWorkers, Engine, LargeFileLimit, RingBlock, RingBuffer, RingHardDisk,
     RingSsd, SettingError, SpeedSettings,
 };
-#[cfg(windows)]
-pub use survey::{Measured, measure};
 pub use sync::{Comparison, ComparisonEntry, SyncAction};
 pub use taken::{Taken, TakenFolder};
 pub use volumes::Disk;

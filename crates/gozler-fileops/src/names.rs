@@ -121,30 +121,6 @@ impl Names {
     }
 }
 
-/// Whether the folded name `candidate` is one of Keep both's numbered names
-/// for the folded name `name`.
-#[cfg(test)]
-pub(crate) fn is_numbered(candidate: &[u16], name: &[u16], is_folder: bool) -> bool {
-    let (stem, extension) = split(name, is_folder);
-    let Some(rest) = candidate.strip_prefix(stem) else {
-        return false;
-    };
-    let Some(rest) = rest.strip_suffix(extension) else {
-        return false;
-    };
-    let Some(digits) = rest
-        .strip_prefix(&[u16::from(b' '), u16::from(b'(')][..])
-        .and_then(|rest| rest.strip_suffix(&[u16::from(b')')][..]))
-    else {
-        return false;
-    };
-    !digits.is_empty()
-        && digits[0] != u16::from(b'0')
-        && digits
-            .iter()
-            .all(|&unit| (u16::from(b'0')..=u16::from(b'9')).contains(&unit))
-}
-
 /// Keep both's numbered name `number` for `name`: `report (2).pdf`, or
 /// `photos (2)` for a folder. Multi-Rename's preview numbers with it, so
 /// the preview and the engine never number a name differently.
@@ -201,18 +177,6 @@ mod tests {
             utf16(".gitignore (2)")
         );
         assert_eq!(names.numbered(&utf16("report.pdf"), false).count(), 4);
-        let report = fold(&utf16("report.pdf"));
-        assert!(is_numbered(
-            &fold(&utf16("Report (12).PDF")),
-            &report,
-            false
-        ));
-        assert!(!is_numbered(
-            &fold(&utf16("report (x).pdf")),
-            &report,
-            false
-        ));
-        assert!(!is_numbered(&fold(&utf16("report ().pdf")), &report, false));
         // Windows matches only one-to-one capitals, as CharUpperW gives them:
         // ß matches only itself, and dotless ı is not I.
         names.insert(&utf16("straße"), Holder::Ours);

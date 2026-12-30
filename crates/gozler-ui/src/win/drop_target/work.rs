@@ -1,9 +1,8 @@
 //! Source setup and completion cross apartments through agile references only.
 
 use super::{DropData, DropEffect};
-use crate::win::{clipboard, wake::OpenWaker, work::OffThread};
+use crate::win::{clipboard, wake, work::OffThread};
 use std::path::PathBuf;
-use std::sync::mpsc;
 use windows::Win32::Foundation::{E_ABORT, E_FAIL, S_OK};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IBindCtx};
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
@@ -29,24 +28,7 @@ impl Drop for Apartment {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct CompletionSender {
-    sender: mpsc::Sender<Completion>,
-    waker: OpenWaker,
-}
-
-impl CompletionSender {
-    pub(crate) fn new(waker: OpenWaker) -> (Self, mpsc::Receiver<Completion>) {
-        let (sender, receiver) = mpsc::channel();
-        (Self { sender, waker }, receiver)
-    }
-
-    fn send(&self, completion: Completion) {
-        if self.sender.send(completion).is_ok() {
-            self.waker.deliver(|| true);
-        }
-    }
-}
+pub(crate) type CompletionSender = wake::CompletionSender<Completion>;
 
 pub(crate) struct Setup {
     pub(crate) data: DropData,

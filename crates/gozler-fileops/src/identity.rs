@@ -1,9 +1,33 @@
 //! Paths compared by what they name on disk (D12), and the trie that tests
-//! whether one path is inside another.
+//! whether one path is inside another. Also the parts of a path as text, and
+//! paths built from a folder and a name.
 
 use std::collections::HashMap;
 
-const BACKSLASH: u16 = b'\\' as u16;
+pub(crate) const BACKSLASH: u16 = b'\\' as u16;
+
+/// The last name of `path`.
+pub(crate) fn name_of(path: &[u16]) -> &[u16] {
+    path.rsplit(|&unit| unit == BACKSLASH)
+        .next()
+        .unwrap_or(path)
+}
+
+/// The path of the folder that holds `path`, which is empty for a single
+/// name.
+pub(crate) fn folder_of(path: &[u16]) -> &[u16] {
+    let name = name_of(path).len();
+    &path[..path.len().saturating_sub(name + 1)]
+}
+
+pub(crate) fn join(folder: &[u16], name: &[u16]) -> Vec<u16> {
+    let mut path = folder.to_vec();
+    if path.last() != Some(&BACKSLASH) {
+        path.push(BACKSLASH);
+    }
+    path.extend_from_slice(name);
+    path
+}
 
 /// What a path names: its final path, which Windows gives once for every
 /// spelling of one entry (`gozler_winfs::Entry::final_path`), so equal
@@ -66,6 +90,12 @@ impl Identity {
     pub(crate) fn is_local(&self) -> bool {
         const NAMED: &str = r"\\?\Volume{";
         (self.0.iter().copied().take(NAMED.len())).eq(NAMED.encode_utf16())
+    }
+
+    /// The path below `folder`, without a leading backslash. `None` for the
+    /// folder itself and for an entry that is not below it.
+    pub(crate) fn below(&self, folder: &Identity) -> Option<&[u16]> {
+        (self.0.strip_prefix(folder.units())?).strip_prefix(&[BACKSLASH])
     }
 
     /// The path below the volume part, without a leading backslash; empty

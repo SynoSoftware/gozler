@@ -429,10 +429,7 @@ impl Files {
                     id: operation.id,
                     glyph: glyph_of(&operation.request),
                     name: name(words, &operation.request),
-                    from: match &operation.folder {
-                        SourcesFolder::Shared(folder) => folder.clone(),
-                        _ => String::new(),
-                    },
+                    from: from_of(operation).to_owned(),
                     to: ends.to,
                     request: Arc::clone(&operation.request),
                     source,
@@ -472,7 +469,9 @@ impl Files {
             && sources(listed).count() == self.owners.len()
             && sources(listed)
                 .zip(&self.owners)
-                .all(|((_, source), owner)| source.is(&owner.source))
+                .all(|((operation, source), owner)| {
+                    source.is(&owner.source) && from_of(operation) == owner.from
+                })
     }
 
     fn orders(&self) -> [Vec<u32>; Column::ALL.len()] {
@@ -744,9 +743,21 @@ impl Tree {
     }
 }
 
+/// The folder that holds what `operation` takes; empty while the queue has
+/// not worked it out, and for several folders.
+fn from_of(operation: &Operation) -> &str {
+    match &operation.folder {
+        SourcesFolder::Shared(folder) => folder,
+        SourcesFolder::Several | SourcesFolder::Pending => "",
+    }
+}
+
 /// `path` relative to the folder `from`, or `path` whole when it is not
-/// inside it.
+/// inside it or `from` is empty.
 fn relative_to<'a>(path: &'a str, from: &str) -> &'a str {
+    if from.is_empty() {
+        return path;
+    }
     let from = from.trim_end_matches('\\');
     match path.get(..from.len()) {
         Some(start) if start.eq_ignore_ascii_case(from) && path[from.len()..].starts_with('\\') => {
@@ -1072,10 +1083,8 @@ impl Lists {
     }
 
     /// The paths of `rows`, for Copy path.
-    pub(crate) fn paths(&self, rows: &[usize]) -> Vec<PathBuf> {
-        (self.places(Some(rows)))
-            .map(|at| self.files.entry(at).path.clone())
-            .collect()
+    pub(crate) fn paths<'a>(&'a self, rows: &'a [usize]) -> impl Iterator<Item = &'a Path> {
+        (self.places(Some(rows))).map(move |at| self.files.entry(at).path.as_path())
     }
 
     /// Whether a file that is shown belongs to work other than a delete.
@@ -1233,5 +1242,6 @@ mod tests {
             r"C:\Photos 2\a"
         );
         assert_eq!(relative_to(r"D:\a.txt", r"C:\Photos"), r"D:\a.txt");
+        assert_eq!(relative_to(r"\\nas\media", ""), r"\\nas\media");
     }
 }

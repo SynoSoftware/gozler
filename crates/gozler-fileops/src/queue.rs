@@ -25,8 +25,9 @@ use crate::copy::{Copied, Copying, Source, Synchronizing, copy, is_folder_path};
 use crate::delete::walk::{self, Deleting};
 use crate::facts::{Facts, facts};
 use crate::fit::{Claim, NoFit};
+use crate::identity::{BACKSLASH, join};
 use crate::io_threads::IoThreads;
-use crate::listing::{BACKSLASH, LISTING_WORDS, join, read_names};
+use crate::listing::{LISTING_WORDS, read_names};
 use crate::location::{Location, Reach};
 use crate::moves::{Moving, move_by_rename};
 use crate::names::{Holder, Kind, Names};
@@ -212,7 +213,7 @@ impl Recovery {
 
 /// What a write of the saved operations came to.
 struct Written {
-    /// Of the saved file, without which no operation may change anything.
+    /// Of the saved file, without which no batch rename may start.
     operations: std::io::Result<()>,
     /// The first of the reports that failed.
     reports: std::io::Result<()>,
@@ -279,8 +280,12 @@ struct Tracked {
     /// The dialog is open on it, so it does not start and no prepare of it
     /// runs ([`Queue::edit`]).
     editing: bool,
-    /// Its place in the run order while it prepares again after Edit.
+    /// Its place in the run order while it prepares again after Edit, or waits
+    /// for a location that went away.
     place: Option<u64>,
+    /// Until the next run starts, which lists again what fails again. A cancel
+    /// before that ends the operation with it.
+    earlier: Option<Earlier>,
     progress: Arc<Progress>,
     io: Arc<IoThreads>,
     /// Continue's prepare: it submits with the interrupted run's choice and
@@ -379,12 +384,17 @@ enum Phase {
     Interrupted(Restored),
 }
 
-struct Away {
-    /// What the run did until the location went away.
+/// What a run did, of an operation that runs again.
+struct Earlier {
     outcome: Outcome,
-    /// [`Finished::reached`], of that run.
+    /// [`Finished::reached`].
     reached: Vec<PathBuf>,
-    /// Of that run, which the window shows while the operation waits.
+}
+
+struct Away {
+    /// Of the run that the location stopped, which the window shows while the
+    /// operation waits.
+    phase: crate::RunningPhase,
     progress: Arc<Progress>,
     missed: Vec<Missed>,
     /// When the operation first ran ([`Run::Continue`]).
@@ -1026,7 +1036,11 @@ impl Queue {
                 }
                 operation.cancelled = Some(Arc::new(operation.cut_short()));
                 blocked.push(Arc::clone(&operation.io));
-                if let Phase::Queued(run) = &mut operation.phase {
+                // Before its next run starts it ends as a whole, with what the
+                // run before did.
+                if let Phase::Queued(run) = &mut operation.phase
+                    && (run.started.is_some() || operation.earlier.is_none())
+                {
                     for (index, part) in run.parts.iter_mut().enumerate() {
                         part.pause.wake();
                         if !matches!(part.state, PartState::Ready(_) | PartState::Waiting) {
@@ -1050,6 +1064,7 @@ impl Queue {
                     left.push((
                         id,
                         std::mem::replace(&mut operation.phase, Phase::Cancelling),
+                        operation.earlier.take(),
                     ));
                 }
             }
@@ -1075,7 +1090,7 @@ impl Queue {
                 _ => Vec::new(),
             };
             let mut outcomes = Vec::new();
-            for (id, phase) in left {
+            for (id, phase, earlier) in left {
                 let mut finished = Finished::new(id, Outcome::ended(End::Cancelled));
                 match phase {
                     Phase::Interrupted(Restored {
@@ -1086,16 +1101,21 @@ impl Queue {
                             crate::renames::windows::restore_temporaries(&entries);
                     }
                     Phase::Interrupted(restored) => finished.cut = restored.started,
-                    Phase::Away(away) => {
-                        finished.outcome = Outcome {
-                            end: End::Cancelled,
-                            succeeded: false,
-                            ..away.outcome
-                        };
-                        finished.reached = away.reached;
-                        finished.cut = away.started;
-                    }
+                    Phase::Away(away) => finished.cut = away.started,
                     _ => finished.outcome.listed = restore(id),
+                }
+                if let Some(Earlier {
+                    mut outcome,
+                    reached,
+                }) = earlier
+                {
+                    outcome.listed.append(&mut finished.outcome.listed);
+                    finished.outcome = Outcome {
+                        end: End::Cancelled,
+                        succeeded: false,
+                        ..outcome
+                    };
+                    finished.reached = reached;
                 }
                 outcomes.push(finished);
             }
@@ -2168,6 +2188,7 @@ impl Tracked {
             paused: false,
             editing: false,
             place: None,
+            earlier: None,
             progress: Arc::default(),
             io: Arc::default(),
             continuing: None,
@@ -2213,6 +2234,15 @@ impl Tracked {
     /// Its end as the person sees it from the press of Cancel: what it did
     /// until then. What failed is listed when its threads have ended.
     fn cut_short(&self) -> Outcome {
+        if let Some(Earlier { outcome, .. }) = &self.earlier {
+            return Outcome {
+                end: End::Cancelled,
+                succeeded: false,
+                listed: Vec::new(),
+                renamed: Vec::new(),
+                ..*outcome
+            };
+        }
         let progress = &self.progress;
         let mut outcome = Outcome::new(
             End::Cancelled,
@@ -2255,7 +2285,7 @@ impl Tracked {
     fn order(&self) -> Option<u64> {
         match &self.phase {
             Phase::Queued(run) => Some(run.order),
-            Phase::Preparing => self.place,
+            Phase::Preparing | Phase::Away(_) => self.place,
             _ => None,
         }
     }
@@ -2517,9 +2547,14 @@ impl Shared {
             let started = run.rule.run.started();
             let now = Instant::now();
             let io = Arc::clone(&operation.io);
-            let away = Phase::Away(Box::new(Away {
+            // It goes on where it stood.
+            operation.place = Some(run.order);
+            operation.earlier = Some(Earlier {
                 outcome: finished.outcome,
                 reached: finished.reached,
+            });
+            let away = Phase::Away(Box::new(Away {
+                phase: run.phase,
                 progress: Arc::clone(&operation.progress),
                 missed: (lost.iter().cloned())
                     .map(|location| Missed {
@@ -3093,13 +3128,16 @@ impl Shared {
                 Arc::clone(&operation.io),
             )
         };
-        let counting = (self.lock().by_id.get_mut(&id.operation))
-            .and_then(|operation| operation.counting.take());
+        let (counting, earlier) = (self.lock().by_id.get_mut(&id.operation))
+            .map(|operation| (operation.counting.take(), operation.earlier.take()))
+            .unwrap_or_default();
         if let Some(counting) = counting {
             self.count(id.operation, counting, Arc::clone(&cancel));
         }
         let shared = Arc::clone(self);
         Box::new(move || {
+            // Here, because its rows can be many.
+            drop(earlier);
             // Without the record, the person cannot continue the operation
             // after a crash, and loses no file. Only a batch rename needs
             // it, to give the entries at temporary names theirs back.
@@ -3126,10 +3164,13 @@ impl Shared {
                         roots.compare(&*shared.index, &cancel, &pause, &io)
                     };
                     match compared {
-                        Ok(review) => match shared.finish_comparison(id, review) {
-                            Ok(()) => return,
-                            Err(end) => Done::ended(end),
-                        },
+                        Ok(review) => {
+                            let done = Done::ended(End::Complete);
+                            match shared.finish_comparison(id, review, done) {
+                                None => return,
+                                Some(done) => done,
+                            }
+                        }
                         Err(end) => Done::ended(end),
                     }
                 }
@@ -3138,7 +3179,7 @@ impl Shared {
                         start,
                         &Execution {
                             settings: &settings,
-                            request: Some(&request),
+                            request: &request,
                             retry: retry.as_deref(),
                             cancel: &cancel,
                             closing: &closing,
@@ -3164,9 +3205,9 @@ impl Shared {
                 },
             };
             if let Some(review) = done.review.take() {
-                match shared.finish_comparison(id, *review) {
-                    Ok(()) => return,
-                    Err(end) => done = Done::ended(end),
+                match shared.finish_comparison(id, *review, done) {
+                    None => return,
+                    Some(cancelled) => done = cancelled,
                 }
             }
             // Any other work is the whole operation in one part.
@@ -3178,11 +3219,15 @@ impl Shared {
         })
     }
 
+    /// Ends a run in `review`, after which the operation goes on, or waits for
+    /// the person. `done` is what the run did. Gives it back when the
+    /// operation was cancelled.
     fn finish_comparison(
         self: &Arc<Self>,
         id: TransferId,
         review: crate::sync::windows::Review,
-    ) -> Result<(), End> {
+        mut done: Done,
+    ) -> Option<Done> {
         let turn = {
             let mut operations = self.lock();
             let operation = operations
@@ -3190,8 +3235,14 @@ impl Shared {
                 .get_mut(&id.operation)
                 .expect("a live worker owns its operation");
             if operation.is_cancelled() {
-                return Err(End::Cancelled);
+                done.outcome.end = End::Cancelled;
+                done.outcome.succeeded = false;
+                return Some(done);
             }
+            operation.earlier = Some(Earlier {
+                outcome: done.outcome,
+                reached: done.reached,
+            });
             // The person looks at the comparison first when nothing would be
             // left there, and before the deletes of one that runs again.
             let synchronize = operation.synchronize.is_some()
@@ -3226,7 +3277,7 @@ impl Shared {
         for part in own {
             self.worker(part)();
         }
-        Ok(())
+        None
     }
 
     fn commit_comparison(
@@ -3376,7 +3427,7 @@ impl Shared {
     /// saves what it still lists, and then shows its end, which also says
     /// when that could not be saved.
     fn end(self: &Arc<Self>, ended: Vec<Finished>) {
-        let (retries, ended): (Vec<_>, Vec<_>) = {
+        let (retries, mut ended): (Vec<_>, Vec<_>) = {
             let operations = self.lock();
             let is_retry = |finished: &Finished| {
                 (operations.by_id.get(&finished.id))
@@ -3386,6 +3437,27 @@ impl Shared {
         };
         for finished in retries {
             self.end_retry(finished);
+        }
+        for finished in &mut ended {
+            let run = (self.lock().by_id.get(&finished.id))
+                .and_then(|operation| operation.continuing)
+                .map(|rule| rule.run);
+            // The file that the interrupted run left unfinished can still be
+            // there, and without its time a retry would take it for the
+            // person's newer file.
+            if let Some(Run::Continue {
+                started: Some(started),
+                ended,
+            }) = run
+            {
+                let cut = (started, ended.unwrap_or_else(system_time));
+                for row in &mut finished.outcome.listed {
+                    let kept = matches!(row.reason, Reason::Skipped(_) | Reason::SourceKept);
+                    if let Some(to) = row.to.as_mut().filter(|_| !kept) {
+                        to.before.unfinished.get_or_insert(cut);
+                    }
+                }
+            }
         }
         let mut ended: Vec<(OperationId, Arc<Outcome>)> = (ended.into_iter())
             .map(|finished| (finished.id, Arc::new(finished.outcome)))
@@ -3413,8 +3485,8 @@ impl Shared {
             let Some(operation) = operations.by_id.get_mut(&id) else {
                 continue;
             };
-            let phase = Phase::Ended(outcome);
-            replaced.push(std::mem::replace(&mut operation.phase, phase));
+            let phase = std::mem::replace(&mut operation.phase, Phase::Ended(outcome));
+            replaced.push((phase, operation.earlier.take()));
             if operation.is_released() {
                 removed.extend(operations.release(id));
             }
@@ -3472,7 +3544,8 @@ impl Shared {
             let mut removed = Vec::new();
             if let Some(operation) = operations.by_id.get_mut(&id) {
                 operation.retried = retried;
-                replaced = Some(std::mem::replace(&mut operation.phase, phase));
+                let phase = std::mem::replace(&mut operation.phase, phase);
+                replaced = Some((phase, operation.earlier.take()));
                 if operation.is_released() {
                     removed = operations.release(id);
                 }
@@ -3860,7 +3933,7 @@ fn snapshot(
         Phase::Away(away) => (
             (1, u64::MAX),
             State::Running(Running {
-                phase: crate::RunningPhase::Executing,
+                phase: away.phase,
                 items: away.progress.items(),
                 bytes: away.progress.bytes(),
                 passed: away.progress.passed(),
@@ -3985,8 +4058,9 @@ fn takers(operations: &Operations) -> Vec<(OperationId, Arc<Request>, bool)> {
 
 struct Execution<'a> {
     settings: &'a SpeedSettings,
-    /// Of a retry, whose files a second process can need.
-    request: Option<&'a Request>,
+    /// For the second process that runs a retry, and for a batch rename, which
+    /// looks for its entries at temporary names.
+    request: &'a Request,
     retry: Option<&'a Rerun>,
     cancel: &'a Arc<AtomicBool>,
     closing: &'a AtomicBool,
@@ -4146,7 +4220,7 @@ fn run(start: Start, execution: &Execution<'_>) -> Done {
             renamed = done;
             // An entry that Continue found at a temporary name and could not
             // place gets its old name back: no entry keeps a temporary name.
-            if let (Run::Continue { .. }, Some(Request::Rename { entries, .. })) =
+            if let (Run::Continue { .. }, Request::Rename { entries, .. }) =
                 (run, execution.request)
             {
                 listed.extend(crate::renames::windows::restore_temporaries(entries));
@@ -4587,7 +4661,10 @@ fn run_transfer(
         }
     };
     if is_known {
-        target.renew(&mut page, || cancel.load(Ordering::Relaxed));
+        target.renew(&mut page, || {
+            pause.wait(cancel);
+            cancel.load(Ordering::Relaxed)
+        });
     }
     let Transfer {
         missing,
@@ -4672,7 +4749,8 @@ fn run_transfer(
             reach,
             progress,
         };
-        let moved = move_by_rename(renamed, &target, &moves);
+        let identity = &destination.received.identity;
+        let moved = move_by_rename(renamed, &target, identity, &moves);
         done.listed.extend(moved.listed);
         done.left.extend(moved.left);
         done.reached.extend(moved.reached);
@@ -6114,6 +6192,55 @@ mod tests {
         assert_eq!(outcome.end, End::Complete);
         assert!(outcome.listed.is_empty(), "{:?}", outcome.listed);
         assert_eq!(std::fs::read(out.join("b.bin")).unwrap(), b"a");
+    }
+
+    /// After a short break of the network a copy must not go behind the ones
+    /// that came after it, and a cancel before it runs again must list what
+    /// failed before the break.
+    #[test]
+    fn a_copy_whose_drive_went_away_keeps_its_place_and_its_failures() {
+        let scratch = crate::tests::Scratch::new("away-place");
+        let source = scratch.write(r"drive\a.bin", b"a");
+        let [b, c] = ["b", "c"].map(|name| scratch.write(format!(r"src\{name}.bin"), b"data"));
+        let (queue, wakes) = woken(&scratch);
+        let (drive, out) = (scratch.path("drive"), scratch.path("out"));
+        std::fs::create_dir(&out).unwrap();
+        let went_away = Plan::of(vec![location(drive.clone(), 1)]);
+        let id = planned(&queue, &wakes, [source, out], went_away);
+        std::fs::rename(&drive, scratch.path("unplugged")).unwrap();
+        queue.submit(id).unwrap();
+        wait_for(&queue, &wakes, id, |state| waits_for(state).is_some());
+        let (busy, release) = holding(&queue, &wakes, [b, scratch.path("busy")]);
+        let behind = prepared(&queue, &wakes, [c, scratch.path("behind")]);
+        queue.submit(behind).unwrap();
+
+        let failed = Listed::new(PathBuf::from("failed.bin"), Reason::Failed(5));
+        {
+            let mut operations = queue.shared.lock();
+            let operation = operations.by_id.get_mut(&id).unwrap();
+            let earlier = operation.earlier.as_mut().unwrap();
+            earlier.outcome.listed.push(failed.clone());
+        }
+        std::fs::rename(scratch.path("unplugged"), &drive).unwrap();
+        if let Phase::Away(away) = &mut queue.shared.lock().by_id.get_mut(&id).unwrap().phase {
+            away.tried -= RETRY;
+        }
+        wait_for(&queue, &wakes, id, |state| {
+            matches!(state, State::Waiting { .. })
+        });
+        let order: Vec<_> = (queue.operations().iter())
+            .map(|operation| operation.id)
+            .collect();
+        assert_eq!(order, [busy, id, behind]);
+
+        queue.cancel(id);
+        let whole = |state: &State| matches!(state, State::Ended(_)) && queue.has_ended(id);
+        let State::Ended(outcome) = wait_for(&queue, &wakes, id, whole) else {
+            panic!("ended")
+        };
+        assert_eq!(outcome.end, End::Cancelled);
+        assert_eq!(outcome.listed, [failed]);
+        drop(release);
     }
 
     /// Submits a copy that keeps its disk until the returned sender goes.

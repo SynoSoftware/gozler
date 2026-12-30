@@ -2,6 +2,7 @@
 
 use crate::core::clipboard::{ClipboardData, ClipboardFormat, Files, Publication};
 use crate::core::commands::CommandId;
+use crate::core::fetch::List;
 use crate::core::open::Entries;
 use crate::core::work::{Id, Replacement, Retirement, Waiting};
 pub(in crate::app) use crate::win::clipboard::CopyFailure;
@@ -58,6 +59,9 @@ pub(in crate::app) enum CopyNotice {
 
 pub(in crate::app) struct Work {
     task: Task<Copy, Copied>,
+    /// The list that shows the last copy's wait; `None` for a copy from a
+    /// window that shows none.
+    list: Option<List>,
     retry: Option<CopyRetry>,
     last_publication: Arc<AtomicU32>,
     retired: Retirement,
@@ -67,13 +71,15 @@ impl Work {
     pub(super) fn new(waker: OpenWaker) -> Self {
         Self {
             task: Task::new(waker.clone(), Replacement::Cancel, copy).with_size(Copy::items),
+            list: None,
             retry: None,
             last_publication: Arc::new(AtomicU32::new(0)),
             retired: Retirement::default(),
         }
     }
 
-    pub(in crate::app) fn copy(&mut self, entries: Entries, format: ClipboardFormat) {
+    /// Copies `entries`; `list` shows the wait.
+    pub(in crate::app) fn copy(&mut self, list: List, entries: Entries, format: ClipboardFormat) {
         let command = match format {
             ClipboardFormat::Files => CommandId::Copy,
             ClipboardFormat::CutFiles => CommandId::Cut,
@@ -81,13 +87,16 @@ impl Work {
             ClipboardFormat::Names => CommandId::CopyName,
             ClipboardFormat::Folders => CommandId::CopyFolder,
         };
+        self.list = Some(list);
         self.start(CopyData::Entries(entries, format), command);
     }
 
-    /// Puts `text`, which an edit box selected, on the clipboard. The window
-    /// reads the selection and never sends the box `WM_COPY`, which would
-    /// make its thread wait for the program whose clipboard it replaces.
-    pub(in crate::app) fn copy_text(&mut self, text: String) {
+    /// Puts `text`, which an edit box selected, on the clipboard; `list`, if
+    /// any, shows the wait. The window reads the selection and never sends
+    /// the box `WM_COPY`, which would make its thread wait for the program
+    /// whose clipboard it replaces.
+    pub(in crate::app) fn copy_text(&mut self, list: Option<List>, text: String) {
+        self.list = list;
         self.start(CopyData::Text(text), CommandId::Copy);
     }
 
@@ -172,8 +181,9 @@ impl Work {
         self.retired.append(retired);
     }
 
-    pub(super) fn waiting(&self, now: Instant) -> Option<Waiting> {
-        self.task.waiting(now)
+    /// Whether a copy from `list` has taken long.
+    pub(super) fn slow(&self, list: List, now: Instant) -> bool {
+        self.list == Some(list) && self.task.waiting(now) == Some(Waiting::Slow)
     }
 
     pub(super) fn tick(&mut self, now: Instant) -> bool {

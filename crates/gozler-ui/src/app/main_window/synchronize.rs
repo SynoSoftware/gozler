@@ -2,8 +2,9 @@
 //! reads its ready preview through a native virtual list.
 
 use super::MainWindow;
+use crate::app::dialogs::refusal_text;
 use crate::app::file_operations::FileOperations;
-use crate::core::captions::{DialogCaptions, DialogItem};
+use crate::core::captions::DialogItem;
 use crate::core::file_operations::page::Step;
 use crate::core::file_operations::{self, QueueAction};
 use crate::core::ids::{ControlId as C, DialogId};
@@ -12,6 +13,7 @@ use crate::core::panel::Side;
 use crate::core::settings::Mode;
 use crate::core::synchronize::{self, Listing, Preview};
 use crate::core::text::Strings;
+use crate::core::typed::{self, Refusal};
 use crate::core::work;
 use crate::win::controls::{CheckBox, Edit, ListColumn, ListView};
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
@@ -74,15 +76,20 @@ impl MainWindow {
                 )
             }
         };
-        let strings = self.model.borrow().strings().clone();
-        let captions = DialogCaptions::new(DialogId::Synchronize, &strings);
+        let (strings, folder) = {
+            let model = self.model.borrow();
+            let panels = model.panels();
+            let folder = panels.panel(panels.active()).folder().to_owned();
+            (model.strings().clone(), folder)
+        };
         let state = Synchronize {
             main: self,
             operations,
             listing: Cell::new(Listing::new(&strings)),
             strings,
-            source,
-            destination,
+            source: RefCell::new(source),
+            destination: RefCell::new(destination),
+            folder,
             mirror,
             continuing,
             preview: RefCell::default(),
@@ -91,7 +98,7 @@ impl MainWindow {
             layout: OnceCell::new(),
             dpi: Cell::new(hwnd.dpi()),
         };
-        let _ = dialog::run_modal(hwnd, DialogId::Synchronize, &captions, &state);
+        self.open_dialog(hwnd, DialogId::Synchronize, &state);
         state.clear();
     }
 }
@@ -100,8 +107,12 @@ struct Synchronize<'a> {
     main: &'a MainWindow,
     operations: &'a FileOperations,
     strings: Strings,
-    source: String,
-    destination: String,
+    /// The folders that the boxes opened with or that Browse gave
+    /// ([`Self::root`]).
+    source: RefCell<String>,
+    destination: RefCell<String>,
+    /// The active panel's folder, which a relative path is in.
+    folder: String,
     mirror: bool,
     continuing: Option<OperationId>,
     preview: RefCell<Preview>,
@@ -228,12 +239,44 @@ impl Synchronize<'_> {
         list.show_sorted(COLUMNS, listing.sort, focused);
     }
 
-    fn compare(&self, dialog: Hwnd) {
-        let source = Self::text(dialog, C::SyncSource);
-        let destination = Self::text(dialog, C::SyncDestination);
-        if source.trim().is_empty() || destination.trim().is_empty() {
-            return;
+    /// The folder that the box `id` names, or `None` while it is empty. The
+    /// `known` folder is a real one, whose name can end in a dot that a typed
+    /// name loses, so it is taken as it is. So is a path that starts with
+    /// `\\?\`, which asks Windows for exactly the names it holds.
+    fn root(
+        &self,
+        dialog: Hwnd,
+        id: C,
+        known: &RefCell<String>,
+    ) -> Result<Option<PathBuf>, Refusal> {
+        let text = Self::text(dialog, id);
+        let exact = text.starts_with(r"\\?\") || text == *known.borrow();
+        if !text.is_empty() && exact {
+            return Ok(Some(text.into()));
         }
+        let typed = typed::destination(&text, &self.folder, "", None, |name| {
+            std::env::var(name).ok()
+        })?;
+        Ok(typed.map(|folder| folder.path()))
+    }
+
+    fn compare(&self, dialog: Hwnd) {
+        let roots = (
+            self.root(dialog, C::SyncSource, &self.source),
+            self.root(dialog, C::SyncDestination, &self.destination),
+        );
+        let (source, destination) = match roots {
+            (Ok(Some(source)), Ok(Some(destination))) => (source, destination),
+            (Err(refusal), _) | (_, Err(refusal)) => {
+                let text = refusal_text(
+                    &refusal,
+                    self.strings.text("name.characters"),
+                    self.strings.text("name.reserved"),
+                );
+                return Self::set_text(dialog, C::SyncHint, &text);
+            }
+            _ => return,
+        };
         // The rows shown stay, with the summary, until the new rows
         // arrive, so comparing again never empties the list.
         // A comparison that replaces one that runs keeps its start, so
@@ -255,8 +298,8 @@ impl Synchronize<'_> {
             CheckBox::of_dialog(dialog, C::SyncMirror.id()).is_some_and(CheckBox::is_checked);
         if let Some(id) = self.main.start_operation(
             Request::Synchronize {
-                source: PathBuf::from(source.trim()),
-                destination: PathBuf::from(destination.trim()),
+                source,
+                destination,
                 mirror,
             },
             None,
@@ -345,7 +388,7 @@ impl Synchronize<'_> {
                         &self.strings,
                         &*self.main.numbers.borrow(),
                         *refusal,
-                        &|code| win::error_text(&std::io::Error::from_raw_os_error(code as i32)),
+                        &win::code_text,
                     ),
                     End::Cancelled => self.strings.text("file_operations.cancelled").to_owned(),
                     _ => self.strings.text("sync.initial").to_owned(),
@@ -385,8 +428,10 @@ impl Synchronize<'_> {
 
 impl DialogProc for Synchronize<'_> {
     fn init(&self, dialog: Hwnd) -> Opened {
-        Self::set_text(dialog, C::SyncSource, &self.source);
-        Self::set_text(dialog, C::SyncDestination, &self.destination);
+        let source = self.source.borrow().clone();
+        let destination = self.destination.borrow().clone();
+        Self::set_text(dialog, C::SyncSource, &source);
+        Self::set_text(dialog, C::SyncDestination, &destination);
         if let Some(mirror) = CheckBox::of_dialog(dialog, C::SyncMirror.id()) {
             mirror.set_checked(self.mirror);
         }
@@ -497,15 +542,17 @@ impl DialogProc for Synchronize<'_> {
             DialogMessage::Command { id }
                 if id == C::SyncSourceBrowse.id() || id == C::SyncDestinationBrowse.id() =>
             {
-                let target = if id == C::SyncSourceBrowse.id() {
-                    C::SyncSource
+                let (target, known) = if id == C::SyncSourceBrowse.id() {
+                    (C::SyncSource, &self.source)
                 } else {
-                    C::SyncDestination
+                    (C::SyncDestination, &self.destination)
                 };
-                if let Some(folder) = win::shell::pick_folder(dialog, None)
+                let text = Self::text(dialog, target);
+                if let Some(folder) = win::shell::pick_folder(dialog, Some(&text))
                     && let Some(edit) = Edit::of_dialog(dialog, target.id())
                 {
                     edit.hwnd().set_text(&folder);
+                    known.replace(folder);
                 }
                 true
             }

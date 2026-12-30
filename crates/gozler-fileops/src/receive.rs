@@ -13,16 +13,12 @@ use std::time::{Duration, Instant};
 
 use gozler_winfs::{Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, open_entry};
 
-use crate::identity::{Identity, PathTrie, outermost};
-use crate::listing::{BACKSLASH, LISTING_WORDS, file_size, list, read_names};
+use crate::identity::{BACKSLASH, Identity, PathTrie, outermost};
+use crate::listing::{LISTING_WORDS, file_size, list, read_names};
 use crate::names::{Names, fold};
 use crate::operation::{Left, Listed, Pause, Place, Reason, Refusal};
 use crate::waits::STILL;
-use crate::win32::{FILE_ATTRIBUTE_DIRECTORY, is_gone};
-
-/// Windows' "The directory name is invalid", for a destination that is a
-/// file.
-const ERROR_DIRECTORY: u32 = 267;
+use crate::win32::{ERROR_DIRECTORY, FILE_ATTRIBUTE_DIRECTORY, is_gone};
 
 /// From this many selected entries in one folder, they are read from one
 /// listing of the folder instead of one open each, which takes about 0.2 ms:

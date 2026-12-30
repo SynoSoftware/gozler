@@ -6,7 +6,7 @@
 
 use super::file_operations::retries::LocalDrives;
 use super::file_operations::{
-    self, Completion, Failure, LastEnded, Meter, Speed, StatusOperation, Taskbar, unseen::Failing,
+    self, Completion, LastEnded, Meter, Speed, StatusOperation, Taskbar, unseen::Failing,
 };
 use super::panel::PanelFollow;
 use super::status_transfer::{Caption, Warning};
@@ -18,9 +18,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 mod following;
-pub(crate) use following::{
-    FollowChange, Followed, Following, Keepers, PreparedFailure, Presentation, Release, Reporting,
-};
+pub(crate) use following::{FollowChange, Followed, Following, Keepers, Presentation, Release};
 
 /// Where the files that a copy or a move acts on came from, which hears
 /// what became of them.
@@ -60,7 +58,7 @@ pub(crate) enum SourceStep {
 /// it runs its own message loop (DESIGN.md: window rule 13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OperationDialog {
-    /// The failure dialog of a new folder.
+    /// Why a new folder was not created.
     Report(OperationId),
 }
 
@@ -237,11 +235,11 @@ impl Operations {
         self.sources.insert(id, source);
     }
 
-    /// Follows `snapshot`, the queue's operations at `now`. A prepared
-    /// operation is submitted, and
-    /// an ended one reports what failed, or is reported at once; each only
-    /// once. One that ended before the window started only shows its report.
-    pub(super) fn accept(&mut self, snapshot: &[Operation], _now: Instant) -> Seen {
+    /// Follows `snapshot`, the queue's operations. A prepared operation is
+    /// submitted, and an ended one reports what failed, or is reported at
+    /// once; each only once. One that ended before the window started only
+    /// shows its report.
+    pub(super) fn accept(&mut self, snapshot: &[Operation]) -> Seen {
         let present: HashSet<OperationId> = (snapshot.iter())
             .flat_map(|one| {
                 [one.id]
@@ -472,7 +470,6 @@ impl Operations {
     }
 
     pub(super) fn status(&self, snapshot: &[Operation]) -> Option<StatusOperation> {
-        let reported = self.reported_ids();
         let independent: Vec<_> = snapshot
             .iter()
             .filter(|op| {
@@ -486,14 +483,7 @@ impl Operations {
         } else {
             &independent
         };
-        StatusOperation::of(shown, self.last_ended.as_ref(), &reported)
-    }
-
-    fn reported_ids(&self) -> HashSet<OperationId> {
-        (self.phases.iter())
-            .filter(|(_, phase)| matches!(phase, Phase::Kept | Phase::Released))
-            .map(|(id, _)| *id)
-            .collect()
+        StatusOperation::of(shown, self.last_ended.as_ref())
     }
 
     /// The status bar's transfer summary and its warnings (DESIGN.md: Status
@@ -547,7 +537,7 @@ impl Operations {
             })
             .cloned()
             .collect();
-        StatusOperation::of(&transfers, None, &HashSet::new())
+        StatusOperation::of(&transfers, None)
     }
 }
 
@@ -648,7 +638,7 @@ mod tests {
         }
     }
 
-    fn prepared(_conflicts: u64) -> State {
+    fn prepared() -> State {
         State::Prepared(Prepared {
             entries: 1,
             total: None,
@@ -691,7 +681,7 @@ mod tests {
             op(1, copy(), ended(End::Complete, 1, true)),
             op(2, copy(), ended(End::Complete, 1, false)),
         ];
-        operations.accept(&ended_two, Instant::now());
+        operations.accept(&ended_two);
         let shown = |operations: &Operations, snapshot: &[Operation]| {
             operations.status(snapshot).map(|status| status.id())
         };
@@ -704,7 +694,7 @@ mod tests {
         operations.reported(id(1));
         assert_eq!(shown(&operations, &[]), Some(id(2)));
         let cancelled = [op(4, copy(), ended(End::Cancelled, 0, false))];
-        operations.accept(&cancelled, Instant::now());
+        operations.accept(&cancelled);
         assert_eq!(shown(&operations, &cancelled), Some(id(4)));
         assert_eq!(shown(&operations, &[]), Some(id(4)));
     }
@@ -714,20 +704,19 @@ mod tests {
     #[test]
     fn a_list_follows_what_clear_takes_off() {
         let mut operations = Operations::default();
-        let now = Instant::now();
-        operations.accept(&[op(1, copy(), ended(End::Complete, 2, true))], now);
+        operations.accept(&[op(1, copy(), ended(End::Complete, 2, true))]);
         let State::Ended(outcome) = ended(End::Complete, 2, true) else {
             unreachable!("ended gives an ended state");
         };
         let mut fewer = (*outcome).clone();
         fewer.listed[0].path = PathBuf::from(r"C:\f\left");
-        operations.accept(&[op(1, copy(), State::Ended(Arc::new(fewer)))], now);
+        operations.accept(&[op(1, copy(), State::Ended(Arc::new(fewer)))]);
         let shown = operations.with_reports(&[]);
         let State::Ended(outcome) = &shown[0].state else {
             unreachable!("a report has ended");
         };
         assert_eq!(outcome.listed[0].path, PathBuf::from(r"C:\f\left"));
-        operations.accept(&[], now);
+        operations.accept(&[]);
         assert!(operations.with_reports(&[]).is_empty());
     }
 
@@ -737,23 +726,23 @@ mod tests {
     fn a_cut_paste_is_consumed_only_after_successful_completion() {
         let mut operations = Operations::default();
         operations.started(id(1), Source::Paste { cut: true });
-        let seen = operations.accept(&[op(1, move_to(), prepared(0))], Instant::now());
+        let seen = operations.accept(&[op(1, move_to(), prepared())]);
         assert_eq!(seen.queue, [QueueStep::Submit { id: id(1) }]);
         assert!(seen.sources.is_empty());
         operations.submitted(id(1));
         let complete = [op(1, move_to(), ended(End::Complete, 1, false))];
         assert_eq!(
-            operations.accept(&complete, Instant::now()).sources,
+            operations.accept(&complete).sources,
             [SourceStep::Pasted {
                 id: id(1),
                 moved: true
             }]
         );
         operations.started(id(2), Source::Paste { cut: true });
-        operations.accept(&[op(2, move_to(), prepared(0))], Instant::now());
+        operations.accept(&[op(2, move_to(), prepared())]);
         let cancelled = [op(2, move_to(), ended(End::Cancelled, 0, false))];
         assert_eq!(
-            operations.accept(&cancelled, Instant::now()).sources,
+            operations.accept(&cancelled).sources,
             [SourceStep::Pasted {
                 id: id(2),
                 moved: false
@@ -773,7 +762,7 @@ mod tests {
         );
         let complete = [op(3, move_to(), State::Ended(Arc::new(recovery_failed)))];
         assert_eq!(
-            operations.accept(&complete, Instant::now()).sources,
+            operations.accept(&complete).sources,
             [SourceStep::Pasted {
                 id: id(3),
                 moved: true
@@ -788,7 +777,6 @@ mod tests {
     #[test]
     fn a_retry_that_ended_is_released_and_told_once() {
         let mut operations = Operations::default();
-        let now = Instant::now();
         let retried = |request: Request, end: End| {
             let mut operation = op(1, request, ended(End::Complete, 2, true));
             operation.retries = vec![gozler_fileops::Retrying {
@@ -801,16 +789,16 @@ mod tests {
             }];
             [operation]
         };
-        operations.accept(&[op(1, copy(), ended(End::Complete, 2, true))], now);
+        operations.accept(&[op(1, copy(), ended(End::Complete, 2, true))]);
         let snapshot = retried(copy(), End::Complete);
-        let seen = operations.accept(&snapshot, now);
+        let seen = operations.accept(&snapshot);
         assert_eq!(seen.queue, [QueueStep::Release(id(2))]);
         assert_eq!(seen.failing.len(), 1);
-        let seen = operations.accept(&snapshot, now);
+        let seen = operations.accept(&snapshot);
         assert!(seen.queue.is_empty() && seen.failing.is_empty());
 
         let mut operations = Operations::default();
-        operations.accept(&retried(move_to(), End::Cancelled), now);
+        operations.accept(&retried(move_to(), End::Cancelled));
         assert!(operations.kept().any(|kept| kept == id(2)));
     }
 
@@ -849,7 +837,7 @@ mod tests {
             op(5, copy(), failing),
         ];
         // The delete alone has just ended with failures.
-        assert_eq!(operations.accept(&snapshot, now).failing.len(), 1);
+        assert_eq!(operations.accept(&snapshot).failing.len(), 1);
         assert!(operations.record(&snapshot, now));
         let (caption, warnings) = bar(&mut operations, &snapshot);
         assert_eq!(caption.unwrap().id, id(5));
@@ -858,7 +846,7 @@ mod tests {
             ["2 items failed, 2 more so far", "1 operation interrupted"]
         );
         snapshot.truncate(4);
-        operations.accept(&snapshot, now);
+        operations.accept(&snapshot);
         operations.record(&snapshot, now);
         operations.reported(id(1));
         operations.reported(id(2));
@@ -883,7 +871,7 @@ mod tests {
             op(1, copy(), ended(End::Complete, 3, true)),
             op(2, copy(), failing),
         ];
-        operations.accept(&snapshot, now);
+        operations.accept(&snapshot);
         operations.record(&snapshot, now);
         let words = Words {
             strings: &english(),
@@ -921,11 +909,11 @@ mod tests {
             operations.started(id(n), Source::Drop);
         }
         let started = [
-            op(1, copy(), prepared(1)),
+            op(1, copy(), prepared()),
             op(2, copy(), State::Preparing),
             op(3, copy(), running()),
         ];
-        operations.accept(&started, Instant::now());
+        operations.accept(&started);
         let refused = End::Refused(Refusal::DestinationMissing);
         let all_ended = [
             op(1, copy(), ended(End::Cancelled, 0, false)),
@@ -937,15 +925,10 @@ mod tests {
             succeeded,
         };
         assert_eq!(
-            operations.accept(&all_ended, Instant::now()).sources,
+            operations.accept(&all_ended).sources,
             [ends(1, false), ends(2, false), ends(3, true)]
         );
-        assert!(
-            operations
-                .accept(&all_ended, Instant::now())
-                .sources
-                .is_empty()
-        );
+        assert!(operations.accept(&all_ended).sources.is_empty());
     }
 
     /// Refreshing the lists does not take the files that a delete left off the
@@ -954,7 +937,7 @@ mod tests {
     fn completion_releases_taken_entries_without_acknowledging_the_report() {
         let mut operations = Operations::default();
         let failed = [op(1, delete(), ended(End::Complete, 3, true))];
-        let seen = operations.accept(&failed, Instant::now());
+        let seen = operations.accept(&failed);
         assert_eq!(seen.failing.len(), 1);
         assert!(seen.queue.is_empty());
         assert_eq!(operations.kept().count(), 1);
@@ -983,7 +966,7 @@ mod tests {
                 ended(End::Complete, 3, true),
             )
         });
-        let seen = operations.accept(&restored, Instant::now());
+        let seen = operations.accept(&restored);
         assert!(seen.queue.is_empty() && seen.dialogs.is_empty() && seen.failing.is_empty());
         assert!(seen.sources.is_empty() && seen.ended.is_empty());
         assert_eq!(operations.status(&restored), None);
@@ -1284,7 +1267,6 @@ mod tests {
     /// next snapshot, reads as a second failure.
     #[test]
     fn a_new_folder_reports_in_its_dialog_and_the_rest_on_the_page() {
-        let now = Instant::now();
         let mut operations = Operations::default();
         let new_folder = Request::NewFolder {
             path: PathBuf::from(r"C:\f\new"),
@@ -1294,7 +1276,7 @@ mod tests {
             op(2, delete(), ended(End::Complete, 1, true)),
             op(3, copy(), ended(End::Cancelled, 1, true)),
         ];
-        let seen = operations.accept(&snapshot, now);
+        let seen = operations.accept(&snapshot);
         assert_eq!(seen.dialogs, [OperationDialog::Report(id(1))]);
         let State::Ended(outcome) = &snapshot[1].state else {
             unreachable!("ended returns ended work");
@@ -1303,18 +1285,18 @@ mod tests {
             .into_iter()
             .collect();
         assert_eq!((failing.len(), &seen.failing), (1, &failing));
-        let again = operations.accept(&snapshot, now);
+        let again = operations.accept(&snapshot);
         assert!(again.dialogs.is_empty() && again.failing.is_empty());
     }
 
     #[test]
     fn a_prepared_copy_submits_once_without_a_conflict_question() {
         let mut operations = Operations::default();
-        let prepared = [op(1, copy(), prepared(2))];
-        let first = operations.accept(&prepared, Instant::now());
+        let prepared = [op(1, copy(), prepared())];
+        let first = operations.accept(&prepared);
         assert_eq!(first.queue, [QueueStep::Submit { id: id(1) }]);
         assert!(first.dialogs.is_empty());
-        let next = operations.accept(&prepared, Instant::now());
+        let next = operations.accept(&prepared);
         assert!(next.queue.is_empty() && next.dialogs.is_empty());
     }
 }

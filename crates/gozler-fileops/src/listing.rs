@@ -1,11 +1,11 @@
-//! What the walks share: listing a folder (D4), which entries they enter,
-//! and paths built from a folder and a name.
+//! What the walks share: listing a folder (D4), and which entries they enter.
 
 use std::collections::HashMap;
 
 use gozler_core::layout::{FolderEntry, walk_full_listing_buffer};
 use gozler_winfs::Entry;
 
+use crate::identity::BACKSLASH;
 use crate::names::{Found, Holder, Kind, Names};
 use crate::win32::{ERROR_INVALID_DATA, FILE_ATTRIBUTE_DIRECTORY, is_name_surrogate};
 
@@ -15,8 +15,6 @@ pub(crate) const FILES_PER_ITEM: usize = 256;
 
 /// One listing page. 64 KiB holds several hundred entries.
 pub(crate) const LISTING_WORDS: usize = 64 * 1024 / 8;
-
-pub(crate) const BACKSLASH: u16 = b'\\' as u16;
 
 /// The entries of folders as a copy listed them, by the full path of each
 /// folder. A folder is here only when its whole listing is.
@@ -108,27 +106,4 @@ pub(crate) fn read_names_with(
         }
     })?;
     Ok(names)
-}
-
-/// The last name of `path`.
-pub(crate) fn name_of(path: &[u16]) -> &[u16] {
-    path.rsplit(|&unit| unit == BACKSLASH)
-        .next()
-        .unwrap_or(path)
-}
-
-/// The path of the folder that holds `path`, which is empty for a single
-/// name.
-pub(crate) fn folder_of(path: &[u16]) -> &[u16] {
-    let name = name_of(path).len();
-    &path[..path.len().saturating_sub(name + 1)]
-}
-
-pub(crate) fn join(folder: &[u16], name: &[u16]) -> Vec<u16> {
-    let mut path = folder.to_vec();
-    if path.last() != Some(&BACKSLASH) {
-        path.push(BACKSLASH);
-    }
-    path.extend_from_slice(name);
-    path
 }

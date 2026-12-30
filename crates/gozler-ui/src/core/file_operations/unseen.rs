@@ -158,6 +158,9 @@ pub(crate) fn runs(operations: &[Operation]) -> bool {
     operations.iter().any(|one| match retries::state(one) {
         State::Running(running) => running.is_active(),
         State::Preparing | State::Prepared(_) => true,
+        State::Waiting {
+            silent: Some(_), ..
+        } => false,
         State::Waiting { on, reason, .. } => match reason {
             Wait::Paused | Wait::Edit => false,
             Wait::Disk => !waits_for_held(on),
