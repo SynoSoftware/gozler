@@ -389,13 +389,14 @@ BEGIN
     PUSHBUTTON      "", IDCANCEL, 263, 139, 50, 14
 END
 
-// A command's shortcut: one hotkey control, whose label names the command.
+// A command's shortcut: one box, which shows the keys pressed in it and whose
+// label names the command.
 IDD_COMMAND_SHORTCUT DIALOGEX 0, 0, 220, 58
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
     LTEXT           "", IDC_COMMAND_SHORTCUT_LABEL, 7, 7, 206, 8
-    CONTROL         "", IDC_COMMAND_SHORTCUT_KEY, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 7, 17, 206, 14
+    EDITTEXT        IDC_COMMAND_SHORTCUT_KEY, 7, 17, 206, 14, ES_AUTOHSCROLL
     DEFPUSHBUTTON   "", IDOK, 109, 37, 50, 14
     PUSHBUTTON      "", IDCANCEL, 163, 37, 50, 14
 END

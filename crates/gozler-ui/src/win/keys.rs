@@ -1,13 +1,17 @@
 //! The virtual-key code of each [`Key`], one match for the accelerators,
-//! the keys the window reads, the hotkey controls and the shortcut to show
-//! Gozler.
+//! the keys the window reads and the shortcut to show Gozler.
 
 use crate::core::commands::Key;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    VK_ADD, VK_BACK, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24, VK_HOME,
-    VK_INSERT, VK_LEFT, VK_MULTIPLY, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+    VIRTUAL_KEY, VK_ADD, VK_BACK, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1, VK_F24,
+    VK_HOME, VK_INSERT, VK_LEFT, VK_MULTIPLY, VK_NEXT, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
     VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
+
+/// A key that no keyboard has and Windows gives no meaning. Windows takes
+/// the Windows key or `Alt` for one pressed alone when Gozler keeps the other
+/// key from it, and this one stands in for that key.
+pub(super) const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 pub(crate) fn virtual_key(key: Key) -> u16 {
     match key {
@@ -51,23 +55,4 @@ pub(crate) fn key_of(code: u16) -> Option<Key> {
         }
         code => Key::NAMED.into_iter().find(|key| virtual_key(*key) == code),
     }
-}
-
-/// Whether Windows sends `key` as an extended key, which a hotkey control
-/// must be told, or it names the arrow keys after the number pad's.
-pub(crate) fn is_extended(key: Key) -> bool {
-    matches!(
-        key,
-        Key::Insert
-            | Key::NumSlash
-            | Key::Delete
-            | Key::Home
-            | Key::End
-            | Key::PageUp
-            | Key::PageDown
-            | Key::Left
-            | Key::Up
-            | Key::Right
-            | Key::Down
-    )
 }

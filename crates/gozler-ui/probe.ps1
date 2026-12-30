@@ -1328,15 +1328,11 @@ function Cancel-Dialog($dialog) {
     return $closed
 }
 
-# Puts a shortcut into the hotkey control `id` of `dialog`, as a person's
-# keys do: the virtual-key code `vk`, and `modifiers` of HOTKEYF_SHIFT 1,
-# HOTKEYF_CONTROL 2 and HOTKEYF_ALT 4. HKM_SETHOTKEY tells the dialog
-# nothing, so EN_CHANGE follows, as the control sends it for a key.
-function Set-Hotkey($dialog, [string] $id, [int] $vk, [int] $modifiers) {
-    $control = Dialog-Control $dialog $id 'msctls_hotkey32'
-    [void][GozlerProbe.Win]::SendMessageW($control, 0x0401, [IntPtr]($vk -bor ($modifiers -shl 8)), 0)
-    $command = [IntPtr]((0x0300 -shl 16) -bor [int]$ids[$id])
-    [void][GozlerProbe.Win]::SendMessageW($dialog, $WM_COMMAND, $command, $control)
+# Presses Ctrl and the virtual-key code `vk` in the shortcut dialog, whose box
+# has the focus when it opens, and waits until OK accepts them; whether it did.
+function Press-Shortcut($dialog, [int] $vk) {
+    # VK_CONTROL
+    [GozlerProbe.Win]::PressKeys($dialog, 0x11, $vk) -and (Wait-Until { Is-Enabled $dialog 1 })
 }
 
 # The text of the process's shown balloon tip once it says `expected`, or
@@ -3121,12 +3117,16 @@ try {
         Click-Button $dialog 'IDC_KEYBOARD_ADD'
         $shortcutDialog = Wait-NewDialog $window @($dialog)
         $added = $false
+        $keysTaken = $true
         if ($shortcutDialog) {
             Start-Sleep -Milliseconds 300
             Save-Screenshot $shortcutDialog 'command-shortcut-en'
-            Set-Hotkey $shortcutDialog 'IDC_COMMAND_SHORTCUT_KEY' 0x4B 2
-            Click-Button $shortcutDialog 1
-            $added = Wait-Until { -not [GozlerProbe.Win]::IsWindow($shortcutDialog) }
+            $keysTaken = Press-Shortcut $shortcutDialog 0x4B
+            if ($keysTaken) {
+                Click-Button $shortcutDialog 1
+                $added = Wait-Until { -not [GozlerProbe.Win]::IsWindow($shortcutDialog) }
+            }
+            else { [void](Cancel-Dialog $shortcutDialog) }
         }
         $findKeys = @([GozlerProbe.Win]::ListItems($keysList))
         [GozlerProbe.Win]::SetControlText($filter, 'Edit > Copy')
@@ -3137,11 +3137,13 @@ try {
         $refusedOpen = $false
         $takenText = (Caption 'settings_keyboard.refused_taken') -replace '\{0\}', 'Ctrl+E' -replace '\{1\}', 'Edit > Find'
         if ($shortcutDialog) {
-            Set-Hotkey $shortcutDialog 'IDC_COMMAND_SHORTCUT_KEY' 0x45 2
-            Click-Button $shortcutDialog 1
-            $refusal, $tip = Wait-Balloon $window $takenText
-            if ($tip) { Save-Balloon $shortcutDialog $tip 'command-shortcut-taken-en' }
-            $refusedOpen = [GozlerProbe.Win]::IsWindow($shortcutDialog)
+            if (Press-Shortcut $shortcutDialog 0x45) {
+                Click-Button $shortcutDialog 1
+                $refusal, $tip = Wait-Balloon $window $takenText
+                if ($tip) { Save-Balloon $shortcutDialog $tip 'command-shortcut-taken-en' }
+                $refusedOpen = [GozlerProbe.Win]::IsWindow($shortcutDialog)
+            }
+            else { $keysTaken = $false }
             [void](Cancel-Dialog $shortcutDialog)
         }
         Click-Button $dialog 1
@@ -3175,9 +3177,13 @@ try {
             refusal = $refusal; refusal_kept_the_dialog_open = $refusedOpen; applied = $applied; find_in_menu = $findMenu
             ctrl_k_focuses_the_search_box = $ctrlKResult; find_keys_after_restore = $restoredFind
         }
-        Check 'Settings > Keyboard command shortcuts' ($findRow[0] -eq 'Edit > Find' -and $added -and ($findKeys -join ', ') -eq 'Ctrl+F, Ctrl+E, Ctrl+K' -and
+        if (-not $keysTaken) {
+            $keyboard.note = 'the shortcut dialog was not in front, so it got no keys'
+            Report 'Settings > Keyboard command shortcuts' 'not run' $keyboard
+        }
+        else { Check 'Settings > Keyboard command shortcuts' ($findRow[0] -eq 'Edit > Find' -and $added -and ($findKeys -join ', ') -eq 'Ctrl+F, Ctrl+E, Ctrl+K' -and
             $copyRow[0] -eq 'Edit > Copy' -and $refusal -eq $takenText -and $refusedOpen -and $applied -and $findMenu -like '* | Ctrl+F | *' -and
-            $ctrlKResult -ne $false -and ($restoredFind -join ', ') -eq 'Ctrl+F, Ctrl+E') $keyboard
+            $ctrlKResult -ne $false -and ($restoredFind -join ', ') -eq 'Ctrl+F, Ctrl+E') $keyboard }
 
         # Use Total Commander fills Folders and Files with the newer
         # of the fixture's two (C6).

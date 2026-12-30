@@ -235,6 +235,12 @@ owner has run it, and file an issue for each item that fails.
   saved registry change. Check Explorer's behavior after sign-out as well:
   the registry setting may outlast the live hook until then. Keys outside
   letters and digits keep the hook alone, and the page says so.
+- Settings > Keyboard > Add… and Edit…, in dark and in light mode: the box has
+  the ground of the page's other boxes. `Ctrl+K`, `Alt+F1` and `F9` show as
+  pressed, and after `Alt+F1` the next key goes into the box too. `Backspace`
+  empties it and disables OK, `;`, `Ctrl+;` and a paste stay out with a
+  balloon, `Tab` leaves the box, and `Esc` cancels. While `F5` is held down,
+  the balloon stays still. In Multi-rename, `Alt+Up` twice moves the row twice.
 - The tray icon: a click and `Enter` show Search; its menu holds Show
   Search, Show Commander and Exit; it comes back after Explorer restarts; the first hide shows
   the notification once, and later hides show none.

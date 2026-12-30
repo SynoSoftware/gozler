@@ -17,11 +17,9 @@ use super::gdi::{
     Font, Icon, ImageList, TextMeter, button_images, glyph_icon, glyph_list, icons_shown,
     lone_button_images, system_color,
 };
-use super::keys::{is_extended, key_of, virtual_key};
 use super::notify::ControlEvent;
 use super::{Hwnd, wide};
 use crate::core::captions::ButtonIcon;
-use crate::core::commands::Keystroke;
 use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::layout::column_sizing;
@@ -35,12 +33,11 @@ use windows::Win32::UI::Controls::{
     BCSS_NOSPLIT, BS_SPLITBUTTON, BST_CHECKED, BUTTON_IMAGELIST, BUTTON_IMAGELIST_ALIGN_CENTER,
     BUTTON_IMAGELIST_ALIGN_LEFT, BUTTON_SPLITINFO, CB_SETCUEBANNER, COMBOBOXINFO, EM_GETCUEBANNER,
     EM_GETMARGINS, EM_GETSEL, EM_LIMITTEXT, EM_REPLACESEL, EM_SETCUEBANNER, EM_SETMODIFY,
-    EM_SETSEL, GetComboBoxInfo, HKM_GETHOTKEY, HKM_SETHOTKEY, HKM_SETRULES, HOTKEYF_ALT,
-    HOTKEYF_CONTROL, HOTKEYF_EXT, HOTKEYF_SHIFT, ICC_BAR_CLASSES, ICC_HOTKEY_CLASS, ICC_LINK_CLASS,
-    ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES,
-    ICC_UPDOWN_CLASS, INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS,
-    LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT,
-    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE,
+    EM_SETSEL, GetComboBoxInfo, ICC_BAR_CLASSES, ICC_LINK_CLASS, ICC_LISTVIEW_CLASSES,
+    ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS,
+    INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT,
+    LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED,
+    LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE,
     LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM,
     LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
@@ -79,7 +76,6 @@ pub(crate) fn initialize() {
             | ICC_BAR_CLASSES
             | ICC_LINK_CLASS
             | ICC_TAB_CLASSES
-            | ICC_HOTKEY_CLASS
             | ICC_TREEVIEW_CLASSES
             | ICC_UPDOWN_CLASS,
     };
@@ -1918,76 +1914,6 @@ impl ProgressBar {
                 super::dark::restyle(self.0);
             }
         }
-    }
-}
-
-/// What a hotkey control holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HotkeyValue {
-    Empty,
-    Keys(Keystroke),
-    /// A key that no [`crate::core::commands::Key`] names, such as `;`,
-    /// whose name differs between keyboard layouts.
-    Unsupported,
-}
-
-/// A hotkey control, which shows the keys the person presses, as the
-/// Shortcut key field of a Windows shortcut does. A dialog's template
-/// declares it.
-#[derive(Clone, Copy)]
-pub(crate) struct HotkeyControl(Hwnd);
-
-impl HotkeyControl {
-    /// The hotkey control `id` of a dialog whose template declares one.
-    pub(crate) fn of_dialog(dialog: Hwnd, id: u16) -> Option<HotkeyControl> {
-        super::dialog::item(dialog, id).map(HotkeyControl)
-    }
-
-    pub(crate) fn hwnd(self) -> Hwnd {
-        self.0
-    }
-
-    pub(crate) fn value(self) -> HotkeyValue {
-        // The key's code is the low byte; its modifiers are the high one.
-        let word = send(self.0, HKM_GETHOTKEY, 0, 0) as u32 & 0xffff;
-        let (code, flags) = (word & 0xff, word >> 8);
-        if code == 0 {
-            return HotkeyValue::Empty;
-        }
-        match key_of(code as u16) {
-            Some(key) => HotkeyValue::Keys(Keystroke {
-                ctrl: flags & HOTKEYF_CONTROL != 0,
-                alt: flags & HOTKEYF_ALT != 0,
-                shift: flags & HOTKEYF_SHIFT != 0,
-                key,
-            }),
-            None => HotkeyValue::Unsupported,
-        }
-    }
-
-    /// Shows `keystroke`, or nothing.
-    pub(crate) fn set(self, keystroke: Option<Keystroke>) {
-        let word = keystroke.map_or(0, |keystroke| {
-            let mut flags = 0;
-            for (held, flag) in [
-                (keystroke.ctrl, HOTKEYF_CONTROL),
-                (keystroke.alt, HOTKEYF_ALT),
-                (keystroke.shift, HOTKEYF_SHIFT),
-                (is_extended(keystroke.key), HOTKEYF_EXT),
-            ] {
-                if held {
-                    flags |= flag;
-                }
-            }
-            u32::from(virtual_key(keystroke.key)) | flags << 8
-        });
-        send(self.0, HKM_SETHOTKEY, word as usize, 0);
-    }
-
-    /// Makes the control take any key as it is pressed, instead of turning
-    /// some keys into others by its own rules.
-    pub(crate) fn take_any_key(self) {
-        send(self.0, HKM_SETRULES, 0, 0);
     }
 }
 

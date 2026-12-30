@@ -61,9 +61,8 @@ pub(crate) enum DialogMessage {
     Command {
         id: u16,
     },
-    /// The control `id` holds another value: an edit control's, a combo
-    /// box's or a hotkey control's text, a list's selection, or a date
-    /// picker's date or check box.
+    /// The control `id` holds another value: an edit control's or a combo
+    /// box's text, a list's selection, or a date picker's date or check box.
     Edited {
         id: u16,
     },
@@ -84,6 +83,11 @@ pub(crate) enum DialogMessage {
     Key {
         target: Hwnd,
         keystroke: Keystroke,
+    },
+    /// As [`DialogMessage::Key`], for a key that types a character but that
+    /// no [`Keystroke`] names, such as `;`.
+    UnnamedKey {
+        target: Hwnd,
     },
     /// A click on the header of column `column` of the list view `id`.
     ColumnClicked {
@@ -402,10 +406,14 @@ unsafe extern "system" fn procedure<D: DialogProc>(
     // runs.
     let running = unsafe { &*running };
     let dialog = Hwnd(hwnd);
-    if let Some((target, keystroke)) = super::window::offered_key(msg, wparam, lparam) {
-        let taken = running
-            .state
-            .message(dialog, DialogMessage::Key { target, keystroke });
+    let key = super::window::offered_key(msg, wparam, lparam)
+        .map(|(target, keystroke)| DialogMessage::Key { target, keystroke })
+        .or_else(|| {
+            super::window::offered_unnamed_key(msg, wparam, lparam)
+                .map(|target| DialogMessage::UnnamedKey { target })
+        });
+    if let Some(key) = key {
+        let taken = running.state.message(dialog, key);
         // SAFETY: plain values; the offer's sender reads the answer.
         unsafe { SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, isize::from(taken)) };
         return isize::from(taken);
@@ -667,6 +675,7 @@ unsafe extern "system" fn procedure<D: DialogProc>(
         DialogMessage::Edited { .. }
         | DialogMessage::Chosen { .. }
         | DialogMessage::Key { .. }
+        | DialogMessage::UnnamedKey { .. }
         | DialogMessage::ColumnClicked { .. }
         | DialogMessage::ContextMenu { .. }
         | DialogMessage::Focus { .. }

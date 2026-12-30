@@ -5,7 +5,7 @@
 //! no handler outside this module dereferences one.
 
 use super::controls::ListView;
-use super::keys::key_of;
+use super::keys::{UNASSIGNED, key_of};
 use super::menu::Accelerators;
 use super::notify::{Command, Notification};
 use super::wake::{CHAR, FOCUS_MOVED, KEY_DOWN, MODIFIERS_CHANGED};
@@ -34,8 +34,8 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::AdjustWindowRectExForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, VIRTUAL_KEY, VK_CONTROL,
-    VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT, VK_TAB,
+    GetAsyncKeyState, GetFocus, GetKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, ReleaseCapture,
+    SetCapture, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DBT_DEVICEQUERYREMOVE,
@@ -582,7 +582,7 @@ pub(super) fn offer_key(window: HWND, target: HWND, key: WPARAM, flags: LPARAM) 
     let repeat = (flags.0 as usize >> 30) & 1;
     // SAFETY: plain values; `target` is decoded as a handle, never used as
     // a pointer.
-    unsafe {
+    let taken = unsafe {
         SendMessageW(
             window,
             KEY_DOWN,
@@ -590,7 +590,23 @@ pub(super) fn offer_key(window: HWND, target: HWND, key: WPARAM, flags: LPARAM) 
             Some(LPARAM(target.0 as isize)),
         )
     }
-    .0 != 0
+    .0 != 0;
+    // Bit 29: Alt is held. Windows opens the menu when Alt comes up without
+    // another key, and it never sees a key that the window took, so it gets
+    // one that means nothing.
+    if taken && (flags.0 as usize >> 29) & 1 != 0 {
+        // SAFETY: plain values; a target that the handler destroyed only
+        // makes the call fail.
+        unsafe {
+            DefWindowProcW(
+                target,
+                WM_SYSKEYDOWN,
+                WPARAM(usize::from(UNASSIGNED.0)),
+                flags,
+            )
+        };
+    }
+    taken
 }
 
 /// The child window of `main` that [`own_keys`] names and that holds `target`.
@@ -611,6 +627,18 @@ pub(super) fn offered_key(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<(H
     }
     let keystroke = keystroke(VIRTUAL_KEY((wparam.0 & 0xffff) as u16))?;
     Some((Hwnd(HWND(lparam.0 as *mut _)), keystroke))
+}
+
+/// The control in which a key was pressed that types a character but that no
+/// [`Keystroke`] names, such as `;`, when [`offer_key`] offers one in `msg`.
+pub(super) fn offered_unnamed_key(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Hwnd> {
+    let key = (wparam.0 & 0xffff) as u16;
+    if msg != KEY_DOWN || key_of(key).is_some() {
+        return None;
+    }
+    // SAFETY: plain values; 0 for a key that types nothing, such as Shift.
+    let character = unsafe { MapVirtualKeyW(u32::from(key), MAPVK_VK_TO_CHAR) };
+    (character != 0).then_some(Hwnd(HWND(lparam.0 as *mut _)))
 }
 
 /// The screen point of a `WM_CONTEXTMENU` whose lparam is `lparam`, or

@@ -10,7 +10,7 @@
 //! included, which no Windows control can enter.
 
 use super::Hwnd;
-use super::keys::{key_of, virtual_key};
+use super::keys::{UNASSIGNED, key_of, virtual_key};
 use super::wake::{CAPTURED, OpenWaker};
 use crate::core::commands::Keystroke;
 use crate::core::shortcuts::ShowShortcut;
@@ -38,11 +38,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::core::PCWSTR;
-
-/// A key that no keyboard has and Windows gives no meaning, which the hook
-/// sends while the Windows key is held, so the shell sees a combination and
-/// does not open Start when the Windows key comes up.
-const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 /// The live shortcut, unregistered on drop; the saved choice owns the
 /// separate Explorer setting for Windows-key shortcuts.
@@ -591,7 +586,8 @@ unsafe extern "system" fn capture_hook(code: i32, wparam: WPARAM, lparam: LPARAM
     LRESULT(1)
 }
 
-/// Presses and releases [`UNASSIGNED`].
+/// Presses and releases [`UNASSIGNED`] while the Windows key is held, so the
+/// shell sees a combination and does not open Start when that key comes up.
 fn press_unassigned_key() {
     let key = |flags: KEYBD_EVENT_FLAGS| INPUT {
         r#type: INPUT_KEYBOARD,

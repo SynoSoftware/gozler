@@ -37,8 +37,8 @@ use crate::core::text::{LANGUAGES, LanguageChoice, SizeFormat, Strings, without_
 use crate::core::theme::Theme;
 use crate::core::work::{self, Id, Interest, Waiting};
 use crate::win::controls::{
-    Balloon, Button, CellList, CheckBox, DropDownList, Edit, GlyphLabel, HotkeyControl,
-    HotkeyValue, IconList, ListBox, ReportList, Tooltip, set_accessible_name,
+    Balloon, Button, CellList, CheckBox, DropDownList, Edit, GlyphLabel, IconList, ListBox,
+    ReportList, Tooltip, set_accessible_name,
 };
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
 use crate::win::gdi::{Font, TextMeter, tone_color};
@@ -3329,57 +3329,100 @@ impl DialogProc for SettingsDialog<'_> {
 /// Settings > Keyboard's Add… and Edit… open (DESIGN.md: The Keyboard page).
 struct CommandShortcut<'a> {
     strings: &'a Strings,
-    /// The shortcut Edit… changes; `None` for Add….
-    replaced: Option<Keystroke>,
+    /// The keys the box shows: the shortcut Edit… changes, then the ones
+    /// pressed.
+    shown: Cell<Option<Keystroke>>,
     balloon: OnceCell<Balloon>,
-    chosen: Cell<Option<Keystroke>>,
+    /// What the balloon says while it shows.
+    said: RefCell<Option<String>>,
 }
 
 impl<'a> CommandShortcut<'a> {
     fn new(strings: &'a Strings, replaced: Option<Keystroke>) -> CommandShortcut<'a> {
         CommandShortcut {
             strings,
-            replaced,
+            shown: Cell::new(replaced),
             balloon: OnceCell::new(),
-            chosen: Cell::new(None),
+            said: RefCell::new(None),
         }
     }
 
-    /// The shortcut OK chose.
+    /// The shortcut in the box, which OK chose when it closed the dialog.
     fn chosen(&self) -> Option<Keystroke> {
-        self.chosen.get()
+        self.shown.get()
     }
 
-    fn hotkey(dialog: Hwnd) -> Option<HotkeyControl> {
-        HotkeyControl::of_dialog(dialog, ControlId::CommandShortcutKey.id())
+    fn key_box(dialog: Hwnd) -> Option<Edit> {
+        Edit::of_dialog(dialog, ControlId::CommandShortcutKey.id())
     }
 
-    /// OK stays disabled while no key is pressed.
-    fn update_ok(dialog: Hwnd) {
-        let empty = Self::hotkey(dialog).is_none_or(|h| h.value() == HotkeyValue::Empty);
-        dialog::set_ok_enabled(dialog, !empty);
+    fn text(&self) -> String {
+        (self.shown.get()).map_or_else(String::new, |keystroke| keystroke.text(self.strings))
     }
 
-    fn refuse(&self, dialog: Hwnd, text: &str) {
-        if let Some(hotkey) = Self::hotkey(dialog) {
-            point_at(&self.balloon, hotkey.hwnd(), text);
+    /// Shows the keys pressed; OK stays disabled while there are none.
+    fn show(&self, dialog: Hwnd, keystroke: Option<Keystroke>) {
+        self.shown.set(keystroke);
+        if let Some(key_box) = Self::key_box(dialog) {
+            key_box.set_text_caret_at_end(&self.text());
+        }
+        dialog::set_ok_enabled(dialog, keystroke.is_some());
+    }
+
+    /// Takes keys pressed in the box: `Backspace` alone empties it, as in
+    /// the page's own boxes.
+    fn pressed(&self, dialog: Hwnd, keystroke: Keystroke) {
+        let empties = keystroke == Keystroke::plain(Key::Backspace);
+        self.show(dialog, (!empties).then_some(keystroke));
+        // A key that Commander mode keeps is allowed, and the balloon says so
+        // only when the person picks one.
+        let kept = !empties && kept_by_commander(keystroke);
+        self.say(dialog, kept.then_some("settings_keyboard.commander_keeps"));
+    }
+
+    /// Says the text `key` in the balloon at the box, or hides the balloon.
+    fn say(&self, dialog: Hwnd, key: Option<&str>) {
+        self.say_text(dialog, key.map(|key| self.strings.text(key).to_owned()));
+    }
+
+    /// Says `text` in the balloon at the box, or hides the balloon. One that
+    /// already says it is left alone, because a held key comes again and
+    /// again, and the balloon would flash.
+    fn say_text(&self, dialog: Hwnd, text: Option<String>) {
+        let Some(key_box) = Self::key_box(dialog) else {
+            return;
+        };
+        let said = self.said.replace(text.clone());
+        match text {
+            Some(text) if said.as_ref() == Some(&text) => key_box.hwnd().focus(),
+            Some(text) => point_at(&self.balloon, key_box.hwnd(), &text),
+            None => {
+                if let Some(balloon) = self.balloon.get() {
+                    balloon.hide();
+                }
+            }
         }
     }
 }
 
+/// Whether `keystroke` works the shortcut dialog instead of going into its
+/// box: `Tab` moves the focus, `Esc` cancels and `Enter` alone is OK.
+fn works_the_dialog(keystroke: Keystroke) -> bool {
+    matches!(keystroke.key, Key::Tab | Key::Escape) || keystroke == Keystroke::plain(Key::Enter)
+}
+
 impl DialogProc for CommandShortcut<'_> {
     fn init(&self, dialog: Hwnd) -> Opened {
-        if let Some(hotkey) = Self::hotkey(dialog) {
-            // Any key: the command shortcut rules refuse a key for typing
-            // with their message, which the control's own rules would not
-            // give.
-            hotkey.take_any_key();
-            hotkey.set(self.replaced);
+        // The keys reach `message` before the box types them or the dialog
+        // takes them as access keys.
+        win::window::own_keys(dialog, true);
+        if let Some(key_box) = Self::key_box(dialog) {
+            key_box.set_cue(self.strings.text("settings_keyboard.shortcut_hint"));
         }
         if let Ok(balloon) = Balloon::create(dialog) {
             let _ = self.balloon.set(balloon);
         }
-        Self::update_ok(dialog);
+        self.show(dialog, self.shown.get());
         Opened {
             focus: ControlId::CommandShortcutKey.id(),
             fonts: Vec::new(),
@@ -3387,46 +3430,50 @@ impl DialogProc for CommandShortcut<'_> {
     }
 
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
+        let key_box = Self::key_box(dialog);
         match message {
-            // A key that Commander mode keeps is allowed, and the balloon
-            // says so only when the person picks one.
-            DialogMessage::Edited { .. } => {
-                if let Some(balloon) = self.balloon.get() {
-                    balloon.hide();
-                }
-                if let Some(hotkey) = Self::hotkey(dialog)
-                    && let HotkeyValue::Keys(keystroke) = hotkey.value()
-                    && kept_by_commander(keystroke)
-                    && let Some(balloon) = self.balloon.get()
+            DialogMessage::Key { target, keystroke }
+                if key_box.is_some_and(|key_box| key_box.hwnd() == target)
+                    && !works_the_dialog(keystroke) =>
+            {
+                self.pressed(dialog, keystroke);
+                true
+            }
+            DialogMessage::UnnamedKey { target }
+                if key_box.is_some_and(|key_box| key_box.hwnd() == target) =>
+            {
+                self.say(dialog, Some("settings_keyboard.unsupported"));
+                true
+            }
+            // Text that did not come from a key, such as a paste. The text put
+            // back comes here again, and is the box's own.
+            DialogMessage::Updating { .. } => {
+                let shown = self.text();
+                if let Some(key_box) = key_box
+                    && key_box.text() != shown
                 {
-                    balloon.show(
-                        hotkey.hwnd(),
-                        self.strings.text("settings_keyboard.commander_keeps"),
-                    );
+                    key_box.set_text_caret_at_end(&shown);
+                    self.say(dialog, Some("settings_keyboard.unsupported"));
                 }
-                Self::update_ok(dialog);
                 true
             }
             DialogMessage::Command { id } if id == DialogItem::Ok.id() => {
-                match Self::hotkey(dialog).map_or(HotkeyValue::Empty, HotkeyControl::value) {
-                    // OK is disabled then.
-                    HotkeyValue::Empty => {}
-                    HotkeyValue::Unsupported => {
-                        self.refuse(dialog, self.strings.text("settings_keyboard.unsupported"));
-                    }
-                    HotkeyValue::Keys(keystroke) => match CommandShortcuts::check(keystroke) {
-                        Ok(()) => {
-                            self.chosen.set(Some(keystroke));
-                            dialog::end(dialog, DialogEnd::Ok);
-                        }
+                // OK is disabled while the box is empty.
+                if let Some(keystroke) = self.shown.get() {
+                    match CommandShortcuts::check(keystroke) {
+                        Ok(()) => dialog::end(dialog, DialogEnd::Ok),
                         Err(refusal) => {
-                            self.refuse(dialog, &refusal.message(self.strings, keystroke));
+                            self.say_text(dialog, Some(refusal.message(self.strings, keystroke)));
                         }
-                    },
+                    }
                 }
                 true
             }
             _ => false,
         }
+    }
+
+    fn closed(&self, dialog: Hwnd) {
+        win::window::own_keys(dialog, false);
     }
 }

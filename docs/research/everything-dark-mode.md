@@ -583,7 +583,7 @@ control falls back to its light style and still works.
 | Control | Where | Why Windows cannot make it dark | Design |
 | --- | --- | --- | --- |
 | Date picker (`SysDateTimePick32`) | Custom date, `gozler-ui.rc` lines 86 and 88 | The visual style has no dark `DatePicker`, and the control has no colour message for its field | An edit box for a typed date, in light and in dark, with the date format as its cue text. `gozler-core` already reads typed dates for a query (`query/dates.rs`) |
-| Hot key control (`msctls_hotkey32`) | Shortcut, `gozler-ui.rc` line 457; `HotkeyControl`, `win/controls.rs` from line 1732 | It has no visual style and draws in the system colours. This part did not verify whether it asks its parent for colours | First try: the `WM_CTLCOLOR*` answer. If its field stays light: a read-only edit box that shows the keys the person presses, in light and in dark |
+| Hot key control (`msctls_hotkey32`) | Shortcut, `gozler-ui.rc` line 457; `HotkeyControl`, `win/controls.rs` from line 1732 | It has no visual style and draws in the system colours. It does not ask its parent for colours | An edit box that shows the keys the person presses, in light and in dark |
 | Message box (`MessageBoxW`) and task dialog (`TaskDialogIndirect`) | `error_box`, `info_box`, `ask` and `choose` in `win::dialog` | Windows owns the dialog. A message box has a two-colour ground; a task dialog's texts stay dark (see "Windows' own dialogs") | One dialog of gozler's own template, `IDD_MESSAGE` (`win::dialog::message`), of native controls, which the dialog walk themes |
 | Etched lines (`SS_ETCHEDHORZ`) | 12 in `gozler-ui.rc` | An etched line is drawn in two system colours, one of them white | If `DarkMode_DarkTheme::Static` leaves the white line: a plain static that its `WM_CTLCOLORSTATIC` brush fills, as the main window's `Divider` is (`win/controls.rs` line 494) |
 
@@ -877,7 +877,7 @@ its next step, so no result stops the work.
 | Do `SetPreferredAppMode` values 2 and 3 force the menus' mode? | Value 1, and the menus follow Windows as Everything's do |
 | Does a task dialog take the theme from its callback, and is it dark in every part, with no red button section? | Answered no: its texts stay dark. A dialog template with the same texts and buttons replaces it (`IDD_MESSAGE`) |
 | Do the folder picker and Properties follow gozler when Windows is in the other mode? | Report to the owner; Windows owns them |
-| Does the hot key control take colours from its parent? | The edit box of "Controls that have no dark form" |
+| Does the hot key control take colours from its parent? | Answered no on build 26300 (2026-12-30): it sends no `WM_CTLCOLOR*` and stays white. The edit box of "Controls that have no dark form" replaces it |
 | Do the tree's check boxes, the balloon and the editable combo box's edit follow the theme? | The tree builds its check boxes again when its check box style is set again; the rest is reported |
 | Does the compare window's text box, which has no visual style, keep a light 3D edge? | `WS_BORDER` instead of `WS_EX_CLIENTEDGE` while dark |
 | How long does a flip take? | Measured in `ui-slow.log`; a wait is fixed, not documented |
