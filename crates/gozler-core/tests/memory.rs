@@ -5,6 +5,10 @@
 //! feature; a change that needs more raises it, and its commit says why
 //! (docs/DESIGN.md, "Memory budget").
 
+#[path = "common/counting.rs"]
+mod counting;
+
+use counting::{Counting, HELD, PEAK};
 use gozler_core::index::{NTFS_ROOT_FRN, VolumeIndex};
 use gozler_core::query::{
     CompiledQuery, HeldVolume, IndexedVolume, ParseOptions, ResultRows, RowsSpec, TermMatch,
@@ -13,9 +17,7 @@ use gozler_core::query::{
 use gozler_core::scope::VolumeMounts;
 use gozler_core::types::{Frn, SortSpec};
 use gozler_core::usn::record::{FILE_ATTRIBUTE_DIRECTORY, ParsedUsnRecord, USN_REASON_FILE_CREATE};
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 /// The bytes the index allocates for each 100 entries: 10,686 measured.
 /// Counted per 100, because a whole byte per entry is near 1%.
@@ -26,61 +28,6 @@ const EMPTY_SEARCH_PEAK: usize = 294_099;
 /// The most heap the first chunk of `report`, a word in most names, holds:
 /// 543,046 measured, most of it the 16,384 rows and a bit for each slot.
 const BROAD_SEARCH_PEAK: usize = 548_476;
-
-/// The system heap, counting the bytes it holds now and the most at once.
-struct Counting;
-
-static HELD: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grew(bytes: usize) {
-    let now = HELD.fetch_add(bytes, Relaxed) + bytes;
-    PEAK.fetch_max(now, Relaxed);
-}
-
-// SAFETY: each method forwards its arguments unchanged to `System`, so the
-// caller's guarantees reach `System`; the counters only add and subtract
-// the sizes of the blocks `System` gave or took back.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's guarantees for `layout`, passed on unchanged.
-        let ptr = unsafe { System.alloc(layout) };
-        if !ptr.is_null() {
-            grew(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's guarantees for `layout`, passed on unchanged.
-        let ptr = unsafe { System.alloc_zeroed(layout) };
-        if !ptr.is_null() {
-            grew(layout.size());
-        }
-        ptr
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from `System` with `layout`, as the caller
-        // guarantees, because every block of this allocator is one of its.
-        unsafe { System.dealloc(ptr, layout) };
-        HELD.fetch_sub(layout.size(), Relaxed);
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: as for `dealloc`, and the caller's guarantees for
-        // `new_size`, passed on unchanged.
-        let moved = unsafe { System.realloc(ptr, layout, new_size) };
-        if !moved.is_null() {
-            if new_size >= layout.size() {
-                grew(new_size - layout.size());
-            } else {
-                HELD.fetch_sub(layout.size() - new_size, Relaxed);
-            }
-        }
-        moved
-    }
-}
 
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;

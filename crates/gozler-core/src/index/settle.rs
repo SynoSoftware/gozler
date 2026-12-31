@@ -15,13 +15,15 @@
 //!
 //! 1. the descriptor of each folder that has none or whose permissions
 //!    changed ([`ApplyOutcome::needs_descriptor`]);
-//! 2. the folders the index missed ([`ApplyOutcome::needs_walk`]), and
+//! 2. the folders whose contents the index missed
+//!    ([`ApplyOutcome::needs_walk`]), and
 //!    everything under them, with each one's descriptor, which step 1 then
 //!    leaves out; a listing that fails fails the settle, and the tail answers
 //!    with a rescan;
 //! 3. the size and date of each changed file, and from the sizes the bytes
 //!    of the batch's writes (`Writes::add_sizes`);
-//! 4. the link set of each file whose links changed.
+//! 4. the link set of each file whose links changed, and of each renamed file
+//!    while the index may lack one of its names.
 //!
 //! A file that a program holds open writes no record until it closes, so
 //! [`OpenFiles`] keeps such files, and the tail reads their sizes again
@@ -238,19 +240,19 @@ pub struct Settled {
 
 /// A folder could not be listed, so the index cannot tell which names it
 /// missed.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("listing folder {folder:?}: {error}")]
 pub struct WalkFailed<E> {
     pub folder: Frn,
     pub error: E,
 }
 
-/// How a [`walk_folders`] that met no error ended.
+/// How a [`walk_folders`] ended.
 #[derive(Debug, PartialEq, Eq)]
 #[must_use]
-pub enum Walk {
-    /// Every folder was listed.
-    Complete,
+pub enum Walk<E> {
+    /// Every folder was listed, except these.
+    Complete(Vec<WalkFailed<E>>),
     /// `cancelled` stopped the walk before it listed every folder.
     Cancelled,
 }
@@ -260,50 +262,55 @@ pub enum Walk {
 /// order. `cancelled` is asked before each folder.
 ///
 /// A folder that is gone when the walk lists it is skipped: the journal's
-/// delete record removes it. Any other failure fails the walk. A folder
-/// reparse point, such as a junction, is listed but not entered, so the walk
-/// cannot loop or leave the volume.
+/// delete record removes it. A folder whose listing fails in any other way
+/// is tried once more after all the others, because a busy disk, or a read
+/// that the supervisor cancelled, can succeed then; [`Walk::Complete`] names
+/// each folder that failed twice. A folder reparse point, such as a junction,
+/// is listed but not entered, so the walk cannot loop or leave the volume.
 ///
 /// Each folder is listed once. A folder that moved during the walk can be met
 /// again, and the journal records every change after its first listing; a
 /// listing that names a folder inside itself, which only corrupt data can
 /// do, would otherwise make the walk endless.
-///
-/// # Errors
-///
-/// [`WalkFailed`] names the first folder that could not be listed.
 pub fn walk_folders<R: VolumeReads>(
     reads: &mut R,
     tops: &[Frn],
     mut cancelled: impl FnMut() -> bool,
     mut insert: impl FnMut(Listed),
-) -> Result<Walk, WalkFailed<R::Error>> {
+) -> Walk<R::Error> {
     let mut folders: VecDeque<Frn> = tops.iter().copied().collect();
     let mut listed: HashSet<Frn> = HashSet::new();
-    while let Some(folder) = folders.pop_front() {
-        if !listed.insert(folder) {
-            continue;
-        }
+    let mut failed_once = Vec::new();
+    let mut failed = Vec::new();
+    loop {
+        let (folder, is_retry) = match folders.pop_front() {
+            Some(folder) if listed.insert(folder) => (folder, false),
+            Some(_) => continue,
+            None => match failed_once.pop() {
+                Some(folder) => (folder, true),
+                None => return Walk::Complete(failed),
+            },
+        };
         if cancelled() {
-            return Ok(Walk::Cancelled);
+            return Walk::Cancelled;
         }
-        reads
-            .list_folder(folder, &mut |event| {
-                if let Listed::Page(files) = &event {
-                    folders.extend(
-                        files
-                            .iter()
-                            .filter(|f| {
-                                f.is_dir() && f.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
-                            })
-                            .map(|f| f.frn),
-                    );
-                }
-                insert(event);
-            })
-            .map_err(|error| WalkFailed { folder, error })?;
+        let list = reads.list_folder(folder, &mut |event| {
+            if let Listed::Page(files) = &event {
+                folders.extend(
+                    files
+                        .iter()
+                        .filter(|f| f.is_dir() && f.attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+                        .map(|f| f.frn),
+                );
+            }
+            insert(event);
+        });
+        match list {
+            Ok(_) => {}
+            Err(error) if is_retry => failed.push(WalkFailed { folder, error }),
+            Err(_) => failed_once.push(folder),
+        }
     }
-    Ok(Walk::Complete)
 }
 
 /// Applies `batch` to `index`, then reads from `reads` what its records leave
@@ -358,21 +365,27 @@ pub fn settle_batch<R: VolumeReads>(
         wants_compact: false,
     };
 
-    if batch.replaying_walk {
-        // A hard link renamed during the walk from a folder not yet listed
-        // into one already listed was never listed, and its rename record
-        // replaced the file's other name. The link step restores the file's
+    index.read(|i| {
+        // A rename record replaces the one name the index holds, but the
+        // renamed name can be another one that the index lacks: one that a
+        // walk never listed, because it was renamed during the walk from a
+        // folder not yet listed into one already listed, or one of
+        // `VolumeIndex::may_lack_names`. The link step restores the file's
         // real names.
-        relink.extend(
-            batch
-                .records
-                .iter()
-                .filter(|r| r.reason & USN_REASON_RENAME_NEW_NAME != 0 && !r.is_dir())
-                .map(|r| r.frn),
-        );
-        relink.sort_unstable();
-        relink.dedup();
-    }
+        if batch.replaying_walk || i.may_lack_names() {
+            relink.extend(
+                batch
+                    .records
+                    .iter()
+                    .filter(|r| r.reason & USN_REASON_RENAME_NEW_NAME != 0 && !r.is_dir())
+                    .map(|r| r.frn)
+                    // Not one in a left-out folder.
+                    .filter(|&frn| i.head_of(frn).is_some()),
+            );
+            relink.sort_unstable();
+            relink.dedup();
+        }
+    });
 
     // The missed-folder walk reads the descriptor of each folder it lists.
     let needs_descriptor: Vec<Frn> = needs_descriptor
@@ -404,16 +417,17 @@ pub fn settle_batch<R: VolumeReads>(
         let mut events = Vec::new();
         let walk = walk_folders(reads, &needs_walk, &mut cancelled, |listed| {
             events.push(listed);
-        })
-        .inspect_err(|_| {
+        });
+        let Walk::Complete(failed) = walk else {
+            return Ok(settled);
+        };
+        if let Some(failed) = failed.into_iter().next() {
             // The rebuild that follows keeps the table, and the size step
             // that would add these writes' bytes never runs.
             if !writes.is_empty() {
                 index.write(|i| i.writes_mut().mark_at_least(&writes));
             }
-        })?;
-        if walk == Walk::Cancelled {
-            return Ok(settled);
+            return Err(failed);
         }
         let entries = events
             .iter()
@@ -870,6 +884,27 @@ mod tests {
         RefCell::new(index)
     }
 
+    /// Applies the Include rules of a drive whose folder `folder` is
+    /// unchecked, with the name patterns `names`.
+    fn leave_out(index: &RefCell<VolumeIndex>, folder: &str, names: &str) {
+        let settings = crate::include::IndexSettings {
+            excluded_names: names.into(),
+            drives: vec![crate::include::DriveChoice {
+                volume: "V".into(),
+                name: String::new(),
+                indexed: true,
+                folders: vec![crate::include::FolderChoice {
+                    path: folder.into(),
+                    indexed: false,
+                }],
+            }],
+            ..crate::include::IndexSettings::default()
+        };
+        index
+            .borrow_mut()
+            .apply_rules(std::sync::Arc::new(settings.rules_for("V")));
+    }
+
     fn paths(index: &RefCell<VolumeIndex>) -> BTreeSet<String> {
         index.borrow().collect_real_paths().into_iter().collect()
     }
@@ -880,6 +915,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         listings: HashMap<Frn, Result<Vec<LayoutFile>, &'static str>>,
+        /// A folder whose first listing fails.
+        busy: Option<Frn>,
         links: HashMap<Frn, Result<Vec<FileLink>, &'static str>>,
         descriptors: HashMap<Frn, Result<Option<Vec<u8>>, &'static str>>,
         sizes: HashMap<Frn, u64>,
@@ -899,6 +936,9 @@ mod tests {
             folder: Frn,
             listed: &mut dyn FnMut(Listed),
         ) -> Result<bool, Self::Error> {
+            if self.busy.take_if(|busy| *busy == folder).is_some() {
+                return Err("the disk is busy");
+            }
             match self.listings.get(&folder) {
                 None => Ok(false),
                 Some(Ok(files)) => {
@@ -985,8 +1025,53 @@ mod tests {
             },
         );
 
-        assert_eq!(walk.expect("lists"), Walk::Complete);
+        assert_eq!(walk, Walk::Complete(vec![]));
         assert_eq!(names, [junction]);
+    }
+
+    /// One folder that cannot be read keeps back only its own names, and a
+    /// folder that fails once and then answers is listed. Ending the walk at
+    /// the first failure would keep a whole ReFS volume out of the index.
+    #[test]
+    fn a_walk_goes_on_past_a_folder_that_cannot_be_listed() {
+        let (damaged, busy, below, file) = (id(100), id(101), id(102), id(200));
+        let mut reads = Fake {
+            busy: Some(busy),
+            ..Fake::default()
+        };
+        reads.listings.insert(
+            ROOT,
+            Ok(vec![
+                listed(damaged, ROOT, "damaged", true),
+                listed(busy, ROOT, "busy", true),
+            ]),
+        );
+        reads.listings.insert(damaged, Err("the disk is damaged"));
+        reads
+            .listings
+            .insert(busy, Ok(vec![listed(below, busy, "below", true)]));
+        reads
+            .listings
+            .insert(below, Ok(vec![listed(file, below, "a.txt", false)]));
+
+        let mut names = BTreeSet::new();
+        let walk = walk_folders(
+            &mut reads,
+            &[ROOT],
+            || false,
+            |listed| {
+                if let Listed::Page(files) = listed {
+                    names.extend(files.into_iter().map(|f| f.frn));
+                }
+            },
+        );
+
+        let failed = WalkFailed {
+            folder: damaged,
+            error: "the disk is damaged",
+        };
+        assert_eq!(walk, Walk::Complete(vec![failed]));
+        assert_eq!(names, BTreeSet::from([damaged, busy, below, file]));
     }
 
     /// On ReFS a walk lists `a` and then, before it lists `c`, the file's name
@@ -1082,22 +1167,7 @@ mod tests {
             (modules, old, "node_modules", true),
             (js, modules, "m.js", false),
         ]);
-        let settings = crate::include::IndexSettings {
-            excluded_names: "node_modules".into(),
-            drives: vec![crate::include::DriveChoice {
-                volume: "V".into(),
-                name: String::new(),
-                indexed: true,
-                folders: vec![crate::include::FolderChoice {
-                    path: "Windows".into(),
-                    indexed: false,
-                }],
-            }],
-            ..crate::include::IndexSettings::default()
-        };
-        index
-            .borrow_mut()
-            .apply_rules(std::sync::Arc::new(settings.rules_for("V")));
+        leave_out(&index, "Windows", "node_modules");
         for folder in [ROOT, users] {
             index
                 .borrow_mut()
@@ -1133,6 +1203,83 @@ mod tests {
         let index = index.borrow();
         assert_eq!(index.stats().placeholders_created, 0);
         assert_eq!(index.unread_folder_count(), 2, "Old and New, once each");
+    }
+
+    /// `Data\Old` is unchecked, and no check box names `Data2\Old`, so a
+    /// rename of `Data` brings `Old` into the index, as a rebuild would.
+    /// Without the walk, its files stay out while the volume reads as whole.
+    #[test]
+    fn a_folder_renamed_above_an_unchecked_folder_is_listed() {
+        let (data, old, file) = (id(100), id(101), id(200));
+        let index = index_of(&[
+            (data, ROOT, "Data", true),
+            (old, data, "Old", true),
+            (file, old, "a.txt", false),
+        ]);
+        leave_out(&index, r"Data\Old", "");
+        assert_eq!(paths(&index), set(&["Data"]));
+        let mut reads = Fake::default();
+        reads
+            .listings
+            .insert(data, Ok(vec![listed(old, data, "Old", true)]));
+        reads
+            .listings
+            .insert(old, Ok(vec![listed(file, old, "a.txt", false)]));
+        let rename = record(data, ROOT, "Data2", true, USN_REASON_RENAME_NEW_NAME);
+
+        settle(&index, &mut reads, &[rename], false).expect("settles");
+
+        assert_eq!(
+            paths(&index),
+            set(&["Data2", r"Data2\Old", r"Data2\Old\a.txt"])
+        );
+    }
+
+    /// `keep\a` has a second name in the unchecked folder `out`, which the
+    /// index does not hold. A record of that name, renamed inside `out`, is
+    /// not about `keep\a`, and taken for it, it removes a file that the rules
+    /// keep.
+    #[test]
+    fn a_left_out_name_renamed_in_a_left_out_place_leaves_the_kept_name() {
+        let (keep, out, file) = (id(100), id(101), id(200));
+        let index = index_of(&[
+            (keep, ROOT, "keep", true),
+            (out, ROOT, "out", true),
+            (file, keep, "a", false),
+        ]);
+        leave_out(&index, "out", "");
+        let mut reads = Fake::default();
+        reads
+            .links
+            .insert(file, Ok(vec![link(keep, "a"), link(out, "c")]));
+        let rename = record(file, out, "c", false, USN_REASON_RENAME_NEW_NAME);
+
+        settle(&index, &mut reads, &[rename], false).expect("settles");
+
+        assert_eq!(paths(&index), set(&["keep", r"keep\a"]));
+    }
+
+    /// The left-out name of `keep\a` is renamed to `keep\c`, so the file has
+    /// two names that the rules keep. The index holds one name, and the
+    /// rename record alone would replace it.
+    #[test]
+    fn a_left_out_name_renamed_to_a_kept_place_joins_the_kept_name() {
+        let (keep, out, file) = (id(100), id(101), id(200));
+        let index = index_of(&[
+            (keep, ROOT, "keep", true),
+            (out, ROOT, "out", true),
+            (file, keep, "a", false),
+        ]);
+        leave_out(&index, "out", "");
+        let mut reads = Fake::default();
+        reads
+            .links
+            .insert(file, Ok(vec![link(keep, "a"), link(keep, "c")]));
+        let rename = record(file, keep, "c", false, USN_REASON_RENAME_NEW_NAME);
+
+        settle(&index, &mut reads, &[rename], false).expect("settles");
+
+        assert_eq!(paths(&index), set(&["keep", r"keep\a", r"keep\c"]));
     }
 
     /// A junction that comes into the index with a folder it missed, or as

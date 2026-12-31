@@ -303,7 +303,7 @@ windows_service::define_windows_service!(ffi_service_main, service_main);
 /// connects. Errors are logged (no console exists in service mode).
 fn service_main(_args: Vec<OsString>) {
     if let Err(e) = run_service() {
-        tracing::error!(error = %e, "gozler service exited with an error");
+        tracing::error!(error = %format!("{e:#}"), "gozler service exited with an error");
     }
 }
 
@@ -366,7 +366,7 @@ fn run_service() -> Result<()> {
         let supervisor = match run::start_engine() {
             Ok(supervisor) => supervisor,
             Err(e) => {
-                let _ = ready_tx.send(Err(e.to_string()));
+                let _ = ready_tx.send(Err(format!("{e:#}")));
                 return Err(e);
             }
         };
@@ -442,7 +442,7 @@ fn service_exit_code(engine: std::thread::Result<Result<()>>) -> ServiceExitCode
     match engine {
         Ok(Ok(())) => ServiceExitCode::NO_ERROR,
         Ok(Err(e)) => {
-            tracing::error!(error = %e, "pipe server failed");
+            tracing::error!(error = %format!("{e:#}"), "pipe server failed");
             ServiceExitCode::ServiceSpecific(1)
         }
         Err(_) => {

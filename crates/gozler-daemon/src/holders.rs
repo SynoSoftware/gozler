@@ -5,8 +5,9 @@
 //! permission (DESIGN.md: Unlock).
 //!
 //! It reads nothing until a client asks. A client gets only the files whose
-//! folder it may list, by the rule a search follows, and the paths it sends
-//! are only compared, never opened.
+//! folder it may list, by the rule a search follows. The paths it sends are
+//! only compared. The service opens the folder of a file in use, whose path
+//! Windows gave, to read its permissions, and only on a local disk.
 //!
 //! [`Request::Holders`]: gozler_core::proto::Request::Holders
 
@@ -43,7 +44,12 @@ pub(crate) fn answer(request: HoldersRequest, viewer: Viewer<'_>, stop: &AtomicB
     };
     let stopped = || stop.load(Ordering::Relaxed) || started.elapsed() > MOST_TIME;
     let asked = Asked::new(request.paths);
-    let wanted: Wanted = Arc::new(move |path: &[u16]| asked.above(path).is_some());
+    // Not a program that runs from a share: for a client who does not see
+    // every file, `Seen::may_see` opens each file's folder, and as SYSTEM it
+    // would sign in to a server that any user can choose.
+    let wanted: Wanted = Arc::new(move |path: &[u16]| {
+        asked.above(path).is_some() && !gozler_winfs::is_on_a_share(path)
+    });
     let read = gozler_winfs::open_handles(&wanted, Also::default(), &stopped)
         .and_then(|open| Ok((open, gozler_winfs::mapped_files(&wanted, &stopped)?)));
     let (open, mapped) = match read {

@@ -113,15 +113,21 @@ fn lock_program() {
     }
 }
 
-/// Console entry: start indexing, serve on the pipe, and stop on Ctrl+C.
-pub(crate) fn run_console() -> Result<()> {
+/// Writes the log to stderr, from `level` up unless `RUST_LOG` says
+/// otherwise.
+pub(crate) fn log_to_stderr(level: &str) {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level)),
         )
         .with_writer(std::io::stderr)
         .init();
+}
+
+/// Console entry: start indexing, serve on the pipe, and stop on Ctrl+C.
+pub(crate) fn run_console() -> Result<()> {
+    log_to_stderr("info");
 
     if !gozler_winfs::is_elevated() {
         tracing::warn!("gozlerd is not elevated; raw volume access will likely fail");

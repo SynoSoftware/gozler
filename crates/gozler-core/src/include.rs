@@ -478,6 +478,15 @@ impl VolumeRules {
         }
     }
 
+    /// The node of the folder at `place` when a check box is saved for a
+    /// folder below it. A folder that is renamed or moved to another node
+    /// leaves those check boxes behind.
+    pub(crate) fn choices_below(&self, place: Place) -> Option<usize> {
+        place
+            .node
+            .filter(|&node| !self.choices.nodes[node].children.is_empty())
+    }
+
     /// What the rules decide for an entry with the folded name `folded` and
     /// `attributes`, in a folder at `parent`. `buf` is scratch for the name
     /// patterns.

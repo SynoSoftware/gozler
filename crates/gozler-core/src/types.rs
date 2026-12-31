@@ -228,6 +228,11 @@ impl VolumePhase {
     pub fn is_complete(&self) -> bool {
         matches!(self, VolumePhase::Live | VolumePhase::Snapshot)
     }
+
+    /// Whether a build of the volume's index runs.
+    pub fn is_indexing(&self) -> bool {
+        matches!(self, VolumePhase::Bootstrapping | VolumePhase::Rescanning)
+    }
 }
 
 #[cfg(test)]

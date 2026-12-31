@@ -234,8 +234,10 @@ pub struct ApplyOutcome {
     /// [`VolumeIndex::reconcile_links`]. A walk that cannot complete is
     /// read again later ([`VolumeIndex::note_unread_links`]).
     pub needs_link_reconcile: Vec<Frn>,
-    /// Folders the index did not hold until a rename brought them in, so
-    /// their contents are missing, each once.
+    /// Folders whose contents the index may lack, each once: one that it did
+    /// not hold until a rename brought it in, and one that a rename took away
+    /// from the check boxes saved below it, so that the Include rules now
+    /// keep what they left out there.
     ///
     /// A folder walk lists one folder at a time, so a folder moved during the
     /// walk from a part not yet listed into one already listed is never
@@ -821,6 +823,10 @@ impl VolumeIndex {
                         let missed = (rec.reason & USN_REASON_RENAME_NEW_NAME != 0
                             || screen == Screen::Missed)
                             && self.lacks(frn);
+                        let choices = match &mut screening {
+                            Some(screening) if rec.is_dir() => self.choices_below(screening, frn),
+                            _ => None,
+                        };
                         if let UpsertResult::NeedsReconcile =
                             self.upsert_link(frn, rec.parent_frn, &rec.name, rec.is_dir())
                         {
@@ -837,6 +843,12 @@ impl VolumeIndex {
                             // A folder that moved brings what is below it to
                             // a place the rules may decide differently.
                             self.recheck_below(screening, frn);
+                            // The check boxes saved below the old place no
+                            // longer apply, so the rules can keep what they
+                            // left out there, which only a listing finds.
+                            if choices.is_some() && self.choices_below(screening, frn) != choices {
+                                outcome.needs_walk.push(frn);
+                            }
                         }
                         // Only the open that created the folder has
                         // FILE_CREATE, and it writes one CLOSE record, so
@@ -1193,6 +1205,12 @@ impl VolumeIndex {
         None
     }
 
+    /// Whether entry `idx` has a full path: every entry with a
+    /// [`Self::depth`], and the root, which has none.
+    pub(crate) fn has_full_path(&self, idx: EntryIdx) -> bool {
+        idx == self.root || self.depth(idx).is_some()
+    }
+
     /// Whether the descriptor of `frn` is to be read: `frn` is a folder in
     /// the index, other than lost+found, NTFS's metadata folders and a
     /// reparse folder on ReFS.
@@ -1362,6 +1380,7 @@ impl VolumeIndex {
     /// that the file itself gave. An empty `actual` deletes the file.
     pub fn reconcile_links(&mut self, frn: Frn, actual: &[LinkTarget]) {
         self.unread_links.remove(&frn);
+        let named = actual;
         let kept;
         let actual = match self.include.clone() {
             Some(rules) => {
@@ -1371,6 +1390,7 @@ impl VolumeIndex {
             None => actual,
         };
         if actual.is_empty() {
+            self.touch_left_folders(frn, named);
             self.delete_frn(frn);
             return;
         }
@@ -1488,18 +1508,27 @@ impl VolumeIndex {
         })
     }
 
-    /// Records that the size and date pass stopped before it read every
-    /// file's size, after [`Self::compute_folder_sizes`] summed what it read:
-    /// each folder's size is then at least the sum it holds, which
+    /// Records that the build could not read all of the volume, because the
+    /// size and date pass stopped or a folder could not be listed, after
+    /// [`Self::compute_folder_sizes`] summed what it read: some names are
+    /// missing, and each folder's size is at least the sum it holds, which
     /// [`Self::folder_sizes_at_least`] tells the search.
     pub fn record_size_pass_stopped(&mut self) {
         self.folder_sizes = FolderSizes::AtLeast;
     }
 
-    /// Whether a folder's size is only a lower bound, because the size and
-    /// date pass stopped before it read every file's size.
+    /// Whether a folder's size is only a lower bound, because the build could
+    /// not read all of the volume.
     pub fn folder_sizes_at_least(&self) -> bool {
         self.folder_sizes == FolderSizes::AtLeast
+    }
+
+    /// Whether a file can have a name that the index does not hold: the
+    /// Include rules left it out, or the build could not read all of the
+    /// volume. A rename record then can take the file's one held name for the
+    /// renamed one.
+    pub(crate) fn may_lack_names(&self) -> bool {
+        self.include.is_some() || self.folder_sizes_at_least()
     }
 
     /// Sets the attributes of a record's `FILE_ATTRIBUTE_*` bits on every link
@@ -1566,6 +1595,23 @@ impl VolumeIndex {
         let added = after.iter().filter(|place| !before.contains(place));
         for &(folder, _) in gone.chain(added) {
             self.touch_folder(folder, time);
+        }
+    }
+
+    /// Gives the file's date recently changed to each folder that holds a
+    /// name of `frn` in the index that is not in `named`, the file's names in
+    /// the folders the index holds: the file left that folder. A folder whose
+    /// name the Include rules only leave out keeps its date.
+    fn touch_left_folders(&mut self, frn: Frn, named: &[LinkTarget]) {
+        let Some(head) = self.head_of(frn) else {
+            return;
+        };
+        let time = self.entries.change_time(head);
+        for (folder, name) in self.places(Some(head)) {
+            let name = self.names.raw_bytes(name);
+            if !named.iter().any(|n| n.parent == folder && n.name == name) {
+                self.touch_folder(folder, time);
+            }
         }
     }
 
@@ -1685,31 +1731,40 @@ impl VolumeIndex {
     }
 
     /// Looks up the child directory `name` of `parent` via the persistent
-    /// scope index: O(1), no scan, ignoring case and accents as search does
-    /// (the key hashes the name in [`fold_accents`] form); the query
-    /// engine's `resolve_scope` walks it component by component. Every
-    /// candidate under the hash is verified against the folded name, so a
-    /// collision costs one extra compare, never a wrong directory. Of
-    /// folders that only accents tell apart, such as `Café` and `Cafe`, the
-    /// one whose name equals `name` apart from case wins.
+    /// scope index (`child_dirs`), ignoring case and accents as search does;
+    /// the query engine's `resolve_scope` walks it component by component. Of
+    /// folders that only case or accents tell apart, such as `Docs` and
+    /// `docs`, or `Café` and `Cafe`, the one named exactly `name` wins, and
+    /// else the one whose name equals `name` apart from case.
     pub fn child_dir(&self, parent: EntryIdx, name: &[u8]) -> Option<EntryIdx> {
         let folded_name = fold_accents(name);
-        let mut found = (self.dir_children)
-            .iter_hash(dir_hash(parent, &folded_name))
-            .copied()
-            .filter(|&d| {
-                self.entries.parent(d) == parent && self.folded_name(d) == folded_name.as_slice()
-            });
-        let first = found.next()?;
-        let Some(second) = found.next() else {
+        let found: SmallVec<[EntryIdx; 2]> = self.child_dirs(parent, &folded_name).collect();
+        let &first = found.first()?;
+        if found.len() == 1 {
             return Some(first);
-        };
+        }
         let spelled = fold(name);
-        [first, second]
-            .into_iter()
-            .chain(found)
-            .find(|&d| fold(self.entry(d).name()) == spelled)
+        (found.iter().copied())
+            .find(|&d| self.entry(d).name() == name)
+            .or_else(|| (found.iter().copied()).find(|&d| fold(self.entry(d).name()) == spelled))
             .or(Some(first))
+    }
+
+    /// The child directories of `parent` whose names are `folded_name` in
+    /// [`fold_accents`] form, from the persistent scope index: O(1), no scan.
+    /// Every candidate under the hash is verified against the folded name, so
+    /// a collision costs one extra compare, never a wrong directory.
+    pub(crate) fn child_dirs(
+        &self,
+        parent: EntryIdx,
+        folded_name: &[u8],
+    ) -> impl Iterator<Item = EntryIdx> {
+        (self.dir_children)
+            .iter_hash(dir_hash(parent, folded_name))
+            .copied()
+            .filter(move |&d| {
+                self.entries.parent(d) == parent && self.folded_name(d) == folded_name
+            })
     }
 
     /// Whether slot `idx` holds an entry.

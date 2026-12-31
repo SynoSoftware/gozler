@@ -117,8 +117,9 @@ pub(crate) fn enumerate_all() -> Result<Vec<VolumeInfo>> {
 
 /// The filesystem gozler indexes `vol` as, or why it does not index it:
 /// gozler indexes fixed NTFS and ReFS volumes that have a drive letter or a
-/// mount folder.
-pub(crate) fn indexed_filesystem(vol: &VolumeInfo) -> Result<Filesystem, String> {
+/// mount folder. `Ok(None)` says that it may index `vol`, whose disk did not
+/// answer yet.
+pub(crate) fn indexed_filesystem(vol: &VolumeInfo) -> Result<Option<Filesystem>, String> {
     if !vol.is_fixed {
         return Err("not a fixed disk".into());
     }
@@ -127,12 +128,17 @@ pub(crate) fn indexed_filesystem(vol: &VolumeInfo) -> Result<Filesystem, String>
     // result a person can use.
     match vol.mounts.as_deref() {
         Some([]) => return Err("no drive letter or mount folder".into()),
-        Some(_) => {}
-        None => return Err("its drive letter or mount folder could not be read".into()),
+        None if vol.answered => {
+            return Err("its drive letter or mount folder could not be read".into());
+        }
+        Some(_) | None => {}
+    }
+    if !vol.answered {
+        return Ok(None);
     }
     match vol.filesystem.as_deref() {
-        Some("NTFS") => Ok(Filesystem::Ntfs),
-        Some("ReFS") => Ok(Filesystem::Refs),
+        Some("NTFS") => Ok(Some(Filesystem::Ntfs)),
+        Some("ReFS") => Ok(Some(Filesystem::Refs)),
         Some(other) => Err(format!("{other}, not NTFS or ReFS")),
         None => Err("its filesystem could not be read, as on a locked BitLocker volume".into()),
     }
@@ -146,13 +152,23 @@ pub(crate) fn scan_all() -> Result<Vec<BootstrappedVolume>> {
     let targets: Vec<(VolumeInfo, Filesystem, Arc<VolumeRules>)> = enumerate_all()?
         .into_iter()
         .filter_map(|v| {
-            let filesystem = indexed_filesystem(&v).ok()?;
+            let Some(filesystem) = indexed_filesystem(&v).ok()? else {
+                tracing::warn!(
+                    volume = %v.guid_path,
+                    mounts = ?v.mounts,
+                    "volume not scanned: its disk does not answer"
+                );
+                return None;
+            };
             let rules = include.rules_for(&v.guid_path);
             (!rules.leaves_out_volume()).then(|| (v, filesystem, Arc::new(rules)))
         })
         .collect();
     if targets.is_empty() {
-        bail!("no fixed NTFS or ReFS volumes found");
+        bail!(
+            "no volume to scan: this PC has no fixed NTFS or ReFS volume with a drive letter, \
+             or the Include settings leave every one out"
+        );
     }
 
     // One thread per volume. The MFT scans are independent, so a slow disk
@@ -198,7 +214,7 @@ pub(crate) fn scan_all() -> Result<Vec<BootstrappedVolume>> {
         }
     }
     if ok.is_empty() {
-        bail!("no volume could be bootstrapped (see the log for per-volume errors)");
+        bail!("no volume could be read; the errors are above");
     }
     Ok(ok)
 }
@@ -265,11 +281,12 @@ pub(crate) struct BuiltIndex {
 }
 
 impl BuiltIndex {
-    /// The FILE_LAYOUT pass stopped, so some files' sizes and dates are
-    /// unknown: exactly when the enumeration ran. The volume stores it as
+    /// The build could not read all of the volume: the FILE_LAYOUT pass
+    /// stopped, or a folder of the walk could not be listed. The volume
+    /// stores it as
     /// [`Indexed::metadata_pending`](crate::volume_state::Indexed::metadata_pending).
     pub(crate) fn metadata_pending(&self) -> bool {
-        self.enum_secs.is_some()
+        self.index.folder_sizes_at_least()
     }
 }
 
@@ -336,7 +353,8 @@ impl MftProgress {
 ///
 /// ReFS answers neither request, so its build walks every folder from the
 /// root with [`settle::walk_folders`], which gives names, sizes and dates in
-/// one pass.
+/// one pass. A folder that cannot be listed leaves out what it holds; only the
+/// root fails the build.
 ///
 /// Either build reads the whole volume and then removes what `rules` leave
 /// out, because a folder's path is known only once every folder is read. The
@@ -360,7 +378,7 @@ pub(crate) fn build_index(
 
     let read_start = Instant::now();
     let mut descriptor_reads = 0;
-    let (read_secs, enum_secs, security) = match filesystem {
+    let (read_secs, enum_secs, security, partly_read) = match filesystem {
         Filesystem::Refs => {
             report(IndexProgress::Scanning {
                 entries: 0,
@@ -369,25 +387,36 @@ pub(crate) fn build_index(
             // The walk reads each folder's descriptor from the handle it
             // lists the folder with, also for a folder the rules then
             // remove, because that read is nearly free.
-            let walked = settle::walk_folders(
-                &mut Disk::new(handle, guid_path),
-                &[root],
-                &cancelled,
-                |listed| {
-                    listed.apply(&mut index);
-                    match listed {
-                        Listed::Folder { .. } => descriptor_reads += 1,
-                        Listed::Page(_) => report(IndexProgress::Scanning {
-                            entries: index.len() as u64,
-                            percent: None,
-                        }),
-                    }
-                },
-            )?;
-            if walked == settle::Walk::Cancelled {
+            let mut disk = Disk::new(handle, guid_path);
+            let walk = settle::walk_folders(&mut disk, &[root], &cancelled, |listed| {
+                listed.apply(&mut index);
+                match listed {
+                    Listed::Folder { .. } => descriptor_reads += 1,
+                    Listed::Page(_) => report(IndexProgress::Scanning {
+                        entries: index.len() as u64,
+                        percent: None,
+                    }),
+                }
+            });
+            let settle::Walk::Complete(mut failed) = walk else {
                 return Ok(None);
+            };
+            if let Some(at) = failed.iter().position(|f| f.folder == root) {
+                return Err(failed.swap_remove(at).into());
             }
-            (read_start.elapsed().as_secs_f64(), None, None)
+            if let Some(first) = failed.first() {
+                // A disk that stopped answering fails every folder that was
+                // left. The build then fails, so that it is tried again.
+                (disk.list_folder(root, &mut |_| {})).context("listing the root folder again")?;
+                tracing::warn!(
+                    volume = guid_path,
+                    folders = failed.len(),
+                    error = %first.error,
+                    "some folders could not be listed; what they hold is missing from the index"
+                );
+            }
+            let read_secs = read_start.elapsed().as_secs_f64();
+            (read_secs, None, None, !failed.is_empty())
         }
         Filesystem::Ntfs => {
             let records = mft_records(handle).ok();
@@ -406,7 +435,7 @@ pub(crate) fn build_index(
                 &report,
                 &mut security,
                 |restart, buf| query_file_layout(handle, RECOMMENDED_LAYOUT_FLAGS, restart, buf),
-            )?;
+            );
             let read_secs = read_start.elapsed().as_secs_f64();
             let enum_secs = match pass {
                 LayoutPass::Complete => None,
@@ -435,7 +464,7 @@ pub(crate) fn build_index(
             if !matches!(journal, JournalSetup::Active(_)) {
                 security.clear();
             }
-            (read_secs, enum_secs, Some(security))
+            (read_secs, enum_secs, Some(security), enum_secs.is_some())
         }
     };
 
@@ -455,7 +484,7 @@ pub(crate) fn build_index(
         descriptor_reads += reads;
     }
     finish_index(&mut index);
-    if enum_secs.is_some() {
+    if partly_read {
         index.record_size_pass_stopped();
     }
     // The read buffers and the build's tables are freed on this thread.
@@ -766,8 +795,8 @@ fn finish_index(index: &mut VolumeIndex) {
 /// into `buf` to [`VolumeIndex::insert_layout`], where `read_page(restart,
 /// buf)` behaves as [`query_file_layout`], and adds each folder with a
 /// `SecurityId` and a `Usn` to `security`, for [`read_build_descriptors`]. A
-/// failed read stops the pass rather than failing the build; [`build_index`]
-/// then names the remaining files.
+/// read that fails or a page that does not parse stops the pass rather than
+/// failing the build; [`build_index`] then names the remaining files.
 fn layout_pass(
     index: &mut VolumeIndex,
     buf: &mut [u8],
@@ -776,37 +805,38 @@ fn layout_pass(
     report: impl Fn(IndexProgress),
     security: &mut HashMap<u32, Vec<(Frn, i64)>>,
     mut read_page: impl FnMut(bool, &mut [u8]) -> Result<Option<usize>, WinError>,
-) -> Result<LayoutPass> {
+) -> LayoutPass {
     let mut restart = true;
     loop {
         if cancelled() {
-            return Ok(LayoutPass::Cancelled);
+            return LayoutPass::Cancelled;
         }
-        match read_page(restart, buf) {
-            Ok(Some(bytes)) => {
-                let files =
-                    walk_layout_buffer(&buf[..bytes]).context("parsing FILE_LAYOUT buffer")?;
-                for f in &files {
-                    index.insert_layout(f);
-                    progress.advance(f.frn.0 as u64);
-                    if f.is_dir()
-                        && let Some(read) = f.security
-                    {
-                        security.entry(read.id).or_default().push((f.frn, read.usn));
-                    }
-                }
-                report(progress.snapshot(index));
-                restart = false;
-            }
-            Ok(None) => return Ok(LayoutPass::Complete),
+        let page = match read_page(restart, buf) {
+            Ok(Some(bytes)) => walk_layout_buffer(&buf[..bytes]).context("parsing the page"),
+            Ok(None) => return LayoutPass::Complete,
+            Err(e) => Err(e.into()),
+        };
+        let files = match page {
+            Ok(files) => files,
             Err(e) => {
                 tracing::warn!(
-                    error = %e,
+                    error = %format!("{e:#}"),
                     "FILE_LAYOUT pass stopped; enumerating the remaining names, whose sizes and dates stay unknown"
                 );
-                return Ok(LayoutPass::Stopped);
+                return LayoutPass::Stopped;
+            }
+        };
+        for f in &files {
+            index.insert_layout(f);
+            progress.advance(f.frn.0 as u64);
+            if f.is_dir()
+                && let Some(read) = f.security
+            {
+                security.entry(read.id).or_default().push((f.frn, read.usn));
             }
         }
+        report(progress.snapshot(index));
+        restart = false;
     }
 }
 
@@ -1004,8 +1034,7 @@ mod tests {
                 buf.copy_from_slice(&page);
                 Ok(Some(page.len()))
             },
-        )
-        .expect("the fixture is a valid layout page");
+        );
         assert!(matches!(
             seen.get(),
             Some(IndexProgress::Scanning {
@@ -1043,11 +1072,12 @@ mod tests {
             mounts: Some(mounts.iter().map(|m| m.to_string()).collect()),
             is_fixed: true,
             filesystem: Some("NTFS".into()),
+            answered: true,
         };
         assert!(indexed_filesystem(&volume(&[])).is_err());
         assert!(matches!(
             indexed_filesystem(&volume(&[r"C:\mnt\data\"])),
-            Ok(Filesystem::Ntfs)
+            Ok(Some(Filesystem::Ntfs))
         ));
     }
 
@@ -1063,7 +1093,8 @@ mod tests {
 
     /// A failed FILE_LAYOUT read must end the pass as stopped, not complete;
     /// otherwise `--status` and every results page claim sizes and dates are
-    /// complete on a volume where they are not.
+    /// complete on a volume where they are not. A page that does not parse
+    /// ends it the same way, and does not keep the volume out of the search.
     #[test]
     fn layout_pass_reports_a_failed_read_as_stopped() {
         let pass = |result: Result<Option<usize>, WinError>| {
@@ -1077,13 +1108,14 @@ mod tests {
                 &mut HashMap::new(),
                 |_, _| result.clone(),
             )
-            .expect("no page is parsed")
         };
         let failed = Err(WinError {
             code: 1, // ERROR_INVALID_FUNCTION: the volume refuses the query
             context: "FSCTL_QUERY_FILE_LAYOUT",
         });
         assert_eq!(pass(failed), LayoutPass::Stopped);
+        // Half of the page's header.
+        assert_eq!(pass(Ok(Some(8))), LayoutPass::Stopped);
         assert_eq!(pass(Ok(None)), LayoutPass::Complete);
     }
 

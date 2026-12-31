@@ -68,7 +68,7 @@ without adding folders a second time. Check the exit code for completeness.
 | `items` | The returned files and folders |
 | `more` | Matching rows were omitted |
 | `volumes_incomplete` | A volume in scope is not ready, or the search on it stopped at its time limit; matches may be missing |
-| `metadata_pending` | A size and date pass failed or stopped; some metadata is unknown |
+| `metadata_pending` | The last build of the index could not read all of a volume in scope; some names, sizes and dates are missing |
 | `writes_partial` | The writes of a volume in scope cover only part of the last hour, so a `writes:` or `written:` test may miss matches |
 | `generation` | Always 0; kept so scripts that read it still parse |
 
@@ -129,11 +129,7 @@ results does not mean that it was deleted.
 | 1, 3–8 | The command failed; read stderr |
 
 Code 2 takes precedence over code 10. Check `more` as well when the answer
-may be incomplete. `metadata_pending` can also accompany code 0 when the
-query does not filter or total the missing metadata; the rows are present,
-but their sizes and dates may be unknown. A list that the limit cut after a
-sort by size or date modified exits 2 instead, because unknown values sort
-last, so the rows shown may be the wrong ones.
+may be incomplete. A search with `metadata_pending` also exits 2.
 
 ```text
 gozler --json --status
@@ -143,7 +139,7 @@ gozler --json -path "C:\repo" -timeout 5000 -n 50 ext:rs
 Status returns an index-status object, not a search-result object. Its
 `volumes` describe indexed volumes and their phases, `include` and `left_out`
 describe indexing coverage, and `caller_sees` describes the caller's access.
-Status exits 2 if any volume is incomplete or its size and date pass failed.
+Status exits 2 if any volume is incomplete or could not be read completely.
 
 Use `gozler --server-version` to read the running service's name and version
 without searching or requesting status. With `--json`, it returns a JSON

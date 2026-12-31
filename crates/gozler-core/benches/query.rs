@@ -161,7 +161,7 @@ fn bench_query(c: &mut Criterion<measure::Measure>) {
     group.sample_size(20);
 
     for (target, match_path) in [("names", false), ("paths", true)] {
-        for (version, ordered) in [("before", false), ("after", true)] {
+        for (order, ordered) in [("any order", false), ("typed order", true)] {
             let parsed = parse_query_with(
                 "doc rep",
                 ParseOptions {
@@ -179,8 +179,8 @@ fn bench_query(c: &mut Criterion<measure::Measure>) {
                 total > 2_000_000,
                 "the broad comparison must exercise over two million matches"
             );
-            eprintln!("ordering/{target}/{version}: {total} matches");
-            group.bench_function(format!("ordering/{target}/{version}"), |b| {
+            eprintln!("ordering/{target}/{order}: {total} matches");
+            group.bench_function(format!("ordering/{target}/{order}"), |b| {
                 b.iter(|| {
                     let out = run_query(
                         black_box(&idx),

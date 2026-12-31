@@ -90,14 +90,12 @@ impl<'p> Scope<'p> {
 #[derive(Clone, Debug)]
 pub struct Coverage<'s> {
     volumes: Vec<&'s VolumeStatus>,
-    reads_size_or_date: bool,
 }
 
 impl<'s> Coverage<'s> {
     /// The volumes of a status reply that a search scoped to `scope`
-    /// reaches, routed by [`Scope::of`]. `reads_size_or_date` says whether the
-    /// search tests sizes or dates, or totals sizes.
-    pub fn of(volumes: &'s [VolumeStatus], scope: Option<&str>, reads_size_or_date: bool) -> Self {
+    /// reaches, routed by [`Scope::of`].
+    pub fn of(volumes: &'s [VolumeStatus], scope: Option<&str>) -> Self {
         let routed = Scope::of(scope, volumes.iter().map(VolumeStatus::mounted));
         let volumes = volumes
             .iter()
@@ -105,10 +103,7 @@ impl<'s> Coverage<'s> {
             .filter(|(number, v)| routed.includes(scope, *number, v.mounted()))
             .map(|(_, v)| v)
             .collect();
-        Coverage {
-            volumes,
-            reads_size_or_date,
-        }
+        Coverage { volumes }
     }
 
     /// The volumes the search reaches.
@@ -122,19 +117,11 @@ impl<'s> Coverage<'s> {
         self.volumes().find(|v| !v.phase.is_complete())
     }
 
-    /// The first volume the search reaches whose unknown sizes or dates may
-    /// leave matches out of the answer.
-    pub fn sizes_or_dates_unknown(&self) -> Option<&'s VolumeStatus> {
-        self.volumes()
-            .find(|v| leaves_matches_out(v.metadata_pending, self.reads_size_or_date))
+    /// The first volume the search reaches that the last build could not read
+    /// all of, so some names, sizes and dates on it are missing.
+    pub fn partly_read(&self) -> Option<&'s VolumeStatus> {
+        self.volumes().find(|v| v.metadata_pending)
     }
-}
-
-/// Whether unknown sizes or dates leave matches out of an answer: they do
-/// when the search reads them, because a size or date test never matches a
-/// file whose value is unknown, and a size total adds nothing for it.
-pub fn leaves_matches_out(metadata_pending: bool, reads_size_or_date: bool) -> bool {
-    metadata_pending && reads_size_or_date
 }
 
 /// The length of `prefix`, without its trailing separators, when it starts
@@ -220,7 +207,7 @@ mod tests {
 
     /// A search scoped to D:\ that counted C:\'s indexing would wait for it
     /// with `-timeout` and tell the window's reader that its results may be
-    /// incomplete; unknown sizes matter only to a search that reads them.
+    /// incomplete.
     #[test]
     fn coverage_reads_only_the_volumes_the_search_reaches() {
         let volumes = [
@@ -228,13 +215,13 @@ mod tests {
             volume(r"D:\", VolumePhase::Live, true),
         ];
         let mount = |v: Option<&VolumeStatus>| v.map(|v| v.mounts[0].clone());
-        let on_d = Coverage::of(&volumes, Some(r"D:\work"), true);
+        let on_d = Coverage::of(&volumes, Some(r"D:\work"));
         assert_eq!(mount(on_d.incomplete()), None);
-        assert_eq!(mount(on_d.sizes_or_dates_unknown()), Some(r"D:\".into()));
-        let everywhere = Coverage::of(&volumes, None, false);
-        assert_eq!(mount(everywhere.incomplete()), Some(r"C:\".into()));
-        assert_eq!(mount(everywhere.sizes_or_dates_unknown()), None);
-        let nowhere = Coverage::of(&volumes, Some(r"E:\x"), true);
+        assert_eq!(mount(on_d.partly_read()), Some(r"D:\".into()));
+        let on_c = Coverage::of(&volumes, Some(r"C:\work"));
+        assert_eq!(mount(on_c.incomplete()), Some(r"C:\".into()));
+        assert_eq!(mount(on_c.partly_read()), None);
+        let nowhere = Coverage::of(&volumes, Some(r"E:\x"));
         assert_eq!(nowhere.volumes().count(), 0);
     }
 
@@ -250,13 +237,13 @@ mod tests {
             volume(r"C:\repo\data\", VolumePhase::Rescanning, false),
         ];
         let effective = links.search_scope(Some(r"C:\alias"));
-        let reached = Coverage::of(&volumes, effective.as_deref(), false);
+        let reached = Coverage::of(&volumes, effective.as_deref());
         assert_eq!(reached.incomplete().unwrap().mounts, [r"D:\"]);
-        let reached = Coverage::of(&volumes, Some(r"C:\repo"), false);
+        let reached = Coverage::of(&volumes, Some(r"C:\repo"));
         assert_eq!(reached.incomplete().unwrap().mounts, [r"C:\repo\data\"]);
         assert_eq!(reached.volumes().count(), 2);
         assert_eq!(
-            Coverage::of(&volumes[2..], Some(r"C:\repo"), false)
+            Coverage::of(&volumes[2..], Some(r"C:\repo"))
                 .volumes()
                 .count(),
             1

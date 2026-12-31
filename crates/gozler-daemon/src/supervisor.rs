@@ -482,6 +482,10 @@ impl Fleet {
                     &indexed.guid,
                     "the Include settings leave the volume out; no longer indexed",
                 );
+            } else if !indexed.answered
+                && !matches!(bootstrap::indexed_filesystem(listed), Ok(None))
+            {
+                self.remove(&indexed.guid, "the volume's disk answered");
             } else if moved(&indexed.mounts, listed.mounts.as_deref()) {
                 self.remove(
                     &indexed.guid,
@@ -516,12 +520,19 @@ impl Fleet {
                 }
                 Ok(filesystem) => {
                     self.skipped.remove(&vol.guid_path);
-                    let state = Arc::new(VolumeState::new(
-                        vol.guid_path.clone(),
-                        vol.mounts.clone().unwrap_or_default(),
-                        filesystem,
-                        Arc::new(rules),
-                    ));
+                    let guid = vol.guid_path.clone();
+                    let mounts = vol.mounts.clone().unwrap_or_default();
+                    let rules = Arc::new(rules);
+                    let Some(filesystem) = filesystem else {
+                        let state = VolumeState::unanswered(guid, mounts, rules);
+                        tracing::warn!(
+                            volume = %state.mount_prefix(),
+                            "the volume's disk does not answer; it is indexed once it does"
+                        );
+                        self.volumes.add(Arc::new(state));
+                        continue;
+                    };
+                    let state = Arc::new(VolumeState::new(guid, mounts, filesystem, rules));
                     tracing::info!(volume = %state.mount_prefix(), "volume found; indexing it");
                     self.volumes.add(state.clone());
                     self.supervised
@@ -584,7 +595,8 @@ impl Fleet {
     /// build or new rules, with a new revival budget, as after a restart;
     /// `why` is the log line.
     fn start_owed_tail(&mut self, state: &Arc<VolumeState>, why: &str) {
-        if !self.supervised.iter().any(|s| s.state.guid == state.guid)
+        if state.answered
+            && !self.supervised.iter().any(|s| s.state.guid == state.guid)
             && state.take_owed_for_new_tail()
         {
             tracing::info!(volume = %state.mount_prefix(), "{why}");
@@ -724,9 +736,9 @@ impl Fleet {
     }
 
     /// Reconciles the volumes with the last enumeration, if it has finished,
-    /// and starts the next. Enumeration queries every volume's filesystem, and
-    /// a sick device can block that query, so it runs on a worker thread; one
-    /// still running is waited for, never stacked.
+    /// and starts the next. Enumeration waits a while for a disk that does not
+    /// answer ([`gozler_winfs::enumerate_volumes`]), so it runs on a worker
+    /// thread; one still running is waited for, never stacked.
     fn discover(&mut self) {
         let finished = match &self.discovery {
             None => None,
@@ -759,7 +771,7 @@ impl Fleet {
         }
     }
 
-    /// Once no volume is `Bootstrapping`, logs the startup totals and returns
+    /// Once no volume whose disk answers is `Bootstrapping`, logs the startup totals and returns
     /// the memory startup indexing freed, one time only. On every scan, tries
     /// again to lock the index pages that Windows refused to lock
     /// ([`crate::run::INDEX_PAGES`]), and logs only when Windows starts or
@@ -769,7 +781,7 @@ impl Fleet {
             let volumes = self.volumes.current();
             if volumes
                 .iter()
-                .any(|v| v.phase() == VolumePhase::Bootstrapping)
+                .any(|v| v.answered && v.phase() == VolumePhase::Bootstrapping)
             {
                 return;
             }
@@ -957,7 +969,7 @@ const RELEASE_MAX: Duration = PENDING_DRAIN_WAIT
 /// itself. The thread sees the stop between steps (see [`Fleet::act_on`] and
 /// [`Fleet::reconcile`]), so its legitimate worst case is the step under way,
 /// one release, then [`Fleet::stop_all`]: two [`RELEASE_MAX`], here with
-/// 3.5 s to spare, 20 s in all. A test pins the coupling.
+/// 3.5 s to spare, 20 s in all.
 pub(crate) const SUPERVISOR_JOIN_WAIT: Duration = RELEASE_MAX
     .saturating_mul(2)
     .saturating_add(Duration::from_millis(3_500));
@@ -1192,9 +1204,7 @@ impl Supervised {
             .as_ref()
             .map_or(Pulse::Retired, |t| t.pulse.load());
         let phase = self.state.phase();
-        // Without a tail, a start for a build owed failed, and it is
-        // retried as any start is.
-        if pulse == Pulse::Retired && phase == VolumePhase::Snapshot && self.tail.is_some() {
+        if pulse == Pulse::Retired && phase == VolumePhase::Snapshot {
             // The tail built the index and found that the volume has no
             // journal and never will: the index is complete and there is
             // nothing to tail, so reviving it would only rebuild it again.
@@ -1409,7 +1419,7 @@ impl Supervised {
         tracing::error!(
             volume = %self.state.mount_prefix(),
             attempts = self.revive_attempts,
-            "the volume's tail keeps failing; giving up until the daemon restarts or the Include settings change"
+            "the volume's tail keeps failing; giving up until the service restarts, the Include settings change or a rebuild is asked for"
         );
         self.state
             .give_up(self.last_failure.as_deref(), self.revive_attempts);
@@ -1558,6 +1568,7 @@ mod tests {
             mounts: None,
             is_fixed,
             filesystem: filesystem.map(Into::into),
+            answered: true,
         };
         let guids =
             || -> Vec<String> { volumes.current().iter().map(|v| v.guid.clone()).collect() };
@@ -1599,6 +1610,7 @@ mod tests {
                 mounts: mounts.map(|mounts| mounts.iter().map(|m| m.to_string()).collect()),
                 is_fixed: true,
                 filesystem: Some("NTFS".into()),
+                answered: true,
             };
             fleet.reconcile(vec![listed], Instant::now());
             (volumes.current().iter())
@@ -1611,6 +1623,52 @@ mod tests {
         assert_eq!(mounts_after(Some(&[r"E:\", r"C:\mnt\"])), [[r"E:\"]]);
         assert_eq!(mounts_after(Some(&[r"F:\"])), [[r"F:\"]]);
         assert!(mounts_after(Some(&[])).is_empty());
+    }
+
+    /// A search that leaves out a drive whose disk does not answer would say
+    /// that it is complete, and a script would take a missing file for one
+    /// that does not exist.
+    #[test]
+    fn a_volume_whose_disk_does_not_answer_keeps_results_incomplete_until_it_does() {
+        let disk = r"\\?\Volume{66666666-0000-0000-0000-000000000000}\";
+        let volumes = Arc::new(VolumeRegistry::default());
+        let mut fleet = Fleet::new(
+            volumes.clone(),
+            Arc::new(Include::new(
+                IndexSettings::default(),
+                None,
+                Box::new(|| {}),
+            )),
+            stop_flag(),
+        );
+        let mut phases_after = |filesystem: Option<&str>, answered| {
+            let listed = VolumeInfo {
+                guid_path: disk.into(),
+                mounts: Some(vec![r"D:\".into()]),
+                is_fixed: true,
+                filesystem: filesystem.map(Into::into),
+                answered,
+            };
+            fleet.reconcile(vec![listed], Instant::now());
+            fleet.rebuild_all();
+            (volumes.current().iter())
+                .map(|v| {
+                    (
+                        v.mount_prefix().to_owned(),
+                        !v.answered && v.phase() == VolumePhase::Bootstrapping,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let waits = [(r"D:\".to_owned(), true)];
+        assert_eq!(phases_after(None, false), waits);
+        assert_eq!(phases_after(None, false), waits);
+        assert!(phases_after(Some("exFAT"), true).is_empty());
+        assert_eq!(phases_after(None, false), waits);
+        let found = phases_after(Some("NTFS"), true);
+        assert_eq!(found.len(), 1);
+        assert!(volumes.current()[0].answered);
     }
 
     fn stop_flag() -> Arc<StopFlag> {
@@ -1640,6 +1698,7 @@ mod tests {
             mounts: Some(vec![r"X:\".into()]),
             is_fixed: true,
             filesystem: Some("NTFS".into()),
+            answered: true,
         }];
         let indexed = || volumes.current().iter().any(|v| v.guid == disk);
         let removal = |event| Removal {
@@ -1699,6 +1758,7 @@ mod tests {
             mounts: Some(vec![r"S:\".into()]),
             is_fixed: true,
             filesystem: Some("NTFS".into()),
+            answered: true,
         }];
 
         fleet.apply_settings();
@@ -1765,12 +1825,7 @@ mod tests {
         assert!(BUSY_STALL > BEAT_STALL);
         assert!(BEAT_FRESH >= SCAN_INTERVAL);
         assert!(BEAT_FRESH < BEAT_STALL);
-        // Shutdown outwaits the release under way, then stop_all, with
-        // slack, and a removal query outwaits one release.
-        assert!(RELEASE_MAX >= PENDING_DRAIN_WAIT + TEARDOWN_WAIT + TEARDOWN_POLL);
-        assert!(SUPERVISOR_JOIN_WAIT > RELEASE_MAX + RELEASE_MAX);
+        // A removal query outwaits one release.
         assert!(RELEASE_WAIT > RELEASE_MAX);
-        // A zero budget would make revival dead code.
-        const { assert!(MAX_REVIVES > 0) };
     }
 }

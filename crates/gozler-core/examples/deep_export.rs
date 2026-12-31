@@ -17,6 +17,10 @@
 //! Usage: `cargo run --release -p gozler-core --example deep_export --
 //! <branches> <name|path|merge> [limit|all] [sums]`
 
+#[path = "../tests/common/counting.rs"]
+mod counting;
+
+use counting::{Counting, HELD, PEAK};
 use gozler_core::index::settle::Batch;
 use gozler_core::index::{NTFS_ROOT_FRN, VolumeIndex};
 use gozler_core::proto::{Rows, SentFolders, Want, encode_page};
@@ -26,63 +30,10 @@ use gozler_core::query::{
 use gozler_core::scope::VolumeMounts;
 use gozler_core::types::{Frn, SortDir, SortKey, SortSpec};
 use gozler_core::usn::record::{FILE_ATTRIBUTE_DIRECTORY, ParsedUsnRecord, USN_REASON_FILE_CREATE};
-use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::RefCell;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Instant;
-
-/// The system allocator, counting the bytes it holds and their peak.
-struct Counting;
-
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-static PEAK: AtomicUsize = AtomicUsize::new(0);
-
-fn grow(bytes: usize) {
-    let now = LIVE.fetch_add(bytes, Relaxed) + bytes;
-    PEAK.fetch_max(now, Relaxed);
-}
-
-// SAFETY: every call forwards to `System` with the caller's arguments, so
-// `System` upholds the `GlobalAlloc` contract; the counters only add.
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: the caller's obligations for `alloc` pass to `System`.
-        let p = unsafe { System.alloc(layout) };
-        if !p.is_null() {
-            grow(layout.size());
-        }
-        p
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        // SAFETY: as for `alloc`.
-        let p = unsafe { System.alloc_zeroed(layout) };
-        if !p.is_null() {
-            grow(layout.size());
-        }
-        p
-    }
-
-    unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
-        // SAFETY: `p` came from this allocator, which is `System`'s.
-        unsafe { System.dealloc(p, layout) };
-        LIVE.fetch_sub(layout.size(), Relaxed);
-    }
-
-    unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: as for `dealloc`.
-        let q = unsafe { System.realloc(p, layout, new_size) };
-        if !q.is_null() {
-            if new_size > layout.size() {
-                grow(new_size - layout.size());
-            } else {
-                LIVE.fetch_sub(layout.size() - new_size, Relaxed);
-            }
-        }
-        q
-    }
-}
 
 #[global_allocator]
 static GLOBAL: Counting = Counting;
@@ -206,7 +157,7 @@ fn mb(bytes: usize) -> f64 {
 /// The heap above `base` at its peak since the last call, which starts the
 /// next count.
 fn peak_since(base: usize) -> usize {
-    let peak = PEAK.swap(LIVE.load(Relaxed), Relaxed);
+    let peak = PEAK.swap(HELD.load(Relaxed), Relaxed);
     peak.saturating_sub(base)
 }
 
@@ -232,13 +183,13 @@ fn main() {
     let started = Instant::now();
     let (mut index, next) = build(branches);
     let build_s = started.elapsed().as_secs_f64();
-    let unranked = LIVE.load(Relaxed);
+    let unranked = HELD.load(Relaxed);
     peak_since(unranked);
     let ranking = Instant::now();
     index.rank_names();
     let rank_s = ranking.elapsed().as_secs_f64();
     let rank_peak = peak_since(unranked);
-    let base = LIVE.load(Relaxed);
+    let base = HELD.load(Relaxed);
     println!(
         "{} entries, index {:.0} MB, built in {build_s:.1} s\n\
          names ranked in {rank_s:.2} s: {:.1} MB kept, peak {:.1} MB",
@@ -254,7 +205,7 @@ fn main() {
 
     let query = CompiledQuery::new(&parse_query("").expect("the empty search parses"))
         .expect("the empty search compiles");
-    let base = LIVE.load(Relaxed);
+    let base = HELD.load(Relaxed);
     peak_since(base);
 
     let volume = Timed {
@@ -338,7 +289,7 @@ fn merge(index: &mut VolumeIndex, next: u64) {
         outcome.wants_compact,
         "the added names make the ranks stale"
     );
-    let base = LIVE.load(Relaxed);
+    let base = HELD.load(Relaxed);
     peak_since(base);
     let planning = Instant::now();
     let plan = index.plan_compaction().expect("the ranks are stale");

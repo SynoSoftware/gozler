@@ -37,10 +37,12 @@ pub(super) enum Screen {
     /// The rules keep the record's entry, which the index lacks because the
     /// rules left it out before: insert it as an entry the build missed.
     Missed,
-    /// The rules leave the record's entry out, and the screen removed it.
+    /// The rules leave the record's entry out, and the index does not hold it:
+    /// it never did, or the screen removed the folder.
     Drop,
-    /// The rules leave out a name of a file with several, so reconcile its
-    /// names, which keeps only those the rules keep.
+    /// The rules leave out the name in the record, but the index holds the
+    /// file. The held name can be another one that the rules keep, so read
+    /// the file's names and keep those.
     Relink,
 }
 
@@ -118,9 +120,10 @@ impl VolumeIndex {
     }
 
     /// Checks one journal record against the rules before it is applied. A
-    /// record whose entry the rules leave out is dropped, and its entry
-    /// leaves the index when it is still there, as after a rename into a
-    /// left-out folder or to a left-out name.
+    /// record whose entry the rules leave out is dropped. When the index still
+    /// holds the entry, as after a rename into a left-out folder or to a
+    /// left-out name, a folder leaves the index here, and a file has its
+    /// names read again.
     pub(super) fn screen(&mut self, screening: &mut Screening, rec: &ParsedUsnRecord) -> Screen {
         let head = self.head_of(rec.frn);
         // The rules decide what is below the root. Its record names it as its
@@ -162,7 +165,7 @@ impl VolumeIndex {
             }
             return match head {
                 Some(_) if deleted => Screen::Apply,
-                Some(head) if self.entries.next_link(head) != NIL => Screen::Relink,
+                Some(_) if !rec.is_dir() => Screen::Relink,
                 Some(head) => {
                     self.leave_out(head);
                     Screen::Drop
@@ -197,6 +200,17 @@ impl VolumeIndex {
             for top in self.left_out_tops(rules, idx, place, buf) {
                 self.leave_out(top);
             }
+        }
+    }
+
+    /// The [`VolumeRules::choices_below`] of the held folder `folder`, where
+    /// it stands now.
+    pub(super) fn choices_below(&self, screening: &mut Screening, folder: Frn) -> Option<usize> {
+        let idx = self.head_of(folder)?;
+        let Screening { rules, buf } = screening;
+        match self.standing(rules, idx, buf) {
+            Standing::At(place) => rules.choices_below(place),
+            Standing::LeftOut | Standing::Orphan => None,
         }
     }
 

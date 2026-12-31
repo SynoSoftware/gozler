@@ -16,20 +16,6 @@ const PREFIX_LEN: usize = 4;
 /// decoder compacts so the buffer never grows without bound.
 const COMPACT_THRESHOLD: usize = 64 * 1024;
 
-/// Appends one frame (4-byte LE length prefix + payload) to `out`.
-///
-/// # Panics
-///
-/// Panics if `payload` is longer than `u32::MAX` bytes; real frames are
-/// bounded far lower by the decoder caps
-/// ([`MAX_CLIENT_FRAME`](super::types::MAX_CLIENT_FRAME) /
-/// [`MAX_SERVER_FRAME`](super::types::MAX_SERVER_FRAME)).
-pub fn encode_frame(payload: &[u8], out: &mut Vec<u8>) {
-    let start = begin_frame(out);
-    out.extend_from_slice(payload);
-    end_frame(out, start);
-}
-
 /// Starts a frame at the end of `out` and returns where it starts. The caller
 /// appends the payload, then [`end_frame`] writes its length, so a large frame
 /// is built in place without a second buffer and copy.
@@ -44,8 +30,10 @@ pub(crate) fn begin_frame(out: &mut Vec<u8>) -> usize {
 ///
 /// # Panics
 ///
-/// Panics if the payload is longer than `u32::MAX` bytes, as
-/// [`encode_frame`] does.
+/// Panics if the payload is longer than `u32::MAX` bytes; the decoder's
+/// caps ([`MAX_CLIENT_FRAME`](super::types::MAX_CLIENT_FRAME) and
+/// [`MAX_SERVER_FRAME`](super::types::MAX_SERVER_FRAME)) keep real frames
+/// far below that.
 pub(crate) fn end_frame(out: &mut [u8], start: usize) {
     let payload = out.len() - start - PREFIX_LEN;
     let len = u32::try_from(payload).expect("frame payload exceeds u32::MAX bytes");
@@ -206,6 +194,13 @@ mod tests {
     use super::super::types::{MAX_CLIENT_FRAME, PROTO_VERSION};
     use super::*;
     use proptest::prelude::*;
+
+    /// Appends one frame that holds `payload` to `out`.
+    fn encode_frame(payload: &[u8], out: &mut Vec<u8>) {
+        let start = begin_frame(out);
+        out.extend_from_slice(payload);
+        end_frame(out, start);
+    }
 
     /// Drains every currently-complete frame out of `dec`.
     fn drain(dec: &mut FrameDecoder) -> Vec<Vec<u8>> {

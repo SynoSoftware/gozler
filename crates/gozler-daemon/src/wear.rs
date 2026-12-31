@@ -17,8 +17,8 @@
 //! [`Request::Wear`]: gozler_core::proto::Request::Wear
 
 use std::os::windows::io::AsHandle;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -30,11 +30,13 @@ use gozler_core::proto::{
 };
 use gozler_core::query::Viewer;
 use gozler_winfs::WinError;
+use parking_lot::Mutex;
 use tokio::io::AsyncReadExt;
 use tokio::net::windows::named_pipe::NamedPipeServer;
 use tokio::sync::Notify;
 
 use crate::access::{self, Access, Visibility};
+use crate::server::MAX_CONNECTIONS;
 use crate::volume_state::{VolumeRegistry, VolumeSet};
 
 /// The most path bytes one reply holds. It is half of [`MAX_SERVER_FRAME`],
@@ -59,7 +61,9 @@ static RUN: OnceLock<u64> = OnceLock::new();
 const KEPT: Duration = Duration::from_secs(60);
 
 /// The limits of each held request, and of each answered in the last
-/// [`KEPT`].
+/// [`KEPT`], at most [`MAX_CONNECTIONS`] of either: the tail of each volume
+/// reads them all for every batch, and a client can end requests as fast as
+/// the pipe answers.
 static WATCHES: Mutex<Vec<Watch>> = Mutex::new(Vec::new());
 
 /// Gives each [`Watch`] its id.
@@ -72,13 +76,9 @@ struct Watch {
     ended: Option<Instant>,
 }
 
-fn watches() -> std::sync::MutexGuard<'static, Vec<Watch>> {
-    WATCHES.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The wear alarm's limits that the windows watch.
 pub(crate) fn watched() -> Watched {
-    let mut watches = watches();
+    let mut watches = WATCHES.lock();
     watches.retain(|watch| watch.ended.is_none_or(|ended| ended.elapsed() < KEPT));
     let mut watched = Watched::default();
     for watch in watches.iter() {
@@ -97,7 +97,15 @@ impl Watching {
             return None;
         }
         let id = WATCH_IDS.fetch_add(1, Ordering::Relaxed);
-        watches().push(Watch {
+        let mut watches = WATCHES.lock();
+        let ended = (watches.iter().enumerate())
+            .filter_map(|(index, watch)| watch.ended.map(|ended| (ended, index)));
+        if ended.clone().count() >= MAX_CONNECTIONS
+            && let Some((_, first)) = ended.min()
+        {
+            watches.swap_remove(first);
+        }
+        watches.push(Watch {
             id,
             limits,
             ended: None,
@@ -108,7 +116,7 @@ impl Watching {
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        if let Some(watch) = watches().iter_mut().find(|watch| watch.id == self.0) {
+        if let Some(watch) = (WATCHES.lock().iter_mut()).find(|watch| watch.id == self.0) {
             watch.ended = Some(Instant::now());
         }
     }
@@ -412,7 +420,7 @@ pub(crate) async fn hold(
 
 #[cfg(test)]
 mod tests {
-    use super::{Held, NUMBERS, WAITING, answer, hold, run_id, wake};
+    use super::{Held, NUMBERS, WAITING, WATCHES, Watching, answer, hold, run_id, wake};
     use crate::access::Visibility;
     use crate::volume_state::{Indexed, VolumeRegistry, VolumeSet, VolumeState};
     use gozler_core::index::settle::Batch;
@@ -426,8 +434,9 @@ mod tests {
     use gozler_core::usn::record::{
         FILE_ATTRIBUTE_DIRECTORY, ParsedUsnRecord, USN_REASON_CLOSE, USN_REASON_FILE_CREATE,
     };
+    use parking_lot::Mutex;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Mutex, PoisonError};
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{
@@ -523,6 +532,23 @@ mod tests {
         assert_eq!(reply(run, number - 1, 5), None);
     }
 
+    /// A program that asks without end must not lengthen the list that each
+    /// volume's tail reads for every batch, and the newest limits stay, so a
+    /// window that asks again keeps its own.
+    #[test]
+    fn a_flood_of_ended_requests_keeps_only_the_newest_limits() {
+        let _one = HOLDS.lock();
+        for writes in 1..=1_000 {
+            drop(Watching::start(WearLimits {
+                file_writes: Some(writes),
+                ..WearLimits::default()
+            }));
+        }
+        let watches = WATCHES.lock();
+        assert_eq!(watches.len(), 64);
+        assert!((watches.iter()).any(|watch| watch.limits.file_writes == Some(1_000)));
+    }
+
     /// Reads one reply from the client's end of the pipe. A minute without
     /// one fails the test instead of holding the run.
     async fn reply_on(pipe: &mut NamedPipeClient) -> WearReply {
@@ -582,7 +608,7 @@ mod tests {
     /// second at once, or the window misses it until the next event.
     #[test]
     fn a_held_request_answers_when_a_create_reaches_its_copies() {
-        let _one = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = HOLDS.lock();
         let volume = volume();
         for depth in 0..3 {
             create(&volume, depth);
@@ -631,7 +657,7 @@ mod tests {
     /// service restarts, and 64 such clients would lock everyone out.
     #[test]
     fn a_client_that_writes_during_a_hold_frees_its_connection() {
-        let _one = HOLDS.lock().unwrap_or_else(PoisonError::into_inner);
+        let _one = HOLDS.lock();
         let registry = Arc::new(VolumeRegistry::default());
         registry.add(volume());
         runtime().block_on(async move {

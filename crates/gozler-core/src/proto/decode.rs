@@ -175,8 +175,7 @@ fn note(name: &str, skipped: &mut Vec<String>) {
 /// The parts of `query` that a reply skipped ([`Decoded::skipped`]), as the
 /// person typed them, for a message: a part that names a query term's test
 /// becomes each such term of `query`, typed ([`Test::typed`]), and a part
-/// that names no term, a want, keeps its name, or the option that asks for
-/// it (`skip_want`).
+/// that names no term, a want, keeps its name.
 pub fn typed_parts(query: &ParsedQuery, skipped: &[String]) -> Vec<String> {
     let mut parts = Vec::new();
     for part in skipped {

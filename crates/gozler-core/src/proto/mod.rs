@@ -8,8 +8,8 @@
 //! for the folders of a tree.
 //!
 //! - [`types`]: serde payload types and protocol constants.
-//! - [`frame`]: [`encode_frame`] / [`FrameDecoder`], the request encoder and
-//!   the tagged response frames.
+//! - [`frame`]: [`FrameDecoder`], the request encoder and the tagged response
+//!   frames.
 //! - [`decode`]: [`decode_request`], which reads what it can of a newer
 //!   client's request.
 
@@ -25,7 +25,7 @@ pub use binary::{
 };
 pub use decode::{DecodeError, Decoded, decode_request, typed_parts};
 pub use frame::{
-    FrameDecoder, FrameError, RespFrameError, decode_response_frame, encode_frame, encode_request,
+    FrameDecoder, FrameError, RespFrameError, decode_response_frame, encode_request,
     encode_response_frame,
 };
 pub use tree::{TreeEntry, TreeFolder, TreePage, decode_tree_payload};

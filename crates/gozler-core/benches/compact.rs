@@ -155,19 +155,10 @@ fn bench_compact(c: &mut Criterion<measure::Measure>) {
                 let plan = fresh.plan_compaction().expect("dirty");
                 (fresh, plan)
             },
-            |(mut fresh, plan)| fresh.apply_compaction(black_box(plan)),
-            criterion::BatchSize::LargeInput,
-        );
-    });
-
-    // Plan and install together, all of it under the write lock: what
-    // compacting inline would cost.
-    g.bench_function("plan+install (the old inline stall)", |b| {
-        b.iter_batched(
-            dirty_index,
-            |mut fresh| {
-                let plan = fresh.plan_compaction().expect("dirty");
-                fresh.apply_compaction(black_box(plan));
+            // The index is returned, so freeing it is not timed.
+            |(mut fresh, plan)| {
+                let replaced = fresh.apply_compaction(black_box(plan));
+                (fresh, replaced)
             },
             criterion::BatchSize::LargeInput,
         );

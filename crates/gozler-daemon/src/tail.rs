@@ -474,7 +474,7 @@ fn tail_loop(state: &VolumeState, handle: VolumeHandle, stop: &AtomicBool, pulse
                     }
                     let walk = match walk_journal_buffer(&buf[..bytes]) {
                         Ok(w) => w,
-                        Err(e) => break 'rescan (RescanReason::ParserAnomaly, format!("{e:?}")),
+                        Err(e) => break 'rescan (RescanReason::ParserAnomaly, e.to_string()),
                     };
                     // Only a record that counts moves the hour of writes, so
                     // a volume whose records count nothing, or that is idle,
@@ -652,7 +652,10 @@ fn bounded_rescan(
         mark_failed(
             state,
             reason,
-            &format!("{detail}: too many rescans, giving up"),
+            format!(
+                "the index was rebuilt {MAX_RESCANS} times and lost track of the volume again: \
+                 {detail}"
+            ),
         );
         return None;
     }
@@ -723,7 +726,8 @@ fn rescan(
         // this is NOT a failure, so do not mark the volume Failed.
         Ok(None) => return None,
         Err(e) => {
-            mark_failed(state, reason, &format!("rescan rebuild failed: {e:#}"));
+            let text = format!("the volume could not be read: {e:#}");
+            mark_failed(state, reason, text);
             return None;
         }
     };
@@ -903,15 +907,16 @@ fn wait_for_journal(
     }
 }
 
-fn mark_failed(state: &VolumeState, reason: RescanReason, detail: &str) {
+/// Fails the volume with `text`, which `--status` shows.
+fn mark_failed(state: &VolumeState, reason: RescanReason, text: String) {
     // The tail is about to exit for good, and nothing else announces it.
     tracing::error!(
         volume = %state.mount_prefix(),
         ?reason,
-        detail,
+        detail = %text,
         "volume failed; its tail is stopping and live updates have ended"
     );
-    state.fail(format!("{reason:?}: {detail}"));
+    state.fail(text);
 }
 
 #[cfg(test)]

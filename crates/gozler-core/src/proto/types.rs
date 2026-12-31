@@ -14,7 +14,7 @@ use super::tree::TreePage;
 use crate::attributes::Attributes;
 use crate::include::IndexSettings;
 use crate::index::Counts;
-use crate::index::writes::Marks;
+use crate::index::writes::{Marks, Written};
 use crate::links::Links;
 use crate::query::{FoldersLeftOut, MatchSums, ParsedQuery, RowsSpec, SearchTotals};
 use crate::scope::VolumeMounts;
@@ -776,8 +776,8 @@ pub struct QueryResults {
     /// the search on it stopped at its time limit, so results may be
     /// incomplete. The honesty bit: never presented silently.
     pub volumes_incomplete: bool,
-    /// `true` → the size and date pass failed or stopped on at least one
-    /// volume in scope; requested size and date columns may be `None`.
+    /// `true` → the last build could not read all of at least one volume in
+    /// scope, so some names, sizes and dates are missing.
     pub metadata_pending: bool,
     /// `true` → the writes of a volume in scope cover only part of the last
     /// hour, so a test of them can leave matches out. `false` from an older
@@ -902,13 +902,20 @@ pub struct ResultItem {
 pub struct ItemWrites {
     pub writes: u32,
     /// The bytes those writes are known to have put on the disk, which
-    /// [`Written::of`](crate::index::writes::Written::of) reads with
-    /// `marks`. `--json` prints that Written instead (`output::results`).
+    /// [`Self::written_bytes`] reads with `marks`. `--json` prints that
+    /// Written instead (`output::results`).
     #[serde(skip)]
     pub written: u64,
     /// The kinds of write and whether some of their bytes are unknown.
     #[serde(skip)]
     pub marks: Marks,
+}
+
+impl ItemWrites {
+    /// The bytes these writes put on the disk, as far as they are known.
+    pub fn written_bytes(&self) -> Written {
+        Written::of(self.written, self.marks)
+    }
 }
 
 /// Which file a result is: the same file on the same volume however it is
@@ -1029,7 +1036,8 @@ impl LeftOutVolume {
 }
 
 /// Heap bytes of one index component on the wire: live bytes and allocated
-/// (capacity) bytes. See `IndexMemory` in gozler-core for what each component is.
+/// (capacity) bytes. [`IndexMemory`](crate::index::IndexMemory) says what each
+/// component is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MemPair {
     pub used: u64,
@@ -1093,8 +1101,8 @@ pub struct VolumeStatus {
     pub entries: u64,
     /// Index generation for the volume.
     pub generation: u64,
-    /// `true` → the size and date pass failed or stopped for this volume, so
-    /// some sizes and dates are unknown.
+    /// `true` → the last build could not read all of this volume, so some
+    /// names, sizes and dates are missing.
     pub metadata_pending: bool,
     /// Maximum size of the volume's USN journal in bytes; `None` for a volume
     /// without one. It bounds how many changes can wait, while a build runs

@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, RandomState};
 use std::path::Path;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use gozler_core::alarm::{
@@ -33,6 +33,7 @@ use gozler_core::include::SETTINGS_KEY;
 use gozler_core::pool;
 use gozler_core::proto::{Alarm, Alarmed, WearLimits, Writer, Writers};
 use gozler_winfs::ProcessWrites;
+use parking_lot::Mutex;
 
 use crate::disks::DiskRead;
 use crate::wear::NUMBERS;
@@ -111,10 +112,6 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
     })
 });
 
-fn state() -> std::sync::MutexGuard<'static, State> {
-    STATE.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// The bytes of [`NTFS_TAG`] memory at the last sample, which the status
 /// reply sends; `None` before the first sample and after a read that
 /// failed. It stands apart from [`STATE`], so a status request never waits
@@ -123,7 +120,7 @@ static NTFS_MEMORY: Mutex<Option<u64>> = Mutex::new(None);
 
 /// The bytes `ntfs.sys` held under [`NTFS_TAG`] at the last sample.
 pub(crate) fn ntfs_memory() -> Option<u64> {
-    *NTFS_MEMORY.lock().unwrap_or_else(PoisonError::into_inner)
+    *NTFS_MEMORY.lock()
 }
 
 /// Samples the program and the disk counters and the driver's memory every
@@ -157,7 +154,7 @@ async fn every_step(sample: fn(&Watched)) {
 /// limit, or the disks' day with a disk that can cross it.
 fn sample_programs(watched: &Watched) {
     {
-        let mut state = state();
+        let mut state = STATE.lock();
         let explains_disks = !watched.disk_day.is_off() && !state.disks.is_empty();
         if watched.program_written.is_off() && !explains_disks {
             state.programs = None;
@@ -174,11 +171,11 @@ fn read_programs(limits: &Levels) {
     /// list the programs, and an older listing added after a newer one would
     /// make the next sample count the bytes between them again.
     static LISTING: Mutex<()> = Mutex::new(());
-    let _listing = LISTING.lock().unwrap_or_else(PoisonError::into_inner);
+    let _listing = LISTING.lock();
     let now = gozler_winfs::system_time();
     match gozler_winfs::process_writes() {
         Ok(processes) => {
-            if state().check_programs(now, &processes, limits) {
+            if STATE.lock().check_programs(now, &processes, limits) {
                 crate::wear::wake();
             }
         }
@@ -189,7 +186,8 @@ fn read_programs(limits: &Levels) {
 /// Reads the disks' lifetime totals while a window watches a disk limit,
 /// and wakes the held wear requests when a disk crossed one.
 fn sample_disks(watched: &Watched) {
-    state().forget_old(gozler_winfs::system_time(), watched);
+    let now = gozler_winfs::system_time();
+    STATE.lock().forget_old(now, watched);
     if watched.disk_day.is_off() && watched.disk_week.is_off() {
         return;
     }
@@ -203,14 +201,14 @@ fn sample_disks(watched: &Watched) {
             return;
         }
     };
-    let recent = state().take_totals(now, disks, watched);
+    let recent = STATE.lock().take_totals(now, disks, watched);
     // The bytes that take a disk over its limit are often the last ones, so
     // the programs are read again after the disk and before the crossing
     // keeps them. The program sampler has its own pace and can be behind.
-    if state().needs_programs(&recent, watched) {
+    if STATE.lock().needs_programs(&recent, watched) {
         read_programs(&watched.program_written);
     }
-    if state().check_disks(now, &recent, watched) {
+    if STATE.lock().check_disks(now, &recent, watched) {
         crate::wear::wake();
     }
 }
@@ -218,7 +216,7 @@ fn sample_disks(watched: &Watched) {
 /// The bytes that the disk with the serial number `serial` writes on its
 /// usual day; `None` until enough days are known. It can read the registry.
 pub(crate) fn usual_day(serial: &str) -> Option<u64> {
-    state().writes().usual_day(&disk_key(serial))
+    STATE.lock().writes().usual_day(&disk_key(serial))
 }
 
 /// Reads the memory `ntfs.sys` holds, keeps it for the status reply, and
@@ -237,9 +235,9 @@ fn sample_ntfs(_: &Watched) {
             None
         }
     };
-    *NTFS_MEMORY.lock().unwrap_or_else(PoisonError::into_inner) = bytes;
+    *NTFS_MEMORY.lock() = bytes;
     if let Some(bytes) = bytes
-        && state().check_ntfs(now, bytes)
+        && STATE.lock().check_ntfs(now, bytes)
     {
         crate::wear::wake();
     }
@@ -458,7 +456,7 @@ pub(crate) fn reported(
     current: impl Fn(u64) -> bool,
     sees_everything: bool,
 ) -> (Vec<Alarm>, u64) {
-    let state = state();
+    let state = STATE.lock();
     let mut alarms = Vec::new();
     let named = |program: &str| {
         if sees_everything {
@@ -543,7 +541,7 @@ mod tests {
         let mut watched = Levels::default();
         watched.add(Some(week));
         let reading = watched.reading(week, false, 1).expect("the limit reached");
-        assert!(state().week_warnings.check("disk".to_owned(), reading));
+        assert!(STATE.lock().week_warnings.check("disk".to_owned(), reading));
         let asks = WearLimits {
             disk_week: Some(10),
             ..WearLimits::default()
@@ -566,7 +564,7 @@ mod tests {
         watched.add(Some(2));
         let reading = (watched.reading(times_usual(written, usual), false, 1)).expect("twice it");
         {
-            let mut state = state();
+            let mut state = STATE.lock();
             assert!(state.day_warnings.check("day".to_owned(), reading));
             let day = Day {
                 written,
@@ -613,8 +611,9 @@ mod tests {
     /// cannot decode.
     #[test]
     fn a_driver_crossing_reaches_a_new_watcher_while_it_lasts_and_only_a_request_that_asks() {
-        assert!(state().check_ntfs(1, NTFS_MEMORY_LEVELS[0]));
-        let number = state()
+        assert!(STATE.lock().check_ntfs(1, NTFS_MEMORY_LEVELS[0]));
+        let number = STATE
+            .lock()
             .ntfs_warnings
             .iter()
             .next()
@@ -637,7 +636,7 @@ mod tests {
         // One that has seen it gets it again only as a new event.
         assert!(sees(&asks, false, false).is_empty());
         // Once the memory is under the level, a first request is not told.
-        assert!(!state().check_ntfs(2, 0));
+        assert!(!STATE.lock().check_ntfs(2, 0));
         assert!(sees(&asks, false, true).is_empty());
     }
 }

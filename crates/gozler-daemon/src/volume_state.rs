@@ -61,6 +61,8 @@ pub(crate) struct VolumeState {
     pub guid: String,
     pub mounts: Vec<String>,
     pub filesystem: Filesystem,
+    /// `false` for [`Self::unanswered`].
+    pub answered: bool,
     indexed: RwLock<Indexed>,
     phase: RwLock<Phase>,
     /// The Include rules a build of the volume applies, and what the index
@@ -118,8 +120,8 @@ pub(crate) enum Owed {
 /// An index and the facts of the build that made it, installed together.
 pub(crate) struct Indexed {
     pub index: VolumeIndex,
-    /// The size and date pass of the build failed or stopped, so some sizes
-    /// and dates are unknown.
+    /// The build could not read all of the volume, so some names, sizes and
+    /// dates are missing.
     pub metadata_pending: bool,
     /// Maximum size of the volume's USN journal as of the build, `None`
     /// without a journal. Surfaced by `--status` because the journal's size
@@ -259,6 +261,7 @@ impl VolumeState {
             guid,
             mounts,
             filesystem,
+            answered: true,
             indexed: RwLock::new(Indexed {
                 index: VolumeIndex::with_ids(
                     NTFS_ROOT_FRN,
@@ -280,6 +283,17 @@ impl VolumeState {
             }),
             proofs: Proofs::default(),
         }
+    }
+
+    /// A volume whose disk did not answer yet, so nobody knows whether it is
+    /// one to index. It stays `Bootstrapping` with an empty index and never
+    /// gets a tail, so a search that reaches it says that results may be
+    /// missing, and the window asks again. The supervisor puts another in its
+    /// place, or none, once the disk answers.
+    pub(crate) fn unanswered(guid: String, mounts: Vec<String>, rules: Arc<VolumeRules>) -> Self {
+        let mut state = Self::new(guid, mounts, Filesystem::Ntfs, rules);
+        state.answered = false;
+        state
     }
 
     /// Waits until the tail has applied every change made before this call,
@@ -540,12 +554,7 @@ impl VolumeState {
         debug_assert!(to.is_some(), "{:?} refused {event:?}", phase.value);
         if let Some(to) = to {
             phase.value = to;
-            if matches!(event, Event::BuildStarted { .. })
-                || !matches!(
-                    phase.value,
-                    VolumePhase::Bootstrapping | VolumePhase::Rescanning
-                )
-            {
+            if matches!(event, Event::BuildStarted { .. }) || !phase.value.is_indexing() {
                 phase.progress = None;
             }
         }
@@ -557,6 +566,7 @@ impl VolumeState {
             guid: r"\\?\Volume{00000000-0000-0000-0000-000000000000}\".to_string(),
             mounts: vec![mount.to_string()],
             filesystem: Filesystem::Ntfs,
+            answered: true,
             indexed: RwLock::new(indexed),
             phase: RwLock::new(Phase {
                 value: phase,
@@ -631,17 +641,15 @@ fn next(phase: &VolumePhase, event: &Event<'_>) -> Option<VolumePhase> {
     let to = match (phase, event) {
         (Offline, Event::ReadsRecovered) => Live,
         (Live, Event::ReadsKeepFailing) => Offline,
-        // Only a built volume waits for its journal. A failed or snapshot
-        // volume already reads as incomplete, and keeps saying why.
+        // Only a built volume waits for its journal. A failed volume already
+        // reads as incomplete, and keeps saying why.
         (Live | Offline, Event::JournalUnavailable) => Offline,
-        (Failed { .. } | Snapshot, Event::JournalUnavailable) => phase.clone(),
+        (Failed { .. }, Event::JournalUnavailable) => phase.clone(),
         // A volume's first build keeps the phase `Bootstrapping`, so
         // `--status` tells a volume that was never indexed from one being
         // rebuilt. A volume whose first build failed is still never indexed.
         (Bootstrapping | Failed { .. }, Event::BuildStarted { first: true }) => Bootstrapping,
-        (Live | Offline | Failed { .. } | Snapshot, Event::BuildStarted { first: false }) => {
-            Rescanning
-        }
+        (Live | Offline | Failed { .. }, Event::BuildStarted { first: false }) => Rescanning,
         (Bootstrapping | Rescanning, Event::Built(journal)) => match journal {
             JournalSetup::Active(_) => Live,
             // Snapshot, not Offline: nothing is wrong and nothing will change,
@@ -663,7 +671,7 @@ fn next(phase: &VolumePhase, event: &Event<'_>) -> Option<VolumePhase> {
         // corrected before the revival starts, so a revival blocked on sick
         // hardware cannot extend a false Live indefinitely.
         (Live | Rescanning, Event::TailRetired) => Offline,
-        (Bootstrapping | Offline | Failed { .. } | Snapshot, Event::TailRetired) => phase.clone(),
+        (Bootstrapping | Offline | Failed { .. }, Event::TailRetired) => phase.clone(),
         // The index follows the old Include rules, or is one an
         // administrator no longer trusts, until the new tail's build begins,
         // so the results are flagged incomplete until then, as a built
@@ -694,14 +702,6 @@ fn next(phase: &VolumePhase, event: &Event<'_>) -> Option<VolumePhase> {
                 unbuilt: Owed::Rules,
                 ..
             },
-        )
-        | (
-            Snapshot,
-            Event::GaveUp {
-                last_failure,
-                unbuilt: Owed::Nothing | Owed::Rules,
-                ..
-            },
         ) => Failed {
             reason: format!(
                 "the changed Include settings were not applied: {}",
@@ -709,7 +709,7 @@ fn next(phase: &VolumePhase, event: &Event<'_>) -> Option<VolumePhase> {
             ),
         },
         (
-            Offline | Snapshot,
+            Offline,
             Event::GaveUp {
                 last_failure,
                 unbuilt: Owed::Build,
@@ -798,7 +798,7 @@ mod tests {
             })
         );
         drop(read);
-        building.finish(built(1, false), &JournalSetup::Refused, 0);
+        building.finish(built(1, false), &active_journal(), 0);
         assert_eq!(state.read().progress, None);
         let building = state.begin_build();
         assert_eq!(state.read().progress, None);
@@ -820,12 +820,26 @@ mod tests {
                 time: 0,
             });
         }
+        if metadata_pending {
+            index.record_size_pass_stopped();
+        }
         BuiltIndex {
             index,
             read_secs: 0.0,
-            enum_secs: metadata_pending.then_some(0.0),
+            enum_secs: None,
             descriptor_reads: 0,
         }
+    }
+
+    fn active_journal() -> JournalSetup {
+        JournalSetup::Active(JournalInfo {
+            journal_id: 1,
+            first_usn: 0,
+            next_usn: 0,
+            lowest_valid_usn: 0,
+            max_usn: i64::MAX,
+            maximum_size: 32 << 20,
+        })
     }
 
     /// A rebuild serves the old index with its own facts, flagged incomplete,
@@ -845,15 +859,7 @@ mod tests {
         assert_eq!(volume.read().phase(), &VolumePhase::Bootstrapping);
         let a = built(1, false);
         let a_len = a.index.len();
-        let journal = JournalSetup::Active(JournalInfo {
-            journal_id: 1,
-            first_usn: 0,
-            next_usn: 0,
-            lowest_valid_usn: 0,
-            max_usn: i64::MAX,
-            maximum_size: 32 << 20,
-        });
-        first.finish(a, &journal, 0);
+        first.finish(a, &active_journal(), 0);
         {
             let read = volume.read();
             assert_eq!(read.phase(), &VolumePhase::Live);
@@ -894,7 +900,6 @@ mod tests {
             VolumePhase::Rescanning,
             VolumePhase::Offline,
             VolumePhase::Failed { reason: "x".into() },
-            VolumePhase::Snapshot,
         ] {
             let in_phase = || {
                 let indexed = Indexed {

@@ -1648,7 +1648,7 @@ proptest! {
         let walked = settle::walk_folders(&mut reads, &[ids.root()], || false, |listed| {
             listed.apply(&mut index.borrow_mut());
         });
-        prop_assert!(matches!(walked, Ok(settle::Walk::Complete)));
+        prop_assert!(matches!(walked, settle::Walk::Complete(failed) if failed.is_empty()));
         reads.listing_changes = None;
 
         let mut delays = walk_delays.iter().cycle();

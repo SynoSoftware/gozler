@@ -295,6 +295,7 @@ fn run_scan(query: Option<String>) -> anyhow::Result<()> {
     use gozler_core::output::{columns::write_columns, table::grouped};
     use std::time::Instant;
 
+    run::log_to_stderr("warn");
     if !gozler_winfs::is_elevated() {
         eprintln!("note: gozlerd is not elevated; raw volume access will likely fail.");
         eprintln!("      run from an elevated terminal for a real scan.\n");

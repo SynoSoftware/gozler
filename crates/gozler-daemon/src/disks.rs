@@ -17,11 +17,12 @@
 //! [`Request::DiskHealth`]: gozler_core::proto::Request::DiskHealth
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 
 use gozler_core::disk::{self, Device, NvmeHealth};
 use gozler_core::proto::{Disk, Response, Unread};
 use gozler_winfs::{ERROR_ACCESS_DENIED, WinError};
+use parking_lot::{Condvar, Mutex};
 
 /// The Win32 errors with which a disk or its driver says that it does not
 /// answer the query.
@@ -61,16 +62,12 @@ struct Shared {
     done: Condvar,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Every disk as [`read_all`] reads it: by a read of its own, or by the
 /// read that runs, which it waits for. It waits on each disk, so it runs
 /// off the async runtime.
 pub(crate) fn read_shared() -> Arc<Read> {
     let (shared, reads) = {
-        let mut running = lock(&RUNNING);
+        let mut running = RUNNING.lock();
         match &*running {
             Some(shared) => (Arc::clone(shared), false),
             None => {
@@ -82,17 +79,17 @@ pub(crate) fn read_shared() -> Arc<Read> {
     };
     if reads {
         let read = Arc::new(read_all());
-        *lock(&shared.read) = Some(Arc::clone(&read));
-        *lock(&RUNNING) = None;
+        *shared.read.lock() = Some(Arc::clone(&read));
+        *RUNNING.lock() = None;
         shared.done.notify_all();
         return read;
     }
-    let mut read = lock(&shared.read);
+    let mut read = shared.read.lock();
     loop {
         if let Some(read) = &*read {
             return Arc::clone(read);
         }
-        read = (shared.done.wait(read)).unwrap_or_else(PoisonError::into_inner);
+        shared.done.wait(&mut read);
     }
 }
 

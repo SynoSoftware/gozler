@@ -1,19 +1,21 @@
 //! The result snapshots gozlerd keeps between requests (DESIGN.md: Result
 //! snapshots).
 //!
-//! A connection serves one request and closes, so a result snapshot lives
-//! in one daemon-wide table, behind one mutex that is never held while a
-//! volume's lock is taken. Whoever holds an id reads its rows. The table
-//! drops a result snapshot nobody read for [`EXPIRY`], keeps at most
-//! [`PER_USER`] for each user, and keeps no more rows in all than its cap,
-//! twice the entries of every index; each rule drops the one read least
-//! recently. A dropped result snapshot costs only a new search.
+//! A client opens a new connection for each search and each read, so a
+//! result snapshot must outlive the connection that made it. It lives in one
+//! daemon-wide table, behind one mutex that is never held while a volume's
+//! lock is taken. Whoever holds an id reads its rows. The table drops a
+//! result snapshot nobody read for [`EXPIRY`], keeps at most [`PER_USER`]
+//! for each user, and keeps no more rows in all than its cap, twice the
+//! entries of every index; each rule drops the one read least recently. A
+//! dropped result snapshot costs only a new search.
 
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gozler_core::proto::ResultSnapshotId;
 use gozler_core::query::{CompiledQuery, IndexedVolume, ResultSnapshot};
+use parking_lot::Mutex;
 
 /// A result snapshot nobody read for this long is dropped, whenever the
 /// table is used: a person who looks away for a moment keeps scrolling
@@ -83,7 +85,7 @@ impl<T: IndexedVolume> KeptSearch<Weak<T>> {
             && (self.volume_set.iter())
                 .zip(volumes)
                 .all(|(kept, now)| std::ptr::eq(kept.as_ptr(), Arc::as_ptr(now)))
-            && !snapshot.missing_found(volumes, &self.query)
+            && !snapshot.missing_found(volumes)
     }
 }
 
@@ -98,7 +100,7 @@ impl<W: Clone> ResultSnapshots<W> {
     /// client's earlier one, and whatever the rules drop to make room. `cap`
     /// is the most rows all result snapshots hold.
     pub(crate) fn keep(&self, new: Kept<W>, replaces: Option<ResultSnapshotId>, cap: u64) {
-        let mut kept = self.kept.lock().expect("no table user panics");
+        let mut kept = self.kept.lock();
         expire(&mut kept, new.last_read);
         kept.retain(|k| Some(k.id) != replaces);
         while kept.iter().filter(|k| k.user == new.user).count() >= PER_USER {
@@ -114,7 +116,7 @@ impl<W: Clone> ResultSnapshots<W> {
     /// The result snapshot `id`, its search and its volumes, which it marks
     /// as read `now`; `None` once it was dropped.
     pub(crate) fn get(&self, id: ResultSnapshotId, now: Instant) -> Option<Found<W>> {
-        let mut kept = self.kept.lock().expect("no table user panics");
+        let mut kept = self.kept.lock();
         expire(&mut kept, now);
         let found = kept.iter_mut().find(|k| k.id == id)?;
         found.last_read = now;
@@ -128,7 +130,7 @@ impl<W: Clone> ResultSnapshots<W> {
     /// The bytes every result snapshot kept `now` holds, after it drops the
     /// ones nobody read for [`EXPIRY`].
     pub(crate) fn bytes(&self, now: Instant) -> u64 {
-        let mut kept = self.kept.lock().expect("no table user panics");
+        let mut kept = self.kept.lock();
         expire(&mut kept, now);
         kept.iter().map(|k| k.snapshot.bytes()).sum()
     }

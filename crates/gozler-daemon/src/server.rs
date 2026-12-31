@@ -53,7 +53,7 @@ type Snapshots = ResultSnapshots<Weak<VolumeState>>;
 
 /// Cap on concurrently-served pipe connections. A silent/hostile local client
 /// cannot pin more than this many tasks + read buffers + pipe instances.
-const MAX_CONNECTIONS: usize = 64;
+pub(crate) const MAX_CONNECTIONS: usize = 64;
 /// Pages in flight between the query encoder and the pipe writer. Each page
 /// holds [`gozler_core::proto::PAGE_ROWS`] rows, so the backlog bounds a full
 /// export's buffered bytes instead of buffering the entire response.
@@ -209,7 +209,7 @@ async fn accept_loop(
                         tokio::spawn(async move {
                             let _permit = permit; // held for the connection's lifetime
                             if let Err(e) = handle_connection(&mut connected, shared).await {
-                                tracing::debug!(error = %e, "connection ended");
+                                tracing::debug!(error = %format!("{e:#}"), "connection ended");
                             }
                             // Dropping the instance cancels only reads and
                             // connects, so a page the client never took would
@@ -324,7 +324,7 @@ async fn claim_first_instance(
                 if !waiting {
                     tracing::warn!(
                         pipe = PIPE_NAME,
-                        error = %e,
+                        error = %format!("{e:#}"),
                         "another process holds the pipe name; waiting for it"
                     );
                     waiting = true;
@@ -1379,8 +1379,7 @@ fn folder_links(volumes: &VolumeSet, viewer: Viewer<'_>) -> Links {
         let held = volume.read();
         for (number, folder) in pending {
             let index = held.index();
-            let Some(folder) =
-                gozler_core::query::engine::resolve_scope(index, folder.as_bytes(), false)
+            let Some(folder) = gozler_core::query::engine::resolve_scope(index, folder.as_bytes())
             else {
                 continue;
             };
@@ -3035,11 +3034,11 @@ mod tests {
         }
     }
 
-    /// `-case` (the request's `match_case`) makes matching case-sensitive, and
-    /// the `-path` scope follows the same value whether it comes from the
-    /// switch or from a `case:` directive.
+    /// `-case` (the request's `match_case`) or a `case:` directive makes
+    /// matching case-sensitive, and the `-path` folder is found whatever its
+    /// case.
     #[test]
-    fn the_case_switch_reaches_the_matcher_and_the_scope() {
+    fn the_case_switch_reaches_the_matcher_and_not_the_scope() {
         let vols = set(&[live_volume(r"C:\")]);
         let run = |text: &str, match_case: bool, scope: Option<&str>| {
             let mut q = query(text);
@@ -3053,9 +3052,9 @@ mod tests {
         // `case:0` overrides the switch.
         assert_eq!(run("system32 case:0", true, None), [r"C:\Windows\System32"]);
 
-        assert!(run("case: System32", false, Some(r"C:\windows")).is_empty());
+        assert!(run("case: system32", false, Some(r"C:\Windows")).is_empty());
         assert_eq!(
-            run("case: System32", false, Some(r"C:\Windows")),
+            run("case: System32", false, Some(r"C:\windows")),
             [r"C:\Windows\System32"]
         );
     }
