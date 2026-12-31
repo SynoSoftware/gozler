@@ -2,7 +2,7 @@
 
 ## Gozler 0.6.5
 
-**Start a big copy and walk away.** One lost network share used to hold up every copy. Now only its own copy waits, and goes on when the share is back. And when a program keeps a file open, you see which one and can free the file.
+**Start many big copies and moves, and walk away.** One lost network share used to hold up every copy. Now only its own copy waits, and goes on when the share is back. And when a program keeps a file open, you see which one and can free the file.
 
 **Three keys to try first:** Ctrl+J shows all your copies on one page. Ctrl+Shift+U shows who has a file open. In Commander, Ctrl+T opens another folder in a tab.
 
@@ -38,6 +38,7 @@
 - **Get fewer false alarms.** The limits for files and folders now watch only drives on an SSD.
 - **Find settings faster.** They are now on the pages **Search**, **Files**, **Index** and **Service**.
 - **Find more of your files with one filter.** The filter **Pictures** now also shows .heif, .avif and .psd files, and the other kinds of file show more types too.
+- **Hear when something goes wrong.** An error message now plays Windows' error sound.
 - **Read results in straight columns.** `gozler` now lines them up in the console.
 
 ### Changed
@@ -47,15 +48,33 @@
 - **New installs keep your newer files.** They start with **Replace older files**. If you're updating, check your rule in **File > Settings > Files**.
 - **New installs don't limit what one program writes.** Windows also counts its writes to other drives, so the limit gave false alarms.
 - **The filter Documents also shows source files,** such as .js and .json, and **Videos** shows .ts files, as in Everything. To see only some types, search for them, such as `ext:pdf;docx`.
+- **Some searches that found the wrong files now show an error.** Instead of `ext:<pdf|doc>`, type `ext:pdf;doc`. For other functions, the message shows what to type.
+- **Scripts can get exit code 2 more often.** `gozler` now returns it whenever part of a drive couldn't be read, because files can be missing from the results.
+- **Mistyped options are refused.** `gozler -all` searched only for links and reported no error. Check your scripts for options that aren't in `gozler --help`.
 
 ### Fixed
 
+- Canceling a paused delete could still delete more files.
+- Canceling a paused copy could remove an older file that the copy hadn't replaced yet.
+- Moving folders into folders of the same name could replace a selected file that hadn't moved yet.
+- Saving in **Compare by content** could overwrite changes that another program had made.
+- Copying lines between compared files could turn some characters into �.
 - Pressing Delete in the list of transfers could stop a copy that was already running.
 - After a power cut, **Continue** could have nothing to continue.
 - Moving a program while it was running left a copy in both folders.
+- One disk that didn't answer could keep every drive out of the search.
+- After a change to a drive's top folder, such as new permissions, all its files could disappear from the search if you left out hidden or system files.
+- A file with a second name in a folder you left out could be missing from the search.
+- A drive that took more than 30 minutes to index was given up.
+- Canceling an update in Setup left the search service stopped.
 - Setup could ask you again and again to close a program that you couldn't see.
 - Tables in dialogs, such as **Multi-Rename**, cut off texts beside empty space.
+- The search `file:!<temp|bak>` found the files with those words instead of the files without them.
 - A search such as `dm:30days..7days`, for what changed 30 to 7 days ago, also found the files of the last 7 days.
+- A repair of the search service could start another program named `cmd.exe` as administrator.
+- The window crashed at the start if another one was running as administrator.
+- **Reset all** didn't say that it also deletes your saved renames.
+- The box for a new shortcut stayed white in dark mode.
 
 [Full changelog](https://github.com/SynoSoftware/gozler/compare/v0.6.4...v0.6.5)
 
