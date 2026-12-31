@@ -197,6 +197,13 @@ pub struct Operation {
     /// change: one that waits at its comparison, or that was cut before the
     /// person started it.
     pub asks: bool,
+    /// Whether [`crate::Queue::resume`] goes on with what is left of it: it
+    /// was interrupted, or it was cancelled after it started and nothing shows
+    /// that all of it is done.
+    pub can_continue: bool,
+    /// Whether the person took it out of the list: Clear, or a Cancel before it
+    /// started. The queue keeps one that ended until it is released.
+    pub removed: bool,
     /// Whether Edit can change it: a copy or a move that never started. It
     /// stays so while the dialog is open, until it is cancelled.
     pub editable: bool,

@@ -413,6 +413,13 @@ impl Entry {
         (self.basic_standard()).map(|(stat, _, links)| (stat, links))
     }
 
+    /// [`Entry::stat`] and when the entry last changed in any way, as a
+    /// `FILETIME`, with the requests of the first alone. The time is 0 on a
+    /// file system that keeps none, such as FAT.
+    pub fn stat_changed(&self) -> Result<(EntryStat, i64), WinError> {
+        (self.basic_standard()).map(|(stat, basic, _)| (stat, basic.ChangeTime))
+    }
+
     /// [`Entry::stat`] and the entry's attributes, in one request to the
     /// drive, which on a share is one round trip. For an entry that was not
     /// opened for synchronous use, where each question of [`Entry::stat`] is
@@ -441,11 +448,12 @@ impl Entry {
             return Ok((stat, info.FileAttributes));
         }
         // The drive of a program can lack that class.
-        (self.basic_standard()).map(|(stat, attributes, _)| (stat, attributes))
+        (self.basic_standard()).map(|(stat, basic, _)| (stat, basic.FileAttributes))
     }
 
-    /// With the entry's attributes and how many names it has.
-    fn basic_standard(&self) -> Result<(EntryStat, u32, u32), WinError> {
+    /// With all that Windows' first answer holds, and how many names the entry
+    /// has.
+    fn basic_standard(&self) -> Result<(EntryStat, FILE_BASIC_INFO, u32), WinError> {
         let basic: FILE_BASIC_INFO = info(self.0.as_handle())?;
         let standard: FILE_STANDARD_INFO = info(self.0.as_handle())?;
         let stat = EntryStat {
@@ -453,7 +461,7 @@ impl Entry {
             created: basic.CreationTime,
             last_write: basic.LastWriteTime,
         };
-        Ok((stat, basic.FileAttributes, standard.NumberOfLinks))
+        Ok((stat, basic, standard.NumberOfLinks))
     }
 
     /// How many names the file has: more than one with another hard link.

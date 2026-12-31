@@ -7,7 +7,7 @@
 use std::cell::{LazyCell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +90,33 @@ impl Ready {
             }
         }
         Ready { work, ..self }
+    }
+
+    /// Leaves out of a delete the selected entries that it has deleted before,
+    /// in the runs of `deleted`. What has one of their paths now is another
+    /// entry.
+    pub(crate) fn without(mut self, deleted: &[Arc<HashSet<PathBuf>>]) -> Ready {
+        if deleted.is_empty() {
+            return self;
+        }
+        let is_deleted = |path: &PathBuf| deleted.iter().any(|run| run.contains(path));
+        for (_, part) in &mut self.work {
+            if let Work::Delete {
+                entries,
+                missing,
+                late,
+            } = part
+            {
+                let count = entries.len() + self.failures.len() + late.len();
+                entries
+                    .retain(|entry| !is_deleted(&PathBuf::from(OsString::from_wide(&entry.path))));
+                self.failures.retain(|failure| !is_deleted(&failure.path));
+                late.retain(|path| !is_deleted(path));
+                let kept = entries.len() + self.failures.len() + late.len();
+                *missing += (count - kept) as u64;
+            }
+        }
+        self
     }
 }
 

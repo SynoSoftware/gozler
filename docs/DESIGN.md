@@ -2331,7 +2331,7 @@ its own scheduler and process-exit lifetime.
 - **Each fact of the selected operation has its own place,** the same for every operation, and one without a value leaves it empty.
 - **The selection never moves to another operation by itself,** because Cancel would then stop one that the person did not pick. When the selected operation ends while another works, nothing is selected. An ended operation whose files are tried again stays selected.
 - **Delete cancels what has not started and clears what ended.** It leaves alone what has started, also when that is selected with the others.
-- **Clear always asks,** because nothing brings the list back. Cancel asks from two operations on, and Cancel all always.
+- **Clear asks when a list of files goes with the operation,** because nothing brings that back: "Clear Copy Music?". An operation that left no file goes without a question. Cancel asks from two operations on, and Cancel all always.
 - **A cause is one group.** `Cause::of` groups Windows' error codes. A code that it does not name is a group of its own with Windows' text, so no failure is hidden or called something it is not. Files that a rule left alone because the destination is newer count as "newer at destination", the others that a rule left alone as kept, those that the dialog left out of a copy because they do not fit as not copied, and those that a move left at their source as not moved, not as failed.
 - **A group is a range of the files.** The files stand in the order of the groups, so 100,000 files are held once. Groups and orders are built with the presentation, off the window's thread, and kept while the listed files stay the same. A folder that holds only another folder is joined with it.
 - **When the files of the selected groups are done, nothing is selected,** so a second press does not act on all the others.
@@ -2341,7 +2341,7 @@ its own scheduler and process-exit lifetime.
 - **Retry shows the administrator shield when Windows denied a file that it would take,** on Failures and on the queue, also while icons are hidden, and its tooltip says that Windows asks for permission. A press then runs those files as administrator (`Queue::retry_as_administrator`) and after them the others of the same operation as an ordinary retry. The files of each operation have a process of their own, so Windows asks once for each operation that has such files. There is no shield for a drive letter that stands for a share, because the server decides there, in a window that already runs as administrator, for a standard user, and before Windows 10 22H2, where the process refuses to work. Retry is then an ordinary one. The thread that owns the queue asks Windows which letters are shares, once each time a list changes (`LocalDrives`), so no press and no row waits for the answer.
 - **While Windows' question is open the row, the head and the status bar say "Waiting for permission",** and other copies go on. Cancel ends the retry, but the question stays until the person answers it, and then changes nothing. After a No the row and the footer say how many files were not tried, and the files stay listed as they were.
 - **A file that an unfinished retry has says "Retrying", "Replacing" or "Keeping both"** in its row once the retry takes `core::work::SLOW`, and no button, tooltip, question or Unlock counts it then. The queue leaves it out from the start, and a shorter retry changes only the list, so no button turns off for a moment. A file of an interrupted retry says "Interrupted", and the page then opens on the queue, where Continue and Dismiss are. `retries::Busy` finds these files by path, as the engine compares paths, once for each change and off the window's thread. The rows change in place.
-- **Replace asks first,** and says how many of the files at the destination are newer. Retry asks "Permanently delete 2 files?" when it would delete files and the files in sight include one that it does not delete. It does not ask on Deletes, or when every file in sight is one to delete, because the person confirmed that delete before. On the queue it then turns to the files instead, because the person sees there what would be deleted.
+- **Replace asks first,** and says how many of the files at the destination are newer. Retry asks "Permanently delete 2 files?" when it would delete files and the files in sight include one that it does not delete. It does not ask when every file in sight is one to delete, because the person confirmed that delete before. On the queue it then turns to the files instead, because the person sees there what would be deleted.
 - **Every button that is off says why in its tooltip.** Windows gives a disabled control no mouse, so the tooltip is of a place of the page behind it (`Controls::offs`).
 - **The row of buttons is one stop of the `Tab` key,** at the first that is on and never first at Cancel all, and the arrow keys go through it. The tabs are a stop only when there are several. A row's menu has Files at once for each drive of its operation, because only the mouse reaches the drive cards.
 - **A press does nothing while the one before it is not in the queue yet,** so a double-click asks once. When the search for the programs that hold the files is slow, the head says so in place of the result, because the page covers the status bar.
@@ -2670,7 +2670,10 @@ folder counts. The Copy dialog names the operation that it would wait for. The Q
 delete or a rename: the person who starts one during a copy means it now.
 
 Pause stops dispatch and releases each transfer's grants only after its
-backend is quiet. Resume requests fresh admission. Run now yields only
+backend is quiet. Resume requests fresh admission. A transfer that had started
+gets its disks back at Resume, and at Continue after a cancel: the transfers
+behind it in the run order make room, as for Run now, and go on after it
+(`Operations::put_back`). It overtakes nothing that stands before it. Run now yields only
 conflicting transfers and returns them automatically after the priority work
 ends; a manual Pause remains paused. Nested priority changes retain their
 return order. The last press wins: an operation that Run now puts first makes
@@ -2678,8 +2681,8 @@ room for none that was first before it, so no two wait for each other. While
 the transfers that have its disks make room, the one that is first keeps all
 its disks from the work after it (`Grants::yields`): a later copy that fits
 beside one of them would otherwise start in its place. One
-that is first but paused, or that needs a disk that does not answer, holds up
-nobody until it can go on. Cancelled workers clean up at once, without waiting
+that is first but paused, or that needs a disk that does not answer or that a
+transfer has which makes no room for it, holds up nobody until it can go on. Cancelled workers clean up at once, without waiting
 for their devices, because the cleanup only deletes. Never-started work is
 discarded without a worker. Cancellation and completion remain scoped to the
 whole operation.
@@ -3013,6 +3016,19 @@ failure, never a copy that nothing waited for or counted.
    Such a folder stays on the list with "The directory is not empty". A file
    that was moved into it keeps its older creation time, so the retry cannot
    tell it from the others.
+10. **Continue deletes only what was there when the delete first ran.** It
+    walks the selected entries again. A selected entry that is gone is done,
+    and one that has its path since then stays. So does every entry that was
+    created or changed since the first start, by the times in the listing of
+    its folder; only a selected entry is asked on its own handle. A file
+    counts as changed also when only its permissions or its number of hard
+    links did, because Windows keeps one time for all of these. A selected
+    entry that stays is listed as changed. A folder that holds one stays on
+    the list with "The directory is not empty", and a retry then deletes only
+    the empty folder. FAT keeps no time of a change, so there an entry that
+    was moved in is not recognised. A server stamps with its own clock, so
+    what came just after the start is not recognised when that clock is
+    behind.
 
 ### Copy
 
@@ -3827,14 +3843,17 @@ of its disks, or for the person, who paused or edits it, with its totals and
 the drive it no longer fits on; running;
 compared, waiting for explicit synchronization commitment;
 ended, with its result; or interrupted. A running operation carries its
-counts of items and bytes, how many entries failed so far, its totals,
+counts of items and bytes, the blocks that it read and wrote and the entries
+that it deleted (`Running::calls`), how many entries failed so far, its totals,
 whether it only renames, whether it
 is paused, and its current file. Entries that the policy, a move's own rule
 or the dialog left alone are not in the count of failures. An ended operation stays until
-the window has released it (see "Taken entries") and it lists nothing any more:
-`Queue::clear` takes entries off its list, `Queue::remove` all of them, and a
-retry those that it did. A
-new folder leaves when it is released, because the person waits for it and is
+the person removes it: `Queue::remove` takes it out with its list, and
+`Queue::clear` when it takes the last entry off the list. Both wait until the
+window has released it (see "Taken entries"). One that lists nothing is not
+saved for the next start. One that was cancelled before it started leaves when
+it is released, and so does a
+new folder, because the person waits for it and is
 told at once. The queue is the one owner of which operations exist.
 `Queue::operations()` lists each with its request: the running ones in the
 order they started, then the waiting ones in run order, with those that wait
@@ -3944,8 +3963,8 @@ Until then the operation keeps its files taken, so a new operation on them
 goes after it, and a wait for it names the drive that does not answer
 (`State::Waiting::silent`) instead of the cancelled operation. Its whole end
 then takes the place of the first one: it adds what failed, also from before
-the press, because the workers hold their lists until they end. Released
-meanwhile, it leaves the rows unless files had failed in it, and leaves the
+the press, because the workers hold their lists until they end. Removed and
+released meanwhile, it leaves the rows, and leaves the
 queue at its whole end unless that lists something; then its row comes back
 with the list, as an operation that ended before. A cancelled transfer that
 has not ended keeps its turn on no disk that answers (`Part::look`). If the
@@ -3961,6 +3980,16 @@ then returns only when the drive answers. So the queue calls it on a thread of
 its own and not under its lock, and the other operations go on. A read in
 flight inside `CopyFile2` is overlapped (its page says only the low free
 space mode uses no overlapped I/O), so it waits for the share's timeout.
+
+**Continue after Cancel.** An operation that was cancelled after it started
+can go on with the rest until the window closes (`Operation::can_continue`):
+a copy, a move, a synchronization or a delete, but no rename and no retry. It
+keeps its id, settings, choice and place, and runs again as an interrupted one
+does ("Interrupted operations"). A press while its threads still end shows it
+as preparing at once, and it goes on when they have ended; Cancel takes that
+press back. What the cancelled run listed gives way to the list of the next
+run. While a retry of it is unfinished, it cannot continue, because both would
+write the same files.
 
 **One queue per user session.** Only the window that owns the
 single-instance mutex creates a queue. Another window, which Gozler opens

@@ -727,6 +727,8 @@ mod tests {
             restored: false,
             asks: false,
             editable: false,
+            can_continue: false,
+            removed: false,
             devices: vec![device],
             retries: Vec::new(),
         }

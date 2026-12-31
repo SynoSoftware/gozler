@@ -218,25 +218,16 @@ pub(crate) fn is_delete(request: &Request) -> bool {
     matches!(request, Request::Delete { .. })
 }
 
-/// How far one operation is, as the page's bars and their texts show it.
-#[derive(Debug, PartialEq)]
-pub(crate) struct Card {
-    /// Stops bar animation for manual Pause and priority admission alike.
-    pub(crate) paused: bool,
-    /// The current file; while there is none, the one selected entry, or
-    /// empty for more.
-    pub(crate) file: String,
-    /// The current file's full source path, and its destination path.
-    pub(crate) file_tip: String,
-    /// The current file's bar; `None` for a delete and a move by rename,
-    /// which move no data.
-    pub(crate) file_bar: Option<Bar>,
-    pub(crate) file_bytes: String,
-    pub(crate) total_bar: Bar,
-    /// "3,812 of 31,233 files", or "6,240 deleted".
-    pub(crate) items: String,
-    /// "1.11 GB of 9.27 GB", or empty when no bytes move.
-    pub(crate) bytes: String,
+/// Whether an operation for `request` stays in the page's list after it ended,
+/// until the person clears it (DESIGN.md: What the queue and its failed files
+/// say). A new folder and a rename are done in a moment, and the panel shows
+/// them.
+pub(crate) fn stays(request: &Request) -> bool {
+    match request {
+        Request::Copy { .. } | Request::Delete { .. } | Request::Synchronize { .. } => true,
+        Request::Move { .. } => renamed(request).is_none(),
+        Request::Rename { .. } | Request::NewFolder { .. } => false,
+    }
 }
 
 /// `done` of `total`.
@@ -1903,6 +1894,8 @@ mod tests {
             restored: false,
             asks: false,
             editable: false,
+            can_continue: false,
+            removed: false,
             devices: Vec::new(),
             retries: Vec::new(),
         };

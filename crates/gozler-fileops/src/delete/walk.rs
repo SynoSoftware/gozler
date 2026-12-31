@@ -12,6 +12,9 @@
 //! stayed. The folders on the way, and a folder that a run had emptied, go
 //! only while they hold nothing. A folder that no run had read is walked as
 //! the first time, without what was created in it since.
+//!
+//! Continue walks the selected entries again. It deletes only what was there
+//! when the delete first ran ([`came_after`]).
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
@@ -44,6 +47,9 @@ struct Scope {
     role: Role,
     /// An entry created later is not the person's to delete.
     until: Option<i64>,
+    /// It is an entry that the person selected, which the first run and
+    /// Continue name once it is gone.
+    selected: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +72,8 @@ pub(crate) struct Deleting<'a> {
     /// Exit. Until then a retry deletes a folder that it emptied also after a
     /// cancel, because nothing lists that folder.
     pub(crate) closing: &'a AtomicBool,
+    /// For Continue, when the delete first ran.
+    pub(crate) until: Option<i64>,
     /// It waits between entries while this holds it.
     pub(crate) pause: &'a Pause,
     /// Counts each item deleted, with its file's size, and each one that
@@ -74,14 +82,15 @@ pub(crate) struct Deleting<'a> {
     pub(crate) io: &'a IoThreads,
 }
 
-/// Deletes `entries` and everything below them, and returns each entry it
-/// could not delete, in the order the failures happened. The drives of `late`
-/// did not answer yet, so each is read on a thread of its own first.
+/// Deletes `entries` and everything below them. Returns each entry that it
+/// could not delete, in the order the failures happened, and the selected ones
+/// that are gone, also after a cancel. The drives of `late` did not answer
+/// yet, so each is read on a thread of its own first.
 pub(crate) fn delete(
     entries: Vec<Selected>,
     late: Vec<PathBuf>,
     deleting: &Deleting<'_>,
-) -> Vec<Listed> {
+) -> (Vec<Listed>, Vec<PathBuf>) {
     let mut silent: HashMap<Vec<u16>, Vec<PathBuf>> = HashMap::new();
     for path in late {
         let root = volume_root(&verbatim(&units(&path)));
@@ -91,23 +100,25 @@ pub(crate) fn delete(
         let later: Vec<_> = (silent.into_values())
             .map(|sources| scope.spawn(move || delete_late(&sources, deleting)))
             .collect();
-        let mut failures = delete_read(entries, deleting);
+        let (mut failures, mut done) = delete_read(entries, deleting);
         for volume in later {
-            failures.extend(volume.join().expect("no worker panics"));
+            let (failed, ended) = volume.join().expect("no worker panics");
+            failures.extend(failed);
+            done.extend(ended);
         }
-        failures
+        (failures, done)
     })
 }
 
 /// Reads `sources`, which are on one volume, and deletes them.
-fn delete_late(sources: &[PathBuf], deleting: &Deleting<'_>) -> Vec<Listed> {
+fn delete_late(sources: &[PathBuf], deleting: &Deleting<'_>) -> (Vec<Listed>, Vec<PathBuf>) {
     let received = {
         let _entered = deleting.io.enter();
         let received = receive(sources, None, deleting.cancel, Some(deleting.pause));
         received.expect("only a destination refuses the entries").0
     };
     if deleting.cancel.load(Ordering::Relaxed) {
-        return Vec::new();
+        return Default::default();
     }
     let counted = received.missing.len() + received.failures.len();
     deleting.progress.add_items(counted as u64);
@@ -116,11 +127,13 @@ fn delete_late(sources: &[PathBuf], deleting: &Deleting<'_>) -> Vec<Listed> {
         let failed = Listed::new(sources[index].clone(), Reason::Failed(error));
         deleting.progress.list(&mut failures, failed);
     }
-    failures.extend(delete_read(received.entries, deleting));
-    failures
+    let (failed, mut done) = delete_read(received.entries, deleting);
+    failures.extend(failed);
+    done.extend((received.missing.into_iter()).map(|index| sources[index].clone()));
+    (failures, done)
 }
 
-fn delete_read(entries: Vec<Selected>, deleting: &Deleting<'_>) -> Vec<Listed> {
+fn delete_read(entries: Vec<Selected>, deleting: &Deleting<'_>) -> (Vec<Listed>, Vec<PathBuf>) {
     let mut volumes: HashMap<Vec<u16>, (Arc<Disposition>, Vec<Work>)> = HashMap::new();
     for selected in entries {
         let volume = selected.identity.volume().to_vec();
@@ -128,7 +141,7 @@ fn delete_read(entries: Vec<Selected>, deleting: &Deleting<'_>) -> Vec<Listed> {
         items.push(Work::Selected(selected, Arc::clone(disposition), None));
     }
     let volumes = volumes.into_values().map(|(_, items)| items).collect();
-    walk_each(volumes, &[], deleting).0
+    walk_each(volumes, &[], deleting)
 }
 
 /// Deletes what stayed of `files`, which `branches` lead to, and each folder
@@ -180,6 +193,7 @@ fn walk(
     let walk = Walk {
         cancel,
         closing: deleting.closing,
+        until: deleting.until,
         pause: deleting.pause,
         progress: deleting.progress,
         files,
@@ -224,12 +238,15 @@ enum Work {
 struct Walk<'a> {
     cancel: &'a AtomicBool,
     closing: &'a AtomicBool,
+    /// [`Deleting::until`].
+    until: Option<i64>,
     pause: &'a Pause,
     progress: &'a Progress,
     /// What a retry is for.
     files: &'a [Listed],
     failures: Mutex<Vec<Listed>>,
-    /// The paths of `files` that are done.
+    /// The paths of `files` that are done, or without a retry the selected
+    /// entries that are gone.
     done: Mutex<Vec<PathBuf>>,
     /// The folders of `files` that a retry walks, which are done when the
     /// walk ends.
@@ -290,7 +307,7 @@ impl Walk<'_> {
             Some(parent) => (parent.children()).open_child(name_of(path), access, reparse),
             None => open_entry(&verbatim(path), access, reparse),
         };
-        let until = parent.and_then(|parent| parent.walk.until);
+        let until = parent.map_or(self.until, |parent| parent.walk.until);
         self.list_failure(Listed {
             size,
             stayed: entry.ok().and_then(|entry| Stayed::of(&entry, until)),
@@ -337,13 +354,31 @@ impl Walk<'_> {
             Ok(opened) => opened,
             Err(error) => return self.lost(path, error.code, selected.size(), None),
         };
-        if !is_folder(tag.attributes, tag.reparse_tag) {
-            // A link's own size, not its target's, as a listing gives it.
-            let size = (entry.stat().ok()).and_then(|stat| file_size(tag.attributes, stat.size));
+        let enters = is_folder(tag.attributes, tag.reparse_tag);
+        let mut size = None;
+        // Only Continue has a question about a folder, which has no size.
+        if !enters || self.until.is_some() {
+            match (self.until, entry.stat_changed()) {
+                (Some(_), Err(error)) => return self.fail(path, error.code, None, None),
+                (Some(until), Ok((stat, changed)))
+                    if came_after(until, enters, [stat.created, stat.last_write, changed]) =>
+                {
+                    let path = PathBuf::from(OsString::from_wide(path));
+                    return self.list_failure(Listed::new(path, Reason::SourceChanged));
+                }
+                // A link's own size, not its target's, as a listing gives it.
+                (_, Ok((stat, _))) => size = file_size(tag.attributes, stat.size),
+                (None, Err(_)) => {}
+            }
+        }
+        if !enters {
             let access = Access::delete(tag.attributes);
             self.progress.start_file(path, None, 0);
             match remove_once(&disposition, || entry.reopen(access)) {
-                Ok(()) => self.deleted(size.unwrap_or(0)),
+                Ok(()) => {
+                    self.deleted(size.unwrap_or(0));
+                    self.finish(PathBuf::from(OsString::from_wide(path)));
+                }
                 Err(error) => match Held::next(held, error) {
                     Some(held) => {
                         let work = Work::Selected(selected, disposition, Some(held));
@@ -364,7 +399,8 @@ impl Walk<'_> {
         };
         let scope = Scope {
             role: Role::Whole,
-            until: None,
+            until: self.until,
+            selected: true,
         };
         let folder = Folder::top(opened, path.clone(), disposition, scope);
         self.push(Work::List(folder));
@@ -391,11 +427,21 @@ impl Walk<'_> {
                     Ok(listed) => listed,
                     Err(error) => return self.fail_folder(&folder, error, false),
                 };
-                if (folder.walk.until).is_some_and(|until| listed.created > until) {
+                let enters = is_folder(listed.attributes, listed.reparse_tag.unwrap_or(0));
+                let is_later = match self.until {
+                    Some(until) => {
+                        let times = [listed.created, listed.last_write, listed.changed];
+                        came_after(until, enters, times)
+                    }
+                    // Not by the change time: before a retry the person can
+                    // have changed the permissions, which sets it.
+                    None => (folder.walk.until).is_some_and(|until| listed.created > until),
+                };
+                if is_later {
                     holds_later = true;
                     return;
                 }
-                if is_folder(listed.attributes, listed.reparse_tag.unwrap_or(0)) {
+                if enters {
                     // To open one is a round trip or two on a share, which
                     // the workers share.
                     folder.hold();
@@ -411,7 +457,9 @@ impl Walk<'_> {
         if let Err(error) = listed {
             self.fail_folder(&folder, error, false);
         } else if holds_later {
-            self.fail_folder(&folder, ERROR_DIR_NOT_EMPTY, false);
+            // Continue deletes the rest or lists it, so a retry has nothing to
+            // delete in the folder.
+            self.fail_folder(&folder, ERROR_DIR_NOT_EMPTY, self.until.is_some());
         }
         if !names.is_empty() {
             self.queue_files(&folder, names);
@@ -460,6 +508,7 @@ impl Walk<'_> {
         let scope = Scope {
             role: Role::Whole,
             until: parent.walk.until,
+            selected: false,
         };
         self.list(Folder::new(opened, path, parent, scope), page);
     }
@@ -514,6 +563,9 @@ impl Walk<'_> {
             is_gone(error) && (parent.is_some() || root_opens(&volume_root(&verbatim(path))));
         if is_deleted {
             self.progress.add_items(1);
+            if parent.is_none() {
+                self.finish(PathBuf::from(OsString::from_wide(path)));
+            }
         } else {
             self.fail(path, error, size, parent);
         }
@@ -548,7 +600,7 @@ impl Walk<'_> {
         match remove(stop, &folder.disposition, reopen) {
             Ok(()) => {
                 self.deleted(0);
-                if role == Role::Emptied {
+                if role == Role::Emptied || folder.walk.selected {
                     self.finish(PathBuf::from(OsString::from_wide(&folder.path)));
                 }
                 true
@@ -622,6 +674,7 @@ impl Walk<'_> {
         let mut scope = Scope {
             role: Role::Above,
             until: None,
+            selected: false,
         };
         if let Some(file) = branch.file {
             let stayed = self.files[file].stayed;
@@ -637,6 +690,7 @@ impl Walk<'_> {
                     scope = Scope {
                         role: if emptied { Role::Emptied } else { Role::Whole },
                         until: stayed.map(|stayed| stayed.at),
+                        selected: false,
                     };
                 }
                 Ok(true) => {
@@ -780,6 +834,16 @@ impl Walk<'_> {
             });
         }
     }
+}
+
+/// Whether an entry came to its folder after `until`, by the times when it was
+/// created, last written and last changed. A new file gets the creation time
+/// of one of its name that was deleted less than 15 s before, and a moved
+/// entry keeps its own, but both get a new change time. So does a folder that
+/// gets or loses an entry, which dates its last write too.
+fn came_after(until: i64, is_folder: bool, times: [i64; 3]) -> bool {
+    let [created, last_write, changed] = times;
+    created > until || (changed > until && (!is_folder || last_write <= until))
 }
 
 /// Whether `folder`, which this walk has not listed, holds an entry.

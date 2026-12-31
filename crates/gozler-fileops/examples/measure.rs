@@ -279,6 +279,7 @@ mod measure {
                 unreachable!("waited for the end");
             };
             self.queue.release(id);
+            self.queue.remove(id);
             assert!(
                 outcome.end == End::Complete && outcome.listed.is_empty(),
                 "the operation did not complete: {outcome:?}"

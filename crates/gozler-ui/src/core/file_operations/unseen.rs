@@ -263,6 +263,8 @@ mod tests {
             restored: false,
             asks: false,
             editable: true,
+            can_continue: false,
+            removed: false,
             devices: Vec::new(),
             retries: Vec::new(),
         };

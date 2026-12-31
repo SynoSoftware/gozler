@@ -3780,11 +3780,12 @@ fn a_paused_delete_waits_between_entries() {
                     workers: 1,
                     cancel: &cancel,
                     closing: &AtomicBool::new(false),
+                    until: None,
                     pause,
                     progress: &progress,
                     io: &IoThreads::default(),
                 };
-                crate::delete::walk::delete(received.entries, Vec::new(), &deleting)
+                crate::delete::walk::delete(received.entries, Vec::new(), &deleting).0
             },
             |pause| {
                 let read = (files_below(&tree).len(), progress.items());
@@ -4832,11 +4833,13 @@ fn a_selected_file_whose_drive_went_away_does_not_count_as_deleted() {
         workers: 1,
         cancel: &cancel,
         closing: &AtomicBool::new(false),
+        until: None,
         pause: &Pause::default(),
         progress: &Progress::default(),
         io: &IoThreads::default(),
     };
-    let listed = crate::delete::walk::delete(received.entries, Vec::new(), &deleting);
+    let (listed, done) = crate::delete::walk::delete(received.entries, Vec::new(), &deleting);
+    assert_eq!(done, Vec::<PathBuf>::new());
     let [entry] = &listed[..] else {
         panic!("one failure: {listed:?}");
     };

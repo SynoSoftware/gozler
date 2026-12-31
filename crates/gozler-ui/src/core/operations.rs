@@ -37,11 +37,10 @@ pub(crate) enum QueueStep {
     /// The queue's answer comes back through `Model::operation_submitted`.
     Submit { id: OperationId },
     /// No list keeps the ended operation or retry, so its entries are not
-    /// taken any more. An operation stays in the queue while it still lists
-    /// entries.
+    /// taken any more.
     Release(OperationId),
-    /// Takes everything off the list of an ended operation, so it leaves the
-    /// queue and does not come back at the next start.
+    /// Takes an ended operation out of the queue with everything that it
+    /// lists, so it does not come back at the next start.
     Remove(OperationId),
 }
 
@@ -249,8 +248,8 @@ impl Operations {
             .collect();
         self.phases.retain(|id, _| present.contains(id));
         self.cut_short.retain(|id| present.contains(id));
-        // An operation stays in the queue while it lists files, so one that
-        // left it was cleared.
+        // An operation that lists files stays in the queue until it is
+        // cleared.
         let reports = self.reports.len();
         self.reports.retain(|id, _| present.contains(id));
         self.reports_changed |= self.reports.len() != reports;
@@ -265,6 +264,12 @@ impl Operations {
             let id = operation.id;
             let request = &operation.request;
             let phase = self.phases.entry(id).or_insert(Phase::Live);
+            // Continue goes on with a cancelled one.
+            if phase.ended() && !matches!(operation.state, State::Ended(_)) {
+                *phase = Phase::Live;
+                self.cut_short.remove(&id);
+                self.reports_changed |= self.reports.remove(&id).is_some();
+            }
             match &operation.state {
                 State::Prepared(_) if matches!(phase, Phase::Live) => {
                     *phase = Phase::Submitting;
@@ -318,6 +323,10 @@ impl Operations {
                             self.reports_changed = true;
                             if outcome.listed.is_empty() {
                                 self.reports.remove(&id);
+                                // Nothing shows it any more.
+                                if !file_operations::stays(request) {
+                                    seen.queue.push(QueueStep::Remove(id));
+                                }
                             }
                         }
                     }
@@ -327,6 +336,13 @@ impl Operations {
                         self.reports.insert(id, operation.clone());
                         self.reports_changed = true;
                         (seen.failing).extend(Failing::of(id, request, outcome));
+                    }
+                    // Nothing shows it, and no list keeps what it took.
+                    None if matches!(phase, Phase::Released)
+                        && !file_operations::stays(request)
+                        && !self.cut_short.contains(&id) =>
+                    {
+                        seen.queue.push(QueueStep::Remove(id));
                     }
                     None => {}
                 },
@@ -383,6 +399,7 @@ impl Operations {
             .iter()
             .filter(|operation| {
                 !matches!(operation.state, State::Ended(_))
+                    || file_operations::stays(&operation.request) && !operation.removed
                     || self.reports.contains_key(&operation.id)
             })
             .cloned()
@@ -431,8 +448,9 @@ impl Operations {
         Some(self.page.sheet(words, now))
     }
 
-    /// The operations that the page lists: work, and what still lists files.
-    /// The person waits for a new folder in the panel, so it is none of them.
+    /// The operations that the page lists: work, what ended until the person
+    /// clears it, and whatever still lists files. The person waits for a new
+    /// folder in the panel, so it is none of them.
     fn page_operations(&self, snapshot: &[Operation]) -> Vec<Operation> {
         let mut listed = self.with_reports(snapshot);
         listed.retain(|operation| !matches!(*operation.request, Request::NewFolder { .. }));
@@ -576,6 +594,8 @@ mod tests {
             restored: false,
             asks: false,
             editable: false,
+            can_continue: false,
+            removed: false,
             devices: Vec::new(),
             retries: Vec::new(),
         }
@@ -714,6 +734,51 @@ mod tests {
         assert!(operations.with_reports(&[]).is_empty());
     }
 
+    /// The person who started many copies and walked away finds an empty page
+    /// when one that ended well leaves the list. A rename that stays fills the
+    /// list with what the panel already shows.
+    #[test]
+    fn a_copy_that_ended_well_stays_until_it_is_cleared_and_a_rename_leaves() {
+        let mut operations = Operations::default();
+        let rename = Request::Rename {
+            entries: Vec::new(),
+            in_use: gozler_fileops::InUse::Fail,
+        };
+        let done = [
+            op(1, copy(), ended(End::Complete, 2, false)),
+            op(2, rename, ended(End::Complete, 0, false)),
+        ];
+        operations.accept(&done);
+        assert_eq!(operations.accept(&done).queue, [QueueStep::Remove(id(2))]);
+        let shown = operations.with_reports(&done);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, id(1));
+    }
+
+    /// The queue keeps a delete that a search list still shows, and a waiting
+    /// copy until it is released. A row that stays makes Clear look dead, and
+    /// one that says Cancelled for a moment flashes.
+    #[test]
+    fn what_the_person_took_off_the_list_goes_at_once() {
+        let mut operations = Operations::default();
+        let mut cleared = op(1, copy(), ended(End::Complete, 2, false));
+        operations.accept(std::slice::from_ref(&cleared));
+        cleared.removed = true;
+        assert!(operations.with_reports(&[cleared]).is_empty());
+    }
+
+    /// Continue runs a cancelled copy again under its own id. A window that
+    /// still takes it for ended never tells the person that files failed.
+    #[test]
+    fn a_cancelled_copy_that_continues_tells_of_what_fails_then() {
+        let mut operations = Operations::default();
+        operations.accept(&[op(1, copy(), ended(End::Cancelled, 1, false))]);
+        operations.accept(&[op(1, copy(), running())]);
+        let seen = operations.accept(&[op(1, copy(), ended(End::Complete, 2, true))]);
+        assert_eq!(seen.ended.len(), 1);
+        assert_eq!(seen.failing.len(), 1);
+    }
+
     /// Accepting a move does not prove it succeeded, so Cut survives until
     /// every source has moved and survives a later cancellation.
     #[test]
@@ -842,8 +907,9 @@ mod tests {
         snapshot.truncate(4);
         operations.accept(&snapshot);
         operations.record(&snapshot, now);
-        operations.reported(id(1));
-        operations.reported(id(2));
+        // The person cleared the copy and the delete.
+        snapshot.drain(..2);
+        operations.accept(&snapshot);
         let (caption, warnings) = bar(&mut operations, &snapshot);
         assert_eq!(caption.unwrap().activity, "Copy: 1 newer at destination");
         assert_eq!(warnings, ["1 operation interrupted"]);
@@ -939,7 +1005,6 @@ mod tests {
         assert_eq!(operations.with_reports(&[]).len(), 1);
         assert_eq!(operations.reported(id(1)), Some(QueueStep::Remove(id(1))));
         assert!(operations.with_reports(&[]).is_empty());
-        assert!(operations.with_reports(&failed).is_empty());
         assert_eq!(
             operations.status(&[]).map(|status| status.id()),
             Some(id(1))
@@ -966,7 +1031,7 @@ mod tests {
         assert_eq!(operations.status(&restored), None);
         assert_eq!(operations.with_reports(&restored).len(), 2);
         assert_eq!(operations.reported(id(1)), Some(QueueStep::Remove(id(1))));
-        assert_eq!(operations.with_reports(&restored).len(), 1);
+        assert_eq!(operations.with_reports(&restored[1..]).len(), 1);
     }
 
     fn measured(done: u64, total: u64, paused: bool, renames: bool) -> State {

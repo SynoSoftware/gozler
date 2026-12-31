@@ -928,6 +928,8 @@ pub(crate) mod tests {
             restored: false,
             asks: false,
             editable: false,
+            can_continue: false,
+            removed: false,
             devices: Vec::new(),
             retries: Vec::new(),
         }

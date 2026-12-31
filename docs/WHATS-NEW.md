@@ -13,6 +13,7 @@
 - **Get past "access denied".** **Retry** can run those files again as administrator.
 - **Follow everything on one page.** Press Ctrl+J to see every copy, move and delete, and how fast each drive works.
 - **Put a copy first.** Press Ctrl+J, select the copy, then select **Run first**.
+- **Cancel, and go on later.** A canceled copy, move or delete stays on the page. Select **Continue** and it does the rest. This works until you close Gozler.
 - **Change your mind.** Double-click a copy that hasn't started to edit it.
 
 ### Files in use
