@@ -11,13 +11,11 @@ use super::{Hwnd, place_children};
 use crate::core::file_operations::{Gap, Taskbar};
 use crate::core::layout::{Px, Rect};
 use std::cell::Cell;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Controls::{
     NM_CLICK, NM_RETURN, PBM_GETSTATE, PBM_SETSTATE, PBST_NORMAL, PBST_PAUSED,
 };
 use windows::Win32::UI::Shell::{
     ITaskbarList3, TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED,
-    TaskbarList,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IDC_ARROW, IDC_NO, LoadCursorW, SetCursor, WINDOW_EX_STYLE, WS_TABSTOP,
@@ -199,15 +197,9 @@ pub(crate) struct TaskbarProgress {
 
 impl TaskbarProgress {
     pub(crate) fn new(window: Hwnd) -> TaskbarProgress {
-        // SAFETY: COM is initialized on this thread at start; the instance
-        // is released when it drops.
-        let taskbar: Option<ITaskbarList3> =
-            unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) }.ok();
-        // SAFETY: HrInit is the call the interface needs before any other.
-        let taskbar = taskbar.filter(|taskbar| unsafe { taskbar.HrInit() }.is_ok());
         TaskbarProgress {
             window,
-            taskbar,
+            taskbar: super::instance::taskbar(),
             shown: Cell::new(None),
         }
     }

@@ -1,7 +1,7 @@
 use super::captions::JobProgress;
 use super::file_operations::{Gap, QueueAction};
 use super::glyph::Glyph;
-use super::layout::{COMPACT_GAP, Dip, Dpi, Px, Rect, icon};
+use super::layout::{COMPACT_GAP, Dip, Dpi, PROGRESS_HEIGHT, Px, Rect, icon};
 use gozler_fileops::OperationId;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -215,9 +215,9 @@ impl Layout {
             .then(|| {
                 place(bar, &|x, width| Rect {
                     x,
-                    y: middle.y + Px((middle.height - px(Dip(10))).0 / 2),
+                    y: middle.y + Px((middle.height - px(PROGRESS_HEIGHT)).0 / 2),
                     width,
-                    height: px(Dip(10)),
+                    height: px(PROGRESS_HEIGHT),
                 })
             })
             .flatten();

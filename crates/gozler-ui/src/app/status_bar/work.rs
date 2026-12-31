@@ -74,20 +74,24 @@ impl Work {
             Px(0)
         };
         let text_width = (area.width - cancel_width - progress_width).max(Px(0));
+        let centred = |height: Px| area.y + Px((area.height - height).0 / 2);
         let text = Rect {
             width: text_width,
-            y: area.y + Px((area.height - meter.height()).0 / 2),
+            y: centred(meter.height()),
             height: meter.height(),
             ..area
         };
         let bar = Rect {
             x: text.right() + gap,
+            y: centred(layout.progress.height),
             width: (progress_width - gap).max(Px(0)),
-            ..layout.progress
+            height: layout.progress.height,
         };
         let cancel = Rect {
             x: area.right() - layout.cancel.width,
-            ..layout.cancel
+            y: centred(layout.cancel.height),
+            width: layout.cancel.width,
+            height: layout.cancel.height,
         };
         win::move_children(&[
             (self.text.hwnd(), text),

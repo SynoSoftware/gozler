@@ -502,9 +502,10 @@ impl Transfer<'_> {
             ..Line::default()
         };
         self.show_line(dialog, ControlId::TransferWaits.id(), &line);
-        first
-            .hwnd()
-            .set_enabled(first.is_checked() || front(&others).is_some());
+        if let Some(path) = dialog::item(dialog, PATH) {
+            let enabled = first.is_checked() || front(&others).is_some();
+            dialog::set_enabled(first.hwnd(), enabled, path);
+        }
     }
 
     /// Copy, Move and Save stay disabled while there is nowhere to go or

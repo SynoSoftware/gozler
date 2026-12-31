@@ -495,19 +495,25 @@ fn a_retry_that_ended_shows_only_its_own_bytes() {
 }
 
 /// "1 done" of an old retry beside the files of a later copy says that the
-/// copy did one of them.
+/// copy did one of them, also while that copy runs.
 #[test]
 fn the_result_of_a_retry_goes_when_the_page_opens_again() {
-    let after = [retried(ended(End::Complete, &[]))];
-    let says = |sheet: &Sheet| {
-        let footer = sheet.footer.as_ref().expect("the tab has a footer");
+    let after = || retried(ended(End::Complete, &[]));
+    let later = copy(3, r"E:\b", State::Running(running(1, Some(9))));
+    let says = |page: &mut Page, batch: &mut Batch, operations: &[Operation]| {
+        follow(page, batch, operations);
+        page.change(Change::Turn(Tab::Failures), operations);
+        let footer = follow(page, batch, operations).footer;
+        let footer = footer.expect("the tab has a footer");
         footer.forms.concat().contains("1 done")
     };
-    let (mut page, mut batch, sheet) = opened(&after);
-    assert!(says(&sheet));
-    page.change(Change::Close, &after);
-    page.change(Change::Open(None), &after);
-    assert!(!says(&follow(&mut page, &mut batch, &after)));
+    for operations in [vec![after()], vec![after(), later]] {
+        let (mut page, mut batch, _) = opened(&operations);
+        assert!(says(&mut page, &mut batch, &operations));
+        page.change(Change::Close, &operations);
+        page.change(Change::Open(None), &operations);
+        assert!(!says(&mut page, &mut batch, &operations));
+    }
 }
 
 /// Run first and Move down that the queue refuses do nothing at the press.
@@ -864,6 +870,50 @@ fn a_folder_group_holds_every_file_below_it() {
     assert_eq!(
         labels(&sheet.lists.expect("the tab has lists")),
         expected.map(|(label, count)| (label.to_owned(), count))
+    );
+}
+
+/// The sheet of a long list comes late, so a click back can arrive before it,
+/// and a click on the grouping that is on must not lose the selected files.
+#[test]
+fn the_last_click_on_a_grouping_decides() {
+    let denied = Reason::Failed(5);
+    let listed = [(r"C:\f\X\a", denied), (r"C:\f\Y\b", denied)];
+    let mut operation = copy(1, r"C:\f", ended(End::Complete, &listed));
+    operation.folder = SourcesFolder::Shared(r"C:\f".to_owned());
+    let operations = [operation];
+    let (mut page, mut batch, _) = opened(&operations);
+    page.change(Change::Regroup { by_folder: true }, &operations);
+    page.change(Change::Regroup { by_folder: false }, &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
+    let lists = sheet.lists.expect("the tab has lists");
+    assert!(!lists.by_folder());
+
+    let files = Change::Files {
+        lists,
+        rows: Some(vec![1]),
+    };
+    page.change(files, &operations);
+    page.change(Change::Regroup { by_folder: false }, &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
+    assert_eq!(sheet.marked.as_deref(), Some([1].as_slice()));
+}
+
+/// A file of the operation's own folder has no group, so with only the group
+/// of the other folder a click on that would leave no way back to the file.
+#[test]
+fn all_items_shows_beside_one_folder_that_lacks_a_file() {
+    let denied = Reason::Failed(5);
+    let listed = [(r"C:\f\a", denied), (r"C:\f\X\b", denied)];
+    let mut operation = copy(1, r"C:\f", ended(End::Complete, &listed));
+    operation.folder = SourcesFolder::Shared(r"C:\f".to_owned());
+    let operations = [operation];
+    let (mut page, mut batch, _) = opened(&operations);
+    page.change(Change::Regroup { by_folder: true }, &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
+    assert_eq!(
+        labels(&sheet.lists.expect("the tab has lists")),
+        [("All items".to_owned(), 2), ("X".to_owned(), 1)]
     );
 }
 

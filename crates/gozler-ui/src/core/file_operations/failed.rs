@@ -186,8 +186,8 @@ pub(super) fn causes_text(words: &Words, causes: &[(Cause, u64)]) -> String {
 /// A group in the list at the left.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
-    /// Its group shows only over several others. The one group there is stands
-    /// for it otherwise.
+    /// Its group shows only when no single group holds every file. The one
+    /// that does stands for it otherwise.
     All,
     Operation(OperationId),
     Cause(OperationId, Cause),
@@ -626,7 +626,9 @@ impl Tree {
                 tree.add_causes(files, owner, found, level);
             }
         }
-        if tree.groups.iter().filter(|group| group.level == 0).count() > 1 {
+        // Files that stand in the operation's own folder have no group.
+        let lacks_some = |first: &Group| first.count() < tree.order.len();
+        if tree.groups.first().is_some_and(lacks_some) {
             tree.groups.insert(
                 0,
                 Group {
@@ -729,7 +731,7 @@ impl Tree {
                 tip: if owner.from.is_empty() {
                     below
                 } else {
-                    joined(&owner.from, &below)
+                    join(&owner.from, &below)
                 },
                 label,
                 glyph: Glyph::Folder,
@@ -1171,7 +1173,7 @@ impl Lists {
             .chain(tries.says(words))
             .collect();
         let form = |parts: &[&[String]]| {
-            joined_parts(words.strings, parts.iter().copied().flatten().cloned())
+            (words.strings).join_parts(parts.iter().copied().flatten().cloned())
         };
         let shown = shown.as_slice();
         let mut forms = vec![form(&[shown, &sizes, &says]), form(&[shown, &says])];

@@ -1,4 +1,4 @@
-use super::{Narrow, ValuePart, failure_text, joined, too_many};
+use super::{Narrow, ValuePart, failure_text, too_many};
 use crate::core::fetch::List;
 use crate::core::file_operations::{self, Bar};
 use crate::core::fixer::{
@@ -184,11 +184,10 @@ impl StatusCaptions {
         let search = model.mode() == Mode::Search;
         StatusCaptions {
             view: if search {
-                joined(
-                    model.strings(),
+                model.strings().join_parts([
                     results_status(model, numbers),
                     selection_status(model, numbers),
-                )
+                ])
             } else {
                 // The active panel's own line, directly above, has its counts.
                 let side = model.panels().active();
@@ -343,7 +342,7 @@ pub(super) fn status_widest(strings: &Strings, numbers: &dyn Numbers) -> StatusW
             .flat_map(|results| {
                 selected
                     .iter()
-                    .map(|selection| joined(strings, results.clone(), selection.clone()))
+                    .map(|selection| strings.join_parts([results.clone(), selection.clone()]))
             })
             .collect(),
         running: std::iter::once(strings.count("status.exporting", WIDEST_TOTAL, numbers, &[]))
@@ -480,9 +479,18 @@ pub(crate) fn export_status(model: &Model, numbers: &dyn Numbers) -> String {
     match model.export() {
         Export::Idle => String::new(),
         Export::Running { rows, .. } => strings.count("status.exporting", *rows, numbers, &[]),
-        Export::Done { path, rows } => {
+        Export::Done {
+            path,
+            rows,
+            incomplete,
+        } => {
+            let key = if *incomplete {
+                "status.exported_incomplete"
+            } else {
+                "status.exported"
+            };
             let path = path.to_string_lossy();
-            strings.count("status.exported", *rows, numbers, &[text::name_of(&path)])
+            strings.count(key, *rows, numbers, &[text::name_of(&path)])
         }
     }
 }
@@ -498,13 +506,10 @@ fn operation_status(model: &Model, numbers: &dyn Numbers) -> (String, JobProgres
     if operation.is_transfer() && !operation.reports_lookup() {
         return (String::new(), JobProgress::None);
     }
-    let (mut text, bar) =
-        file_operations::status_line(model.strings(), numbers, operation, model.operation_speed());
-    let backlog = model.operation_backlog();
-    if !backlog.is_empty() {
-        text.push_str(model.strings().text("file_operations.separator"));
-        text.push_str(backlog);
-    }
+    let strings = model.strings();
+    let (line, bar) =
+        file_operations::status_line(strings, numbers, operation, model.operation_speed());
+    let text = strings.join_parts([line, model.operation_backlog().to_owned()]);
     let progress = match bar {
         None => JobProgress::None,
         Some(Bar::Moving) => JobProgress::Unmeasured,
@@ -637,10 +642,7 @@ fn indexing_progress(
     numbers: &dyn Numbers,
     volume: &gozler_core::proto::VolumeStatus,
 ) -> Option<IndexingCaption> {
-    if !matches!(
-        volume.phase,
-        VolumePhase::Bootstrapping | VolumePhase::Rescanning
-    ) {
+    if !volume.phase.is_indexing() {
         return None;
     }
     let prefix = volume.mounted().display_prefix();
@@ -723,11 +725,17 @@ fn service_status(model: &Model) -> Option<String> {
         return Some(strings.format("status.skipped", &[&skipped.join(", ")]));
     }
     let coverage = model.coverage(list);
-    let unavailable = coverage.volumes().find_map(|volume| match volume.phase {
-        VolumePhase::Offline => Some((volume, "status.volume_offline")),
-        VolumePhase::Failed { .. } => Some((volume, "status.volume_failed")),
-        _ => None,
-    });
+    // Until the scope is known, the coverage holds volumes that the search
+    // may not read, so no text names one.
+    let scope_known = model.scope_known(list);
+    let unavailable = coverage
+        .volumes()
+        .filter(|_| scope_known)
+        .find_map(|volume| match volume.phase {
+            VolumePhase::Offline => Some((volume, "status.volume_offline")),
+            VolumePhase::Failed { .. } => Some((volume, "status.volume_failed")),
+            _ => None,
+        });
     if let Some((volume, key)) = unavailable {
         return Some(strings.format(key, &[volume.mounted().display_prefix()]));
     }
@@ -748,8 +756,8 @@ fn service_status(model: &Model) -> Option<String> {
         return Some(strings.text("status.writes_partial").to_owned());
     }
     coverage
-        .sizes_or_dates_unknown()
-        .filter(|volume| volume.phase.is_complete())
+        .partly_read()
+        .filter(|volume| scope_known && volume.phase.is_complete())
         .map(|volume| strings.format("status.metadata", &[volume.mounted().display_prefix()]))
 }
 
@@ -766,7 +774,7 @@ fn panel_index_status(model: &Model) -> Option<String> {
     let key = match volume.phase {
         VolumePhase::Offline => "panel.offline",
         VolumePhase::Failed { .. } => "panel.index_failed",
-        VolumePhase::Live | VolumePhase::Snapshot if volume.metadata_pending => "panel.indexing",
+        VolumePhase::Live | VolumePhase::Snapshot if volume.metadata_pending => "status.metadata",
         // The middle group shows a volume that is being indexed.
         _ => return None,
     };

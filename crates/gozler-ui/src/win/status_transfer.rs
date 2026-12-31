@@ -1,6 +1,6 @@
 use super::controls::{GlyphLabel, Label, ProgressBar};
 use super::file_operations::{GapBar, LinkLabel};
-use super::gdi::{Font, TextMeter, icons_shown, severity_color, system_color};
+use super::gdi::{Font, TextMeter, icons_shown, severity_color};
 use super::toolbar::{Tool, Toolbar};
 use super::{Hwnd, move_children};
 use crate::core::captions::JobProgress;
@@ -14,26 +14,13 @@ use gozler_fileops::OperationId;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    WM_NCDESTROY, WM_NCHITTEST, WM_SETTINGCHANGE, WM_THEMECHANGED,
-};
+use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_NCHITTEST};
 
 /// The widest percent, whose width the percent column starts with.
 const WIDEST_PERCENT: &str = "100%";
-
-/// The native assignments already made, so polling does not redraw them.
-#[derive(Clone, Copy)]
-struct Applied {
-    layout: Layout,
-    dpi: Dpi,
-    icons: bool,
-    color: u32,
-    glyph: Option<Glyph>,
-}
 
 /// The columns that hold their width: the activity, the percent, the time
 /// left, the byte rate and the file rate.
@@ -41,10 +28,10 @@ const HELD: usize = 5;
 
 struct State {
     id: Cell<Option<OperationId>>,
-    /// Where the entry stands while it shows, which outlives `applied`, so
-    /// the entry still takes clicks after a theme change.
+    /// Where the entry stands while it shows.
     entry: Cell<Option<Rect>>,
-    applied: Cell<Option<Applied>>,
+    /// What the bar shows, with `paused`, because Windows does not tell
+    /// whether a bar without a total moves.
     progress: Cell<Option<JobProgress>>,
     paused: Cell<bool>,
     held: Cell<[Held; HELD]>,
@@ -88,7 +75,6 @@ impl Transfer {
         let state = Box::into_raw(Box::new(State {
             id: Cell::new(None),
             entry: Cell::new(None),
-            applied: Cell::new(None),
             progress: Cell::new(None),
             paused: Cell::new(false),
             held: Cell::new([Held::default(); HELD]),
@@ -248,26 +234,14 @@ impl Transfer {
         let Some((layout, dpi)) = self.measured(caption, middle) else {
             return self.hide();
         };
-        let applied = Applied {
-            layout,
-            dpi,
-            icons: icons_shown(),
-            color: system_color(COLOR_WINDOWTEXT).0,
-            glyph: caption.glyph.filter(|_| layout.icon.is_some()),
-        };
-        let mut previous = None;
+        let glyph = caption.glyph.filter(|_| layout.icon.is_some());
         let mut previous_progress = None;
         let mut previous_paused = false;
         with_state(self.activity.hwnd(), |state| {
-            previous = state.applied.replace(Some(applied));
             previous_progress = state.progress.replace(Some(caption.progress));
             previous_paused = state.paused.replace(caption.paused);
             state.id.set(Some(caption.id));
             state.entry.set(Some(layout.entry));
-        });
-        let geometry_changed = previous.is_none_or(|old| old.layout != layout);
-        let appearance_changed = previous.is_none_or(|old| {
-            old.dpi != dpi || old.icons != applied.icons || old.color != applied.color
         });
         if let Ok(font) = Font::of(self.activity.hwnd()) {
             let meter = TextMeter::new(&font);
@@ -280,32 +254,28 @@ impl Transfer {
             (self.byte_rate.hwnd(), caption.byte_rate.as_str()),
             (self.file_rate.hwnd(), caption.file_rate.as_str()),
         ] {
-            set_text(control, text);
+            control.set_text(text);
         }
-        if let Some(glyph) = applied.glyph
-            && (appearance_changed || previous.is_none_or(|old| old.glyph != applied.glyph))
-        {
+        if let Some(glyph) = glyph {
             self.icon.show_glyph(glyph, icon::TEXT_HEIGHT.to_px(dpi));
         }
-        if geometry_changed {
-            let mut children = vec![(self.activity.hwnd(), layout.activity)];
-            let optional = [
-                (self.icon.hwnd(), layout.icon),
-                (self.progress.hwnd(), layout.progress),
-                (self.percent.hwnd(), layout.percent),
-                (self.left.hwnd(), layout.left),
-                (self.byte_rate.hwnd(), layout.byte_rate),
-                (self.file_rate.hwnd(), layout.file_rate),
-            ];
-            children.extend(
-                optional
-                    .into_iter()
-                    .filter_map(|(control, rect)| rect.map(|rect| (control, rect))),
-            );
-            move_children(&children);
-        }
+        let mut children = vec![(self.activity.hwnd(), layout.activity)];
+        let optional = [
+            (self.icon.hwnd(), layout.icon),
+            (self.progress.hwnd(), layout.progress),
+            (self.percent.hwnd(), layout.percent),
+            (self.left.hwnd(), layout.left),
+            (self.byte_rate.hwnd(), layout.byte_rate),
+            (self.file_rate.hwnd(), layout.file_rate),
+        ];
+        children.extend(
+            optional
+                .into_iter()
+                .filter_map(|(control, rect)| rect.map(|rect| (control, rect))),
+        );
+        move_children(&children);
         self.activity.hwnd().set_visible(true);
-        self.icon.hwnd().set_visible(applied.glyph.is_some());
+        self.icon.hwnd().set_visible(glyph.is_some());
         self.progress.hwnd().set_visible(layout.progress.is_some());
         self.percent.hwnd().set_visible(layout.percent.is_some());
         self.left.hwnd().set_visible(layout.left.is_some());
@@ -318,7 +288,9 @@ impl Transfer {
         if previous_progress != Some(caption.progress) || previous_paused != caption.paused {
             match caption.progress {
                 JobProgress::None => self.progress.set_moving(false),
-                JobProgress::Unmeasured => self.progress.set_moving(!caption.paused),
+                // Not the fill of the transfer before it.
+                JobProgress::Unmeasured if caption.paused => self.progress.set_measured(0, 1),
+                JobProgress::Unmeasured => self.progress.set_moving(true),
                 JobProgress::Measured { done, total } => self.progress.set_measured(done, total),
             }
         }
@@ -472,12 +444,6 @@ impl WarningEntry {
     }
 }
 
-fn set_text(control: Hwnd, text: &str) {
-    if control.text() != text {
-        control.set_text(text);
-    }
-}
-
 fn with_state(hwnd: Hwnd, apply: impl FnOnce(&State)) {
     let mut data = 0;
     // SAFETY: this subclass owns its State until destruction, and `apply`
@@ -489,8 +455,7 @@ fn with_state(hwnd: Hwnd, apply: impl FnOnce(&State)) {
     }
 }
 
-/// The subclass of the activity, which holds the entry's state and forgets what
-/// it applied when the theme or the system settings change.
+/// The subclass of the activity, which holds the entry's state.
 unsafe extern "system" fn state_procedure(
     hwnd: HWND,
     msg: u32,
@@ -499,11 +464,6 @@ unsafe extern "system" fn state_procedure(
     _id: usize,
     data: usize,
 ) -> LRESULT {
-    if msg == WM_THEMECHANGED || msg == WM_SETTINGCHANGE {
-        // SAFETY: the state belongs to this live label's subclass.
-        let state = unsafe { &*(data as *const State) };
-        state.applied.set(None);
-    }
     if msg == WM_NCDESTROY {
         // SAFETY: this is the subclass's last message; the state was
         // allocated once when the subclass was installed.

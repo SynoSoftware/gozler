@@ -377,10 +377,13 @@ impl StatusBar {
         let indexing_minimum = activity.first().map_or(Px(0), |caption| {
             meter.plain_width(&caption.compact) + padding
         });
-        let mut indexing = self.indexing.borrow_mut();
+        // Out of the cell until it is replaced below, because the calls here
+        // send messages (DESIGN.md: window rule 1).
+        let mut indexing = self.indexing.take();
         indexing.truncate(activity.len());
         while indexing.len() < activity.len() {
             let Ok(control) = Indexing::create(self.bar.hwnd()) else {
+                self.indexing.replace(indexing);
                 return (None, false);
             };
             indexing.push(control);
@@ -529,6 +532,7 @@ impl StatusBar {
             .collect::<Vec<_>>()
             .join(" ");
         self.part_tips.set_area(ACTIVITY_TEXT, &text);
+        self.indexing.replace(indexing);
         (transfer_rect, lost)
     }
 

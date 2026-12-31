@@ -352,6 +352,11 @@ pub(super) fn is_live(operation: &Operation) -> bool {
     )
 }
 
+/// Whether the queue still has work with its retries.
+fn is_retrying(operation: &Operation) -> bool {
+    !operation.retries.is_empty() && is_live(operation)
+}
+
 fn has_started(operation: &Operation) -> bool {
     matches!(retries::state(operation), State::Running(_))
 }
@@ -846,8 +851,10 @@ impl Page {
                 }
             }
             Change::Regroup { by_folder } => {
-                self.mark(None);
-                self.choice.regroup(by_folder);
+                if self.choice.by_folder != by_folder {
+                    self.mark(None);
+                    self.choice.regroup(by_folder);
+                }
             }
             Change::Files { lists, rows } => {
                 let Some(shown) = &self.lists else {
@@ -925,15 +932,19 @@ impl Page {
         self.early = (listed.iter())
             .flat_map(|one| std::iter::once(one.id).chain(one.retries.iter().map(|retry| retry.id)))
             .collect();
+        // The result of retries that ended would read as that of a later copy.
+        // Those of one press count together, so it stays while one still works.
+        if !listed.iter().any(is_retrying) {
+            self.tried.clear();
+            self.footer = None;
+        }
         let live = (listed.iter()).filter(|operation| is_live(operation));
         if let Some(newest) = live.max_by_key(|one| (Some(Tab::of(one)) == list, one.id)) {
             self.tab = Tab::of(newest);
             return;
         }
-        // The progress of work that ended before is over, and so is the result
-        // of its retries, which would read as that of a later copy.
+        // The progress of work that ended before is over.
         (self.latest, self.stood, self.finished) = (None, None, false);
-        self.tried.clear();
         let is_interrupted = |one: &Operation| matches!(retries::state(one), State::Interrupted);
         self.tab = if failed::sources(listed).any(|(one, _)| !is_interrupted(one)) {
             self.show_files(listed, |_| true);
@@ -1460,7 +1471,7 @@ impl Page {
         let newest = listed.iter().filter(left).max_by_key(|one| one.id)?;
         let all =
             (listed.iter().filter(left)).filter_map(|one| Some((one, self.tallies.get(&one.id)?)));
-        Some((newest, joined_parts(words.strings, left_alone(words, all))))
+        Some((newest, words.strings.join_parts(left_alone(words, all))))
     }
 
     fn follow(&mut self, now: &Now) {
@@ -1497,8 +1508,7 @@ impl Page {
     /// Keeps what the retries come to. Those of one press on several
     /// operations count together, and the next press starts anew.
     fn follow_retries(&mut self, now: &Now) {
-        let under_way = |one: &Operation| !one.retries.is_empty() && is_live(one);
-        let retrying = now.listed.iter().any(under_way);
+        let retrying = now.listed.iter().any(is_retrying);
         if retrying && !self.retrying && !self.tried.is_empty() {
             self.tried.clear();
             self.footer = None;
@@ -1563,7 +1573,7 @@ impl Page {
             parts.extend(count("operations_page.paused", &on_hold));
             parts.extend(count("operations_page.interrupted", &interrupted));
             return Head {
-                outcome: joined_parts(words.strings, parts),
+                outcome: words.strings.join_parts(parts),
                 ..Head::default()
             };
         }
@@ -1572,7 +1582,7 @@ impl Page {
             (Some(head), None) => head,
             (Some(head), Some(interrupted)) => Head {
                 warns: true,
-                rest: joined_parts(words.strings, [head.rest, interrupted]),
+                rest: words.strings.join_parts([head.rest, interrupted]),
                 ..head
             },
             (None, interrupted) => Head {
@@ -1766,7 +1776,7 @@ impl Page {
         let [name, target] = self.headline(words, operation);
         let [speed, left] = pace(words, operation, now);
         let row = Line {
-            tip: joined_parts(strings, [name.clone(), target.clone()]),
+            tip: strings.join_parts([name.clone(), target.clone()]),
             target,
             speed,
             time: match left.is_empty() {
@@ -1909,7 +1919,7 @@ impl Page {
         };
         let to = target.map(|path| strings.format("operations_page.to_folder", &[&path]));
         let to = to.unwrap_or_default();
-        let state = |key: &str| joined_parts(strings, [words.text(key), name(words, request)]);
+        let state = |key: &str| strings.join_parts([words.text(key), name(words, request)]);
         let subject = match retries::shown(operation) {
             Some(retry) => retries::subject(words, retry),
             None => subject(words, request),
@@ -1918,7 +1928,7 @@ impl Page {
         if matches!(retries::state(operation), State::Ended(_))
             && let Some(tried) = self.tried.get(&operation.id)
         {
-            let says = joined_parts(strings, [name(words, request), tried.text(words)]);
+            let says = strings.join_parts([name(words, request), tried.text(words)]);
             return [says, String::new()];
         }
         let does = match retries::state(operation) {
@@ -1928,15 +1938,13 @@ impl Page {
                 None if running.phase == gozler_fileops::RunningPhase::Comparing => {
                     words.text("sync.comparing")
                 }
-                None => match (retries::shown(operation).map(|retry| retry.how), request) {
-                    (Some(Retry::Again), _) => what("operations_page.now_retrying"),
-                    (Some(_), _) => strings.format(
+                None => match retries::shown(operation).map(|retry| retry.how) {
+                    Some(Retry::Again) => what("operations_page.now_retrying"),
+                    Some(_) => strings.format(
                         "file_operations.running_label",
                         &[strings.text(doing_key(operation, running)), &subject],
                     ),
-                    (None, Request::Copy { .. }) => what("operations_page.now_copying"),
-                    (None, Request::Move { .. }) => what("operations_page.now_moving"),
-                    (None, _) => doing_line(strings, numbers, request),
+                    None => doing_line(strings, numbers, request),
                 },
             },
             State::Ended(outcome) => match (&outcome.end, request) {
@@ -2081,7 +2089,7 @@ impl Page {
                             Some(share) => {
                                 strings.format("file_operations.running_label", &[doing, &share])
                             }
-                            None => joined_parts(strings, [doing.to_owned(), done()]),
+                            None => strings.join_parts([doing.to_owned(), done()]),
                         }
                     }
                 }
@@ -2110,7 +2118,7 @@ impl Page {
                     .then(|| words.count("operations_page.failed", self.failed(operation), &[]));
                 let known = (self.tallies.get(&operation.id)).map(|known| (operation, known));
                 let says = [tried.text(words)].into_iter().chain(failed);
-                return joined_parts(strings, says.chain(left_alone(words, known)));
+                return strings.join_parts(says.chain(left_alone(words, known)));
             }
             State::Ended(outcome) => {
                 let cancelled = (outcome.end == End::Cancelled)
@@ -2123,13 +2131,13 @@ impl Page {
                 return if says.is_empty() {
                     words.text("file_operations.completed")
                 } else {
-                    joined_parts(strings, says)
+                    strings.join_parts(says)
                 };
             }
         };
         let failed = self.failed(operation);
         let failed = (failed > 0).then(|| words.count("operations_page.failed", failed, &[]));
-        joined_parts(strings, [state].into_iter().chain(failed))
+        strings.join_parts([state].into_iter().chain(failed))
     }
 
     fn facts(&self, words: &Words, now: &Now) -> Facts {
@@ -2960,9 +2968,9 @@ impl Sheet {
     }
 }
 
-/// Those of `operations` that stand before all that wait. A waiting transfer
-/// can go before one that runs among them. One that runs after them lost its
-/// drive, and the queue lets nothing go before it.
+/// Those of `operations` that stand before the first that waits. A waiting
+/// transfer can go before one that runs among them. One that lost its drive
+/// shows as running too, at its place among those that wait.
 fn in_turn(operations: &[Operation]) -> &[Operation] {
     let waits = |one: &Operation| matches!(one.state, State::Waiting { .. });
     let end = operations.iter().position(waits);

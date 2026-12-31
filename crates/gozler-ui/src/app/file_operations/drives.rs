@@ -301,7 +301,8 @@ impl DriveCards {
             }
             self.tips.place_area(area, row.place(at));
             let at_once = self.queue.at_once(&card.in_queue);
-            self.show_tip(area, &card.tip(words.strings, words.numbers, at_once));
+            let tip = card.tip(words.strings, words.numbers, at_once);
+            self.tips.set_area(area, &tip);
         }
 
         let last = row.place(shown.len());
@@ -324,7 +325,7 @@ impl DriveCards {
             place(ground, rect, !rest.is_empty());
         }
         self.tips.place_area(MORE, last);
-        self.show_tip(MORE, &tip);
+        self.tips.set_area(MORE, &tip);
         win::place_children(&moves, &shows);
     }
 
@@ -353,10 +354,6 @@ impl DriveCards {
         } else if card.state == State::Silent {
             (slot.arrow).show_colored(Glyph::Warning, side, drive_color(card.state));
         }
-    }
-
-    fn show_tip(&self, area: usize, tip: &str) {
-        self.tips.set_area(area, &tip.replace('\n', "\r\n"));
     }
 
     /// Lets go of the arrows, after the colours or the DPI changed;

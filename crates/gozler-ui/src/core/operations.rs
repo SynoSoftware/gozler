@@ -214,15 +214,15 @@ impl Operations {
         let active = self.counts.running.saturating_sub(u64::from(
             matches!(operation, StatusOperation::Running { running, .. } if running.is_active()),
         ));
-        [
+        let counts = [
             ("file_operations.queued", queued),
             ("file_operations.active", active),
-        ]
-        .into_iter()
-        .filter(|(_, count)| *count > 0)
-        .map(|(key, count)| strings.count(key, count, numbers, &[]))
-        .collect::<Vec<_>>()
-        .join(strings.text("file_operations.separator"))
+        ];
+        strings.join_parts(
+            (counts.into_iter())
+                .filter(|(_, count)| *count > 0)
+                .map(|(key, count)| strings.count(key, count, numbers, &[])),
+        )
     }
 
     pub(super) fn speed(&self, id: OperationId) -> Option<Speed> {
@@ -374,13 +374,6 @@ impl Operations {
     pub(super) fn reported(&mut self, id: OperationId) -> Option<QueueStep> {
         let shown = self.reports.remove(&id).is_some();
         self.reports_changed |= shown;
-        if self
-            .transfer
-            .as_ref()
-            .is_some_and(|status| status.id() == id)
-        {
-            self.transfer = self.transfer_status(&[]);
-        }
         shown.then_some(QueueStep::Remove(id))
     }
 
@@ -509,7 +502,7 @@ impl Operations {
             if let Some(says) = retried {
                 caption.activity = says;
             }
-            let others = (listed.iter())
+            let others = (file_operations::retries::split(&listed).iter())
                 .filter(|one| {
                     one.id != operation.id()
                         && file_operations::is_transfer(&one.request)
@@ -1194,8 +1187,32 @@ mod tests {
         ));
     }
 
+    /// An operation whose files are tried again is ended itself, so a count
+    /// by its own state leaves its retry out.
+    #[test]
+    fn the_status_bar_counts_a_retry_beside_a_copy() {
+        let mut operations = Operations::default();
+        let mut retried = op(1, copy(), ended(End::Complete, 2, true));
+        retried.retries = vec![gozler_fileops::Retrying {
+            id: id(2),
+            how: gozler_fileops::Retry::Again,
+            files: [Listed::new(PathBuf::from(r"C:\f\a"), Reason::Failed(5))].into(),
+            state: running(),
+            retried: None,
+            as_administrator: false,
+        }];
+        let snapshot = [op(3, copy(), measured(10, 100, false, false)), retried];
+        operations.accept(&snapshot);
+        let work = file_operations::retries::split(&snapshot);
+        operations.record(&work, Instant::now());
+        let caption = bar(&mut operations, &snapshot).0.unwrap();
+        assert_eq!(caption.id, id(3));
+        assert!(caption.activity.ends_with("and 1 more"));
+    }
+
     /// Nothing moves until the share answers, which the taskbar button must
-    /// say also for a delete, whose total is not known.
+    /// say also for a delete, whose total is not known. A copy that is paused
+    /// before its total is known looks ended without the color.
     #[test]
     fn work_that_waits_for_a_silent_drive_turns_the_taskbar_button_yellow() {
         use file_operations::Taskbar;
@@ -1212,6 +1229,14 @@ mod tests {
         assert!(matches!(
             file_operations::taskbar(&both),
             Taskbar::Measured(_)
+        ));
+        let State::Running(mut paused) = running() else {
+            unreachable!("running returns running work");
+        };
+        paused.paused = true;
+        assert!(matches!(
+            file_operations::taskbar(&[op(3, copy(), State::Running(paused))]),
+            Taskbar::Paused(_)
         ));
     }
 

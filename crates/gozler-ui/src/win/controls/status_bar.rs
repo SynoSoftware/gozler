@@ -359,7 +359,16 @@ unsafe extern "system" fn status_bar_procedure(
                 paint_buffered(bar.0, |dc| bar.paint(dc, colours));
                 return LRESULT(0);
             }
-            WM_ERASEBKGND => return LRESULT(1),
+            WM_ERASEBKGND => {
+                let dc = HDC(wparam.0 as *mut _);
+                // A toolbar's DC, as below; WM_PAINT draws the bar's own.
+                // SAFETY: the message's DC, which a stale handle only makes
+                // fail.
+                if unsafe { WindowFromDC(dc) } != hwnd {
+                    bar.paint(dc, colours);
+                }
+                return LRESULT(1);
+            }
             // A control in a part asks for the ground behind it.
             WM_PRINTCLIENT => {
                 bar.paint(HDC(wparam.0 as *mut _), colours);

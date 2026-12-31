@@ -1,5 +1,5 @@
 use crate::core::captions::{IndexingCaption, JobProgress};
-use crate::core::layout::{Px, Rect};
+use crate::core::layout::{Px, Rect, Size};
 use crate::win::controls::{Label, ProgressBar};
 use crate::win::gdi::{Font, TextMeter};
 use crate::win::{self, Hwnd};
@@ -45,7 +45,7 @@ impl Indexing {
         &self,
         caption: &IndexingCaption,
         area: Rect,
-        bar: Rect,
+        bar: Size,
         meter: &TextMeter,
         gap: Px,
         compact: bool,
@@ -71,16 +71,18 @@ impl Indexing {
             meter.plain_width(&caption.label)
         };
         let value_width = (available - label_width).max(Px(0));
+        let centred = |height: Px| area.y + Px((area.height - height).0 / 2);
         let label = Rect {
-            y: area.y + Px((area.height - meter.height()).0 / 2),
+            y: centred(meter.height()),
             height: meter.height(),
             width: label_width,
             ..area
         };
         let bar = Rect {
             x: label.right() + gap,
+            y: centred(bar.height),
             width: bar_width,
-            ..bar
+            height: bar.height,
         };
         let value = Rect {
             x: bar.right() + gap,

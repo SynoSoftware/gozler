@@ -183,6 +183,8 @@ impl Cost {
         let text = self.with_staying(words, parts, moves);
         if gone.newer.least > 0 {
             Line::signed(Sign::Warning, text, words.text("cost.newer_tip"))
+        } else if gone.newer.exact().is_none() {
+            Line::signed(Sign::Info, text, words.text("cost.newer_unknown_tip"))
         } else {
             Line::plain(text)
         }
@@ -391,6 +393,11 @@ mod tests {
         let lost = line(cost(Policy::UpdateChanged, both, exactly(GB)), false);
         assert_eq!(lost.text, "6 newer files, 82 older files");
         assert_eq!(lost.sign, Some(Sign::Warning));
+        // The line itself names no newer file that may go.
+        let cut = classes(between(1, None), between(0, None));
+        let may_lose = line(cost(Policy::UpdateChanged, cut, exactly(GB)), false);
+        assert_eq!(may_lose.text, "Over 1 older file");
+        assert_eq!(may_lose.sign, Some(Sign::Info));
 
         let older = classes(exactly(82), exactly(0));
         let kept = Cost {

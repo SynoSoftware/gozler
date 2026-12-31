@@ -27,7 +27,7 @@ use super::captions::{BoxButton, Guard, Question, QuestionBody};
 use super::commands::{Mark, MenuNode};
 use super::glyph::Glyph;
 use super::header_sort::HeaderSort;
-use super::panel::same_folder;
+use super::panel::{join, same_folder};
 use super::text::{Numbers, Strings, bytes, name_of, without_access_key};
 use super::unlock::{ACCESS_DENIED, Words};
 use gozler_fileops::names::fold;
@@ -537,20 +537,11 @@ pub(crate) fn text_of(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// `name` in the folder `folder`.
-fn joined(folder: &str, name: &str) -> String {
-    if folder.ends_with('\\') {
-        format!("{folder}{name}")
-    } else {
-        format!("{folder}\\{name}")
-    }
-}
-
 /// The whole path that an operation writes to: the destination folder of a
 /// copy, a move and a synchronization, and the new path of a rename.
 fn target_of(request: &Request) -> Option<String> {
     if let Some((path, name)) = renamed(request) {
-        return Some(joined(parent_of(&path), &name));
+        return Some(join(parent_of(&path), &name));
     }
     match request {
         Request::Copy { destination, .. } | Request::Move { destination, .. } => {
@@ -717,11 +708,9 @@ pub(crate) fn taskbar(operations: &[Operation]) -> Taskbar {
     if measured.is_empty() {
         return if running.iter().any(|r| r.is_active()) {
             Taskbar::Moving
-        } else if running.iter().any(|r| r.waiting_for.is_some()) {
+        } else {
             // The whole button, because no share is known.
             Taskbar::Paused(Measure { done: 1, total: 1 })
-        } else {
-            Taskbar::None
         };
     }
     // In thousandths of each operation, so a small copy beside a large
@@ -1017,15 +1006,6 @@ fn items_per_second(strings: &Strings, numbers: &dyn Numbers, speed: Speed) -> S
     )
 }
 
-/// `parts` joined with the separator " · ".
-fn joined_parts(strings: &Strings, parts: impl IntoIterator<Item = String>) -> String {
-    parts
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(strings.text("file_operations.separator"))
-}
-
 /// The items a running operation without a total has done: "6,240
 /// deleted", "6,240 copied"; nothing for a rename or a new folder, which is
 /// one step, nor for a batch rename, which prepare always gives a total.
@@ -1272,13 +1252,10 @@ pub(crate) fn status_line(
             (completion_line(strings, numbers, completion), None)
         }
         StatusOperation::Pending { request, phase, .. } => {
-            let text = joined_parts(
-                strings,
-                [
-                    doing_line(strings, numbers, request),
-                    strings.text(phase.text()).to_owned(),
-                ],
-            );
+            let text = strings.join_parts([
+                doing_line(strings, numbers, request),
+                strings.text(phase.text()).to_owned(),
+            ]);
             (text, (*phase != Pending::Review).then_some(Bar::Moving))
         }
         StatusOperation::Running {
@@ -1311,8 +1288,7 @@ fn running_line(
     let rate = speed
         .filter(|_| running.is_active() && matches!(request, Request::Delete { .. }))
         .map(|speed| items_per_second(strings, numbers, speed));
-    let text = joined_parts(
-        strings,
+    let text = strings.join_parts(
         [
             if running.is_active() {
                 doing_line(strings, numbers, request)
@@ -1365,41 +1341,32 @@ pub(crate) fn status_widest(strings: &Strings, numbers: &dyn Numbers, total: u64
     lines.collect()
 }
 
-/// What a running operation does: "Copying Projects to D:\Backup",
-/// "Deleting 12 items".
+/// What a running operation does: "Copying Projects", "Deleting 12 items".
 fn doing_line(strings: &Strings, numbers: &dyn Numbers, request: &Request) -> String {
     let what = |sources: &[PathBuf]| {
         let one = sources.first().map(PathBuf::as_path);
         page::entries(strings, numbers, sources.len(), one)
     };
-    if let Some((path, name)) = renamed(request) {
-        return strings.format("file_operations.status_renaming", &[name_of(&path), &name]);
-    }
     match request {
-        Request::Copy {
-            sources,
-            destination,
-            ..
-        } => strings.format(
-            "file_operations.status_copying",
-            &[&what(sources), &text_of(&destination.path())],
-        ),
-        Request::Move {
-            sources,
-            destination,
-            ..
-        } => strings.format(
-            "file_operations.status_moving",
-            &[&what(sources), &text_of(&destination.path())],
-        ),
+        Request::Copy { sources, .. } => {
+            strings.format("operations_page.now_copying", &[&what(sources)])
+        }
+        Request::Move { sources, .. } => {
+            strings.format("operations_page.now_moving", &[&what(sources)])
+        }
         Request::Delete { sources } => {
             strings.format("file_operations.status_deleting", &[&what(sources)])
         }
-        Request::Rename { entries, .. } => {
-            let one = entries.first().map(|entry| entry.path.as_path());
-            let what = page::entries(strings, numbers, entries.len(), one);
-            strings.format("file_operations.status_renaming_items", &[&what])
-        }
+        Request::Rename { entries, .. } => match renamed(request) {
+            Some((path, name)) => {
+                strings.format("file_operations.status_renaming", &[name_of(&path), &name])
+            }
+            None => {
+                let one = entries.first().map(|entry| entry.path.as_path());
+                let what = page::entries(strings, numbers, entries.len(), one);
+                strings.format("file_operations.status_renaming_items", &[&what])
+            }
+        },
         Request::NewFolder { path } => {
             strings.format("file_operations.status_creating", &[&text_of(path)])
         }
@@ -1424,7 +1391,7 @@ fn completion_line(strings: &Strings, numbers: &dyn Numbers, completion: &Comple
         End::Cancelled => true,
         End::DiskFull(_) | End::Refused(_) => {
             let line = strings.text("file_operations.could_not_finish").to_owned();
-            return joined_parts(strings, std::iter::once(line).chain(lookup));
+            return strings.join_parts(std::iter::once(line).chain(lookup));
         }
     };
     let failed = completion.failed;
@@ -1480,7 +1447,7 @@ fn completion_line(strings: &Strings, numbers: &dyn Numbers, completion: &Comple
     };
     let failed =
         (failed > 0).then(|| strings.count("file_operations.ended_failed", failed, numbers, &[]));
-    joined_parts(strings, std::iter::once(line).chain(failed).chain(lookup))
+    strings.join_parts(std::iter::once(line).chain(failed).chain(lookup))
 }
 
 /// The Delete question (DESIGN.md: File operations): the one entry's name, or

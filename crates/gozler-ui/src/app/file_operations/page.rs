@@ -233,8 +233,13 @@ impl ProgressRow {
                 // The yellow piece covers a bar without a total, so nothing
                 // moves under it.
                 let runs = !line.paused && line.gap.is_none();
-                if self.moving.replace(runs) != runs {
-                    self.bar.set_moving(runs);
+                let ran = self.moving.replace(runs);
+                if !runs {
+                    // Without a total, a bar that stands still shows none of
+                    // the operation before it.
+                    self.bar.set_measured(0, 1);
+                } else if !ran {
+                    self.bar.set_moving(true);
                 }
             }
             None => {}
@@ -1412,8 +1417,7 @@ impl Page {
         if let Some(footer) = &sheet.footer {
             let old = before.and_then(|before| before.footer.as_ref());
             if old.is_none_or(|old| old.tip != footer.tip) {
-                c.tips
-                    .set(c.footer.hwnd(), &footer.tip.replace('\n', "\r\n"));
+                c.tips.set(c.footer.hwnd(), &footer.tip);
             }
         }
         let tries = tries(sheet);
@@ -1449,9 +1453,8 @@ impl Page {
     /// behind it.
     fn set_tip(&self, at: usize, button: Button, tip: &str) {
         let c = self.controls();
-        let tip = tip.replace('\n', "\r\n");
-        c.tips.set(button.hwnd(), &tip);
-        c.offs.set_area(at, &tip);
+        c.tips.set(button.hwnd(), tip);
+        c.offs.set_area(at, tip);
     }
 
     /// Shows the groups and the files of `sheet`. With `chosen` the person
@@ -2117,14 +2120,8 @@ impl Page {
         if c.back.clicked(event) == Some(BACK) {
             self.post(PageAction::Close);
         } else if let Some(at) = (c.groupings.iter()).position(|button| button.clicked(event)) {
-            let by_folder = at == 1;
-            if self
-                .lists()
-                .is_some_and(|lists| lists.by_folder() != by_folder)
-            {
-                self.pressed.set(None);
-                self.change(Change::Regroup { by_folder });
-            }
+            self.pressed.set(None);
+            self.change(Change::Regroup { by_folder: at == 1 });
             // Its access key asks for the groups, not for the button.
             if window::only_alt_held() {
                 c.groups.hwnd().focus();
