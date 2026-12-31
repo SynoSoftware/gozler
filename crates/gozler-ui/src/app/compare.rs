@@ -11,20 +11,22 @@ use super::viewer::placement;
 use super::work::CopyNotice;
 pub(super) use super::work::compare::Source;
 use super::work::compare::{
-    Find, Found, Job, Look, Options, Outcome, Progress, Rendering, Saved, Searched, Unsaved, retire,
+    Comparison, Find, Found, Job, Look, Options, Outcome, Progress, Rendering, Saved, Searched,
+    Unread, Unsaved, retire,
 };
 use crate::core::captions::{BoxButton, ButtonIcon, DialogCaptions};
 use crate::core::clipboard::folder_of;
 use crate::core::compare::rtf::{self, Rtf, Style};
-use crate::core::compare::{self, Chosen, Matching, Needle};
+use crate::core::compare::{self, Chosen, Editable, Matching, Needle};
 use crate::core::compare_window::session::{
     Answer, Caret, Effect, Event, Fresh, Request, RowOptions, SaveFile, SavedFile, Session,
     Settled, Written,
 };
 use crate::core::compare_window::{
-    CompareCommand, CompareKey, CompareSizes, DEFAULT_ZOOM, KeyFocus, MenuState, Note,
-    command_state, compare_key, compare_layout, context_menu, differences_text, encoding_menu,
-    encodings_enabled, encodings_text, menu_states, note_text, number_row, title, zoomed,
+    CompareCommand, CompareKey, CompareSizes, DEFAULT_ZOOM, KeyFocus, MenuState, NUMBER_FRAME,
+    Note, command_state, compare_key, compare_layout, context_menu, differences_text,
+    encoding_menu, encodings_enabled, encodings_text, menu_states, note_text, number_digits,
+    number_row, title, zoomed,
 };
 use crate::core::ids::{ControlId, DialogId, IconId};
 use crate::core::layout::{
@@ -33,6 +35,7 @@ use crate::core::layout::{
 use crate::core::panel::Side;
 use crate::core::settings::{CompareState, Placement};
 use crate::core::text::{self, Numbers as _, Strings};
+use crate::core::typed::unquoted;
 use crate::core::viewer::Mode;
 use crate::core::viewer::find::Query;
 use crate::win::compare::{RichText, SIDE_SCROLLED, palette, rtf_font};
@@ -439,20 +442,23 @@ fn name_of(path: &[u16]) -> String {
 /// What a path box holds: its text without the spaces around it, and
 /// without the quotes that File Explorer's Copy as path puts around it.
 fn box_path(text: &str) -> &str {
-    let text = text.trim();
-    (text.strip_prefix('"'))
-        .and_then(|text| text.strip_suffix('"'))
-        .unwrap_or(text)
+    unquoted(text.trim())
 }
 
 /// What the window says in the sides' place while no comparison shows; in
 /// the status bar, while rows show, why they could not be built again.
 enum Notice {
+    /// The worker looks for the two files of the first comparison.
+    Choosing,
     /// `name`, on `side`, could not be read, for Windows' `reason`.
     Failed {
         side: Side,
         name: String,
         reason: String,
+    },
+    /// Another program changed `name` since it was compared.
+    Changed {
+        name: String,
     },
     Cancelled,
     /// One file was found, `name`, and the person chooses the other.
@@ -464,9 +470,11 @@ enum Notice {
 impl Notice {
     fn text(&self, strings: &Strings) -> String {
         match self {
+            Notice::Choosing => strings.text("panel.reading").to_owned(),
             Notice::Failed { name, reason, .. } => {
                 strings.format("viewer.cannot_read", &[name, reason])
             }
+            Notice::Changed { name } => strings.format("compare.compare_again", &[name]),
             Notice::Cancelled => strings.text("work.cancelled").to_owned(),
             Notice::ChooseSecond { name } => strings.format("compare.choose_second", &[name]),
         }
@@ -859,6 +867,19 @@ impl CompareWindow {
                     self.present(hwnd, place);
                 }
                 Effect::Run(command, fresh) => self.run_command(hwnd, command, fresh),
+                Effect::NotCopied(from) => {
+                    let name = (self.session.borrow().showing())
+                        .map(|showing| showing.name(from))
+                        .unwrap_or_default();
+                    let (text, title) = {
+                        let strings = self.strings.borrow();
+                        (
+                            strings.format("compare.not_copied", &[&name]),
+                            strings.text("compare.window").to_owned(),
+                        )
+                    };
+                    error_box(Some(hwnd), &text, &title);
+                }
                 Effect::Swapped => {
                     self.swap_boxes();
                     self.swap_sides(hwnd);
@@ -1019,7 +1040,7 @@ impl CompareWindow {
         }
         c.encodings.hwnd().set_enabled(encodings_enabled(state));
         // Windows checks a box at the click, before the session decides.
-        let hex = command_state(state, C::Hex).1;
+        let hex = self.session.borrow().binary();
         let binary = if hex { C::Text } else { C::Hex };
         let checks = [
             (c.options[0], (enabled(binary), hex)),
@@ -1154,15 +1175,15 @@ impl CompareWindow {
         for side in Side::BOTH {
             self.set_path(side, &request.paths[side.index()]);
         }
+        (self.notice.borrow_mut()).take_if(|notice| matches!(notice, Notice::Choosing));
         let progress = Arc::new(Progress::default());
         self.progress.replace(Arc::clone(&progress));
-        self.start_job(Job::Compare {
-            paths: request.paths,
-            hex: request.hex,
-            encodings: request.encodings,
+        self.start_job(Job::Compare(Comparison {
             options: self.options(request.rows),
+            request,
+            first: self.stage.get() == Stage::First,
             progress,
-        });
+        }));
         self.started(hwnd, &self.compare_started);
     }
 
@@ -1238,12 +1259,26 @@ impl CompareWindow {
         }
     }
 
+    /// Focuses `control`; while the person works in another window, only
+    /// once they come back, because a focus here would take the keyboard
+    /// from that window. Whether it has the focus now.
+    fn focus_control(&self, hwnd: Hwnd, control: Hwnd) -> bool {
+        let here =
+            Hwnd::focused().is_some_and(|focused| focused == hwnd || hwnd.is_parent_of(focused));
+        if here {
+            control.focus();
+        } else {
+            self.focused.set(Some(control));
+        }
+        here
+    }
+
     /// Puts the focus in `side`'s path box with its text selected, so the
     /// person can correct the file that could not be read.
-    fn select_box(&self, side: Side) {
+    fn select_box(&self, hwnd: Hwnd, side: Side) {
         if let Some(c) = self.controls() {
             let path_box = c.paths[side.index()];
-            path_box.hwnd().focus();
+            self.focus_control(hwnd, path_box.hwnd());
             path_box.select_to_end();
         }
     }
@@ -1337,7 +1372,7 @@ impl CompareWindow {
                     hwnd.destroy();
                 }
             },
-            Outcome::Failed { path, error } => {
+            Outcome::Failed { path, why } => {
                 let (comparing, shows) = {
                     let session = self.session.borrow();
                     (session.comparing(), session.showing().is_some())
@@ -1348,10 +1383,14 @@ impl CompareWindow {
                         box_path(&text).encode_utf16().eq(path.iter().copied())
                     })
                 });
-                let notice = Notice::Failed {
-                    side: side.unwrap_or(Side::Left),
-                    name: name_of(&path),
-                    reason: win::error_text(&error),
+                let name = name_of(&path);
+                let notice = match why {
+                    Unread::Changed => Notice::Changed { name },
+                    Unread::Failed(error) => Notice::Failed {
+                        side: side.unwrap_or(Side::Left),
+                        name,
+                        reason: win::error_text(&error),
+                    },
                 };
                 // The window stays, so a later Compare of identical files
                 // keeps it.
@@ -1370,30 +1409,27 @@ impl CompareWindow {
                     self.show_window(hwnd);
                 }
                 if comparing && let Some(side) = side {
-                    self.select_box(side);
+                    self.select_box(hwnd, side);
                 }
             }
             // Only a job that was cancelled or replaced returns it, and the
             // worker drops the outcome of such a job.
             Outcome::Cancelled => {}
+            Outcome::Identical { paths } => {
+                let names = paths.map(|path| name_of(&path));
+                let text = self
+                    .strings
+                    .borrow()
+                    .format("compare.identical", &[&names[0], &names[1]]);
+                hwnd.kill_timer(SHOW_TIMER);
+                hwnd.kill_timer(PROGRESS_TIMER);
+                // A long comparison showed the window.
+                hwnd.hide();
+                info_box(hwnd, &text, &title);
+                hwnd.destroy();
+            }
             Outcome::Compared(compared, rendering) => {
-                if self.stage.replace(Stage::Shown) == Stage::First && compared.identical {
-                    let names = [0, 1].map(|side| name_of(&compared.paths[side]));
-                    let text = self
-                        .strings
-                        .borrow()
-                        .format("compare.identical", &[&names[0], &names[1]]);
-                    hwnd.kill_timer(SHOW_TIMER);
-                    hwnd.kill_timer(PROGRESS_TIMER);
-                    // A long comparison showed the window.
-                    hwnd.hide();
-                    info_box(hwnd, &text, &title);
-                    hwnd.destroy();
-                    return;
-                }
-                for side in Side::BOTH {
-                    self.set_path(side, &compared.paths[side.index()]);
-                }
+                self.stage.set(Stage::Shown);
                 self.notice.replace(None);
                 // The session shows the rows, or drops them as stale, and
                 // the patches go with them.
@@ -1668,10 +1704,7 @@ impl CompareWindow {
                 let rows = &showing.view().rows.rows;
                 let from = first.saturating_sub(page).min(rows.len());
                 let to = (first + 2 * page).min(rows.len()).min(held);
-                let digits = (showing.mode() == Mode::Text).then(|| {
-                    let lines = showing.text(side).map_or(0, |text| text.lines.len());
-                    lines.max(1).to_string().len()
-                });
+                let digits = (showing.text(side)).map(|text| number_digits(text.lines.len()));
                 let mut rtf = Rtf::new(&palette(), rtf_font());
                 for row in &rows[from..to] {
                     let (text, style) = number_row(row, side, digits);
@@ -1706,8 +1739,7 @@ impl CompareWindow {
         let caret = control.selection().start;
         let row = control.row_of(caret);
         let column = caret - control.row_start(row).unwrap_or(caret).min(caret);
-        let line = (self.session.borrow().showing())
-            .and_then(|showing| showing.view().rows.rows.get(row)?.line(side));
+        let line = self.session.borrow().line_at(side, row);
         Some(Place::Line {
             side,
             line,
@@ -2011,24 +2043,22 @@ impl CompareWindow {
                 Some(notice) => notice.text(&strings),
                 None => differences_text(&strings, &*numbers, index, view.differences),
             }];
+            let any = |editable: Editable| {
+                (showing.texts())
+                    .is_some_and(|sides| sides.iter().any(|text| text.editable == editable))
+            };
             let notes = [
                 showing.note(),
+                (showing.texts())
+                    .is_some_and(|sides| sides.iter().all(|text| text.unreadable))
+                    .then_some(Note::Unreadable),
                 view.rows.forced.then_some(Note::OnlyDifferences),
                 view.rows
                     .truncated
                     .then_some(Note::Truncated(view.rows.rows.len())),
-                (showing.mode() == Mode::Text
-                    && showing
-                        .sizes()
-                        .iter()
-                        .any(|size| *size > compare::EDIT_LIMIT))
-                .then_some(Note::EditLarge),
-                ((session.editing() || !session.can_edit())
-                    && Side::BOTH.into_iter().any(|side| {
-                        showing.sizes()[side.index()] <= compare::EDIT_LIMIT
-                            && showing.text(side).is_some_and(|text| !text.editable)
-                    }))
-                .then_some(Note::EditChanges),
+                any(Editable::TooLarge).then_some(Note::EditLarge),
+                ((session.editing() || !session.can_edit()) && any(Editable::Unfaithful))
+                    .then_some(Note::EditChanges),
             ];
             texts.extend(
                 notes
@@ -2036,7 +2066,7 @@ impl CompareWindow {
                     .flatten()
                     .map(|note| note_text(&strings, &*numbers, note)),
             );
-            status = texts.join(" · ");
+            status = strings.join_parts(texts);
         }
         c.status.set_text(0, &status);
     }
@@ -2107,7 +2137,7 @@ impl CompareWindow {
         let digits = match self.session.borrow().showing() {
             Some(showing) if showing.mode() == Mode::Text => Side::BOTH.map(|side| {
                 let lines = showing.text(side).map_or(0, |text| text.lines.len());
-                lines.max(1).to_string().len() + 2
+                number_digits(lines) + NUMBER_FRAME
             }),
             Some(_) => [1, 1],
             None => [3, 3],
@@ -2378,8 +2408,9 @@ impl CompareWindow {
         let selection = control.selection();
         let row = control.row_of(selection.start);
         let column = selection.start - control.row_start(row).unwrap_or(0).min(selection.start);
-        let (count, hex) = (self.session.borrow().showing()).map_or((0, false), |showing| {
-            (showing.view().rows.rows.len(), showing.mode() == Mode::Hex)
+        let (hex, next) = (self.session.borrow().showing()).map_or((false, None), |showing| {
+            let next = showing.view().rows.next_marked(side, row, forward);
+            (showing.mode() == Mode::Hex, next)
         });
         let marks_of = |row: usize| {
             // Only a row that differs and holds a line of `side` can have
@@ -2409,23 +2440,16 @@ impl CompareWindow {
                 mark.start < column
             }
         });
-        let mut found = if forward {
+        let in_row = if forward {
             in_row.min_by_key(|mark| mark.start)
         } else {
             in_row.max_by_key(|mark| mark.start)
-        }
-        .map(|mark| (row, mark));
-        let mut next = row;
-        while found.is_none() {
-            next = match (forward, next) {
-                (true, next) if next + 1 < count => next + 1,
-                (false, next) if next > 0 => next - 1,
-                _ => break,
-            };
-            let marks = marks_of(next);
+        };
+        let found = in_row.map(|mark| (row, mark)).or_else(|| {
+            let marks = marks_of(next?);
             let mark = if forward { marks.first() } else { marks.last() };
-            found = mark.map(|mark| (next, mark.clone()));
-        }
+            Some((next?, mark?.clone()))
+        });
         let Some((row, mark)) = found else {
             return;
         };
@@ -2442,6 +2466,20 @@ impl CompareWindow {
         [c.sides()[0], c.sides()[1], c.list]
             .into_iter()
             .find(|control| control.hwnd() == focused)
+    }
+
+    /// The text selected in `control`, a side or the two-line list; a side's
+    /// without the empty rows that its file does not hold.
+    fn selected_text(&self, control: RichText) -> Option<String> {
+        let text = control.selected_text()?;
+        let Some(side) = self.controls()?.side_of(control.hwnd()) else {
+            return Some(text);
+        };
+        let first = control.row_of(control.selection().start);
+        let session = self.session.borrow();
+        let own =
+            compare::without_empty_rows(&text, first, |row| session.line_at(side, row).is_some());
+        (!own.is_empty()).then_some(own)
     }
 
     /// Where the focus is, which decides the keys the window takes.
@@ -2514,10 +2552,9 @@ impl CompareWindow {
         match command {
             C::Compare => self.compare_boxes(hwnd),
             C::Save => self.send(hwnd, Event::Save),
-            C::Close => self.close(hwnd),
             C::Undo => self.send(hwnd, Event::Undo),
             C::Copy => match self.focused_text() {
-                Some(control) => self.copy_text(control.selected_text()),
+                Some(control) => self.copy_text(self.selected_text(control)),
                 None => {
                     if let Some(edit) = [c.paths[0], c.paths[1], c.extra]
                         .into_iter()
@@ -2527,12 +2564,19 @@ impl CompareWindow {
                     }
                 }
             },
+            // The key also comes while a button or the two-line list has the
+            // focus, where a paste would go into a file unseen.
             C::Paste => {
-                if self.session.borrow().editing() {
-                    active.paste_text();
+                let editing = self.session.borrow().editing();
+                let side = Hwnd::focused().and_then(|focused| c.side_of(focused));
+                if editing && let Some(side) = side {
+                    c.sides()[side.index()].paste_text();
                 }
             }
             C::SelectAll => self.focused_text().unwrap_or(active).select_all(),
+            // The Find buttons are disabled then, and their keys do nothing.
+            C::Find | C::FindNext | C::FindPrevious
+                if self.session.borrow().showing().is_none() => {}
             // Find reads the rows, so it waits for those of the latest edit;
             // it looks for the query that the dialog keeps.
             C::Find => {
@@ -2927,6 +2971,7 @@ impl CompareWindow {
                 None => Searched::Hex {
                     paths: showing.paths().clone(),
                     sizes: showing.sizes(),
+                    stamps: showing.stamps(),
                 },
             };
             Find {
@@ -2971,15 +3016,9 @@ impl CompareWindow {
                 let control = c.sides()[side.index()];
                 let start = control.row_start(row).unwrap_or(0);
                 self.active.set(side);
-                if Hwnd::focused()
-                    .is_some_and(|focused| focused == hwnd || hwnd.is_parent_of(focused))
-                {
-                    control.hwnd().focus();
-                } else {
-                    // The person works in another window meanwhile, so the
-                    // side takes the focus once they come back. Without it,
-                    // a RichEdit may not scroll to its caret.
-                    self.focused.set(Some(control.hwnd()));
+                if !self.focus_control(hwnd, control.hwnd()) {
+                    // Without the focus, a RichEdit may not scroll to its
+                    // caret.
                     self.go_to_row(row);
                 }
                 control.select(start + columns.start..start + columns.end);
@@ -2990,9 +3029,17 @@ impl CompareWindow {
                 let text = (self.strings.borrow()).format("viewer.not_found", &[&looked_for]);
                 info_box(hwnd, &text, &title);
             }
-            Found::Failed { path, error } => {
-                let (name, reason) = (name_of(&path), win::error_text(&error));
-                let text = (self.strings.borrow()).format("viewer.cannot_read", &[&name, &reason]);
+            Found::Failed { path, why } => {
+                let name = name_of(&path);
+                let text = {
+                    let strings = self.strings.borrow();
+                    match why {
+                        Unread::Changed => strings.format("compare.compare_again", &[&name]),
+                        Unread::Failed(error) => {
+                            strings.format("viewer.cannot_read", &[&name, &win::error_text(&error)])
+                        }
+                    }
+                };
                 error_box(Some(hwnd), &text, &title);
             }
             Found::Cancelled => {}
@@ -3071,7 +3118,7 @@ impl CompareWindow {
         }
     }
 
-    /// Esc, File > Close, Alt+F4: asks about changes first.
+    /// `Esc`, `Alt+F4` or the title bar's Close: asks about changes first.
     fn close(&self, hwnd: Hwnd) {
         self.send(hwnd, Event::Close);
     }
@@ -3289,6 +3336,15 @@ impl WindowProc for CompareWindow {
                 Some(LRESULT(0))
             }
             Message::Timer(SHOW_TIMER) => {
+                let choosing = {
+                    let session = self.session.borrow();
+                    self.stage.get() == Stage::First
+                        && !session.comparing()
+                        && session.showing().is_none()
+                };
+                if choosing {
+                    self.notice.replace(Some(Notice::Choosing));
+                }
                 // The comparison has run as long as its progress waits for.
                 self.refresh(hwnd);
                 self.show_window(hwnd);
@@ -3335,11 +3391,7 @@ impl WindowProc for CompareWindow {
                 let key = compare_key(keystroke, self.key_focus(target))?;
                 // A held Esc would otherwise close the windows behind this
                 // one too.
-                let held_close = matches!(
-                    key,
-                    CompareKey::Cancel | CompareKey::Command(CompareCommand::Close)
-                );
-                if !(repeat && held_close) {
+                if !(repeat && key == CompareKey::Cancel) {
                     self.on_key(hwnd, key, target);
                 }
                 Some(LRESULT(1))

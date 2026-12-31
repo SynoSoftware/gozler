@@ -110,8 +110,8 @@ unsafe extern "system" fn area_procedure(
         // The Viewer paints every pixel, so erasing first would flicker.
         WM_ERASEBKGND => LRESULT(1),
         WM_VSCROLL => to_parent(msg, wparam).unwrap_or_default(),
-        // A modal dialog's message loop dispatches the area's keys without
-        // offering them to the Viewer, as `run_message_loop` does first.
+        // A key of one Viewer that opened a dialog holds the routing of
+        // keys until the dialog closes, so another Viewer gets its keys here.
         WM_KEYDOWN if parent().is_some_and(|parent| offer_key(parent, hwnd, wparam, lparam)) => {
             LRESULT(0)
         }

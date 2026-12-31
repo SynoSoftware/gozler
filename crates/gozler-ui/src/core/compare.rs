@@ -14,7 +14,7 @@ pub(crate) mod rtf;
 mod timing;
 
 use super::open::Selected;
-use super::panel::Side;
+use super::panel::{Side, wide_folder};
 use super::viewer::find::{Query, cases};
 use super::viewer::{
     CodePage, CodePageText, Detected, Encoding, HEX_ROW_BYTES, SNIFF_BYTES, byte_order_mark,
@@ -112,10 +112,7 @@ pub(crate) fn choose_files(
         .iter()
         .rposition(|&unit| unit == u16::from(b'\\'))
         .map_or(0, |at| at + 1);
-    let mut second: Vec<u16> = folder.encode_utf16().collect();
-    if second.last() != Some(&u16::from(b'\\')) {
-        second.push(u16::from(b'\\'));
-    }
+    let mut second = wide_folder(folder);
     second.extend_from_slice(&first[name_start..]);
     if second == first || !exists(&second) {
         return Chosen::First(first);
@@ -153,15 +150,27 @@ pub(crate) struct Form {
     pub(crate) final_line_end: bool,
 }
 
+/// Whether edit mode may change a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Editable {
+    Yes,
+    /// Its file is larger than [`EDIT_LIMIT`].
+    TooLarge,
+    /// It does not write back to the same bytes, or it has a character that
+    /// a RichEdit takes as a line break, which shows as �, or changes
+    /// ([`is_changed`]).
+    Unfaithful,
+}
+
 /// A text file as its lines, without their line ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Text {
     pub(crate) lines: Vec<String>,
     pub(crate) form: Form,
-    /// Whether edit mode may change it: its text writes back to the same
-    /// bytes, and it has no character that a RichEdit takes as a line
-    /// break, which shows as �, or changes ([`is_changed`]).
-    pub(crate) editable: bool,
+    pub(crate) editable: Editable,
+    /// The lines show � where the file can hold something else, so two
+    /// lines that match can differ in their bytes.
+    pub(crate) unreadable: bool,
 }
 
 /// Bytes of a code page as Windows encodes a text; `None` when the code
@@ -224,14 +233,27 @@ pub(crate) fn read_text(
             *line = line.replace(breaks_line, "\u{FFFD}");
         }
     }
-    let editable = !breaks
-        && bytes.len() as u64 <= EDIT_LIMIT
+    let editable = if bytes.len() as u64 > EDIT_LIMIT {
+        Editable::TooLarge
+    } else if !breaks
         && !lines.iter().any(|line| line.contains(is_changed))
-        && encoded(&lines, form, encode).as_deref() == Some(bytes);
+        && encoded(&lines, form, encode).as_deref() == Some(bytes)
+    {
+        Editable::Yes
+    } else {
+        Editable::Unfaithful
+    };
+    // In a text that writes back to the same bytes, � is the file's own.
+    let unreadable = editable != Editable::Yes
+        && (breaks
+            || (decoded.contains('\u{FFFD}')
+                && encoded_text(&decoded, detected.encoding, encode).as_deref()
+                    != Some(&bytes[start..])));
     Some(Text {
         lines,
         form,
         editable,
+        unreadable,
     })
 }
 
@@ -262,6 +284,13 @@ fn is_changed(c: char) -> bool {
         c,
         '\u{07}' | '\u{FFF9}'..='\u{FFFC}' | '\u{FFFE}' | '\u{FFFF}'
     )
+}
+
+/// Whether `line`, of `text`, which is not [`Editable::Yes`], would put
+/// other characters into another file than its own file holds: a � that can
+/// stand for others, or a character that the next edit there would lose.
+pub(crate) fn is_lossy(text: &Text, line: &str) -> bool {
+    line.contains(|c: char| (c == '\u{FFFD}' && text.unreadable) || is_changed(c))
 }
 
 /// `text`'s lines, split at CR LF, LF and CR; the first line end, CR LF
@@ -309,37 +338,21 @@ pub(crate) fn encoded(lines: &[String], form: Form, encode: &CodePageBytes) -> O
     if form.final_line_end && !lines.is_empty() {
         text.push_str(form.line_end.text());
     }
-    let mark = form.byte_order_mark;
-    Some(match form.encoding {
-        Encoding::Utf8 => {
-            let mut bytes = if mark {
-                vec![0xEF, 0xBB, 0xBF]
-            } else {
-                Vec::new()
-            };
-            bytes.extend_from_slice(text.as_bytes());
-            bytes
-        }
-        Encoding::Utf16Le | Encoding::Utf16Be => {
-            let little = form.encoding == Encoding::Utf16Le;
-            let unit = |unit: u16| {
-                if little {
-                    unit.to_le_bytes()
-                } else {
-                    unit.to_be_bytes()
-                }
-            };
-            let mut bytes = Vec::with_capacity(text.len() * 2 + 2);
-            if mark {
-                bytes.extend_from_slice(&unit(0xFEFF));
-            }
-            for each in text.encode_utf16() {
-                bytes.extend_from_slice(&unit(each));
-            }
-            bytes
-        }
-        Encoding::CodePage(page) => encode(page, &text)?,
-    })
+    // A code page has no byte order mark.
+    if form.byte_order_mark && !matches!(form.encoding, Encoding::CodePage(_)) {
+        text.insert(0, '\u{FEFF}');
+    }
+    encoded_text(&text, form.encoding, encode)
+}
+
+fn encoded_text(text: &str, encoding: Encoding, encode: &CodePageBytes) -> Option<Vec<u8>> {
+    let units = |bytes: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(bytes).collect();
+    match encoding {
+        Encoding::Utf8 => Some(text.as_bytes().to_vec()),
+        Encoding::Utf16Le => Some(units(u16::to_le_bytes)),
+        Encoding::Utf16Be => Some(units(u16::to_be_bytes)),
+        Encoding::CodePage(page) => encode(page, text),
+    }
 }
 
 /// The first character of `lines` that `code_page` cannot hold, with the
@@ -795,6 +808,8 @@ pub(crate) struct ShownRows {
     /// The runs of `rows` that differ, in order, which the caret's moves
     /// search instead of the rows.
     differences: Vec<Range<usize>>,
+    /// Each side's rows with a marked part, in order.
+    marked: [Vec<u32>; 2],
 }
 
 impl ShownRows {
@@ -811,21 +826,45 @@ impl ShownRows {
             forced,
             truncated,
             differences,
+            marked: [Vec::new(), Vec::new()],
         }
     }
 
-    /// Only the first `rows` of the rows, which then stop.
+    /// Only the first `rows` of the rows, which then stop; the marked rows
+    /// are given after it.
     pub(crate) fn cut(mut self, rows: usize) -> ShownRows {
         self.rows.truncate(rows);
         ShownRows::new(self.rows, self.forced, true)
     }
 
+    /// With each side's rows that have a marked part, in order, which the
+    /// worker finds as it marks them.
+    pub(crate) fn with_marked(self, marked: [Vec<u32>; 2]) -> ShownRows {
+        ShownRows { marked, ..self }
+    }
+
     /// The sides swapped, as Swap sides shows them.
     pub(crate) fn swapped(self) -> ShownRows {
+        let [left, right] = self.marked;
         ShownRows {
             rows: self.rows.into_iter().map(Shown::swapped).collect(),
+            marked: [right, left],
             ..self
         }
+    }
+
+    /// The nearest row after `row`, or before it without `forward`, that
+    /// has a marked part on `side`.
+    pub(crate) fn next_marked(&self, side: Side, row: usize, forward: bool) -> Option<usize> {
+        let marked = &self.marked[side.index()];
+        let index = if forward {
+            marked.partition_point(|each| *each as usize <= row)
+        } else {
+            marked
+                .partition_point(|each| (*each as usize) < row)
+                .checked_sub(1)?
+        };
+        marked.get(index).map(|each| *each as usize)
     }
 
     /// The differences that show, in order.
@@ -1333,6 +1372,20 @@ pub(crate) fn find_order(
     }
 }
 
+/// The text selected in a side, `text`, whose rows end with CR LF and start
+/// at the side's row `first`, without the empty rows that face the other
+/// file's lines, which `has_line` tells from the file's own empty lines.
+pub(crate) fn without_empty_rows(
+    text: &str,
+    first: usize,
+    has_line: impl Fn(usize) -> bool,
+) -> String {
+    (text.split_inclusive('\n').enumerate())
+        .filter(|(index, row)| !matches!(*row, "\r\n" | "") || has_line(first + index))
+        .map(|(_, row)| row)
+        .collect()
+}
+
 /// One row of a pane in edit mode: a line of its file, an empty row facing
 /// the other file's line, or a fold of the file's lines.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1451,6 +1504,14 @@ impl Pane {
             rows.push(PaneRow::Gap);
         }
         Pane { rows }
+    }
+
+    /// The line that `row` holds; `None` for an empty row and a fold.
+    pub(crate) fn line(&self, row: usize) -> Option<usize> {
+        match self.rows.get(row)? {
+            PaneRow::Line(line) => Some(*line),
+            PaneRow::Gap | PaneRow::Fold(_) => None,
+        }
     }
 
     #[cfg(test)]
@@ -1670,7 +1731,7 @@ mod tests {
             b"",
         ] {
             let text = read_text(bytes, None, &latin1, &latin1_bytes).expect("few lines");
-            assert!(text.editable, "{bytes:?}");
+            assert_eq!(text.editable, Editable::Yes, "{bytes:?}");
             assert_eq!(
                 encoded(&text.lines, text.form, &latin1_bytes).as_deref(),
                 Some(bytes)
@@ -1678,17 +1739,25 @@ mod tests {
         }
         let mixed = read_text(b"a\nb\nc\r\nd", None, &latin1, &latin1_bytes).expect("few lines");
         assert_eq!(mixed.lines, strings(&["a", "b", "c", "d"]));
-        assert!(!mixed.editable);
+        assert_eq!(mixed.editable, Editable::Unfaithful);
         assert!(!mixed.form.final_line_end);
+        // A � that the file itself holds stands for nothing else.
+        let own = read_text("a\u{FFFD}\nb\r\n".as_bytes(), None, &latin1, &latin1_bytes)
+            .expect("few lines");
+        assert_eq!(
+            (own.editable, own.unreadable),
+            (Editable::Unfaithful, false)
+        );
         // A form feed would break a RichEdit's row, so it shows as � and
         // the file is not edited.
         let feed = read_text(b"a\x0Cb\n", None, &latin1, &latin1_bytes).expect("few lines");
         assert_eq!(feed.lines, strings(&["a\u{FFFD}b"]));
-        assert!(!feed.editable);
+        assert!(feed.unreadable);
+        assert_eq!(feed.editable, Editable::Unfaithful);
         // A RichEdit gives a bell back as a tab, so an edit would lose it.
         let bell = read_text(b"a\x07b\n", None, &latin1, &latin1_bytes).expect("few lines");
         assert_eq!(bell.lines, strings(&["a\u{07}b"]));
-        assert!(!bell.editable);
+        assert_eq!(bell.editable, Editable::Unfaithful);
     }
 
     /// Reported defect: the letters of two ANSI files that are ASCII up to
@@ -1865,6 +1934,39 @@ mod tests {
         assert!(cut.truncated);
         assert_eq!(cut.differences(), [0..1]);
         assert_eq!(cut.next_difference(0), None);
+    }
+
+    /// F2 and Shift+F2 find each side's own marked rows, none past the first
+    /// and the last, and the other side's after Swap sides.
+    #[test]
+    fn marked_rows_are_found_on_their_side_also_after_a_swap() {
+        let shown = hex_shown_rows([10, 10], &[1, 5, 8], true, None, SHOWN_LIMIT)
+            .with_marked([vec![1, 5], vec![8]]);
+        assert_eq!(shown.next_marked(Side::Left, 0, true), Some(1));
+        assert_eq!(shown.next_marked(Side::Left, 1, true), Some(5));
+        assert_eq!(shown.next_marked(Side::Left, 5, true), None);
+        assert_eq!(shown.next_marked(Side::Left, 5, false), Some(1));
+        assert_eq!(shown.next_marked(Side::Left, 1, false), None);
+        let swapped = shown.swapped();
+        assert_eq!(swapped.next_marked(Side::Left, 0, true), Some(8));
+        assert_eq!(swapped.next_marked(Side::Right, 9, false), Some(5));
+    }
+
+    /// Text copied from a side leaves out the empty rows that face the
+    /// other file's lines, each with its own line end, and keeps the file's
+    /// blank lines (reported defect).
+    #[test]
+    fn copied_text_has_only_the_files_own_lines() {
+        let has_line = |row: usize| row != 5;
+        assert_eq!(
+            without_empty_rows("one\r\n\r\ntwo", 4, has_line),
+            "one\r\ntwo"
+        );
+        assert_eq!(
+            without_empty_rows("one\r\n\r\ntwo", 6, has_line),
+            "one\r\n\r\ntwo"
+        );
+        assert_eq!(without_empty_rows("\r\n", 5, has_line), "");
     }
 
     /// Hex rows fold as lines do, and the rows past the shorter file show

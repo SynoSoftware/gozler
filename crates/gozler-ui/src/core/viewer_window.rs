@@ -506,18 +506,25 @@ impl Document {
         self.detected.encoding
     }
 
-    /// Where the file shows when it opens again, as it shows now, or where a
-    /// jump that waits for a block shows it.
-    pub(crate) fn reopening(&self) -> Reopening {
-        let offset = match self.task {
+    /// The byte the page shows first, or where a jump that waits for a block
+    /// shows it.
+    fn offset(&self) -> u64 {
+        match self.task {
             Task::Jump { offset } => offset,
             _ => self.top.line,
-        };
+        }
+    }
+
+    /// Where the file shows when it opens again, as it shows now, or as the
+    /// move that waits for a block shows it.
+    pub(crate) fn reopening(&self) -> Reopening {
+        // Without rows, only the move to the file's end goes up.
+        let to_end = self.rows.is_empty() && matches!(self.task, Task::Up { .. });
         Reopening {
             mode: self.mode,
-            offset,
+            offset: self.offset(),
             encoding: self.chosen.then_some(self.detected.encoding),
-            end: self.end_shown(),
+            end: to_end || self.end_shown(),
             selection: self.selection,
             found: self.found.clone(),
         }
@@ -652,7 +659,7 @@ impl Document {
                 self.selection = Selection::None;
             }
             self.caret = None;
-            self.jump_as(mode, self.top.line);
+            self.jump_as(mode, self.offset());
         }
     }
 
@@ -680,7 +687,7 @@ impl Document {
         }
         self.caret = None;
         self.found = None;
-        self.jump_as(Mode::Text, self.top.line);
+        self.jump_as(Mode::Text, self.offset());
     }
 
     /// Keeps the block `index` that the thread read.
@@ -1003,6 +1010,12 @@ impl Document {
     fn settled(&self) -> bool {
         self.task == Task::Page { reveal: false }
             && (self.rows.len() >= self.height || self.after == After::End)
+    }
+
+    /// Whether there is a page to show: rows, or the complete page of an
+    /// empty file, which has none.
+    pub(crate) fn has_page(&self) -> bool {
+        self.settled() || !self.rows.is_empty()
     }
 
     /// Whether the page shows the file's last row.
@@ -1665,6 +1678,8 @@ impl Document {
     /// of another encoding are other ones.
     pub(crate) fn show_found(&mut self, found: Found) {
         self.end_caret_move();
+        // The rows are then those of the page that the move leaves.
+        let moves = matches!(self.task, Task::Up { .. } | Task::Jump { .. });
         match (self.mode, found.text) {
             (Mode::Text, Some((start, column, end))) => {
                 self.selection = Selection::Text {
@@ -1691,7 +1706,7 @@ impl Document {
                         width => column / width,
                     },
                 };
-                if !self.rows.iter().any(|row| row.at == at) {
+                if moves || !self.rows.iter().any(|row| row.at == at) {
                     self.show_from(at);
                 }
             }
@@ -1701,7 +1716,7 @@ impl Document {
                     end: found.bytes.end,
                 };
                 let row = viewer::hex_row_start(found.bytes.start);
-                if !self.rows.iter().any(|shown| shown.at.line == row) {
+                if moves || !self.rows.iter().any(|shown| shown.at.line == row) {
                     self.task = Task::Jump {
                         offset: found.bytes.start,
                     };
@@ -2645,6 +2660,62 @@ mod tests {
         assert_eq!(document.advance(&latin1), None);
         document.end();
         assert_eq!(document.advance(&latin1), Some(2));
+    }
+
+    /// `Esc` while a reopened file waits for its place says "Cancelled", and
+    /// Retry then goes on to that place, or to the end. An empty file has
+    /// its page, so `Esc` there does not say so.
+    #[test]
+    fn a_reopened_file_without_its_page_yet_keeps_its_place() {
+        let file = format!("{}\n", "x".repeat(99)).repeat(12_000).into_bytes();
+        let waiting = |at: Reopening| {
+            let mut document = Document::new(file.len() as u64, file[..BLOCK_BYTES].to_vec(), true);
+            document.set_area(40, 5);
+            document.reopen(at);
+            assert!(document.advance(&latin1).is_some(), "the place waits");
+            assert!(!document.has_page());
+            document.reopening()
+        };
+        let mut document = open(&file, true, 40, 5);
+        document.jump(viewer::scroll_position(document.blocks.len, 600_000));
+        settle(&mut document, &file);
+        let middle = document.reopening();
+        assert_eq!(waiting(middle.clone()), middle);
+        document.end();
+        settle(&mut document, &file);
+        assert!(waiting(document.reopening()).end);
+
+        let mut empty = open(b"", true, 40, 5);
+        empty.set_mode(Mode::Hex);
+        settle(&mut empty, b"");
+        assert!(empty.rows.is_empty() && empty.has_page());
+    }
+
+    /// What the person asks for while a drag of the scroll box waits for a
+    /// block counts from where they dragged to, and a match of Find shows
+    /// also when it is on the page they dragged away from.
+    #[test]
+    fn a_waiting_jump_keeps_its_place_for_hex_and_gives_way_to_a_match() {
+        let file = format!("{}\n", "x".repeat(99)).repeat(12_000).into_bytes();
+        let dragged = || {
+            let mut document = open(&file, true, 40, 5);
+            document.jump(viewer::scroll_position(document.blocks.len, 600_000));
+            assert!(document.advance(&latin1).is_some(), "the jump waits");
+            document
+        };
+        let mut document = dragged();
+        document.set_mode(Mode::Hex);
+        settle(&mut document, &file);
+        assert_eq!(document.top.line, 600_000);
+
+        let mut document = dragged();
+        let place = |char| TextPoint { line: 100, char };
+        document.show_found(Found {
+            bytes: 100..105,
+            text: Some((place(0), 0, place(5))),
+        });
+        settle(&mut document, &file);
+        assert_eq!(document.top.line, 100);
     }
 
     /// An event that comes while a move of the caret, Up or a jump waits

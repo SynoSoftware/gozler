@@ -19,7 +19,9 @@
 //!   answered about every change.
 
 use super::{CompareCommand, Note};
-use crate::core::compare::{self, EditedRows, History, Matching, Pane, Refused, ShownRows, Text};
+use crate::core::compare::{
+    self, Editable, EditedRows, History, Matching, Pane, Refused, ShownRows, Text,
+};
 use crate::core::panel::Side;
 use crate::core::text;
 use crate::core::viewer::{Encoding, Mode};
@@ -53,7 +55,7 @@ impl RowOptions {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Request {
     pub(crate) paths: [Vec<u16>; 2],
-    /// View > Hex.
+    /// Binary is checked.
     pub(crate) hex: bool,
     /// The encodings that the person chose; `None` detects one.
     pub(crate) encodings: [Option<Encoding>; 2],
@@ -108,16 +110,13 @@ pub(crate) struct Compared {
     pub(crate) stamps: [Stamp; 2],
     pub(crate) content: Content,
     pub(crate) view: View,
-    /// Whether the files hold the same bytes, which the options that
-    /// compare lines as equal do not say.
-    pub(crate) identical: bool,
 }
 
 /// The comparison that shows.
 #[derive(Debug)]
 pub(crate) struct Showing {
     paths: [Vec<u16>; 2],
-    /// View > Hex, as its comparison asked.
+    /// Whether Binary was checked for its comparison.
     hex: bool,
     /// The encodings that its comparison asked for.
     chosen: [Option<Encoding>; 2],
@@ -143,6 +142,11 @@ impl Showing {
     /// The sizes that were compared.
     pub(crate) fn sizes(&self) -> [u64; 2] {
         self.sizes
+    }
+
+    /// Both files as the worker last read or wrote them.
+    pub(crate) fn stamps(&self) -> [Option<Stamp>; 2] {
+        self.stamps
     }
 
     /// What a save of `side` to its own file expects there.
@@ -196,7 +200,8 @@ impl Showing {
     }
 
     pub(crate) fn editable(&self, side: Side) -> bool {
-        self.text(side).is_some_and(|text| text.editable)
+        self.text(side)
+            .is_some_and(|text| text.editable == Editable::Yes)
     }
 
     /// The name of `side`'s file.
@@ -356,10 +361,12 @@ pub(crate) enum AlignInput {
         texts: [Arc<Text>; 2],
         anchors: Vec<(usize, usize)>,
     },
-    /// The files, of `sizes` bytes, and what their Hex comparison found.
+    /// The files, of `sizes` bytes, what their Hex comparison found, and
+    /// the `stamps` that they still have while that holds.
     Hex {
         paths: [Vec<u16>; 2],
         sizes: [u64; 2],
+        stamps: [Option<Stamp>; 2],
         found: Arc<HexFound>,
     },
 }
@@ -386,6 +393,9 @@ pub(crate) enum Effect {
     Present(Caret),
     /// Runs a command that reads the rows.
     Run(CompareCommand, Fresh),
+    /// Copy to right or left copied nothing from this side, whose lines
+    /// hold characters that would not arrive as they are in its file.
+    NotCopied(Side),
     /// The files changed sides, so the path boxes and the sides' controls
     /// swap too.
     Swapped,
@@ -416,7 +426,7 @@ pub(crate) enum Event {
     /// Compare, `Enter` in a path box, or the files that the panels'
     /// selections chose for the window's first comparison.
     Compare([Vec<u16>; 2]),
-    /// View > Text or Hex.
+    /// The person checked or cleared Binary.
     View {
         hex: bool,
     },
@@ -625,8 +635,32 @@ impl Session {
         matches!(self.job, Job::Comparing(_))
     }
 
+    /// Whether the files compare as Hex, or will once the comparison that
+    /// runs ends, which Binary shows.
+    pub(crate) fn binary(&self) -> bool {
+        let chosen = match (&self.job, &self.showing) {
+            (Job::Comparing(request), _) => request.hex,
+            (_, Some(showing)) => showing.hex,
+            (_, None) => false,
+        };
+        // Files with a note compare as Hex whichever the person chose.
+        chosen || (self.showing.as_ref()).is_some_and(|showing| showing.note().is_some())
+    }
+
     pub(crate) fn editing(&self) -> bool {
         self.editing
+    }
+
+    /// The line that `row` of `side`'s control holds now: while edit mode's
+    /// panes follow the control, they know the rows that an edit moved,
+    /// which the rows that show do not until they align again.
+    pub(crate) fn line_at(&self, side: Side, row: usize) -> Option<u64> {
+        match &self.panes {
+            Some(panes) => {
+                (panes[side.index()].line(row)).and_then(|line| u64::try_from(line).ok())
+            }
+            None => (self.showing.as_ref()?.view.rows.rows).get(row)?.line(side),
+        }
     }
 
     /// Whether edit mode can start: the files compare as Text, and one of
@@ -725,7 +759,7 @@ impl Session {
             Event::Command(command) => self.command(command, &mut effects),
             Event::Copy { fresh, to, rows } => {
                 if self.holds(&fresh) {
-                    self.copy(to, rows);
+                    self.copy(to, rows, &mut effects);
                 }
             }
             Event::Resync { fresh, rows } => {
@@ -856,6 +890,7 @@ impl Session {
             Content::Hex(found) => AlignInput::Hex {
                 paths: showing.paths.clone(),
                 sizes: showing.sizes,
+                stamps: showing.stamps,
                 found: Arc::clone(found),
             },
         };
@@ -988,8 +1023,10 @@ impl Session {
     }
 
     /// Copy to right or Copy to left: `rows` of the side `to.other()`
-    /// replace the lines they pair with on side `to`.
-    fn copy(&mut self, to: Side, rows: Range<usize>) {
+    /// replace the lines they pair with on side `to`. Lines that do not
+    /// hold what their file does are not copied, because a save of `to`
+    /// would write a � in place of the file's own characters.
+    fn copy(&mut self, to: Side, rows: Range<usize>, effects: &mut Vec<Effect>) {
         if !self.can_change() {
             return;
         }
@@ -999,18 +1036,25 @@ impl Session {
         let Content::Text(texts) = &mut showing.content else {
             return;
         };
-        if !texts[to.index()].editable {
+        if texts[to.index()].editable != Editable::Yes {
             return;
         }
+        let from = to.other();
         let change = compare::copy_change(
             &showing.view.rows.rows,
             rows,
-            to.other(),
+            from,
             [&texts[0].lines, &texts[1].lines],
         );
         let Some(change) = change else {
             return;
         };
+        if texts[from.index()].editable != Editable::Yes
+            && (change.inserted.iter()).any(|line| compare::is_lossy(&texts[from.index()], line))
+        {
+            effects.push(Effect::NotCopied(from));
+            return;
+        }
         if !change.apply(&mut Arc::make_mut(&mut texts[to.index()]).lines) {
             return;
         }
@@ -1090,7 +1134,6 @@ impl Session {
             stamps,
             content,
             view,
-            ..
         } = compared;
         let showing = Showing {
             paths,
@@ -1547,6 +1590,7 @@ mod tests {
                 }
                 Effect::ExitStopped => self.send(Event::ExitCancelled),
                 Effect::Wait
+                | Effect::NotCopied(_)
                 | Effect::Swapped
                 | Effect::Renamed(_)
                 | Effect::OnlyDifferences(_)
@@ -1633,7 +1677,6 @@ mod tests {
                 .map(|path| self.disk.get(path).cloned().unwrap_or_default());
             let stamps = paths.each_ref().map(|path| self.stamp(path));
             let sizes = stamps.map(|stamp| stamp.size);
-            let identical = lines[0] == lines[1];
             if request.hex {
                 let differs = |row: &u64| {
                     let row = usize::try_from(*row).expect("few rows");
@@ -1653,7 +1696,6 @@ mod tests {
                     paths,
                     stamps,
                     content: Content::Hex(Arc::new(found)),
-                    identical,
                 };
             }
             let view = text_view(&lines[0], &lines[1], request.rows, &[]);
@@ -1670,11 +1712,11 @@ mod tests {
                     Arc::new(Text {
                         lines,
                         form,
-                        editable: true,
+                        editable: Editable::Yes,
+                        unreadable: false,
                     })
                 })),
                 view,
-                identical,
             }
         }
 
@@ -1976,6 +2018,63 @@ mod tests {
             world.closed,
             "the right side's changes went once the left side saved"
         );
+    }
+
+    /// Copy to right of a line whose file holds a form feed, which shows as
+    /// �, would write the � into the other file, and both would then show
+    /// as equal (reported defect).
+    #[test]
+    fn a_line_that_shows_other_characters_than_its_file_is_not_copied() {
+        let right = lines_of(&[1]);
+        let mut world = World::new(vec!["a\u{FFFD}b".to_owned()], right.clone());
+        let Some(Pending::Compare(request)) = world.job.take() else {
+            panic!("a new window compares its files");
+        };
+        let mut compared = world.compared(&request);
+        let Content::Text(texts) = &mut compared.content else {
+            panic!("the files compare as Text");
+        };
+        let left = Arc::make_mut(&mut texts[0]);
+        left.editable = Editable::Unfaithful;
+        left.unreadable = true;
+        world.send(Event::Compared(Box::new(compared)));
+        world.step(Step::Command(CompareCommand::EditMode));
+        let copy = Event::Copy {
+            fresh: Fresh(world.session.generation),
+            to: Side::Right,
+            rows: 0..1,
+        };
+        let effects = world.session.on(copy);
+        assert!(
+            matches!(effects.as_slice(), [Effect::NotCopied(Side::Left)]),
+            "{effects:?}"
+        );
+        assert!(!world.session.has_changes());
+        let showing = world.session.showing().expect("the comparison shows");
+        assert_eq!(
+            showing.text(Side::Right).map(|text| &text.lines),
+            Some(&right)
+        );
+    }
+
+    /// Two line ends typed beside an empty row leave the caret in the line
+    /// that the second one made, where the rows from before them hold the
+    /// line above it, so the caret jumped there (reported defect).
+    #[test]
+    fn a_row_holds_its_line_of_now_after_two_new_lines_beside_an_empty_row() {
+        let mut world = World::new(lines_of(&[1, 2]), lines_of(&[1, 3, 2]));
+        world.step(Step::FinishJob { fail: false });
+        world.step(Step::Command(CompareCommand::EditMode));
+        for at in [1, 2] {
+            world.step(Step::Type {
+                side: Side::Left,
+                at,
+                key: 1,
+            });
+        }
+        world.check();
+        assert_eq!(world.session.line_at(Side::Left, 2), Some(2));
+        assert_eq!(world.session.line_at(Side::Left, 3), None);
     }
 
     proptest! {

@@ -10,6 +10,9 @@ use gozler_core::winpath::{absolute, parent_of};
 use gozler_fileops::Destination;
 use std::path::{Path, PathBuf};
 
+/// The longest name Windows takes, in UTF-16 units.
+pub(crate) const LONGEST_NAME: usize = 255;
+
 /// Why a typed name or path cannot be used.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Refusal {
@@ -45,10 +48,11 @@ pub(crate) fn entry_name(typed: &str) -> Result<String, Refusal> {
 /// Where Copy to folder… or Move to folder… writes, from the box's text:
 /// environment variables expanded and a relative path joined to `folder`,
 /// the active panel's, as in the path box. `other` is the other panel's
-/// folder that the box opened with, a real path, so a text that starts
-/// with it expands only what follows, and a folder named `%USERNAME%`
-/// stays so. `one` is the name of the one entry it acts on, or `None` for
-/// several. `None` for an empty text.
+/// folder that the box opened with, a real path that ends in `\`, or empty.
+/// A text that starts with it expands, trims and checks only what follows,
+/// so a folder named `%USERNAME%` or `Work.` stays so. `one` is the name of
+/// the one entry it acts on, or `None` for several. `None` for an empty
+/// text.
 ///
 /// A text that ends in `\` or `/`, or any text for several entries, names a
 /// folder. For one entry, a path that ends in the entry's own name, case
@@ -63,18 +67,24 @@ pub(crate) fn destination(
     one: Option<&str>,
     var: impl Fn(&str) -> Option<String>,
 ) -> Result<Option<Destination>, Refusal> {
-    let typed = typed.trim();
+    let typed = unquoted(typed.trim());
     if typed.is_empty() {
         return Ok(None);
     }
-    let expanded = match typed.strip_prefix(other) {
-        Some(rest) if !other.is_empty() => other.to_owned() + &expand(rest, var),
-        _ => expand(typed, var),
+    let (real, rest) = match typed.strip_prefix(other) {
+        Some(rest) if !other.is_empty() => (other, expand(rest, var)),
+        _ => ("", expand(typed, var)),
     };
+    let expanded = format!("{real}{rest}");
     // `absolute` drops the trailing separator, which decides the result.
     let into = expanded.ends_with(['\\', '/']);
     let named = expanded.rsplit(['\\', '/']).next().unwrap_or_default();
-    let path = absolute(&checked(&expanded)?, folder);
+    let rest = if real.is_empty() {
+        checked(&rest)?
+    } else {
+        names(&rest)?
+    };
+    let path = absolute(&format!("{real}{rest}"), folder);
     Ok(Some(match one {
         _ if into => Destination::Folder(path.into()),
         None => Destination::Folder(path.into()),
@@ -101,17 +111,29 @@ pub(crate) fn parts(destination: &Destination) -> (String, String) {
     (join(&parent_of(&path), ""), last_name(&path).to_owned())
 }
 
-/// `path` with each name trimmed, after it was checked: a name that only
-/// dots and spaces made is dropped, as an empty one is. A drive such as
-/// `D:` may start it.
+/// `text` without the double quotes around it, as Copy path and File
+/// Explorer's Copy as path write them.
+pub(crate) fn unquoted(text: &str) -> &str {
+    (text.strip_prefix('"'))
+        .and_then(|text| text.strip_suffix('"'))
+        .unwrap_or(text)
+}
+
+/// `path` as [`names`] gives it; a drive such as `D:` may start it.
 fn checked(path: &str) -> Result<String, Refusal> {
     let drive = match path.as_bytes() {
         [letter, b':', ..] if letter.is_ascii_alphabetic() => 2,
         _ => 0,
     };
     let (drive, rest) = path.split_at(drive);
-    let mut out = drive.to_owned();
-    for (index, name) in rest.split(['\\', '/']).enumerate() {
+    Ok(drive.to_owned() + &names(rest)?)
+}
+
+/// `path` with each name trimmed, after it was checked: a name that only
+/// dots and spaces made is dropped, as an empty one is.
+fn names(path: &str) -> Result<String, Refusal> {
+    let mut out = String::new();
+    for (index, name) in path.split(['\\', '/']).enumerate() {
         if index > 0 {
             out.push('\\');
         }
@@ -218,8 +240,10 @@ mod tests {
     }
 
     /// The box opens with the other panel's folder, a real path, which a
-    /// folder named `%BACKUP%` keeps, and `F6` on `notes.` with the box left
-    /// as it opened moves `notes.` there, not renamed to `notes` (#111).
+    /// folder named `%BACKUP%` or `foo.` keeps, and `F6` on `notes.` with the
+    /// box left as it opened moves `notes.` there, not renamed to `notes`
+    /// (#111). The quotes that Copy path puts around a path are not part of
+    /// its last name.
     #[test]
     fn the_folder_and_the_name_the_box_opens_with_are_kept() {
         let folder = |path: &str| Some(Destination::Folder(path.into()));
@@ -228,6 +252,14 @@ mod tests {
             Ok(folder(r"D:\%BACKUP%"))
         );
         assert_eq!(resolve(r"D:\%BACKUP%\", None), Ok(folder(r"D:\%BACKUP%")));
+        assert_eq!(
+            opened_with(r"D:\foo.\", r"D:\foo.\", None),
+            Ok(folder(r"D:\foo."))
+        );
+        assert_eq!(
+            resolve(r#""E:\My photos\notes.""#, Some("notes.")),
+            Ok(folder(r"E:\My photos"))
+        );
     }
 
     /// Edit opens with the place that a waiting copy goes to. Saved as it is,

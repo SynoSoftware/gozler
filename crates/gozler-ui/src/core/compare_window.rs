@@ -20,7 +20,6 @@ use super::viewer_window::{encoding_items, encoding_label};
 pub(crate) enum CompareCommand {
     Compare,
     Save,
-    Close,
     Undo,
     Copy,
     Paste,
@@ -51,12 +50,11 @@ pub(crate) enum CompareCommand {
 
 impl CompareCommand {
     /// The commands besides the encodings, which follow them.
-    const FIXED: [CompareCommand; 27] = {
+    const FIXED: [CompareCommand; 26] = {
         use CompareCommand as C;
         [
             C::Compare,
             C::Save,
-            C::Close,
             C::Undo,
             C::Copy,
             C::Paste,
@@ -109,47 +107,49 @@ impl CompareCommand {
         Self::all().nth(usize::from(index))
     }
 
+    /// Its name in a menu or a tooltip.
+    ///
+    /// # Panics
+    ///
+    /// For a command that no menu and no tooltip names.
     fn label(self, strings: &Strings) -> String {
         use CompareCommand as C;
         let key = match self {
-            C::Compare => "compare.compare",
             C::Save => "compare.save",
-            C::Close => "viewer.close",
             C::Undo => "compare.undo",
             C::Copy => "command.copy",
             C::Paste => "command.paste",
             C::SelectAll => "command.select_all",
             C::Find => "viewer.find",
             C::FindNext => "viewer.find_next",
-            C::FindPrevious => "viewer.find_previous",
-            C::EditMode => "compare.edit_mode",
             C::CopyToRight => "compare.copy_to_right",
             C::CopyToLeft => "compare.copy_to_left",
             C::Resync => "compare.resync",
             C::NextDifference => "compare.next_difference",
             C::PreviousDifference => "compare.previous_difference",
-            C::NextInLine => "compare.next_in_line",
-            C::PreviousInLine => "compare.previous_in_line",
-            C::Text => "viewer.text",
-            C::Hex => "viewer.hex",
-            C::OnlyDifferences => "compare.only_differences",
             C::TwoLineList => "compare.two_line_list",
-            C::AboveEachOther => "compare.stacked",
             C::Swap => "compare.swap",
-            C::ZoomIn => "viewer.zoom_in",
-            C::ZoomOut => "viewer.zoom_out",
-            C::ZoomReset => "viewer.zoom_reset",
             C::Encoding(_, encoding) => return encoding_label(strings, encoding),
+            C::Compare
+            | C::FindPrevious
+            | C::EditMode
+            | C::NextInLine
+            | C::PreviousInLine
+            | C::Text
+            | C::Hex
+            | C::OnlyDifferences
+            | C::AboveEachOther
+            | C::ZoomIn
+            | C::ZoomOut
+            | C::ZoomReset => {
+                unreachable!("only a command in a menu or on a button with a tooltip shows a name")
+            }
         };
         strings.text(key).to_owned()
     }
 
-    /// The key the menu shows: the first of [`KEYS`] that runs it, and
-    /// `Esc` for Close, which cancels a comparison that runs first.
+    /// The key the menu shows: the first of [`KEYS`] that runs it.
     fn keystroke(self) -> Option<Keystroke> {
-        if self == CompareCommand::Close {
-            return Some(Keystroke::plain(Key::Escape));
-        }
         KEYS.iter()
             .find(|(_, key)| *key == CompareKey::Command(self))
             .map(|(keystroke, _)| *keystroke)
@@ -158,8 +158,8 @@ impl CompareCommand {
     fn mark(self) -> Mark {
         use CompareCommand as C;
         match self {
-            C::Text | C::Hex | C::Encoding(..) => Mark::Radio,
-            C::EditMode | C::OnlyDifferences | C::TwoLineList | C::AboveEachOther => Mark::Check,
+            C::Encoding(..) => Mark::Radio,
+            C::TwoLineList => Mark::Check,
             _ => Mark::None,
         }
     }
@@ -168,12 +168,9 @@ impl CompareCommand {
     fn glyph(self) -> Option<Glyph> {
         use CompareCommand as C;
         match self {
-            C::Close => Some(Glyph::Cancel),
             C::Copy => Some(Glyph::Copy),
             C::Paste => Some(Glyph::Paste),
             C::SelectAll => Some(Glyph::SelectAll),
-            C::Find => Some(Glyph::Search),
-            C::Compare => Some(Glyph::Refresh),
             _ => None,
         }
     }
@@ -287,7 +284,8 @@ pub(crate) fn menu_states(state: MenuState) -> Vec<(u16, bool, bool)> {
 }
 
 /// Whether `command` is enabled and whether it is checked, in its menu item
-/// and on its button. The encodings are disabled for files too large for
+/// and on its button; [`session::Session::binary`] checks Binary, which
+/// `Text` and `Hex` share. The encodings are disabled for files too large for
 /// Text, and while a side has changes, because reading a file again would
 /// lose them; Paste, the copies and Undo outside edit mode, and Paste and a
 /// copy into a side that edit mode cannot change.
@@ -299,7 +297,7 @@ pub(crate) fn command_state(state: MenuState, command: CompareCommand) -> (bool,
     let editing = state.editing && shown;
     match command {
         C::Compare => (state.can_compare, false),
-        C::Close | C::Swap => (true, false),
+        C::Swap => (true, false),
         C::Save => (state.changed, false),
         C::Undo => (editing && state.can_undo, false),
         C::Copy => (state.selected, false),
@@ -318,8 +316,8 @@ pub(crate) fn command_state(state: MenuState, command: CompareCommand) -> (bool,
         C::NextDifference => (shown && state.next, false),
         C::PreviousDifference => (shown && state.previous, false),
         C::NextInLine | C::PreviousInLine => (shown, false),
-        C::Text => (shown && state.note.is_none(), mode == Some(Mode::Text)),
-        C::Hex => (shown, mode == Some(Mode::Hex)),
+        C::Text => (shown && state.note.is_none(), false),
+        C::Hex => (shown, false),
         C::OnlyDifferences => (true, state.only_differences),
         C::TwoLineList => (true, state.two_line_list),
         C::AboveEachOther => (true, state.above_each_other),
@@ -499,6 +497,9 @@ pub(crate) enum Note {
     /// Edit mode is off for a file whose line ends or characters it would
     /// change.
     EditChanges,
+    /// Both files have characters that show as �, so lines that match can
+    /// differ in their bytes.
+    Unreadable,
 }
 
 /// The text of `note`.
@@ -525,6 +526,7 @@ pub(crate) fn note_text(strings: &Strings, numbers: &dyn Numbers, note: Note) ->
             &[&text::bytes(strings, numbers, super::compare::EDIT_LIMIT)],
         ),
         Note::EditChanges => strings.text("compare.edit_changes").to_owned(),
+        Note::Unreadable => strings.text("compare.unreadable").to_owned(),
     }
 }
 
@@ -570,6 +572,15 @@ pub(crate) fn fold_text(strings: &Strings, numbers: &dyn Numbers, hidden: u64) -
     strings.count("compare.fold", hidden, numbers, &[])
 }
 
+/// The digits of the largest line number of a side with `lines` lines.
+pub(crate) fn number_digits(lines: usize) -> usize {
+    lines.max(1).to_string().len()
+}
+
+/// The characters around the digits of a line number: a space before them
+/// and the colon after them.
+pub(crate) const NUMBER_FRAME: usize = 2;
+
 /// A row of `side`'s line-number column for `shown`: the side's line number
 /// right-aligned in `digits` and followed by a colon, as Total Commander
 /// writes "12:" before a line, or a blank in Hex, where `digits` is `None`
@@ -581,7 +592,7 @@ pub(crate) fn number_row(shown: &Shown, side: Side, digits: Option<usize>) -> (S
     let text = match (digits, line) {
         (None, _) => " ".to_owned(),
         (Some(digits), Some(line)) => format!(" {:>digits$}:", line + 1),
-        (Some(digits), None) => " ".repeat(digits + 2),
+        (Some(digits), None) => " ".repeat(digits + NUMBER_FRAME),
     };
     let style = match line {
         None => Style::Gap,

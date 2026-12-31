@@ -8,7 +8,7 @@ use crate::core::compare::{
     self, Chosen, LINES_LIMIT, MARKS_LIMIT, Matching, Needle, SHOWN_LIMIT, Shown, ShownRows, Text,
 };
 use crate::core::compare_window::session::{
-    AlignInput, Compared, Content, Fresh, HexFound, SaveFile, Stamp, View,
+    AlignInput, Compared, Content, Fresh, HexFound, Request, SaveFile, Stamp, View,
 };
 use crate::core::compare_window::{Note, fold_text};
 use crate::core::open::{Entries, compare_command};
@@ -31,7 +31,7 @@ use std::os::windows::fs::FileExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// The files a Hex comparison reads at a time, from each side.
+/// The bytes that a Hex comparison reads at a time, from each side.
 const HEX_CHUNK: usize = 1 << 20;
 
 /// Which two files to compare.
@@ -117,19 +117,14 @@ impl Progress {
 
 pub(in crate::app) enum Job {
     /// Runs the comparison tool `command` for the two files.
-    Tool { source: Source, command: String },
+    Tool {
+        source: Source,
+        command: String,
+    },
     /// Chooses the files of a window's first comparison from the panels'
     /// selections, which the window then compares.
     Choose(Source),
-    /// Reads the two files and compares them, as Hex with `hex`, each side
-    /// in its chosen encoding or, with `None`, the one it detects.
-    Compare {
-        paths: [Vec<u16>; 2],
-        hex: bool,
-        encodings: [Option<Encoding>; 2],
-        options: Options,
-        progress: Arc<Progress>,
-    },
+    Compare(Comparison),
     /// Builds the rows again from what a comparison read, as edits, Undo,
     /// Resync from here or the options left it; `generation` is the
     /// session's, which the rows are built for.
@@ -138,6 +133,23 @@ pub(in crate::app) enum Job {
         input: AlignInput,
         options: Options,
     },
+}
+
+/// Two files to read and compare.
+pub(in crate::app) struct Comparison {
+    pub(in crate::app) request: Request,
+    /// It is the window's first, which ends as [`Outcome::Identical`], and
+    /// builds no rows, when the files hold the same bytes.
+    pub(in crate::app) first: bool,
+    pub(in crate::app) options: Options,
+    pub(in crate::app) progress: Arc<Progress>,
+}
+
+/// Why a file was not read.
+pub(in crate::app) enum Unread {
+    /// Another program changed it since it was compared.
+    Changed,
+    Failed(io::Error),
 }
 
 pub(in crate::app) enum Outcome {
@@ -151,9 +163,13 @@ pub(in crate::app) enum Outcome {
     Chosen(Chosen),
     Failed {
         path: Vec<u16>,
-        error: io::Error,
+        why: Unread,
     },
     Cancelled,
+    /// The files of a window's first comparison hold the same bytes.
+    Identical {
+        paths: [Vec<u16>; 2],
+    },
     Compared(Box<Compared>, Rendering),
     Realigned {
         generation: u64,
@@ -194,10 +210,12 @@ pub(in crate::app) enum Unsaved {
 pub(in crate::app) enum Searched {
     /// Each side's text, whose lines the rows show.
     Text([Arc<Text>; 2]),
-    /// The files, of `sizes` bytes, whose hex rows the rows show.
+    /// The files, of `sizes` bytes, whose hex rows the rows show while the
+    /// files have these `stamps`.
     Hex {
         paths: [Vec<u16>; 2],
         sizes: [u64; 2],
+        stamps: [Option<Stamp>; 2],
     },
 }
 
@@ -228,10 +246,10 @@ pub(in crate::app) enum Found {
     },
     /// No match for this text.
     Nothing(String),
-    /// A Hex file could not be read for its rows.
+    /// A Hex file was not read for its rows.
     Failed {
         path: Vec<u16>,
-        error: io::Error,
+        why: Unread,
     },
     Cancelled,
 }
@@ -342,13 +360,7 @@ fn run(job: Job, session: &Session, worker: &OffThread, cancel: &CancelToken) ->
             }
         }
         Job::Choose(source) => Outcome::Chosen(source.chosen(worker)),
-        Job::Compare {
-            paths,
-            hex,
-            encodings,
-            options,
-            progress,
-        } => compare_files(paths, hex, encodings, &options, &progress, worker, cancel),
+        Job::Compare(comparison) => comparison.run(worker, cancel),
         Job::Align {
             generation,
             input: AlignInput::Text { texts, anchors },
@@ -370,137 +382,156 @@ fn run(job: Job, session: &Session, worker: &OffThread, cancel: &CancelToken) ->
                 AlignInput::Hex {
                     paths,
                     sizes,
+                    stamps,
                     found,
                 },
             options,
-        } => match rebuild_hex(&paths, sizes, &found, &options, worker, cancel) {
-            Ok(Some((view, rendering))) => Outcome::Realigned {
-                generation,
-                view,
-                rendering,
-            },
-            Ok(None) => Outcome::Cancelled,
-            Err((side, error)) => Outcome::Failed {
-                path: paths[side].clone(),
-                error,
-            },
-        },
+        } => {
+            // Only the rows that show are read again.
+            let built = open_both(&paths, stamps, worker).and_then(|[left, right]| {
+                hex_view([&left, &right], sizes, &found, &options, cancel)
+            });
+            match built {
+                Ok(Some((view, rendering))) => Outcome::Realigned {
+                    generation,
+                    view,
+                    rendering,
+                },
+                Ok(None) => Outcome::Cancelled,
+                Err((side, why)) => Outcome::Failed {
+                    path: paths[side].clone(),
+                    why,
+                },
+            }
+        }
     }
 }
 
-fn compare_files(
-    paths: [Vec<u16>; 2],
-    hex: bool,
-    encodings: [Option<Encoding>; 2],
-    options: &Options,
-    progress: &Progress,
-    worker: &OffThread,
-    cancel: &CancelToken,
-) -> Outcome {
-    let mut files = Vec::with_capacity(2);
-    for path in &paths {
-        let opened =
-            open_shared(path, worker).and_then(|file| Ok((stamp(&file.metadata()?), file)));
-        match opened {
-            Ok(opened) => files.push(opened),
-            Err(error) => {
-                return Outcome::Failed {
-                    path: path.clone(),
-                    error,
-                };
+impl Comparison {
+    fn run(&self, worker: &OffThread, cancel: &CancelToken) -> Outcome {
+        let paths = &self.request.paths;
+        let encodings = self.request.encodings;
+        let mut files = Vec::with_capacity(2);
+        for path in paths {
+            match open_stamped(path, worker) {
+                Ok(opened) => files.push(opened),
+                Err(error) => {
+                    return Outcome::Failed {
+                        path: path.clone(),
+                        why: Unread::Failed(error),
+                    };
+                }
             }
         }
-    }
-    let stamps = [files[0].0, files[1].0];
-    let files = [&files[0].1, &files[1].1];
-    progress.start(stamps[0].size + stamps[1].size);
-    if stamps.iter().any(|stamp| stamp.size > LINES_LIMIT) {
-        return compare_hex(
-            paths,
-            files,
+        let stamps = [files[0].0, files[1].0];
+        let files = [&files[0].1, &files[1].1];
+        self.progress.start(stamps[0].size + stamps[1].size);
+        if stamps.iter().any(|stamp| stamp.size > LINES_LIMIT) {
+            return self.as_hex(files, stamps, Some(Note::LargeBytes), cancel);
+        }
+        let mut contents = [Vec::new(), Vec::new()];
+        for side in 0..2 {
+            match read_all(files[side], stamps[side].size, &self.progress, cancel) {
+                Ok(Some(bytes)) => contents[side] = bytes,
+                Ok(None) => return Outcome::Cancelled,
+                Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+                    // The file grew, and Hex compares up to the lengths.
+                    let stamps = [0, 1].map(|side| {
+                        files[side]
+                            .metadata()
+                            .map_or(stamps[side], |meta| stamp(&meta))
+                    });
+                    return self.as_hex(files, stamps, Some(Note::LargeBytes), cancel);
+                }
+                Err(error) => {
+                    return Outcome::Failed {
+                        path: paths[side].clone(),
+                        why: Unread::Failed(error),
+                    };
+                }
+            }
+        }
+        if self.first && contents[0] == contents[1] {
+            return Outcome::Identical {
+                paths: paths.clone(),
+            };
+        }
+        // A file that is not text says so also when the person chose Hex,
+        // because Text could not compare it. A side whose encoding the
+        // person chose is text, as in the Viewer, such as UTF-16 without a
+        // byte order mark.
+        if (contents.iter().zip(encodings))
+            .any(|(bytes, chosen)| chosen.is_none() && choose_mode(bytes) == Mode::Hex)
+        {
+            return self.as_hex(files, stamps, Some(Note::NotText), cancel);
+        }
+        if self.request.hex {
+            return self.as_hex(files, stamps, None, cancel);
+        }
+        let texts = [0, 1].map(|side| {
+            compare::read_text(
+                &contents[side],
+                encodings[side],
+                &code_page_text,
+                &code_page_encoded,
+            )
+        });
+        drop(contents);
+        let [Some(left), Some(right)] = texts else {
+            return self.as_hex(files, stamps, Some(Note::ManyLines), cancel);
+        };
+        let lines = [left.lines.as_slice(), right.lines.as_slice()];
+        let Some((view, rendering)) = realign(lines, &[], &self.options, cancel) else {
+            return Outcome::Cancelled;
+        };
+        let compared = Compared {
+            paths: paths.clone(),
             stamps,
-            Some(Note::LargeBytes),
-            options,
-            progress,
-            cancel,
-        );
+            content: Content::Text([Arc::new(left), Arc::new(right)]),
+            view,
+        };
+        Outcome::Compared(Box::new(compared), rendering)
     }
-    let mut contents = [Vec::new(), Vec::new()];
-    for side in 0..2 {
-        match read_all(files[side], stamps[side].size, progress, cancel) {
-            Ok(Some(bytes)) => contents[side] = bytes,
+
+    /// Compares `files` as Hex: the rows of 16 bytes at the same offsets,
+    /// streamed a chunk at a time, then the rows that show read again.
+    fn as_hex(
+        &self,
+        files: [&File; 2],
+        stamps: [Stamp; 2],
+        note: Option<Note>,
+        cancel: &CancelToken,
+    ) -> Outcome {
+        let paths = &self.request.paths;
+        let sizes = stamps.map(|stamp| stamp.size);
+        let failed = |(side, why): ReadFailure| Outcome::Failed {
+            path: paths[side].clone(),
+            why,
+        };
+        let found = match scan_hex(files, sizes, note, &self.progress, cancel) {
+            Ok(Some(found)) => found,
             Ok(None) => return Outcome::Cancelled,
-            Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
-                // The file grew, and Hex compares up to the lengths.
-                let stamps = [0, 1].map(|side| {
-                    files[side]
-                        .metadata()
-                        .map_or(stamps[side], |meta| stamp(&meta))
-                });
-                return compare_hex(
-                    paths,
-                    files,
-                    stamps,
-                    Some(Note::LargeBytes),
-                    options,
-                    progress,
-                    cancel,
-                );
-            }
-            Err(error) => {
-                return Outcome::Failed {
-                    path: paths[side].clone(),
-                    error,
-                };
-            }
+            Err(failure) => return failed(failure),
+        };
+        // Hex compares every byte, and a longer file's rest differs.
+        if self.first && found.differences == 0 {
+            return Outcome::Identical {
+                paths: paths.clone(),
+            };
         }
-    }
-    // A file that is not text says so also when the person chose Hex,
-    // because View > Text could not compare it. A side whose encoding the
-    // person chose is text, as in the Viewer, such as UTF-16 without a
-    // byte order mark.
-    if (contents.iter().zip(encodings))
-        .any(|(bytes, chosen)| chosen.is_none() && choose_mode(bytes) == Mode::Hex)
-    {
-        let note = Some(Note::NotText);
-        return compare_hex(paths, files, stamps, note, options, progress, cancel);
-    }
-    if hex {
-        return compare_hex(paths, files, stamps, None, options, progress, cancel);
-    }
-    let identical = contents[0] == contents[1];
-    let texts = [0, 1].map(|side| {
-        compare::read_text(
-            &contents[side],
-            encodings[side],
-            &code_page_text,
-            &code_page_encoded,
-        )
-    });
-    drop(contents);
-    let [Some(left), Some(right)] = texts else {
-        return compare_hex(
-            paths,
-            files,
+        let (view, rendering) = match hex_view(files, sizes, &found, &self.options, cancel) {
+            Ok(Some(built)) => built,
+            Ok(None) => return Outcome::Cancelled,
+            Err(failure) => return failed(failure),
+        };
+        let compared = Compared {
+            paths: paths.clone(),
             stamps,
-            Some(Note::ManyLines),
-            options,
-            progress,
-            cancel,
-        );
-    };
-    let lines = [left.lines.as_slice(), right.lines.as_slice()];
-    let Some((view, rendering)) = realign(lines, &[], options, cancel) else {
-        return Outcome::Cancelled;
-    };
-    let compared = Compared {
-        paths,
-        stamps,
-        content: Content::Text([Arc::new(left), Arc::new(right)]),
-        view,
-        identical,
-    };
-    Outcome::Compared(Box::new(compared), rendering)
+            content: Content::Hex(Arc::new(found)),
+            view,
+        };
+        Outcome::Compared(Box::new(compared), rendering)
+    }
 }
 
 /// Reads `file`, of `size` bytes, whole; `None` when cancelled. A file that
@@ -545,66 +576,31 @@ fn read_at(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// A file that failed to read, as the index of its side, and why.
-type ReadFailure = (usize, io::Error);
+/// A file that was not read, as the index of its side, and why.
+type ReadFailure = (usize, Unread);
 
-/// Compares the files as Hex: the rows of 16 bytes at the same offsets,
-/// streamed a chunk at a time, then the rows that show read again.
-fn compare_hex(
-    paths: [Vec<u16>; 2],
-    files: [&File; 2],
-    stamps: [Stamp; 2],
-    note: Option<Note>,
-    options: &Options,
-    progress: &Progress,
-    cancel: &CancelToken,
-) -> Outcome {
-    let sizes = stamps.map(|stamp| stamp.size);
-    let failed = |(side, error): ReadFailure| Outcome::Failed {
-        path: paths[side].clone(),
-        error,
-    };
-    let found = match scan_hex(files, sizes, note, progress, cancel) {
-        Ok(Some(found)) => found,
-        Ok(None) => return Outcome::Cancelled,
-        Err(failure) => return failed(failure),
-    };
-    let (view, rendering) = match hex_view(files, sizes, &found, options, cancel) {
-        Ok(Some(built)) => built,
-        Ok(None) => return Outcome::Cancelled,
-        Err(failure) => return failed(failure),
-    };
-    let compared = Compared {
-        // Hex compares every byte, and a longer file's rest differs.
-        identical: found.differences == 0,
-        paths,
-        stamps,
-        content: Content::Hex(Arc::new(found)),
-        view,
-    };
-    Outcome::Compared(Box::new(compared), rendering)
+fn open_stamped(path: &[u16], worker: &OffThread) -> io::Result<(Stamp, File)> {
+    let file = open_shared(path, worker)?;
+    Ok((stamp(&file.metadata()?), file))
 }
 
-/// Builds the rows of a Hex comparison again for other options, reading
-/// only the rows that show; `None` when cancelled.
-fn rebuild_hex(
+/// The files of a comparison opened again, unless one no longer has its
+/// stamp of `stamps`: what the comparison found does not describe it then.
+fn open_both(
     paths: &[Vec<u16>; 2],
-    sizes: [u64; 2],
-    found: &HexFound,
-    options: &Options,
+    stamps: [Option<Stamp>; 2],
     worker: &OffThread,
-    cancel: &CancelToken,
-) -> Result<Option<(View, Rendering)>, ReadFailure> {
-    let files = open_both(paths, worker)?;
-    hex_view([&files[0], &files[1]], sizes, found, options, cancel)
-}
-
-fn open_both(paths: &[Vec<u16>; 2], worker: &OffThread) -> Result<Vec<File>, ReadFailure> {
-    let mut files = Vec::with_capacity(2);
-    for (side, path) in paths.iter().enumerate() {
-        files.push(open_shared(path, worker).map_err(|error| (side, error))?);
-    }
-    Ok(files)
+) -> Result<[File; 2], ReadFailure> {
+    let open = |side: usize| -> Result<File, ReadFailure> {
+        let (now, file) =
+            open_stamped(&paths[side], worker).map_err(|error| (side, Unread::Failed(error)))?;
+        if stamps[side] == Some(now) {
+            Ok(file)
+        } else {
+            Err((side, Unread::Changed))
+        }
+    };
+    Ok([open(0)?, open(1)?])
 }
 
 /// Finds the hex rows where the files differ, reading both a chunk at a
@@ -631,8 +627,8 @@ fn scan_hex(
         }
         let mut lengths = [0usize; 2];
         for side in 0..2 {
-            lengths[side] =
-                read_at(files[side], &mut buffers[side], offset).map_err(|error| (side, error))?;
+            lengths[side] = read_at(files[side], &mut buffers[side], offset)
+                .map_err(|error| (side, Unread::Failed(error)))?;
         }
         progress.add(lengths[0] + lengths[1]);
         let longest = lengths[0].max(lengths[1]);
@@ -693,7 +689,8 @@ fn hex_view(
         let mut texts = [Cow::Borrowed(""), Cow::Borrowed("")];
         for (side, row) in rows.into_iter().enumerate() {
             if let Some(row) = row {
-                let read = readers[side].row(row).map_err(|error| (side, error))?;
+                let read =
+                    (readers[side].row(row)).map_err(|error| (side, Unread::Failed(error)))?;
                 texts[side] = Cow::Owned(hex_row(length, row * row_bytes, &read));
                 bytes[side] = Some(read);
             }
@@ -729,7 +726,8 @@ fn render_rows<'a, E>(
 ) -> Result<Option<(ShownRows, Rendering)>, E> {
     let look = &options.look;
     let mut sides = [0, 1].map(|_| Vec::with_capacity(shown.rows.len()));
-    let mut marked = 0;
+    let mut marks_built = 0;
+    let mut marked = [Vec::new(), Vec::new()];
     let mut cut = None;
     for (index, each) in shown.rows.iter().enumerate() {
         if cancel.is_cancelled() {
@@ -742,12 +740,16 @@ fn render_rows<'a, E>(
                 differs,
             } => {
                 let (texts, marks) = row([*left, *right], *differs)?;
-                marked += marks[0].len() + marks[1].len();
-                if marked > MARKS_LIMIT && index > 0 {
+                marks_built += marks[0].len() + marks[1].len();
+                if marks_built > MARKS_LIMIT && index > 0 {
                     cut = Some(index);
                     break;
                 }
                 for side in 0..2 {
+                    if !marks[side].is_empty() {
+                        let row = u32::try_from(index).expect("at most SHOWN_LIMIT rows show");
+                        marked[side].push(row);
+                    }
                     sides[side].push(row_rtf(&texts[side], Style::Text, &marks[side]));
                 }
             }
@@ -763,7 +765,7 @@ fn render_rows<'a, E>(
         Some(rows) => shown.cut(rows),
         None => shown,
     };
-    Ok(Some((shown, render(&sides, options))))
+    Ok(Some((shown.with_marked(marked), render(&sides, options))))
 }
 
 /// The patches that turn what the sides' controls show into `sides`, the
@@ -864,12 +866,12 @@ fn search(find: Find, worker: &OffThread, cancel: &CancelToken) -> Found {
         fresh,
     } = find;
     let files = match &searched {
-        Searched::Hex { paths, .. } => match open_both(paths, worker) {
-            Ok(files) => files,
-            Err((side, error)) => {
+        Searched::Hex { paths, stamps, .. } => match open_both(paths, *stamps, worker) {
+            Ok(files) => Vec::from(files),
+            Err((side, why)) => {
                 return Found::Failed {
                     path: paths[side].clone(),
-                    error,
+                    why,
                 };
             }
         },
@@ -897,14 +899,14 @@ fn search(find: Find, worker: &OffThread, cancel: &CancelToken) -> Found {
                     None => continue,
                 }
             }
-            (Some(line), Searched::Hex { paths, sizes }) => {
+            (Some(line), Searched::Hex { paths, sizes, .. }) => {
                 let index = each_side.index();
                 let bytes = match readers[index].row(line) {
                     Ok(bytes) => bytes,
                     Err(error) => {
                         return Found::Failed {
                             path: paths[index].clone(),
-                            error,
+                            why: Unread::Failed(error),
                         };
                     }
                 };

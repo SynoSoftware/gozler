@@ -440,7 +440,15 @@ impl Viewer {
         let shows = self.shown.borrow().document().is_some();
         // Back to the file that shows: its page stays where it is.
         if shows && self.opening.get().is_some() && next == self.index.get() {
-            self.cancel_read(hwnd);
+            let page = (self.shown.borrow().document()).is_some_and(Document::has_page);
+            if page {
+                self.cancel_read(hwnd);
+            } else {
+                // The page was still being read when the person left it.
+                self.asked.borrow_mut().clear();
+                self.remember_place();
+                self.read_file(hwnd);
+            }
             return;
         }
         if !shows {
@@ -718,9 +726,14 @@ impl Viewer {
         self.slow.set(false);
         // A cancelled `N` or `P` stays on the file whose page shows.
         self.opening.set(None);
+        let page = (self.shown.borrow().document()).is_some_and(Document::has_page);
+        if !page {
+            // Before the page goes, for Retry.
+            self.remember_place();
+        }
         {
             let mut shown = self.shown.borrow_mut();
-            if let Some(document) = shown.document_mut() {
+            if page && let Some(document) = shown.document_mut() {
                 document.cancel();
             } else {
                 *shown = Shown::Cancelled;

@@ -5,7 +5,6 @@
 
 use super::Hwnd;
 use super::controls::{child, send};
-use super::folder::verbatim_wide;
 use super::gdi::{high_contrast, muted_text, system_color};
 use super::notify::{ControlEvent, Notification};
 pub(crate) use super::wake::SIDE_SCROLLED;
@@ -13,6 +12,7 @@ use super::work::OffThread;
 use crate::core::compare::EditedRows;
 use crate::core::compare::rtf::{Font as RtfFont, Palette, Rgb};
 use crate::core::compare_window::session::Stamp;
+use gozler_winfs::verbatim;
 use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
@@ -967,7 +967,7 @@ fn replace(path: &Path, temporary: &Path) -> Result<(), SaveFailure> {
             .as_os_str()
             .encode_wide()
             .collect();
-        let mut wide = verbatim_wide(&absolute);
+        let mut wide = verbatim(&absolute);
         wide.push(0);
         Ok(wide)
     };

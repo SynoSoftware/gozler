@@ -8,12 +8,12 @@ use crate::core::viewer::find::{Pattern, Query};
 use crate::core::viewer::{LINE_BYTES, Mode, bytes_of_chars, found_in_text};
 use crate::core::viewer_window::{BLOCK_BYTES, CopyText, FindIn, Found};
 use crate::win::clipboard::{ClipboardBlock, CopyAttempt, CopyFailure};
-use crate::win::folder::{Register, reason, unregister, verbatim_wide};
+use crate::win::folder::{Register, reason, unregister};
 use crate::win::locale::{code_page_bytes, code_page_leads, code_page_text};
 use crate::win::wake::OpenWaker;
 use crate::win::work::OffThread;
 use gozler_client::CancelToken;
-use gozler_winfs::{Access, Entry, Reparse, WinError, open_entry};
+use gozler_winfs::{Access, Entry, Reparse, WinError, open_entry, verbatim};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -231,7 +231,7 @@ impl Reading {
         if !current() || !self.mailbox.opening(generation) {
             return Ok(None);
         }
-        let file = open_entry(&verbatim_wide(path), Access::Read, Reparse::Follow)?;
+        let file = open_entry(&verbatim(path), Access::Read, Reparse::Follow)?;
         let stat = file.stat()?;
         let len = stat.size;
         let first = file_bytes(&file, len, 0..BLOCK_BYTES as u64)?;

@@ -8,7 +8,7 @@
 
 use crate::core::clipboard::{ClipboardData, ClipboardFormat, Files};
 use crate::core::model::Column;
-use crate::core::selection::{Sums, wide_path};
+use crate::core::selection::Sums;
 use crate::core::text::{SizeFormat, cell, tests::english};
 use crate::win::locale::WindowsNumbers;
 use gozler_core::proto::ResultItem;
@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 
 /// The rows a maximized list shows at 100% on a 1080p screen.
 const VISIBLE_ROWS: usize = 40;
-/// The list's default columns.
-const COLUMNS: usize = 6;
 const FRAME: Duration = Duration::from_micros(16_667);
 
 /// Prints the median time of `work` and its share of a 60 Hz frame.
@@ -81,22 +79,6 @@ fn paths() -> [(&'static str, String); 4] {
         ("ascii 2000", path("Projects", 200)),
         ("cyrillic 2000", path("Документы", 200)),
     ]
-}
-
-/// Rank 1: every cell of a paint asks `shown_row`, which encodes the full
-/// path before `Taken::contains` sees an empty set.
-#[test]
-#[ignore = "timing; run in release"]
-fn timing_taken_check_per_paint() {
-    let taken = Taken::default();
-    for (kind, path) in paths() {
-        let row = row(path);
-        time(&format!("taken check, {kind}, 240 cells"), || {
-            for _ in 0..VISIBLE_ROWS * COLUMNS {
-                black_box(!taken.is_empty() && taken.contains(&wide_path(&row), |_| false));
-            }
-        });
-    }
 }
 
 /// Ranks 1 and 6: the Name and the Path cell of each visible row ask for
@@ -165,12 +147,6 @@ fn timing_locale_cells_per_paint() {
 fn timing_large_selection_per_reply() {
     let rows: Vec<ResultItem> = (0..100_000).map(|_| row(path("Projects", 9))).collect();
     time("inspector sums, 100,000 rows", || Sums::of(&rows));
-    let taken = Taken::default();
-    time("set_taken over the selection, 100,000 rows", || {
-        rows.iter()
-            .filter(|file| taken.is_empty() || !taken.contains(&wide_path(file), |_| false))
-            .count()
-    });
     let mut taken = Taken::default();
     taken.insert(
         OperationId::for_tests(1),
@@ -193,8 +169,8 @@ fn timing_large_selection_per_reply() {
     });
 }
 
-/// Rank 4: Select all clones cached rows, and Copy sizes its data twice
-/// before it writes it.
+/// Rank 4: Select all clones cached rows, and Copy sizes its data and then
+/// writes it.
 #[test]
 #[ignore = "timing; run in release"]
 fn timing_select_all_and_copy() {
@@ -202,10 +178,10 @@ fn timing_select_all_and_copy() {
     time("clone 32,768 cached rows", || rows[..32_768].to_vec());
     for format in [ClipboardFormat::Files, ClipboardFormat::Paths] {
         let data = ClipboardData::new(format, Files::Results(&rows));
-        time(&format!("copy {format:?}, size once, 100,000 rows"), || {
+        time(&format!("copy {format:?}, size, 100,000 rows"), || {
             data.len()
         });
-        time(&format!("copy {format:?}, size twice and write"), || {
+        time(&format!("copy {format:?}, size and write"), || {
             let mut block = vec![0u8; data.len()];
             data.write_into(&mut block);
             block

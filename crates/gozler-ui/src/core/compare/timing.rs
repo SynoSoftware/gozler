@@ -7,8 +7,8 @@
 //! `pwsh ./build.ps1 -Timing compare::timing`.
 
 use super::{
-    Change, EDIT_LIMIT, EditedRows, Form, LINE_COUNT_LIMIT, Pane, SHOWN_LIMIT, Shown, Text,
-    split_lines,
+    Change, EDIT_LIMIT, Editable, EditedRows, Form, LINE_COUNT_LIMIT, Pane, SHOWN_LIMIT, Shown,
+    Text, split_lines,
 };
 use crate::core::panel::Side;
 use crate::core::viewer::Encoding;
@@ -67,7 +67,8 @@ fn text(count: usize) -> Text {
             line_end,
             final_line_end,
         },
-        editable: true,
+        editable: Editable::Yes,
+        unreadable: false,
     }
 }
 
