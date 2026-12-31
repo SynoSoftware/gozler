@@ -520,7 +520,9 @@ pub(crate) struct MainWindow {
     /// The modal steps that wait for [`Message::Deferred`], in the order
     /// they came.
     modal_steps: RefCell<VecDeque<ModalStep>>,
-    /// Whether a modal step runs, whose loop the later steps wait for.
+    /// Whether a modal step runs, whose loop the later steps wait for;
+    /// `false` while the step that shows Settings runs, so that the steps of
+    /// a command given there can run over it.
     modal_running: Cell<bool>,
     operation_delivery: RefCell<Option<OperationDelivery>>,
     delivering_operations: Cell<bool>,
@@ -632,6 +634,23 @@ enum ModalStep {
     },
     /// The named Load selection command found no names to select.
     SelectionNotLoaded(CommandId, LoadFailure),
+}
+
+impl ModalStep {
+    /// Whether the step answers a command that Settings gives, so its
+    /// dialog or message opens over Settings.
+    fn belongs_to_settings(&self) -> bool {
+        matches!(
+            self,
+            Self::ConfirmSetup
+                | Self::ExplainNoSetup
+                | Self::Paired(..)
+                | Self::Opened(
+                    ShellPurpose::Setup | ShellPurpose::Target(Surface::Settings, _),
+                    ..
+                )
+        )
+    }
 }
 
 /// The folder that dragged files would be dropped into: a folder row's, or
@@ -1225,13 +1244,6 @@ impl MainWindow {
                 cancel: false,
             })
         });
-        let cancel = self
-            .model
-            .borrow()
-            .strings()
-            .text("button.cancel")
-            .to_owned();
-        controls.status.set_cancel_caption(&cancel);
         let layout = self
             .created()
             .layout
@@ -2769,9 +2781,28 @@ impl MainWindow {
         hwnd.post_deferred();
     }
 
+    /// Takes the step that runs next: the front one, or while Settings is
+    /// open the first that belongs to it. The others wait for Settings to
+    /// close, because the main window owns their boxes, and a box that ends
+    /// would enable the main window under Settings.
+    fn next_modal_step(&self) -> Option<ModalStep> {
+        let mut steps = self.modal_steps.borrow_mut();
+        let Some(open) = self.settings.open.get() else {
+            return steps.pop_front();
+        };
+        // Another dialog is over Settings, which asks again when that one
+        // ends (`DialogMessage::Enabled`).
+        if !open.dialog.is_enabled() {
+            return None;
+        }
+        let next = steps.iter().position(ModalStep::belongs_to_settings)?;
+        steps.remove(next)
+    }
+
     /// Runs the deferred modal steps one at a time. A step's own loop
     /// dispatches wakes, whose steps wait here for it to end, so no dialog
-    /// opens over another.
+    /// opens over another, except over Settings, whose loop lets its own
+    /// steps run ([`Self::next_modal_step`]).
     fn run_modal_steps(&self, hwnd: Hwnd) {
         if self.delivering_operations.get() || self.operation_delivery.borrow().is_some() {
             return;
@@ -2779,9 +2810,7 @@ impl MainWindow {
         if self.modal_running.replace(true) {
             return;
         }
-        loop {
-            let step = self.modal_steps.borrow_mut().pop_front();
-            let Some(step) = step else { break };
+        while let Some(step) = self.next_modal_step() {
             match step {
                 ModalStep::Request(request) => {
                     if !hwnd.is_enabled() {
@@ -3339,11 +3368,15 @@ impl MainWindow {
         }
         let panels = self.created().work.borrow_mut().panels.take_calculated();
         for (side, answer) in panels {
+            let searched = self.model.borrow().panels().search(side).is_some();
             let update = self
                 .model
                 .borrow_mut()
                 .panels_mut()
                 .accept_calculation(side, answer);
+            if searched && self.model.borrow().panels().search(side).is_none() {
+                self.controls().panels.left_search(self, hwnd, side);
+            }
             if let Some(update) = update {
                 self.controls()
                     .panels
@@ -3468,14 +3501,14 @@ impl MainWindow {
         if let Some(labels) = labels {
             self.settings.accept_labels(self, labels);
         }
-        let names = self
+        let name = self
             .created()
             .work
             .borrow_mut()
             .settings
-            .take_account_names();
-        if let Some(names) = names {
-            self.settings.accept_account_names(names);
+            .take_account_name();
+        if let Some(name) = name {
+            self.settings.accept_account_name(name);
         }
         let disks = self.created().work.borrow_mut().settings.take_disks();
         if let Some(disks) = disks {
@@ -3632,13 +3665,17 @@ impl MainWindow {
         let releases = self.created().work.borrow_mut().take_releases();
         for release in releases {
             let accepted = match release {
-                ReleaseAnswer::Newer(Some(version)) => {
-                    self.model.borrow_mut().set_newer_release(version)
+                ReleaseAnswer::Checked(newer) => {
+                    let mut model = self.model.borrow_mut();
+                    model.update_checked(jiff::Timestamp::now().as_second());
+                    newer.map_or_else(Accepted::default, |version| {
+                        model.set_newer_release(version)
+                    })
                 }
                 ReleaseAnswer::Older(older) => {
                     self.model.borrow_mut().set_latest_release_older(older)
                 }
-                ReleaseAnswer::Newer(None) => continue,
+                ReleaseAnswer::Unreachable => continue,
             };
             self.apply(hwnd, accepted);
         }
@@ -3743,7 +3780,9 @@ impl MainWindow {
     fn warning_menu(&self, hwnd: Hwnd, at: usize) {
         const SHOW: u16 = 1;
         const CLEAR: u16 = 2;
-        let (nodes, states) = {
+        // The warnings can change while the menu is open, so Show keeps the
+        // operations of the one that was clicked.
+        let (nodes, states, operations) = {
             let model = self.model.borrow();
             let Some(warning) = model.transfer_warnings().get(at) else {
                 return;
@@ -3761,14 +3800,14 @@ impl MainWindow {
                 nodes.push(item(CLEAR, "operations_page.clear_list", erase));
                 states.push((CLEAR, clear.items > 0, false));
             }
-            (nodes, states)
+            (nodes, states, warning.operations.clone())
         };
         let Some(point) = win::window::cursor_screen() else {
             return;
         };
         // The menu runs its own message loop, so nothing is borrowed here.
         match win::menu::Menu::track_popup(hwnd, &nodes, point, &states, Some(SHOW)) {
-            Some(SHOW) => self.show_warned(at),
+            Some(SHOW) => self.attend_page(operations),
             Some(CLEAR) => self.clear_warned(hwnd),
             _ => {}
         }
@@ -3969,7 +4008,7 @@ impl MainWindow {
                 self.run(hwnd, MenuItem::Run(command));
             }
             KeyAction::FocusList => {
-                let count = self.model.borrow().search_list().results().count();
+                let count = self.model.borrow().search_list().results().total();
                 controls.search.list.focus_left_row(count);
             }
             KeyAction::SearchBoxEnter => {
@@ -5617,7 +5656,7 @@ impl MainWindow {
     /// General page).
     fn check_for_updates(&self) {
         let now = jiff::Timestamp::now().as_second();
-        if !self.model.borrow_mut().update_check_due(now) {
+        if !self.model.borrow().update_check_due(now) {
             return;
         }
         self.created()
@@ -5660,8 +5699,9 @@ impl MainWindow {
     }
 
     /// Saves what changed since the last save: from another window, only
-    /// what its Settings and its Language menu apply. A failure is shown
-    /// once per session, and not while Windows ends the session.
+    /// its favorites and what its Settings and its Language menu apply. A
+    /// failure is shown once per session, and not while Windows ends the
+    /// session.
     fn save_settings(&self, report_failure: bool) {
         let scope = match self.instance() {
             Instance::First => SaveScope::Everything,
@@ -6245,6 +6285,8 @@ impl WindowProc for MainWindow {
                 if let Some(operations) = self.file_operations.get() {
                     operations.set_numbers(&self.numbers.borrow());
                 }
+                let strings = self.model.borrow().strings().clone();
+                self.wear.set_strings(&strings, &self.numbers);
                 self.start_list_passes();
                 self.refresh_text(hwnd);
                 None

@@ -10,7 +10,6 @@ use std::cell::Cell;
 use std::ffi::OsStr;
 use std::io;
 use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
@@ -85,6 +84,28 @@ pub(crate) fn initialize_com() {
 pub(crate) fn initialize_ole() {
     // SAFETY: called once on the window's thread, after `initialize_com`.
     let _ = unsafe { OleInitialize(None) };
+}
+
+/// A worker's own multithreaded COM apartment, which it leaves on drop, so
+/// every interface it got must drop before.
+pub(super) struct Apartment;
+
+impl Apartment {
+    /// `None` when Windows refuses, as on a thread in another apartment.
+    pub(super) fn enter() -> Option<Self> {
+        // SAFETY: only a work-owner worker calls this; every success is balanced.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
+            .ok()
+            .ok()?;
+        Some(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        // SAFETY: all resolved interfaces are scoped inside this apartment guard.
+        unsafe { CoUninitialize() };
+    }
 }
 
 /// One entry as the index holds it, which the shell reads through
@@ -408,7 +429,8 @@ impl Drop for Session {
 }
 
 /// Opens the folder `folder` in File Explorer with `entries`, which are in
-/// it, selected. Each path is UTF-16 without a NUL.
+/// it, selected. Each path is UTF-16 without a NUL. Leaves out an entry that
+/// is gone, and fails with `NotFound` when all are.
 fn show_in_folder(folder: &[u16], entries: &[Vec<u16>]) -> io::Result<()> {
     let item_list = |path: &[u16]| {
         // SAFETY: the path outlives the call; null is a path the shell
@@ -420,6 +442,13 @@ fn show_in_folder(folder: &[u16], entries: &[Vec<u16>]) -> io::Result<()> {
         return Err(io::ErrorKind::NotFound.into());
     };
     let entries: Vec<*mut ITEMIDLIST> = entries.iter().filter_map(|e| item_list(e)).collect();
+    if entries.is_empty() {
+        // Without an entry, `SHOpenFolderAndSelectItems` opens the folder's
+        // parent.
+        // SAFETY: the list is this function's own, and nothing else holds it.
+        unsafe { ILFree(Some(folder)) };
+        return Err(io::ErrorKind::NotFound.into());
+    }
     // SAFETY: each list is this function's own until it is freed below, and
     // the last item of an entry's list names it inside its folder.
     let result = unsafe {
@@ -878,21 +907,19 @@ pub(crate) fn remove_search_with() {
 
 /// A child program. Dropping it closes the handle,
 /// not the program.
-pub(crate) struct Process(HANDLE);
-
-// SAFETY: any thread may wait on and close a process handle.
-unsafe impl Send for Process {}
+pub(crate) struct Process(OwnedHandle);
 
 impl Process {
     /// Waits up to `timeout_ms` for the program to end, and gives its exit
     /// code; `None` while it still runs.
     pub(crate) fn wait(&self, timeout_ms: u32) -> io::Result<Option<u32>> {
+        let process = HANDLE(self.0.as_raw_handle());
         // SAFETY: the handle is open until `drop`.
         unsafe {
-            match WaitForSingleObject(self.0, timeout_ms) {
+            match WaitForSingleObject(process, timeout_ms) {
                 WAIT_OBJECT_0 => {
                     let mut code = 0;
-                    GetExitCodeProcess(self.0, &mut code).map_err(io_error)?;
+                    GetExitCodeProcess(process, &mut code).map_err(io_error)?;
                     Ok(Some(code))
                 }
                 WAIT_TIMEOUT => Ok(None),
@@ -904,17 +931,7 @@ impl Process {
 
 impl From<Process> for OwnedHandle {
     fn from(process: Process) -> OwnedHandle {
-        let process = ManuallyDrop::new(process);
-        // SAFETY: the handle is open, and `ManuallyDrop` leaves its close to
-        // the new owner.
-        unsafe { OwnedHandle::from_raw_handle(process.0.0) }
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        // SAFETY: this process owns the handle and closes it once.
-        let _ = unsafe { CloseHandle(self.0) };
+        process.0
     }
 }
 
@@ -942,6 +959,9 @@ impl Session {
         if process.is_invalid() {
             return Err(io_error(windows::Win32::Foundation::E_FAIL.into()));
         }
+        // SAFETY: Windows opened the handle for this caller, and nothing else
+        // owns it.
+        let process = unsafe { OwnedHandle::from_raw_handle(process.0) };
         Ok(Process(process))
     }
 
@@ -1044,7 +1064,7 @@ pub(crate) fn run_as_user(
         )
         .map_err(io_error)?;
         let _ = CloseHandle(info.hThread);
-        let process = Process(info.hProcess);
+        let process = Process(OwnedHandle::from_raw_handle(info.hProcess.0));
         Ok(process
             .wait(INFINITE)?
             .expect("an infinite wait cannot time out"))
@@ -1138,9 +1158,9 @@ const MEDIA_CREATED: PROPERTYKEY = PROPERTYKEY {
 /// neither. Runs on a work-owner worker, in an apartment of its own, and
 /// stops with what it read once `stopped` says so.
 pub(crate) fn dates_taken(paths: &[Vec<u16>], stopped: impl Fn() -> bool) -> Vec<Option<i64>> {
-    // SAFETY: balanced below when it succeeds; a thread already in another
-    // apartment keeps it and can still make the calls.
-    let entered = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    // A thread already in another apartment keeps it and can still make the
+    // calls.
+    let _apartment = Apartment::enter();
     let mut dates = Vec::with_capacity(paths.len());
     for path in paths {
         if stopped() {
@@ -1160,11 +1180,6 @@ pub(crate) fn dates_taken(paths: &[Vec<u16>], stopped: impl Fn() -> bool) -> Vec
             .push(time.ok().map(|time| {
                 (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime)
             }));
-    }
-    if entered {
-        // SAFETY: matches the successful CoInitializeEx above, after every
-        // item was released.
-        unsafe { CoUninitialize() };
     }
     dates
 }

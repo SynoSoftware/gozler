@@ -543,12 +543,12 @@ fn act_on_entries(
     let mut failure = None;
     for entry in entries.into_iter().take_while(|_| !cancel.is_cancelled()) {
         if let Some(line) = commands.expand(action, &entry) {
-            session
-                .run_command(&line.program, &line.parameters)
-                .map_err(|error| OpenFailure {
+            if let Err(error) = session.run_command(&line.program, &line.parameters) {
+                failure.get_or_insert(OpenFailure {
                     target: OpenTarget::Command(line.program),
                     error,
-                })?;
+                });
+            }
             continue;
         }
         let result = match action {
@@ -572,9 +572,9 @@ fn act_on_entries(
             None => folders.push((folder, vec![path])),
         }
     }
-    for (folder, entries) in folders.into_iter().take_while(|_| !cancel.is_cancelled()) {
+    for (folder, mut entries) in folders.into_iter().take_while(|_| !cancel.is_cancelled()) {
         if let Err(error) = session.show_in_folder(&folder, &entries) {
-            failure.get_or_insert_with(|| OpenFailure::of_path(folder, error));
+            failure.get_or_insert_with(|| OpenFailure::of_path(entries.swap_remove(0), error));
         }
     }
     match failure {

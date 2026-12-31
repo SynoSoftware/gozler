@@ -15,12 +15,13 @@ use super::wake::{CAPTURED, OpenWaker};
 use crate::core::commands::Keystroke;
 use crate::core::shortcuts::ShowShortcut;
 use std::cell::RefCell;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use windows::Win32::Foundation::{
-    CloseHandle, E_FAIL, E_OUTOFMEMORY, ERROR_HOTKEY_ALREADY_REGISTERED, HANDLE, HWND, LPARAM,
-    LRESULT, WAIT_OBJECT_0, WPARAM,
+    E_FAIL, E_OUTOFMEMORY, ERROR_HOTKEY_ALREADY_REGISTERED, HANDLE, HWND, LPARAM, LRESULT,
+    WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent};
@@ -105,32 +106,26 @@ struct HookThread {
     ready: bool,
 }
 
-struct Stop(isize);
+struct Stop(OwnedHandle);
 
 impl Stop {
     fn new() -> windows::core::Result<Self> {
-        // SAFETY: an unnamed manual-reset event, initially unsignaled, owned
-        // jointly by the registration and its hook thread.
-        unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-            .map(|handle| Self(handle.0 as isize))
+        // SAFETY: an unnamed manual-reset event, initially unsignaled, whose
+        // new handle only this value owns.
+        unsafe {
+            CreateEventW(None, true, false, PCWSTR::null())
+                .map(|event| Self(OwnedHandle::from_raw_handle(event.0)))
+        }
     }
 
     fn handle(&self) -> HANDLE {
-        HANDLE(self.0 as *mut _)
+        HANDLE(self.0.as_raw_handle())
     }
 
     fn signal(&self) {
         // SAFETY: this Arc keeps the event handle open throughout the call,
         // even when the hook thread has already returned.
         let _ = unsafe { SetEvent(self.handle()) };
-    }
-}
-
-impl Drop for Stop {
-    fn drop(&mut self) {
-        // SAFETY: both the UI owner and hook thread have released this event;
-        // no waiter or signaler can still borrow its handle.
-        let _ = unsafe { CloseHandle(self.handle()) };
     }
 }
 
@@ -338,21 +333,17 @@ pub(crate) fn capture(dialog: Hwnd) -> windows::core::Result<Capture> {
     .map(|hook| Capture { _hook: hook, token })
 }
 
-/// The keys a [`CAPTURED`] message carries: whether the Windows key was
-/// held, and the others, if a shortcut can be them.
-pub(crate) fn captured(wparam: WPARAM, lparam: LPARAM) -> Option<(usize, bool, Keystroke)> {
+/// What a [`CAPTURED`] message carries: its capture's token, whether the
+/// Windows key was held, and the other keys, if a shortcut can be them.
+pub(crate) fn captured(wparam: WPARAM, lparam: LPARAM) -> (usize, bool, Option<Keystroke>) {
     let held = |bit| lparam.0 & bit != 0;
-    let key = key_of((wparam.0 & 0xff) as u16)?;
-    Some((
-        wparam.0 >> 8,
-        held(CAPTURED_WINDOWS),
-        Keystroke {
-            ctrl: held(CAPTURED_CTRL),
-            alt: held(CAPTURED_ALT),
-            shift: held(CAPTURED_SHIFT),
-            key,
-        },
-    ))
+    let keystroke = key_of((wparam.0 & 0xff) as u16).map(|key| Keystroke {
+        ctrl: held(CAPTURED_CTRL),
+        alt: held(CAPTURED_ALT),
+        shift: held(CAPTURED_SHIFT),
+        key,
+    });
+    (wparam.0 >> 8, held(CAPTURED_WINDOWS), keystroke)
 }
 
 /// What the hook catches and whom it tells.

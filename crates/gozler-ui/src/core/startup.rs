@@ -253,10 +253,10 @@ impl Arguments {
         while let Some(arg) = args.next() {
             let arg = arg.to_string_lossy();
             match arg.as_ref() {
-                "--data-dir" => result.data_dir = args.next().map(PathBuf::from),
+                "--data-dir" => result.data_dir = Some(path(&mut args, &arg)?),
                 "--sign-in" => result.sign_in = true,
                 "--unregister-shortcut" => result.unregister_shortcut = true,
-                SAVE_ARGUMENT => result.save_include = args.next().map(PathBuf::from),
+                SAVE_ARGUMENT => result.save_include = Some(path(&mut args, &arg)?),
                 UNLOCK_ARGUMENT => {
                     result.unlock = Some(PathBuf::from(value(&mut args, &arg)?));
                 }
@@ -272,9 +272,8 @@ impl Arguments {
                     result.compare = Some([PathBuf::from(left), PathBuf::from(right)]);
                 }
                 "--location" => {
-                    location = args
-                        .next()
-                        .map(|value| legacy_location(&value.to_string_lossy()))
+                    let folder = argument(&mut args, &arg)?;
+                    location = Some(legacy_location(&folder.to_string_lossy()));
                 }
                 "--new-window" => result.new_window = true,
                 "--search" => {
@@ -360,9 +359,22 @@ impl Arguments {
     }
 }
 
+fn argument(args: &mut impl Iterator<Item = OsString>, option: &str) -> Result<OsString, Error> {
+    args.next().ok_or_else(|| Error::Missing(option.to_owned()))
+}
+
+/// The path after `option`. An empty one, as from an unset variable in a
+/// script, would mean the current folder.
+fn path(args: &mut impl Iterator<Item = OsString>, option: &str) -> Result<PathBuf, Error> {
+    let path = argument(args, option)?;
+    if path.is_empty() {
+        return Err(Error::Value(option.to_owned()));
+    }
+    Ok(path.into())
+}
+
 fn value(args: &mut impl Iterator<Item = OsString>, option: &str) -> Result<String, Error> {
-    args.next()
-        .ok_or_else(|| Error::Missing(option.to_owned()))?
+    argument(args, option)?
         .into_string()
         .map_err(|_| Error::Value(option.to_owned()))
 }
@@ -592,6 +604,16 @@ mod tests {
         assert_eq!(
             parse(&["--search"]).err(),
             Some(Error::Missing("--search".into()))
+        );
+        // Either would open a window on the person's own settings, or on a
+        // `ui.json` in the current folder.
+        assert_eq!(
+            parse(&["--data-dir"]).err(),
+            Some(Error::Missing("--data-dir".into()))
+        );
+        assert_eq!(
+            parse(&["--data-dir", ""]).err(),
+            Some(Error::Value("--data-dir".into()))
         );
         assert_eq!(
             parse(&["--search", "a", "--reveal", "b"]).err(),

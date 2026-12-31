@@ -8,6 +8,7 @@
 //! most ([`Line`]).
 
 use super::captions::with_mounts;
+use super::query::MatchMode;
 use super::startup::{Request, Search};
 use super::text::{self, Numbers, Strings, name_of};
 use gozler_core::alarm::{DAY_TICKS, HOUR_TICKS, SAMPLE_MINUTES};
@@ -272,6 +273,8 @@ impl Line<'_> {
                     .map(|mount| format!("startwith:\"{mount}\""))
                     .collect::<Vec<_>>()
                     .join(" | "),
+                // The text is terms, which a regular expression does not read.
+                mode: Some(MatchMode::Anywhere),
                 sort: Some(SortKey::Written),
                 direction: Some(SortDir::Desc),
                 ..Search::default()
@@ -504,6 +507,21 @@ mod tests {
         assert!(warnings.lines().all(|line| line.show().is_none()));
         let strings = crate::core::text::tests::english();
         assert_eq!(warnings.lead(&strings), strings.text("wear.text_program"));
+    }
+
+    /// Without a mode of its own the search takes the saved one, and under
+    /// Regular expression it finds nothing.
+    #[test]
+    fn show_on_a_disk_searches_with_the_query_syntax() {
+        let disk = Row::Alarm(alarm(Alarmed::DiskWeek {
+            model: None,
+            mounts: vec![r"C:\".into()],
+            since: 0,
+        }));
+        let Some(Request::Search(search)) = Line::Row(&disk).show() else {
+            panic!("a disk's row shows what was written to it");
+        };
+        assert_eq!(search.mode, Some(MatchMode::Anywhere));
     }
 
     /// The list's line number chooses what Show opens and what the tooltip

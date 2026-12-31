@@ -75,9 +75,9 @@ pub(in crate::app) struct Work {
     pairing_surface: Surface,
     labels: Task<Vec<String>, Vec<(String, Option<String>)>>,
     label_prefixes: Vec<String>,
-    /// The account names of SID strings, which can wait on a domain
-    /// controller.
-    account_names: Task<Vec<String>, Vec<(String, Option<String>)>>,
+    /// The account name of one SID string, because one that waits on a
+    /// domain controller would keep back every other of its lookup.
+    account_name: Task<String, (String, Option<String>)>,
     /// Each disk's health, which Settings > SSD wear shows; the service's
     /// answer can wait on a disk.
     disks: Task<(), Result<Vec<Disk>, Box<DaemonFailure>>>,
@@ -97,7 +97,7 @@ impl Work {
             pairing_surface: Surface::Main,
             labels: Task::new(waker.clone(), Replacement::Cancel, read_labels).background(),
             label_prefixes: Vec::new(),
-            account_names: Task::new(waker.clone(), Replacement::Cancel, read_account_names)
+            account_name: Task::new(waker.clone(), Replacement::Cancel, read_account_name)
                 .background(),
             disks: Task::new(waker.clone(), Replacement::Cancel, read_disks),
             app_mode: Task::new(waker.clone(), Replacement::Cancel, |(), worker, _| {
@@ -227,14 +227,15 @@ impl Work {
         self.labels.take().map(|(_, labels)| labels)
     }
 
-    /// Looks up the account names of `sids`, replacing a lookup that has not
+    /// Looks up the account name of `sid`, replacing a lookup that has not
     /// answered.
-    pub(in crate::app) fn account_names(&mut self, sids: Vec<String>) {
-        self.account_names.replace(sids);
+    pub(in crate::app) fn read_account_name(&mut self, sid: String) {
+        self.account_name.replace(sid);
     }
 
-    pub(in crate::app) fn take_account_names(&mut self) -> Option<Vec<(String, Option<String>)>> {
-        self.account_names.take().map(|(_, names)| names)
+    /// The SID that was looked up, and its account's name.
+    pub(in crate::app) fn take_account_name(&mut self) -> Option<(String, Option<String>)> {
+        self.account_name.take().map(|(_, name)| name)
     }
 
     /// Asks the service for each disk's health, replacing a read that has
@@ -280,7 +281,7 @@ impl Work {
     pub(super) fn tick(&mut self, now: Instant) -> bool {
         let mut active = self.pairing.tick(now).is_some();
         active |= self.labels.tick(now).is_some();
-        active |= self.account_names.tick(now).is_some();
+        active |= self.account_name.tick(now).is_some();
         active |= self.disks.tick(now).is_some();
         active |= self.app_mode.tick(now).is_some();
         if let Some(task) = &mut self.saving {
@@ -295,7 +296,7 @@ impl Work {
     pub(super) fn take_retired(&mut self) -> Retirement {
         self.retired.append(self.pairing.take_retired());
         self.retired.append(self.labels.take_retired());
-        self.retired.append(self.account_names.take_retired());
+        self.retired.append(self.account_name.take_retired());
         self.retired.append(self.disks.take_retired());
         self.retired.append(self.app_mode.take_retired());
         if let Some(task) = &mut self.saving {
@@ -312,12 +313,12 @@ impl Work {
     ) -> (Retirement, impl FnOnce(&OffThread) + Send + 'static + use<>) {
         self.pairing.cancel();
         self.labels.cancel();
-        self.account_names.cancel();
+        self.account_name.cancel();
         self.disks.cancel();
         self.app_mode.cancel();
         self.retired.append(self.pairing.close_delivery());
         self.retired.append(self.labels.close_delivery());
-        self.retired.append(self.account_names.close_delivery());
+        self.retired.append(self.account_name.close_delivery());
         self.retired.append(self.disks.close_delivery());
         self.retired.append(self.app_mode.close_delivery());
         let prefixes = std::mem::take(&mut self.label_prefixes);
@@ -434,18 +435,13 @@ fn check_pairing(
     (local, paired)
 }
 
-fn read_account_names(
-    sids: Vec<String>,
+fn read_account_name(
+    sid: String,
     worker: &OffThread,
-    cancel: &CancelToken,
-) -> Vec<(String, Option<String>)> {
-    sids.into_iter()
-        .take_while(|_| !cancel.is_cancelled())
-        .map(|sid| {
-            let name = crate::win::accounts::account_name(&sid, worker);
-            (sid, name)
-        })
-        .collect()
+    _cancel: &CancelToken,
+) -> (String, Option<String>) {
+    let name = crate::win::accounts::account_name(&sid, worker);
+    (sid, name)
 }
 
 fn read_disks(

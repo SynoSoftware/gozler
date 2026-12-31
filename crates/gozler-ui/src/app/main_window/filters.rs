@@ -318,20 +318,11 @@ impl FilterPane {
 
     /// Scrolls the pane so that `control`, which a key focused, shows.
     pub(super) fn reveal(&self, window: &MainWindow, control: Hwnd) {
-        let filters = window
-            .created()
-            .layout
-            .borrow()
-            .as_ref()
-            .and_then(Layout::search)
-            .and_then(|search| search.filters.clone());
-        let Some(filters) = filters else { return };
-        let placed = self.placed(&filters);
-        if let Some((_, rect, _)) = placed.into_iter().find(|(c, ..)| *c == control) {
-            self.scroll_filters(window, |filters, position| {
-                filters.revealing(position, rect)
-            });
-        }
+        self.scroll_filters(window, |filters, position| {
+            (self.placed(filters).into_iter())
+                .find(|(placed, ..)| *placed == control)
+                .map_or(position, |(_, rect, _)| filters.revealing(position, rect))
+        });
     }
 
     /// Changes the filters to what `change` makes of them.

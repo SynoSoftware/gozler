@@ -4,8 +4,9 @@
 //!
 //! Each variant is named exactly as Microsoft names its code point in
 //! `docs/segoe-icons.tsv`, so the table finds it by name. Only the icons the
-//! window uses are declared: a new one is one line here, picked by name from
-//! that table among the rows whose Windows 10 column says "yes".
+//! window uses are declared: a new one is its variant with the code point and
+//! its line in [`Glyph::ALL`], picked by name from that table among the rows
+//! whose Windows 10 column says "yes".
 
 use gozler_core::alarm::Severity;
 
@@ -37,174 +38,177 @@ impl From<Severity> for Tone {
     }
 }
 
-/// One icon of the Windows icon fonts.
+/// One icon of the Windows icon fonts, whose value is its code point there.
 #[allow(clippy::upper_case_acronyms)] // Microsoft's own names, such as USB.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u32)]
 pub(crate) enum Glyph {
     /// A check mark: OK.
-    Accept,
+    Accept = 0xE8FB,
     /// A plus: Add….
-    Add,
+    Add = 0xE710,
     /// An arrow pointing left: the Back command.
-    Back,
+    Back = 0xE72B,
     /// A window coming back to the front: Show window.
-    BackToWindow,
+    BackToWindow = 0xE73F,
     /// A bulleted list: the Context menu page.
-    BulletedList,
+    BulletedList = 0xE8FD,
     /// A thin cross: Cancel, Close, Exit, a hidden item on the Context menu
     /// page, and cancels a file operation.
-    Cancel,
-    Switch,
+    Cancel = 0xE711,
     /// An arrow head pointing down: hides the inspector, which sits at the
     /// bottom.
-    ChevronDown,
+    ChevronDown = 0xE70D,
     /// An arrow head pointing right: a closed group.
-    ChevronRight,
+    ChevronRight = 0xE76C,
     /// An arrow head pointing up: shows the inspector from the bottom.
-    ChevronUp,
+    ChevronUp = 0xE70E,
     /// An arrow pointing right, out of a bar at the left: shows the filter
     /// pane, which opens from the left.
-    ClosePane,
+    ClosePane = 0xE89F,
     /// A console window: the Executables kind.
-    CommandPrompt,
+    CommandPrompt = 0xE756,
     /// A check mark in a circle: a service that runs and a drive that is up
     /// to date.
-    Completed,
+    Completed = 0xE930,
     /// A processor chip: the service's memory in the status bar.
-    Component,
+    Component = 0xE950,
     /// Two pages: Copy, Settings > Files and the inspector's copy icons.
-    Copy,
+    Copy = 0xE8C8,
     /// Two pages with an arrow in a circle, as Move's has: Copy to folder…,
     /// and a copy in the status bar and the File operations window.
-    CopyTo,
+    CopyTo = 0xF413,
     /// Scissors: Cut.
-    Cut,
+    Cut = 0xE8C6,
     /// A waste basket: Delete, and a delete in the File operations window.
-    Delete,
+    Delete = 0xE74D,
     /// A page with lines of text: the Documents kind.
-    Document,
+    Document = 0xE8A5,
     /// An arrow down onto a line: Update, Downgrade and Download.
-    Download,
+    Download = 0xE896,
     /// A pencil: Edit… and Modify….
-    Edit,
+    Edit = 0xE70F,
     /// An eraser: every Clear, which empties its box, and Clear filters.
-    EraseTool,
+    EraseTool = 0xE75C,
     /// A cross in a circle: a service that does not run, a drive that failed,
     /// and End task, which stands beside Cancel's thin cross.
-    Error,
+    Error = 0xE783,
     /// An arrow leaving a box: Export results.
-    Export,
+    Export = 0xEDE1,
     /// A window with a title bar: the app's memory in the status bar.
-    Favicon,
+    Favicon = 0xE737,
     /// A folder in a window: Explore.
-    FileExplorer,
+    FileExplorer = 0xEC50,
     /// A funnel: a panel's filter.
-    Filter,
+    Filter = 0xE71C,
     /// A closed folder: Copy folder, the Folders kind and the folders of the
     /// status bar's totals.
-    Folder,
+    Folder = 0xE8B7,
     /// An open folder: Open file location.
-    FolderOpen,
+    FolderOpen = 0xE838,
     /// An arrow pointing right: the Forward command.
-    Forward,
+    Forward = 0xE72A,
     /// A hard drive: the Index page, and the file system driver's memory in
     /// the status bar.
-    HardDrive,
+    HardDrive = 0xEDA2,
     /// A question mark: Search syntax.
-    Help,
+    Help = 0xE897,
     /// An "i" in a circle: Properties, About, and a state that asks for
     /// nothing.
-    Info,
+    Info = 0xE946,
     /// A keyboard: the Keyboard page.
-    KeyboardClassic,
+    KeyboardClassic = 0xE765,
     /// Two chain links: Copy path.
-    Link,
+    Link = 0xE71B,
     /// A closed padlock: what Unlock leaves in place.
-    Lock,
+    Lock = 0xE72E,
     /// A page entering a folder: Move to folder…, and a move in the File
     /// operations window.
-    MoveToFolder,
+    MoveToFolder = 0xE8DE,
     /// Music notes: the Audio kind.
-    MusicNote,
+    MusicNote = 0xEC4F,
     /// A network cable: a server on the File operations page.
-    Network,
+    Network = 0xE968,
     /// A folder with a star: New folder….
-    NewFolder,
+    NewFolder = 0xE8F4,
     /// A page with an arrow: Open.
-    OpenFile,
+    OpenFile = 0xE8E5,
     /// An arrow pointing left, into a bar at the left: hides the filter
     /// pane, which closes to the left.
-    OpenPane,
+    OpenPane = 0xE8A0,
     /// A box: the Archives kind.
-    Package,
+    Package = 0xE7B8,
     /// A blank page: the Files kind and the files of the status bar's
     /// totals.
-    Page,
+    Page = 0xE7C3,
     /// A clipboard: Paste.
-    Paste,
+    Paste = 0xE77F,
     /// Two bars: pauses a file operation.
-    Pause,
+    Pause = 0xE769,
     /// Two people: the Visibility page.
-    People,
+    People = 0xE716,
     /// A framed picture: the Pictures kind.
-    Picture,
+    Picture = 0xE8B9,
     /// A triangle pointing right: resumes a paused file operation, and
     /// continues an interrupted one.
-    Play,
+    Play = 0xE768,
     /// Gears: the Service page, and a service in the Unlock dialog.
-    Processing,
+    Processing = 0xE9F5,
     /// A crescent moon: Dark mode, in the menu bar.
-    QuietHours,
+    QuietHours = 0xE708,
     /// A clock: a file operation that waits.
-    Recent,
+    Recent = 0xE823,
     /// An arrow turning forward: Multi-Rename's Next step.
-    Redo,
+    Redo = 0xE7A6,
     /// A circular arrow: Refresh.
-    Refresh,
+    Refresh = 0xE72C,
     /// A minus: Remove.
-    Remove,
+    Remove = 0xE738,
     /// A text cursor in a box: Copy name.
-    Rename,
+    Rename = 0xE8AC,
     /// A memory card, on the File operations page.
-    SDCard,
+    SDCard = 0xE7F1,
     /// A diskette: Apply.
-    Save,
+    Save = 0xE74E,
     /// A magnifying glass: Find, Search in this folder and the Search page.
-    Search,
+    Search = 0xE721,
     /// A square of dashed corners: Select all.
-    SelectAll,
+    SelectAll = 0xE8B3,
     /// A gear: Settings, and the General page.
-    Settings,
+    Settings = 0xE713,
     /// An outline shield: a button that asks for administrator permission.
-    Shield,
+    Shield = 0xEA18,
     /// A chip with contacts: an SSD on the File operations page.
-    SmartcardVirtual,
+    SmartcardVirtual = 0xE964,
+    /// Two arrows in opposite directions: Replace.
+    Switch = 0xE8AB,
     /// Two arrows in a circle: Settings > SSD wear, and a state that is about
     /// to change.
-    Sync,
-    TwoPage,
+    Sync = 0xE895,
+    /// Two pages side by side: Show Commander, and Keep both.
+    TwoPage = 0xE89A,
     /// An arrow turning back: Reset and Reset all, Undo, and Don't save, which
     /// drops the changes.
-    Undo,
+    Undo = 0xE7A7,
     /// A wide arrow pointing up: an item that shows only with Shift.
-    UpArrowShiftKey,
+    UpArrowShiftKey = 0xE752,
     /// An arrow up onto a line: Run first.
-    Upload,
+    Upload = 0xE898,
     /// A USB stick, on the File operations page.
-    USB,
+    USB = 0xE88E,
     /// An open padlock: Unlock.
-    Unlock,
+    Unlock = 0xE785,
     /// A film camera: the Videos kind.
-    Video,
+    Video = 0xE714,
     /// An eye: View, a shown item on the Context menu page, and what the
     /// person sees on the Visibility page.
-    View,
+    View = 0xE890,
     /// Four squares: the All kind.
-    ViewAll,
+    ViewAll = 0xE8A9,
     /// A triangle with an exclamation mark: a state that needs the person,
     /// and in the Unlock dialog what can cost them work and what did not
     /// come free.
-    Warning,
+    Warning = 0xE7BA,
 }
 
 impl Glyph {
@@ -215,7 +219,6 @@ impl Glyph {
         Glyph::BackToWindow,
         Glyph::BulletedList,
         Glyph::Cancel,
-        Glyph::Switch,
         Glyph::ChevronDown,
         Glyph::ChevronRight,
         Glyph::ChevronUp,
@@ -272,6 +275,7 @@ impl Glyph {
         Glyph::Settings,
         Glyph::Shield,
         Glyph::SmartcardVirtual,
+        Glyph::Switch,
         Glyph::Sync,
         Glyph::TwoPage,
         Glyph::Undo,
@@ -287,96 +291,17 @@ impl Glyph {
 
     /// Its character in the icon fonts.
     pub(crate) fn code_point(self) -> char {
-        match self {
-            Glyph::Accept => '\u{E8FB}',
-            Glyph::Add => '\u{E710}',
-            Glyph::Back => '\u{E72B}',
-            Glyph::BackToWindow => '\u{E73F}',
-            Glyph::BulletedList => '\u{E8FD}',
-            Glyph::Cancel => '\u{E711}',
-            Glyph::Switch => '\u{E8AB}',
-            Glyph::TwoPage => '\u{E89A}',
-            Glyph::ChevronDown => '\u{E70D}',
-            Glyph::ChevronRight => '\u{E76C}',
-            Glyph::ChevronUp => '\u{E70E}',
-            Glyph::ClosePane => '\u{E89F}',
-            Glyph::CommandPrompt => '\u{E756}',
-            Glyph::Completed => '\u{E930}',
-            Glyph::Component => '\u{E950}',
-            Glyph::Copy => '\u{E8C8}',
-            Glyph::CopyTo => '\u{F413}',
-            Glyph::Cut => '\u{E8C6}',
-            Glyph::Delete => '\u{E74D}',
-            Glyph::Document => '\u{E8A5}',
-            Glyph::Download => '\u{E896}',
-            Glyph::Edit => '\u{E70F}',
-            Glyph::EraseTool => '\u{E75C}',
-            Glyph::Error => '\u{E783}',
-            Glyph::Export => '\u{EDE1}',
-            Glyph::Favicon => '\u{E737}',
-            Glyph::FileExplorer => '\u{EC50}',
-            Glyph::Filter => '\u{E71C}',
-            Glyph::Folder => '\u{E8B7}',
-            Glyph::FolderOpen => '\u{E838}',
-            Glyph::Forward => '\u{E72A}',
-            Glyph::HardDrive => '\u{EDA2}',
-            Glyph::Help => '\u{E897}',
-            Glyph::Info => '\u{E946}',
-            Glyph::KeyboardClassic => '\u{E765}',
-            Glyph::Link => '\u{E71B}',
-            Glyph::Lock => '\u{E72E}',
-            Glyph::MoveToFolder => '\u{E8DE}',
-            Glyph::MusicNote => '\u{EC4F}',
-            Glyph::Network => '\u{E968}',
-            Glyph::NewFolder => '\u{E8F4}',
-            Glyph::OpenFile => '\u{E8E5}',
-            Glyph::OpenPane => '\u{E8A0}',
-            Glyph::Package => '\u{E7B8}',
-            Glyph::Page => '\u{E7C3}',
-            Glyph::Paste => '\u{E77F}',
-            Glyph::Pause => '\u{E769}',
-            Glyph::People => '\u{E716}',
-            Glyph::Picture => '\u{E8B9}',
-            Glyph::Play => '\u{E768}',
-            Glyph::Processing => '\u{E9F5}',
-            Glyph::QuietHours => '\u{E708}',
-            Glyph::Recent => '\u{E823}',
-            Glyph::Redo => '\u{E7A6}',
-            Glyph::Refresh => '\u{E72C}',
-            Glyph::Remove => '\u{E738}',
-            Glyph::Rename => '\u{E8AC}',
-            Glyph::SDCard => '\u{E7F1}',
-            Glyph::Save => '\u{E74E}',
-            Glyph::Search => '\u{E721}',
-            Glyph::SelectAll => '\u{E8B3}',
-            Glyph::Settings => '\u{E713}',
-            Glyph::Shield => '\u{EA18}',
-            Glyph::SmartcardVirtual => '\u{E964}',
-            Glyph::Sync => '\u{E895}',
-            Glyph::Undo => '\u{E7A7}',
-            Glyph::UpArrowShiftKey => '\u{E752}',
-            Glyph::Upload => '\u{E898}',
-            Glyph::USB => '\u{E88E}',
-            Glyph::Unlock => '\u{E785}',
-            Glyph::Video => '\u{E714}',
-            Glyph::View => '\u{E890}',
-            Glyph::ViewAll => '\u{E8A9}',
-            Glyph::Warning => '\u{E7BA}',
-        }
+        char::from_u32(self as u32).expect("every value is a character of the icon font")
     }
 
     /// The number a Windows control keeps for it as an item's data, which
     /// is never 0, so 0 means no icon.
     pub(crate) fn data(self) -> usize {
-        Glyph::ALL
-            .iter()
-            .position(|glyph| *glyph == self)
-            .expect("every glyph is in ALL")
-            + 1
+        self as usize
     }
 
     /// The glyph whose [`Self::data`] is `data`, if any.
     pub(crate) fn from_data(data: usize) -> Option<Glyph> {
-        data.checked_sub(1).and_then(|i| Glyph::ALL.get(i)).copied()
+        Glyph::ALL.into_iter().find(|glyph| glyph.data() == data)
     }
 }

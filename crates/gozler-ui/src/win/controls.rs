@@ -24,6 +24,8 @@ use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::layout::column_sizing;
 use crate::core::layout::{self, Dpi, Px, Size};
+use std::borrow::Cow;
+use std::cell::{OnceCell, RefCell};
 use windows::Win32::Foundation::{
     COLORREF, E_UNEXPECTED, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM,
 };
@@ -37,17 +39,15 @@ use windows::Win32::UI::Controls::{
     ICC_STANDARD_CLASSES, ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, ICC_UPDOWN_CLASS,
     INITCOMMONCONTROLSEX, InitCommonControlsEx, LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT,
     LVCF_WIDTH, LVCFMT_LEFT, LVCFMT_RIGHT, LVCOLUMNW, LVIF_IMAGE, LVIF_TEXT, LVIS_FOCUSED,
-    LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_ENSUREVISIBLE,
-    LVM_GETCOLUMNWIDTH, LVM_GETCOUNTPERPAGE, LVM_GETITEMCOUNT, LVM_GETITEMTEXTW, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
-    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
-    LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP,
-    LVS_NOCOLUMNHEADER, LVS_REPORT, LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL,
-    LVSCW_AUTOSIZE, LVSIL_SMALL, PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE,
-    PROGRESS_CLASSW, TOOLTIPS_CLASSW, TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK,
-    TTM_ADDTOOLW, TTM_GETTEXTW, TTM_GETTOOLINFOW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH,
-    TTM_TRACKACTIVATE, TTM_TRACKPOSITION, TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX,
-    TTTOOLINFOW, UDM_SETRANGE32, WC_LISTVIEWW,
+    LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS, LVM_DELETEITEM, LVM_GETCOLUMNWIDTH,
+    LVM_GETITEMCOUNT, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETCOLUMNW, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETIMAGELIST, LVM_SETITEMTEXTW, LVS_EX_DOUBLEBUFFER,
+    LVS_EX_FULLROWSELECT, LVS_EX_INFOTIP, LVS_EX_LABELTIP, LVS_NOCOLUMNHEADER, LVS_REPORT,
+    LVS_SHAREIMAGELISTS, LVS_SHOWSELALWAYS, LVS_SINGLESEL, LVSCW_AUTOSIZE, LVSIL_SMALL,
+    PBM_SETMARQUEE, PBM_SETPOS, PBM_SETRANGE32, PBS_MARQUEE, PROGRESS_CLASSW, TOOLTIPS_CLASSW,
+    TTF_ABSOLUTE, TTF_IDISHWND, TTF_SUBCLASS, TTF_TRACK, TTM_ADDTOOLW, TTM_GETTEXTW,
+    TTM_GETTOOLINFOW, TTM_NEWTOOLRECTW, TTM_SETMAXTIPWIDTH, TTM_TRACKACTIVATE, TTM_TRACKPOSITION,
+    TTM_UPDATETIPTEXTW, TTS_BALLOON, TTS_NOPREFIX, TTTOOLINFOW, UDM_SETRANGE32, WC_LISTVIEWW,
 };
 use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
@@ -58,12 +58,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CB_GETLBTEXT, CB_GETLBTEXTLEN, CB_RESETCONTENT, CB_SETCURSEL, CB_SETEDITSEL, CB_SETEXTENDEDUI,
     CB_SHOWDROPDOWN, CBN_CLOSEUP, CBN_DROPDOWN, CBN_KILLFOCUS, CBN_SELCHANGE, CBN_SELENDCANCEL,
     CBN_SELENDOK, CBN_SETFOCUS, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST, CreateWindowExW,
-    EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GWL_STYLE,
-    GetWindowLongPtrW, HICON, HMENU, IMAGE_ICON, LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL,
-    LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, SM_CXVSCROLL, STM_GETIMAGE,
-    STM_SETIMAGE, SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_GETTEXTLENGTH,
-    WM_KILLFOCUS, WM_NCDESTROY, WM_SETFONT, WM_SETTEXT, WM_SIZE, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_NUMBER, ES_READONLY, GA_ROOT,
+    GWL_STYLE, GetAncestor, GetWindowLongPtrW, HICON, HMENU, IMAGE_ICON, LB_ADDSTRING, LB_GETCOUNT,
+    LB_GETCURSEL, LB_GETTEXT, LB_GETTEXTLEN, LB_RESETCONTENT, LB_SETCURSEL, SM_CXVSCROLL,
+    STM_GETIMAGE, STM_SETIMAGE, SendMessageW, SetWindowLongPtrW, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_GETTEXTLENGTH, WM_KILLFOCUS, WM_NCDESTROY, WM_SETFONT, WM_SETTEXT, WM_SIZE, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_EX_TOPMOST, WS_GROUP, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows::core::{PCWSTR, PWSTR, w};
 
@@ -330,8 +331,8 @@ impl Edit {
     }
 
     pub(crate) fn has_selected_text(self) -> bool {
-        let selection = send(self.0, EM_GETSEL, 0, 0) as usize;
-        selection & 0xffff != (selection >> 16) & 0xffff
+        let (start, end) = self.selection();
+        start != end
     }
 
     pub(crate) fn select_all(self) {
@@ -1355,26 +1356,15 @@ impl IconList {
             }
         }
         if self.selected() != Some(selected) {
-            let mask = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
-            let item = LVITEMW {
-                stateMask: mask,
-                state: mask,
-                ..Default::default()
-            };
-            // SAFETY: `item` outlives the call, which reads it.
-            unsafe { send_pointer(self.0, LVM_SETITEMSTATE, selected, &raw const item) };
+            let both = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+            ListView(self.0).set_state(selected, both, both);
         }
     }
 
     /// Shows the tooltip that the parent gives for the row under the pointer
     /// (`LVN_GETINFOTIPW`, [`IconList::info_tip`]).
     pub(crate) fn show_info_tips(self) {
-        send(
-            self.0,
-            LVM_SETEXTENDEDLISTVIEWSTYLE,
-            LVS_EX_INFOTIP as usize,
-            LVS_EX_INFOTIP as isize,
-        );
+        ListView(self.0).show_info_tips();
     }
 
     /// Gives the list `paths` as [`IconList::set_items`] does, each one that
@@ -1398,41 +1388,20 @@ impl IconList {
         self.fill_column();
     }
 
-    /// The room for a row's text once the list holds `count` rows: the
-    /// list's inside, less the vertical scroll bar when it shows fewer rows,
-    /// and less the room the list keeps on either side of a text.
+    /// The room for a row's text once the list holds `count` rows: the width
+    /// a row fills, less the room the list keeps on either side of a text.
     fn text_width(self, count: usize) -> Px {
-        let dpi = self.0.dpi();
-        let bar = scroll_bar_width(dpi);
-        // The client area leaves out the scroll bar that shows now.
-        let mut width = self.0.client_size().width;
-        if self.0.styles().0.0 & WS_VSCROLL.0 != 0 {
-            width = width + bar;
-        }
-        let shown = usize::try_from(send(self.0, LVM_GETCOUNTPERPAGE, 0, 0)).unwrap_or(0);
-        if count > shown {
-            width = width - bar;
-        }
-        width - column_sizing::cell_width(Px(0), Px(0), true, dpi)
+        let margins = column_sizing::cell_width(Px(0), Px(0), true, self.0.dpi());
+        ListView(self.0).width_for(count as u64) - margins
     }
 
     /// The text of the item `index`.
     pub(crate) fn text(self, index: usize) -> String {
-        let mut buffer = [0u16; 260];
-        let mut item = LVITEMW {
-            pszText: PWSTR(buffer.as_mut_ptr()),
-            cchTextMax: buffer.len() as i32,
-            ..Default::default()
-        };
-        // SAFETY: `item` and the buffer it points to outlive the call, which
-        // writes at most `cchTextMax` characters.
-        let length = unsafe { send_pointer(self.0, LVM_GETITEMTEXTW, index, &raw mut item) };
-        String::from_utf16_lossy(&buffer[..usize::try_from(length).unwrap_or(0)])
+        ListView(self.0).cell_text(index as u64, 0)
     }
 
     pub(crate) fn selected(self) -> Option<usize> {
-        let found = send(self.0, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
-        usize::try_from(found).ok()
+        selected_row(self.0)
     }
 
     /// The height of a row and the width of the widest, its icon and its
@@ -1461,15 +1430,56 @@ impl IconList {
 }
 
 /// A balloon tip that points at a control and says what to enter there
-/// (DESIGN.md: Dialogs). Windows destroys it with its owner.
+/// (DESIGN.md: Dialogs). Its window is made when it first shows.
+#[derive(Default)]
 pub(crate) struct Balloon {
+    window: OnceCell<BalloonWindow>,
+    /// The control, its place on the screen and the text that show now.
+    shown: RefCell<Option<(Hwnd, layout::Rect, String)>>,
+}
+
+impl Balloon {
+    /// Shows `text` pointing at the bottom of `control`, until
+    /// [`Balloon::hide`]. A balloon that already shows this is left alone,
+    /// because a held key asks for it again and again, and it would flash.
+    pub(crate) fn show(&self, control: Hwnd, text: &str) {
+        let place = control.screen_rect();
+        let shows = (self.shown.borrow().as_ref())
+            .is_some_and(|(at, was, shown)| *at == control && *was == place && shown == text);
+        if shows {
+            return;
+        }
+        if self.window.get().is_none()
+            && let Ok(window) = BalloonWindow::create(control)
+        {
+            let _ = self.window.set(window);
+        }
+        if let Some(window) = self.window.get() {
+            self.shown.replace(Some((control, place, text.to_owned())));
+            window.show(control, text);
+        }
+    }
+
+    pub(crate) fn hide(&self) {
+        if self.shown.take().is_some()
+            && let Some(window) = self.window.get()
+        {
+            window.hide();
+        }
+    }
+}
+
+/// A [`Balloon`]'s window, which Windows destroys with its owner.
+struct BalloonWindow {
     tip: Hwnd,
     owner: Hwnd,
 }
 
-impl Balloon {
-    /// A hidden balloon owned by the dialog `owner`.
-    pub(crate) fn create(owner: Hwnd) -> windows::core::Result<Balloon> {
+impl BalloonWindow {
+    /// A hidden balloon owned by the top-level window of `control`.
+    fn create(control: Hwnd) -> windows::core::Result<BalloonWindow> {
+        // SAFETY: plain values.
+        let owner = Hwnd(unsafe { GetAncestor(control.0, GA_ROOT) });
         // SAFETY: a tooltip window, as Windows documents it.
         let tip = unsafe {
             CreateWindowExW(
@@ -1487,7 +1497,7 @@ impl Balloon {
                 None,
             )
         }?;
-        let balloon = Balloon {
+        let balloon = BalloonWindow {
             tip: Hwnd(tip),
             owner,
         };
@@ -1515,9 +1525,7 @@ impl Balloon {
         }
     }
 
-    /// Shows `text` pointing at the bottom of `control`, until
-    /// [`Balloon::hide`].
-    pub(crate) fn show(&self, control: Hwnd, text: &str) {
+    fn show(&self, control: Hwnd, text: &str) {
         set_tool_text(self.tip, self.tool(&mut []), text);
         let mut text = wide(text);
         let tool = self.tool(&mut text);
@@ -1533,7 +1541,7 @@ impl Balloon {
         }
     }
 
-    pub(crate) fn hide(&self) {
+    fn hide(&self) {
         let mut empty = wide("");
         let tool = self.tool(&mut empty);
         // SAFETY: `tool` outlives the call, which reads it.
@@ -1606,14 +1614,17 @@ impl Tooltip {
 
     /// Gives `tool` its text, whose values after a tab stand in one column.
     fn set_tool(&self, tool: TTTOOLINFOW, text: &str) {
+        let mut text = Cow::Borrowed(text);
         if text.contains('\t')
             && let Ok(font) = Font::of(self.tip)
         {
-            let aligned = TextMeter::new(&font).align_values(text);
-            set_tool_text(self.tip, tool, &aligned);
-        } else {
-            set_tool_text(self.tip, tool, text);
+            text = Cow::Owned(TextMeter::new(&font).align_values(&text));
         }
+        // Windows documents a new line in a tip only for "\r\n".
+        if text.contains('\n') {
+            text = Cow::Owned(text.replace("\r\n", "\n").replace('\n', "\r\n"));
+        }
+        set_tool_text(self.tip, tool, &text);
     }
 
     /// A tooltip for `areas` places in `parent`, numbered from 0, such as
@@ -2015,8 +2026,8 @@ impl ReportList {
         }
     }
 
-    pub(crate) fn focus(self) {
-        self.0.focus();
+    pub(crate) fn hwnd(self) -> Hwnd {
+        self.0
     }
 
     /// Shows the arrow of `sort` on one of `columns` headers.
@@ -2032,14 +2043,8 @@ impl ReportList {
         ListView(self.0).rows_changed();
         if let Some(index) = selected.filter(|i| *i < rows.len()) {
             let both = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
-            let item = LVITEMW {
-                stateMask: both,
-                state: both,
-                ..Default::default()
-            };
-            // SAFETY: `item` outlives the call, which reads it.
-            unsafe { send_pointer(self.0, LVM_SETITEMSTATE, index, &raw const item) };
-            super::present::scroll_now(self.0, || send(self.0, LVM_ENSUREVISIBLE, index, 0));
+            ListView(self.0).set_state(index, both, both);
+            ListView(self.0).ensure_visible(index as u64);
         }
     }
 
@@ -2108,14 +2113,14 @@ impl ReportList {
     }
 
     pub(crate) fn selected(self) -> Option<usize> {
-        usize::try_from(send(
-            self.0,
-            LVM_GETNEXTITEM,
-            usize::MAX,
-            LVNI_SELECTED as isize,
-        ))
-        .ok()
+        selected_row(self.0)
     }
+}
+
+/// The first selected row of the list view `list`.
+fn selected_row(list: Hwnd) -> Option<usize> {
+    let row = ListView(list).next_selected(None)?;
+    usize::try_from(row).ok()
 }
 
 /// The width of a vertical scroll bar at `dpi`.

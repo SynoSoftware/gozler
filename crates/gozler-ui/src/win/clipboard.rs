@@ -6,8 +6,6 @@ use super::Hwnd;
 use crate::core::clipboard::{ClipboardData, ClipboardFormat, Publication};
 use crate::core::text::Strings;
 use gozler_client::CancelToken;
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use windows::Win32::Foundation::{E_OUTOFMEMORY, GlobalFree, HANDLE, HGLOBAL};
@@ -17,9 +15,9 @@ use windows::Win32::System::DataExchange::{
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GHND, GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole;
+use windows::Win32::System::Ole::{self, DROPEFFECT_COPY, DROPEFFECT_MOVE};
 use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE,
@@ -38,11 +36,6 @@ pub(crate) fn listen(window: Hwnd) {
 
 const CF_HDROP: u32 = Ole::CF_HDROP.0 as u32;
 const CF_UNICODETEXT: u32 = Ole::CF_UNICODETEXT.0 as u32;
-
-/// `DROPEFFECT_COPY` and `DROPEFFECT_MOVE`, as the effect formats hold
-/// them.
-const DROPEFFECT_COPY: u32 = 1;
-const DROPEFFECT_MOVE: u32 = 2;
 
 /// The format a file list's source names its effect in: copy for Copy,
 /// move for Cut.
@@ -165,8 +158,8 @@ impl ClipboardBlock {
     /// while `data` writes into it (DESIGN.md: window rule 1).
     pub(crate) fn new(data: &ClipboardData) -> Option<ClipboardBlock> {
         let (format, effect) = match data.format() {
-            ClipboardFormat::Files => (CF_HDROP, Some(DROPEFFECT_COPY)),
-            ClipboardFormat::CutFiles => (CF_HDROP, Some(DROPEFFECT_MOVE)),
+            ClipboardFormat::Files => (CF_HDROP, Some(DROPEFFECT_COPY.0)),
+            ClipboardFormat::CutFiles => (CF_HDROP, Some(DROPEFFECT_MOVE.0)),
             ClipboardFormat::Paths | ClipboardFormat::Names | ClipboardFormat::Folders => {
                 (CF_UNICODETEXT, None)
             }
@@ -198,15 +191,16 @@ impl ClipboardBlock {
     ) -> Option<ClipboardBlock> {
         // SAFETY: plain values; the block is this value's until the
         // clipboard takes it.
-        let memory = unsafe { GlobalAlloc(GMEM_MOVEABLE, len) }.ok()?;
+        let memory = unsafe { GlobalAlloc(GHND, len) }.ok()?;
         let block = ClipboardBlock {
             memory: Memory(memory),
             format,
             effect,
             items,
         };
-        // SAFETY: a locked moveable block of at least `len` bytes stays put
-        // until it is unlocked, and nothing else holds it.
+        // SAFETY: a locked moveable block of at least `len` bytes, which
+        // `GHND` set to 0, stays put until it is unlocked, and nothing else
+        // holds it.
         unsafe {
             let bytes = GlobalLock(memory).cast::<u8>();
             if bytes.is_null() {
@@ -351,12 +345,7 @@ pub(crate) fn read(worker: &super::work::OffThread) -> Contents {
             let _ = GlobalUnlock(block);
             Contents::Text(text)
         } else if let Ok(data) = GetClipboardData(CF_HDROP) {
-            let paths = super::shell::drop_paths(HDROP(data.0));
-            Contents::Files(
-                (paths.iter())
-                    .map(|path| PathBuf::from(OsString::from_wide(path)))
-                    .collect(),
-            )
+            Contents::Files(work::drop_paths(HDROP(data.0)))
         } else {
             Contents::Empty
         }

@@ -9,11 +9,11 @@
 
 use super::controls::{child, send, send_pointer};
 use super::gdi::{disabled_color, glyph_list, icons_shown, system_color};
-use super::notify::{ControlEvent, Notification};
+use super::notify::{ControlEvent, Notification, copy_text};
 use super::{Hwnd, wide};
 use crate::core::glyph::Glyph;
 use crate::core::layout::{Px, icon};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, SIZE, WPARAM};
+use windows::Win32::Foundation::{LPARAM, POINT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     COLOR_BTNTEXT, COLOR_WINDOW, DT_END_ELLIPSIS, DT_NOPREFIX, MapWindowPoints,
 };
@@ -29,9 +29,9 @@ use windows::Win32::UI::Controls::{
     TBSTYLE_TOOLTIPS, TOOLBARCLASSNAMEW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, EnumChildWindows, GetClassNameW, SendMessageW, WINDOW_EX_STYLE, WM_COMMAND,
+    BN_CLICKED, SendMessageW, WINDOW_EX_STYLE, WM_COMMAND,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::PWSTR;
 
 /// A toolbar button, by the ID its clicks carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -476,19 +476,9 @@ impl TipRequest<'_> {
 
     /// Answers with `text`, cut to the room the toolbar gives.
     pub(crate) fn set(self, text: &str) {
-        let Ok(room) = usize::try_from(self.0.cchTextMax) else {
-            return;
-        };
-        if room == 0 || self.0.pszText.is_null() {
-            return;
-        }
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let kept = units.len().min(room - 1);
         // SAFETY: the toolbar gives pszText with room for cchTextMax
         // characters, valid while it waits for the answer.
-        let buffer = unsafe { std::slice::from_raw_parts_mut(self.0.pszText.0, room) };
-        buffer[..kept].copy_from_slice(&units[..kept]);
-        buffer[kept] = 0;
+        unsafe { copy_text(self.0.pszText, self.0.cchTextMax, text) };
     }
 }
 
@@ -496,35 +486,13 @@ impl TipRequest<'_> {
 /// the `WM_SYSCHAR` character `key`, as `IsDialogMessageW` runs a
 /// control's. Returns whether one ran.
 pub(crate) fn press_access_key(window: Hwnd, key: WPARAM) -> bool {
-    unsafe extern "system" fn add(child: HWND, found: LPARAM) -> BOOL {
-        // SAFETY: `found` is the vector that `press_access_key` passed,
-        // alive while EnumChildWindows runs.
-        unsafe { (*(found.0 as *mut Vec<Hwnd>)).push(Hwnd(child)) };
-        BOOL(1)
-    }
     let Ok(key) = u16::try_from(key.0) else {
         return false;
     };
-    let mut children: Vec<Hwnd> = Vec::new();
-    // SAFETY: the callback writes only to `children`, which outlives the
-    // call.
-    let _ = unsafe {
-        EnumChildWindows(
-            Some(window.0),
-            Some(add),
-            LPARAM(&raw mut children as isize),
-        )
-    };
+    let mut children = Vec::new();
+    super::dialog::add_descendants(window, &mut children);
     children
         .into_iter()
-        .filter(|child| is_toolbar(*child) && child.is_visible())
+        .filter(|child| child.is_class("ToolbarWindow32") && child.is_visible())
         .any(|toolbar| Toolbar(toolbar).press_access_key(key))
-}
-
-fn is_toolbar(window: Hwnd) -> bool {
-    let mut name = [0u16; 16];
-    // SAFETY: `name` is a local whose length the call is given.
-    let length = unsafe { GetClassNameW(window.0, &mut name) };
-    usize::try_from(length)
-        .is_ok_and(|n| String::from_utf16_lossy(&name[..n]).eq_ignore_ascii_case("ToolbarWindow32"))
 }

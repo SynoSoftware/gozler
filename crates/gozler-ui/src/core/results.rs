@@ -613,7 +613,7 @@ impl Results {
         }
     }
 
-    /// Every match of the shown search.
+    /// Every match of the shown search, which are the rows the list has.
     pub(crate) fn total(&self) -> u64 {
         match &self.shown {
             Shown::Rows(rows) => rows.total,
@@ -666,11 +666,6 @@ impl Results {
                 Incomplete::NotReady
             };
         }
-    }
-
-    /// The rows the list has: every match.
-    pub(crate) fn count(&self) -> u64 {
-        self.total()
     }
 
     /// The row at `index`, or `None` while its chunk has not arrived.
@@ -764,11 +759,24 @@ impl Results {
         Some(ask)
     }
 
+    /// Shows the chunks `cached` that a selection reply read again with its
+    /// files, from the result snapshot `made` when the request made one, and
+    /// returns the positions to draw again: every row when the list now
+    /// reads from a new result snapshot ([`Self::adopt_snapshot`]).
+    pub(crate) fn accept_reading(
+        &mut self,
+        made: Option<ResultSnapshotId>,
+        cached: Vec<CachedRows>,
+    ) -> Range<u64> {
+        let adopted = made.is_some_and(|id| self.adopt_snapshot(id, &cached));
+        let replaced = self.replace_cached(cached);
+        if adopted { 0..self.total() } else { replaced }
+    }
+
     /// Gives each chunk of `cached` that the cache still holds the rows of
-    /// `rows` inside it, which a selection reply read at one moment, and
-    /// returns the positions it replaced. `cached` and `rows` are in
-    /// position order.
-    pub(crate) fn replace_cached(&mut self, cached: Vec<CachedRows>) -> Range<u64> {
+    /// `rows` inside it, which a reply read at one moment, and returns the
+    /// positions it replaced. `cached` and `rows` are in position order.
+    fn replace_cached(&mut self, cached: Vec<CachedRows>) -> Range<u64> {
         let Shown::Rows(shown) = &mut self.shown else {
             let items = cached.iter().map(|chunk| chunk.rows.len()).sum();
             self.retired.push(cached, items);
@@ -1039,7 +1047,7 @@ impl Results {
         shown.add_skipped(chunk.skipped);
         shown.insert(chunk.start, chunk.rows, false, &mut self.retired);
         self.set_shown(Shown::Rows(shown));
-        Some(self.count())
+        Some(self.total())
     }
 
     /// Forgets a refresh's rows that wait for their place.
@@ -1127,7 +1135,7 @@ impl Results {
         visible: Range<u64>,
         generation: Generation,
     ) -> Option<ChunkAsk> {
-        let count = self.count();
+        let count = self.total();
         let visible = visible.start..visible.end.min(count);
         let pending = self.snapshot_pending();
         // A refresh's rows are only the first chunk, so showing them would
@@ -1200,8 +1208,13 @@ impl Results {
     /// Reads the shown rows from the result snapshot `id` from now on, which
     /// a request made. The chunks cached before are dropped, because they
     /// are from an earlier moment than the result snapshot's rows (window
-    /// rule 10). Returns whether it was new to the list.
-    pub(crate) fn adopt_snapshot(&mut self, id: ResultSnapshotId) -> bool {
+    /// rule 10), except those that `read_again` holds, whose rows the caller
+    /// then replaces with it. Returns whether it was new to the list.
+    pub(crate) fn adopt_snapshot(
+        &mut self,
+        id: ResultSnapshotId,
+        read_again: &[CachedRows],
+    ) -> bool {
         let Shown::Rows(shown) = &mut self.shown else {
             return false;
         };
@@ -1210,9 +1223,17 @@ impl Results {
         }
         shown.snapshot = Some(id);
         shown.outdated = false;
-        let chunks = std::mem::take(&mut shown.chunks);
-        let items = chunks.iter().map(|chunk| chunk.rows.len()).sum();
-        self.retired.push(chunks, items);
+        let (kept, dropped): (Vec<CachedChunk>, Vec<CachedChunk>) =
+            std::mem::take(&mut shown.chunks)
+                .into_iter()
+                .partition(|chunk| {
+                    read_again
+                        .iter()
+                        .any(|read| read.range.start == chunk.start)
+                });
+        shown.chunks = kept;
+        let items = dropped.iter().map(|chunk| chunk.rows.len()).sum();
+        self.retired.push(dropped, items);
         self.last_snapshot = Some(id);
         true
     }
@@ -1282,13 +1303,6 @@ impl Results {
             return RowsChange::Stale;
         }
         if let Some(InFlight::Refresh(_, ask, _)) = &self.in_flight {
-            // A refresh's rows show only whole, on the place found on them,
-            // so a first page waits for the rest.
-            if chunk.rest_follows {
-                let items = chunk.rows.len();
-                self.retired.push(chunk, items);
-                return RowsChange::Stale;
-            }
             let ask = ask.clone();
             self.drop_refresh();
             // The service dropped the one it replaces, whether these rows
@@ -1325,6 +1339,18 @@ impl Results {
                 if chunk.made.is_some() {
                     self.last_snapshot = chunk.made;
                 }
+                // What the mark found for the shown rows holds for the same
+                // scope and the same search, so the status bar and the bold
+                // parts do not change and change back while it runs again.
+                let (mut matched, mut coverage_scope) = (None, None);
+                if let Shown::Rows(old) = &mut self.shown {
+                    if old.ask.search.scope == ask.search.scope {
+                        coverage_scope = old.coverage_scope.take();
+                    }
+                    if old.ask.search == ask.search {
+                        matched = old.matched.take();
+                    }
+                }
                 let mut shown = ShownRows {
                     generation,
                     ask,
@@ -1334,8 +1360,8 @@ impl Results {
                     writes_partial: chunk.writes_partial,
                     incomplete: incomplete.after(chunk.volumes_incomplete),
                     chunks: Vec::new(),
-                    matched: None,
-                    coverage_scope: None,
+                    matched,
+                    coverage_scope,
                     clock: 0,
                     snapshot: chunk.made,
                     outdated: false,
@@ -1344,11 +1370,11 @@ impl Results {
                 shown.insert(chunk.start, chunk.rows, first_page, &mut self.retired);
                 self.set_shown(Shown::Rows(shown));
                 RowsChange::NewSearch {
-                    count: self.count(),
+                    count: self.total(),
                 }
             }
             Some(InFlight::Chunk(..)) => {
-                let adopted = chunk.made.is_some_and(|id| self.adopt_snapshot(id));
+                let adopted = (chunk.made).is_some_and(|id| self.adopt_snapshot(id, &[]));
                 let Shown::Rows(shown) = &mut self.shown else {
                     return RowsChange::Stale;
                 };
@@ -1366,7 +1392,7 @@ impl Results {
                 shown.insert(chunk.start, chunk.rows, first_page, &mut self.retired);
                 RowsChange::Rows {
                     rows,
-                    count: self.count(),
+                    count: self.total(),
                 }
             }
             Some(InFlight::Refresh(..) | InFlight::Values(..)) | None => RowsChange::Stale,
@@ -1591,7 +1617,7 @@ pub(crate) mod tests {
     #[test]
     fn one_chunk_is_in_flight_and_follows_the_view_but_none_while_a_search_is() {
         let mut results = showing(50_000);
-        results.adopt_snapshot(ResultSnapshotId(7));
+        results.adopt_snapshot(ResultSnapshotId(7), &[]);
         let far = 2 * CHUNK_ROWS + 5;
         let asked = results.next_chunk(far..far + 40, Generation(2));
         assert_eq!(asked.map(|a| a.start), Some(2 * CHUNK_ROWS));
@@ -1698,7 +1724,7 @@ pub(crate) mod tests {
         let total = 3 * CHUNK_ROWS;
         let mut results = showing(total);
         let read = ResultSnapshotId(7);
-        results.adopt_snapshot(read);
+        results.adopt_snapshot(read, &[]);
         results.start_values(Generation(2), 0..40);
         results.accept_values(Generation(2), Vec::new(), true);
         let key = crate::core::selection::Capturing::default().key(total);

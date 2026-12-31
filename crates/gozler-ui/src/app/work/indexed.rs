@@ -6,6 +6,7 @@ use crate::win::wake::OpenWaker;
 use crate::win::work::{OffThread, Task};
 use gozler_client::CancelToken;
 use std::collections::{BTreeMap, HashSet, LinkedList, VecDeque};
+use std::io;
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,7 +25,8 @@ pub(in crate::app) type Subfolders = Vec<(String, bool)>;
 pub(in crate::app) struct Listed {
     pub(in crate::app) node: usize,
     pub(in crate::app) folder: String,
-    pub(in crate::app) folders: Subfolders,
+    /// Empty when the reading was cancelled.
+    pub(in crate::app) folders: io::Result<Subfolders>,
     session: Session,
 }
 
@@ -255,14 +257,11 @@ fn read(reading: Reading, _worker: &OffThread, cancel: &CancelToken) -> Listed {
     }
 }
 
-fn subfolders(folder: &str, cancel: &CancelToken) -> Subfolders {
+fn subfolders(folder: &str, cancel: &CancelToken) -> io::Result<Subfolders> {
     if cancel.is_cancelled() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(entries) = std::fs::read_dir(folder) else {
-        return Vec::new();
-    };
-    let mut folders: Subfolders = entries
+    let mut folders: Subfolders = std::fs::read_dir(folder)?
         .take_while(|_| !cancel.is_cancelled())
         .filter_map(Result::ok)
         .filter_map(|entry| {
@@ -274,8 +273,8 @@ fn subfolders(folder: &str, cancel: &CancelToken) -> Subfolders {
         })
         .collect();
     if cancel.is_cancelled() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     folders.sort_by_key(|(name, _)| name.to_lowercase());
-    folders
+    Ok(folders)
 }

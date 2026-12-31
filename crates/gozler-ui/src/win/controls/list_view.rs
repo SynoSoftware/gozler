@@ -919,12 +919,17 @@ impl ListView {
     /// rows, not from the bar the list shows now, so a width read just
     /// after the rows change is the width the list takes with them.
     pub(crate) fn fill_width(self) -> Px {
+        self.width_for(self.count())
+    }
+
+    /// As [`Self::fill_width`], once the list holds `count` rows.
+    pub(super) fn width_for(self, count: u64) -> Px {
         let inside = self.0.client_size().width;
         let bar = scroll_bar_width(self.0.dpi());
         // SAFETY: plain values.
         let style = unsafe { GetWindowLongPtrW(self.0.0, GWL_STYLE) } as u32;
         let shows = style & WS_VSCROLL.0 != 0;
-        let needs = self.count() > send(self.0, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as u64;
+        let needs = count > send(self.0, LVM_GETCOUNTPERPAGE, 0, 0).max(0) as u64;
         match (shows, needs) {
             (true, false) => inside + bar,
             (false, true) => inside - bar,

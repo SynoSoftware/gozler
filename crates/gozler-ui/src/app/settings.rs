@@ -22,7 +22,7 @@ use crate::core::glyph::Glyph;
 use crate::core::header_sort::HeaderSort;
 use crate::core::ids::{ControlId, DialogId};
 use crate::core::include::{AfterOk, connected_drives};
-use crate::core::layout::{Px, Rect, StatusLayout, StatusWidths, icon};
+use crate::core::layout::{Dpi, Px, Rect, StatusLayout, StatusWidths, icon};
 use crate::core::model::{IncludeCount, Model};
 use crate::core::open::{browse_command, browse_compare_command};
 use crate::core::results::Fix;
@@ -580,8 +580,9 @@ pub(super) struct SettingsDialog<'a> {
     /// dialog shows without waiting for every page's controls; the draft
     /// holds the values of a page not made yet.
     pages: [OnceCell<Page>; SettingsPage::ALL.len()],
-    /// The fonts of the pages' titles, which live until the dialog ends,
-    /// because `WM_SETFONT` does not take ownership.
+    /// The fonts of the pages' titles and of the status bar, and the ones
+    /// that a new DPI replaced. They live until the dialog ends, because
+    /// `WM_SETFONT` does not take ownership.
     fonts: RefCell<Vec<Font>>,
     /// The one width of the push buttons, which a page made later gets.
     button_width: Cell<Option<Px>>,
@@ -609,9 +610,10 @@ pub(super) struct SettingsDialog<'a> {
     /// Whether the dialog is setting its controls, whose notifications then
     /// change nothing.
     filling: Cell<bool>,
-    balloon: OnceCell<Balloon>,
-    /// The balloon a change asked for, beside its control, which shows after
-    /// the message that made the change hides the previous one.
+    balloon: Balloon,
+    /// The balloon a change asked for, beside its control, which shows once
+    /// the message that made the change is handled, in place of the previous
+    /// one.
     note: RefCell<Option<(Hwnd, String)>>,
     /// The keys pressed while the shortcut box has the focus, which reach
     /// the dialog instead of the box (DESIGN.md: The Keyboard page).
@@ -624,12 +626,14 @@ pub(super) struct SettingsDialog<'a> {
     saving: RefCell<Option<Saving>>,
     /// The pages' font and its bold form, for the captions that the search
     /// finds; they outlive the dialog's controls.
-    highlight: OnceCell<(Font, Font)>,
+    highlight: RefCell<Option<(Font, Font)>>,
     /// The status bar at the dialog's bottom (DESIGN.md: Status bar).
     status: OnceCell<StatusBar>,
     /// The status bar's group widths and its font's height, which place it
     /// once the dialog's buttons have their width.
-    status_widths: OnceCell<(StatusWidths, Px)>,
+    status_widths: Cell<Option<(StatusWidths, Px)>>,
+    /// The DPI at which `measure_again` or `init` measured the dialog.
+    measured: Cell<Option<Dpi>>,
     status_layout: Cell<Option<StatusLayout>>,
     apply_shield: Cell<Option<bool>>,
 }
@@ -659,14 +663,15 @@ impl<'a> SettingsDialog<'a> {
             programs: OnceCell::new(),
             accounts: OnceCell::new(),
             filling: Cell::new(false),
-            balloon: OnceCell::new(),
+            balloon: Balloon::default(),
             note: RefCell::new(None),
             capture: Cell::new(None),
             resets: Cell::new(false),
             saving: RefCell::new(None),
-            highlight: OnceCell::new(),
+            highlight: RefCell::new(None),
             status: OnceCell::new(),
-            status_widths: OnceCell::new(),
+            status_widths: Cell::new(None),
+            measured: Cell::new(None),
             status_layout: Cell::new(None),
             apply_shield: Cell::new(None),
         }
@@ -679,33 +684,75 @@ impl<'a> SettingsDialog<'a> {
 
     /// Adds the status bar below OK, Cancel and Apply and makes the dialog
     /// that much taller; `buttons_sized` places its groups and controls.
-    /// The bar's font is the dialog's, which `fonts` keeps.
-    fn add_status_bar(&self, dialog: Hwnd, fonts: &mut Vec<Font>) -> Option<&StatusBar> {
-        let (Ok(status), Ok(font)) = (StatusBar::for_dialog(dialog), Font::of(dialog)) else {
-            return None;
+    fn add_status_bar(&self, dialog: Hwnd) {
+        let Ok(status) = StatusBar::for_dialog(dialog) else {
+            return;
         };
-        for control in status.text_controls() {
-            control.set_font(&font);
-        }
-        let (widest, cancel) = self.main.settings.settings_status_texts(self.main);
+        let (_, cancel) = self.main.settings.settings_status_texts(self.main);
         status.set_cancel_caption(&cancel);
-        let (widths, font_height) = {
-            let meter = TextMeter::new(&font);
-            let widths = StatusWidths::measure(&widest, &|text| meter.width(text));
-            (widths, meter.height())
+        let _ = self.status.set(status);
+        self.measure_status(dialog);
+        let (Some(status), Some((_, font_height))) = (self.status.get(), self.status_widths.get())
+        else {
+            return;
         };
-        fonts.push(font);
-        let dpi = dialog.dpi();
-        let min_height = StatusLayout::min_height(dpi, font_height);
-        let height = status.fit(min_height);
+        let height = status.fit(StatusLayout::min_height(dialog.dpi(), font_height));
         let outer = dialog.screen_rect();
         dialog.set_rect(Rect {
             height: outer.height + height,
             ..outer
         });
-        let _ = self.status_widths.set((widths, font_height));
-        let _ = self.status.set(status);
-        self.status.get()
+    }
+
+    /// Gives the status bar the dialog's font, and measures its texts in it.
+    fn measure_status(&self, dialog: Hwnd) {
+        let (Some(status), Ok(font)) = (self.status.get(), Font::of(dialog)) else {
+            return;
+        };
+        for control in status.text_controls() {
+            control.set_font(&font);
+        }
+        let (widest, _) = self.main.settings.settings_status_texts(self.main);
+        let (widths, font_height) = {
+            let meter = TextMeter::new(&font);
+            let widths = StatusWidths::measure(&widest, &|text| meter.width(text));
+            (widths, meter.height())
+        };
+        self.status_widths.set(Some((widths, font_height)));
+        self.fonts.borrow_mut().push(font);
+    }
+
+    /// Makes the fonts of the captions that the search finds or leaves, from
+    /// the dialog's font, which its pages have too.
+    fn make_highlight_fonts(&self, dialog: Hwnd) {
+        if let Ok(normal) = Font::of(dialog)
+            && let Ok(bold) = normal.bold()
+            && let Some((normal, bold)) = self.highlight.replace(Some((normal, bold)))
+        {
+            // Captions keep these until `highlight` gives them the new ones.
+            self.fonts.borrow_mut().extend([normal, bold]);
+        }
+    }
+
+    /// Measures again, at the dialog's new DPI, what the dialog manager does
+    /// not scale: the fonts Settings made, the push buttons' width and the
+    /// status bar.
+    fn measure_again(&self, dialog: Hwnd) {
+        self.measure_status(dialog);
+        self.make_highlight_fonts(dialog);
+        for page in SettingsPage::ALL {
+            if let Some(hwnd) = self.page(page) {
+                self.set_title_fonts(dialog, page, hwnd);
+            }
+        }
+        let search = dialog::item(dialog, ControlId::SettingsSearch.id())
+            .map(Hwnd::text)
+            .unwrap_or_default();
+        if !search.is_empty() {
+            self.highlight(&search);
+        }
+        let width = dialog::size_buttons(dialog, self);
+        self.buttons_sized(dialog, width);
     }
 
     /// Widens the page list to show its longest page name in the dialog's
@@ -1877,8 +1924,7 @@ impl<'a> SettingsDialog<'a> {
         } else {
             dialog.kill_timer(WAIT_TIMER);
         }
-        let changed =
-            dialog::item(dialog, ControlId::SettingsApply.id()).is_some_and(Hwnd::is_enabled);
+        let changed = self.draft.borrow().can_apply();
         if status.render(
             &[
                 (
@@ -1962,7 +2008,7 @@ impl<'a> SettingsDialog<'a> {
             hwnd,
             tips: OnceCell::new(),
         });
-        self.set_title_fonts(page, hwnd);
+        self.set_title_fonts(dialog, page, hwnd);
         self.show_admin_icon(page);
         self.name_controls(page);
         // The first page is made before the dialog sizes its buttons.
@@ -1990,9 +2036,10 @@ impl<'a> SettingsDialog<'a> {
     }
 
     /// Shows the page's heading and its answer in the heading font, and its
-    /// groups' titles in semibold.
-    fn set_title_fonts(&self, page: SettingsPage, hwnd: Hwnd) {
-        let Ok(normal) = Font::of(hwnd) else {
+    /// groups' titles in semibold, made from the font of `dialog`, which
+    /// Windows scales to a new DPI.
+    fn set_title_fonts(&self, dialog: Hwnd, page: SettingsPage, hwnd: Hwnd) {
+        let Ok(normal) = Font::of(dialog) else {
             return;
         };
         let answers = ANSWERS
@@ -2391,20 +2438,21 @@ impl<'a> SettingsDialog<'a> {
     }
 
     fn highlight_page(&self, page: SettingsPage, search: &str) {
-        let Some((normal, bold)) = self.highlight.get() else {
-            return;
-        };
         if self.page(page).is_none() {
             return;
         }
+        let Some((normal, bold)) = self.highlight.take() else {
+            return;
+        };
         for (control, hit) in captions::settings_page_hits(&self.strings, page, search) {
             if control != heading(page)
                 && !SETTINGS_GROUPS.contains(&control)
                 && let Some(control) = self.control(page, control)
             {
-                control.set_font(if hit { bold } else { normal });
+                control.set_font(if hit { &bold } else { &normal });
             }
         }
+        self.highlight.replace(Some((normal, bold)));
     }
 
     /// Shows the Service page's answer, its programs and its failure's fix.
@@ -2722,8 +2770,8 @@ impl<'a> SettingsDialog<'a> {
                 .to_owned(),
             Err(failure) => failure_text(&self.strings, &failure),
         };
-        if let (Some(link), Some(balloon)) = (link, self.balloon.get()) {
-            balloon.show(link, &note);
+        if let Some(link) = link {
+            self.balloon.show(link, &note);
         }
     }
 
@@ -2762,7 +2810,7 @@ impl<'a> SettingsDialog<'a> {
             .shortcuts
             .add(command, keystroke, replaced);
         if let Ok(moved) = added {
-            self.fill_commands(Some(command));
+            self.fill_changed(command);
             if let (Some(from), Some(keys)) = (moved, self.key_list()) {
                 let text = self.strings.format(
                     "settings_keyboard.shortcut_moved_from",
@@ -2797,7 +2845,19 @@ impl<'a> SettingsDialog<'a> {
             .choices
             .shortcuts
             .remove(command, key);
+        self.fill_changed(command);
+    }
+
+    /// Lists the commands after the shortcuts of `command` changed, with it
+    /// selected; empties Find when the change took it out of Find's result.
+    fn fill_changed(&self, command: CommandId) {
         self.fill_commands(Some(command));
+        if self.selected_command() != Some(command)
+            && let Some(find) = self.control(SettingsPage::Keyboard, ControlId::KeyboardFilter)
+        {
+            self.filling(|| find.set_text(""));
+            self.fill_commands(Some(command));
+        }
     }
 
     /// A control of a page holds another value.
@@ -2987,6 +3047,10 @@ impl<'a> SettingsDialog<'a> {
 
 impl DialogProc for SettingsDialog<'_> {
     fn icons_outdated(&self, dialog: Hwnd) {
+        let dpi = dialog.dpi();
+        if self.measured.replace(Some(dpi)) != Some(dpi) {
+            self.measure_again(dialog);
+        }
         self.redraw_icons(dialog);
         self.update_apply(dialog);
     }
@@ -3006,16 +3070,13 @@ impl DialogProc for SettingsDialog<'_> {
     }
 
     fn init(&self, dialog: Hwnd) -> Opened {
-        let mut fonts = Vec::new();
+        self.measured.set(Some(dialog.dpi()));
         if let Some(list) = self.page_list(dialog) {
             list.set_up();
         }
         self.show_page_icons(dialog);
         self.fill_page_list(dialog);
         self.fit_page_list(dialog);
-        if let Ok(balloon) = Balloon::create(dialog) {
-            let _ = self.balloon.set(balloon);
-        }
         // Reset all says which settings it restores, and Clear says its
         // name, because it can show only its icon. Each page has a tooltip
         // of its own, and Windows destroys the tooltips with the dialog.
@@ -3039,21 +3100,14 @@ impl DialogProc for SettingsDialog<'_> {
         if let Some(search) = Edit::of_dialog(dialog, ControlId::SettingsSearch.id()) {
             search.set_cue(self.strings.text("settings.search_cue"));
         }
-        self.add_status_bar(dialog, &mut fonts);
+        self.add_status_bar(dialog);
         self.main.settings.settings_opened(self.main, dialog);
         self.show_page(dialog, Some(SettingsPage::General));
-        if let Some(label) = self
-            .page(SettingsPage::General)
-            .and_then(|page| dialog::item(page, ControlId::GeneralLanguageLabel.id()))
-            && let Ok(normal) = Font::of(label)
-            && let Ok(bold) = normal.bold()
-        {
-            let _ = self.highlight.set((normal, bold));
-        }
+        self.make_highlight_fonts(dialog);
         self.update_apply(dialog);
         Opened {
             focus: ControlId::SettingsPages.id(),
-            fonts,
+            fonts: Vec::new(),
         }
     }
 
@@ -3155,8 +3209,16 @@ impl DialogProc for SettingsDialog<'_> {
                     .filter(|(_, capture)| capture.accepts(token))
                     .map(|(mode, _)| *mode);
                 self.capture.set(capture);
-                if let Some(mode) = mode {
-                    self.keys_captured(mode, windows, keystroke);
+                match (mode, keystroke) {
+                    (Some(mode), Some(keystroke)) => self.keys_captured(mode, windows, keystroke),
+                    (Some(mode), None) => {
+                        if let Some(shortcut_box) = self.shortcut_box(mode) {
+                            let text = self.strings.text("settings_keyboard.unsupported");
+                            self.note
+                                .replace(Some((shortcut_box.hwnd(), text.to_owned())));
+                        }
+                    }
+                    (None, _) => {}
                 }
                 true
             }
@@ -3215,6 +3277,11 @@ impl DialogProc for SettingsDialog<'_> {
                 self.show_status(dialog);
                 return true;
             }
+            // The steps that waited for the dialog over this one run now.
+            DialogMessage::Enabled => {
+                self.window.post_deferred();
+                return false;
+            }
             DialogMessage::LinkActivated { id } if is(id, ControlId::SearchTotalCommander) => {
                 self.main.settings.find_total_commander(self.main);
                 true
@@ -3222,15 +3289,17 @@ impl DialogProc for SettingsDialog<'_> {
             _ => return false,
         };
         if handled {
-            if let Some(balloon) = self.balloon.get() {
-                balloon.hide();
-                if let Some((control, text)) = self.note.take() {
-                    balloon.show(control, &text);
-                }
+            match self.note.take() {
+                Some((control, text)) => self.balloon.show(control, &text),
+                None => self.balloon.hide(),
             }
             self.update_apply(dialog);
         }
         handled
+    }
+
+    fn balloon(&self) -> Option<&Balloon> {
+        Some(&self.balloon)
     }
 
     /// Places the status bar, whose Cancel is as wide as OK and Apply.
@@ -3242,12 +3311,12 @@ impl DialogProc for SettingsDialog<'_> {
             return;
         };
         let dpi = dialog.dpi();
-        let height = status.fit(StatusLayout::min_height(dpi, *font_height));
+        let height = status.fit(StatusLayout::min_height(dpi, font_height));
         let layout = StatusLayout::for_dialog(
-            widths,
+            &widths,
             width,
             dpi,
-            *font_height,
+            font_height,
             height,
             dialog.client_size().width,
         );
@@ -3332,9 +3401,7 @@ struct CommandShortcut<'a> {
     /// The keys the box shows: the shortcut Edit… changes, then the ones
     /// pressed.
     shown: Cell<Option<Keystroke>>,
-    balloon: OnceCell<Balloon>,
-    /// What the balloon says while it shows.
-    said: RefCell<Option<String>>,
+    balloon: Balloon,
 }
 
 impl<'a> CommandShortcut<'a> {
@@ -3342,8 +3409,7 @@ impl<'a> CommandShortcut<'a> {
         CommandShortcut {
             strings,
             shown: Cell::new(replaced),
-            balloon: OnceCell::new(),
-            said: RefCell::new(None),
+            balloon: Balloon::default(),
         }
     }
 
@@ -3382,25 +3448,17 @@ impl<'a> CommandShortcut<'a> {
 
     /// Says the text `key` in the balloon at the box, or hides the balloon.
     fn say(&self, dialog: Hwnd, key: Option<&str>) {
-        self.say_text(dialog, key.map(|key| self.strings.text(key).to_owned()));
+        self.say_text(dialog, key.map(|key| self.strings.text(key)));
     }
 
-    /// Says `text` in the balloon at the box, or hides the balloon. One that
-    /// already says it is left alone, because a held key comes again and
-    /// again, and the balloon would flash.
-    fn say_text(&self, dialog: Hwnd, text: Option<String>) {
+    /// Says `text` in the balloon at the box, or hides the balloon.
+    fn say_text(&self, dialog: Hwnd, text: Option<&str>) {
         let Some(key_box) = Self::key_box(dialog) else {
             return;
         };
-        let said = self.said.replace(text.clone());
         match text {
-            Some(text) if said.as_ref() == Some(&text) => key_box.hwnd().focus(),
-            Some(text) => point_at(&self.balloon, key_box.hwnd(), &text),
-            None => {
-                if let Some(balloon) = self.balloon.get() {
-                    balloon.hide();
-                }
-            }
+            Some(text) => point_at(&self.balloon, key_box.hwnd(), text),
+            None => self.balloon.hide(),
         }
     }
 }
@@ -3419,14 +3477,15 @@ impl DialogProc for CommandShortcut<'_> {
         if let Some(key_box) = Self::key_box(dialog) {
             key_box.set_cue(self.strings.text("settings_keyboard.shortcut_hint"));
         }
-        if let Ok(balloon) = Balloon::create(dialog) {
-            let _ = self.balloon.set(balloon);
-        }
         self.show(dialog, self.shown.get());
         Opened {
             focus: ControlId::CommandShortcutKey.id(),
             fonts: Vec::new(),
         }
+    }
+
+    fn balloon(&self) -> Option<&Balloon> {
+        Some(&self.balloon)
     }
 
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
@@ -3463,7 +3522,7 @@ impl DialogProc for CommandShortcut<'_> {
                     match CommandShortcuts::check(keystroke) {
                         Ok(()) => dialog::end(dialog, DialogEnd::Ok),
                         Err(refusal) => {
-                            self.say_text(dialog, Some(refusal.message(self.strings, keystroke)));
+                            self.say_text(dialog, Some(&refusal.message(self.strings, keystroke)));
                         }
                     }
                 }

@@ -11,10 +11,12 @@
 //! of this kind too.
 
 mod message;
+mod resizing;
 
 pub(crate) use message::{ask, choose, error_box, info_box};
+pub(crate) use resizing::{Anchor, Resizing};
 
-use super::controls::{Button, ListView, TreeItem, has_image, send};
+use super::controls::{Balloon, Button, ListView, TreeItem, has_image, send};
 use super::gdi::{Font, StaticColors, TextMeter, icons_shown};
 use super::notify::{DispInfo, InfoTip};
 pub(crate) use super::wake::REPLY;
@@ -40,9 +42,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CBN_SELENDOK, CBS_DROPDOWN, CreateDialogParamW, DM_GETDEFID, DM_SETDEFID, DialogBoxParamW,
     EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, EN_UPDATE, EndDialog, EnumChildWindows, GWL_STYLE,
     GetDlgCtrlID, GetDlgItem, GetParent, GetWindowLongPtrW, IDOK, MINMAXINFO, MapDialogRect,
-    SendMessageW, SetWindowLongPtrW, WINDOW_LONG_PTR_INDEX, WM_COMMAND, WM_CONTEXTMENU,
-    WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO,
-    WM_INITDIALOG, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_SYSCOLORCHANGE, WM_TIMER,
+    SendMessageW, SetWindowLongPtrW, WA_INACTIVE, WINDOW_LONG_PTR_INDEX, WM_ACTIVATE, WM_COMMAND,
+    WM_CONTEXTMENU, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ENABLE,
+    WM_GETMINMAXINFO, WM_INITDIALOG, WM_MOVE, WM_NCDESTROY, WM_NOTIFY, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_TIMER,
 };
 use windows::core::{BOOL, PCWSTR};
 
@@ -111,12 +114,12 @@ pub(crate) enum DialogMessage {
         id: u16,
         focused: bool,
     },
-    /// A [`super::shortcut::Capture`] caught keys that a shortcut can be:
-    /// the others besides the Windows key, if it was held.
+    /// A [`super::shortcut::Capture`] caught keys: whether the Windows key
+    /// was held, and the others, or `None` when no shortcut can be them.
     KeysCaptured {
         capture: usize,
         windows: bool,
-        keystroke: Keystroke,
+        keystroke: Option<Keystroke>,
     },
     /// A click or `Enter` on the SysLink control `id`.
     LinkActivated {
@@ -132,6 +135,9 @@ pub(crate) enum DialogMessage {
     },
     /// [`post_reply`] said that a reply waits for the dialog.
     Reply,
+    /// The dialog takes input again, because a dialog or a message box over
+    /// it ended.
+    Enabled,
     /// The item `item` of a tree view changed as `change` says.
     Tree {
         item: TreeItem,
@@ -179,6 +185,11 @@ pub(crate) trait DialogProc {
     /// Answers `true` for a message it handled. An OK or Cancel that it
     /// leaves ends the dialog with that result.
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool;
+    /// The dialog's balloon, which hides when the dialog moves or another
+    /// window becomes the active one.
+    fn balloon(&self) -> Option<&Balloon> {
+        None
+    }
     fn list_cell(&self, _id: u16, _row: u64, _column: usize) -> Option<String> {
         None
     }
@@ -223,7 +234,8 @@ pub(crate) trait DialogProc {
         Vec::new()
     }
     /// Places what follows the push buttons' one width `width`, such as
-    /// Settings' status bar Cancel. Runs once, after [`DialogProc::init`].
+    /// Settings' status bar Cancel. Runs after [`DialogProc::init`], and
+    /// again when the dialog itself sizes its buttons anew.
     fn buttons_sized(&self, _dialog: Hwnd, _width: Px) {}
     /// The icon of the push button `id` if it is a Clear button, which
     /// shows only that icon, in its middle, while icons show, and its
@@ -649,6 +661,18 @@ unsafe extern "system" fn procedure<D: DialogProc>(
             running.state.resized(dialog);
             return 0;
         }
+        // The balloon stays in its place on the screen, above every program,
+        // until it is hidden.
+        WM_MOVE => {
+            hide_balloon(running.state);
+            return 0;
+        }
+        WM_ACTIVATE => {
+            if wparam.0 & 0xffff == WA_INACTIVE as usize {
+                hide_balloon(running.state);
+            }
+            return 0;
+        }
         WM_GETMINMAXINFO => {
             if let Some(size) = running.state.minimum_size() {
                 // SAFETY: WM_GETMINMAXINFO supplies a mutable MINMAXINFO.
@@ -660,36 +684,21 @@ unsafe extern "system" fn procedure<D: DialogProc>(
             return 0;
         }
         REPLY => DialogMessage::Reply,
-        super::wake::CAPTURED => match super::shortcut::captured(wparam, lparam) {
-            Some((capture, windows, keystroke)) => DialogMessage::KeysCaptured {
+        WM_ENABLE if wparam.0 != 0 => DialogMessage::Enabled,
+        super::wake::CAPTURED => {
+            let (capture, windows, keystroke) = super::shortcut::captured(wparam, lparam);
+            DialogMessage::KeysCaptured {
                 capture,
                 windows,
                 keystroke,
-            },
-            None => DialogMessage::Other,
-        },
+            }
+        }
         _ => DialogMessage::Other,
     };
-    let command = match message {
-        DialogMessage::Command { id, .. } => Some(id),
-        DialogMessage::Edited { .. }
-        | DialogMessage::Chosen { .. }
-        | DialogMessage::Key { .. }
-        | DialogMessage::UnnamedKey { .. }
-        | DialogMessage::ColumnClicked { .. }
-        | DialogMessage::ContextMenu { .. }
-        | DialogMessage::Focus { .. }
-        | DialogMessage::KeysCaptured { .. }
-        | DialogMessage::LinkActivated { .. }
-        | DialogMessage::DoubleClicked { .. }
-        | DialogMessage::Timer { .. }
-        | DialogMessage::Reply
-        | DialogMessage::Tree { .. }
-        | DialogMessage::RowDragged { .. }
-        | DialogMessage::RowChecked { .. }
-        | DialogMessage::Picked { .. }
-        | DialogMessage::Updating { .. }
-        | DialogMessage::Other => None,
+    let command = if let DialogMessage::Command { id } = message {
+        Some(id)
+    } else {
+        None
     };
     if running.state.message(dialog, message) {
         return 1;
@@ -700,6 +709,12 @@ unsafe extern "system" fn procedure<D: DialogProc>(
         _ => return 0,
     }
     1
+}
+
+fn hide_balloon(state: &impl DialogProc) {
+    if let Some(balloon) = state.balloon() {
+        balloon.hide();
+    }
 }
 
 /// Sets the captions, lets the dialog set up the rest, and focuses the
@@ -812,11 +827,9 @@ unsafe extern "system" fn page_procedure(
                     return 0;
                 };
                 let answer = SendMessageW(dialog, msg, Some(wparam), Some(lparam)).0;
-                // The notifications whose answer the control reads, a list's
-                // empty text: the page passes the dialog's on. Others keep
-                // the page's 0, because the dialog leaves its own answer
-                // unset for them.
-                if msg == WM_NOTIFY && (*(lparam.0 as *const NMHDR)).code == LVN_GETEMPTYMARKUP {
+                // The control reads its answer from the page, so the page
+                // gives it the dialog's.
+                if msg == WM_NOTIFY {
                     SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, answer);
                 }
                 answer
@@ -855,6 +868,15 @@ pub(crate) fn set_ok_enabled(dialog: Hwnd, enabled: bool) {
     if let Some(ok) = item(dialog, DialogItem::Ok.id()) {
         ok.set_enabled(enabled);
     }
+}
+
+/// Enables or disables `control`. A disabled control would keep the focus
+/// but take no key, so `next` gets it.
+pub(crate) fn set_enabled(control: Hwnd, enabled: bool, next: Hwnd) {
+    if !enabled && Hwnd::focused() == Some(control) {
+        next.focus();
+    }
+    control.set_enabled(enabled);
 }
 
 /// Makes `id` the button that `Enter` presses in `dialog`.

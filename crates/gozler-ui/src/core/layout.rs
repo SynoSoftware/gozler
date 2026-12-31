@@ -120,6 +120,32 @@ impl Rect {
     }
 }
 
+/// Where a dialog of `size` opens: centred on `around` and inside `area`,
+/// its monitor's work area. Its top left corner stays on the screen when it
+/// is larger than `area`. An empty `area`, when Windows gives none, limits
+/// nothing.
+pub(crate) fn centred(size: Size, around: Rect, area: Rect) -> Rect {
+    let place = |start: Px, length: Px, size: Px, (low, high): (Px, Px)| {
+        let start = start + Px((length.0 - size.0) / 2);
+        if high > low {
+            start.min(high - size).max(low)
+        } else {
+            start
+        }
+    };
+    Rect {
+        x: place(around.x, around.width, size.width, (area.x, area.right())),
+        y: place(
+            around.y,
+            around.height,
+            size.height,
+            (area.y, area.bottom()),
+        ),
+        width: size.width,
+        height: size.height,
+    }
+}
+
 /// Between the window's edges and its controls.
 pub(crate) const MARGIN: Dip = Dip(12);
 /// Between related controls, such as the match controls.
@@ -206,6 +232,8 @@ const STATUS_INSET: Dip = Dip(2);
 pub(crate) const COMPACT_GAP: Dip = Dip(6);
 /// The room a job's text keeps in the status bar when the jobs do not fit.
 pub(crate) const JOB_TEXT_MIN_WIDTH: Dip = Dip(48);
+/// The most room that the smallest window plans for a running job's text.
+const JOB_TEXT_MAX_WIDTH: Dip = Dip(220);
 /// The room the transfer summary keeps in the status bar when the entries do
 /// not fit.
 pub(crate) const TRANSFER_MIN_WIDTH: Dip = Dip(240);
@@ -599,7 +627,7 @@ pub(crate) fn viewer_message(
     };
     let retry = Rect {
         x: area.x + Px((area.width.0 - retry_width.0) / 2),
-        y: message.bottom() + px(RELATED),
+        y: message.bottom() + px(GROUP),
         width: retry_width,
         height: button_height(font_height, dpi),
     };
@@ -772,6 +800,22 @@ impl MessageArea {
             })
             .collect()
     }
+}
+
+/// The least height of a list `width` wide: [`LIST_MIN_ROWS`], or its header
+/// and a message of two lines with two buttons, which wrap at that width.
+fn list_min_height(width: Px, captions: &CaptionWidths, dpi: Dpi, font_height: Px) -> Px {
+    let row = font_height + ROW_PADDING.to_px(dpi);
+    let list = Rect {
+        width,
+        ..Rect::default()
+    };
+    let text_bottom = row + MARGIN.to_px(dpi) + Px(font_height.0 * 2);
+    let button_width = captions.message_button_width(dpi);
+    let buttons =
+        MessageArea::new(list, row, dpi).buttons(text_bottom, font_height, 2, button_width, true);
+    let last = buttons.last().expect("the message has two buttons");
+    Px(row.0 * LIST_MIN_ROWS).max(last.bottom() + MARGIN.to_px(dpi))
 }
 
 /// How the person scrolls the filter pane.
@@ -1418,7 +1462,6 @@ impl Layout {
         let control_height = box_height(font_height, dpi);
         let line_height = font_height + px(ROW_PADDING);
         let list_min_width = LIST_MIN_WIDTH.to_px(dpi);
-        let list_min_height = Px(line_height.0 * LIST_MIN_ROWS);
         // The memory group shows as in Search; Show inspector does not,
         // because Commander mode has no inspector.
         let mut status = StatusLayout::compute(
@@ -1474,34 +1517,12 @@ impl Layout {
             + look_in_width
             + margin;
         let panel_min_width = list_min_width.max(search_row);
-        let recovery_buttons = MessageArea::new(
-            Rect {
-                width: panel_min_width,
-                ..Rect::default()
-            },
-            Px(0),
-            dpi,
-        )
-        .buttons(
-            line_height + margin + Px(font_height.0 * 2),
-            font_height,
-            2,
-            captions.message_button_width(dpi),
-            true,
-        );
-        let list_min_height = list_min_height.max(
-            recovery_buttons
-                .last()
-                .expect("recovery has two buttons")
-                .bottom()
-                + margin,
-        );
         let min_client = Size {
             width: (panel_min_width + Px(1) + panel_min_width)
                 .max(status.min_width(dpi))
                 .max(key_min),
             height: path_row
-                + list_min_height
+                + list_min_height(panel_min_width, captions, dpi, font_height)
                 + filter_room
                 + status_line
                 + key_row
@@ -1749,9 +1770,10 @@ impl Layout {
             });
             FilterLayout::compute(area, dpi, font_height, &captions.filters)
         });
-        let list_min_height = Px((font_height + px(ROW_PADDING)).0 * LIST_MIN_ROWS);
+        let list_width = (client.width - margin - left).max(px(LIST_MIN_WIDTH));
+        let lowest_list = list_min_height(list_width, captions, dpi, font_height);
         let inspector_height = panes.inspector.then(|| {
-            let room = bottom - top - list_min_height - group;
+            let room = bottom - top - lowest_list - group;
             (
                 px(panes.inspector_height)
                     .min(room)
@@ -1762,9 +1784,9 @@ impl Layout {
         let list = Rect {
             x: left,
             y: top,
-            width: (client.width - margin - left).max(px(LIST_MIN_WIDTH)),
+            width: list_width,
             height: (bottom - top - inspector_height.map_or(Px(0), |(height, _)| height + group))
-                .max(list_min_height),
+                .max(lowest_list),
         };
         let inspector = inspector_height.map(|(height, room)| {
             dividers.push(Rect {
@@ -1809,7 +1831,7 @@ impl Layout {
             height: margin
                 + control_height
                 + group
-                + list_min_height
+                + list_min_height(px(LIST_MIN_WIDTH), captions, dpi, font_height)
                 + inspector_min
                 + margin
                 + status_height,
@@ -1844,10 +1866,10 @@ pub(crate) struct StatusLayout {
     /// The width of a running job's text, which ends before its progress
     /// bar.
     pub(crate) running_text: Px,
-    /// A running job's progress bar and Cancel, at the middle group's
-    /// right end.
-    pub(crate) progress: Rect,
-    pub(crate) cancel: Rect,
+    /// The sizes of a running job's progress bar and Cancel, which its entry
+    /// in the middle group places.
+    pub(crate) progress: Size,
+    pub(crate) cancel: Size,
     minimum_middle: Px,
     /// Show inspector, a square icon at the main window's right end before
     /// the right margin, in the last part, while the inspector is hidden.
@@ -1990,9 +2012,8 @@ impl StatusLayout {
         layout.groups = [view, width - view];
         layout.middle.x = view;
         layout.middle.width = width - view;
-        layout.cancel.x = (width - inset - cancel_width).max(view);
-        layout.progress.x = (layout.cancel.x - related - layout.progress.width).max(view);
-        layout.running_text = (layout.progress.x - related - view - inset).max(Px(0));
+        let controls = related + layout.progress.width + related + cancel_width;
+        layout.running_text = (width - view - inset - controls - inset).max(Px(0));
         layout
     }
 
@@ -2000,13 +2021,10 @@ impl StatusLayout {
         let view = view.min((width - self.end - self.minimum_middle).max(Px(0)));
         let room = (width - self.end - view).max(Px(0));
         let right = right.min((room - self.minimum_middle).max(Px(0)));
-        let shift = view - self.groups[0];
         self.groups = [view, room - right];
         self.middle.x = view;
         self.middle.width = self.groups[1];
         self.right = Some(right);
-        self.progress.x = self.progress.x + shift;
-        self.cancel.x = self.cancel.x + shift;
         self
     }
     /// The height of the status bar's drawing area, which fits Cancel;
@@ -2030,7 +2048,7 @@ impl StatusLayout {
         let px = |dip: Dip| dip.to_px(dpi);
         let related = px(RELATED);
         let running_text = if window_end.is_some() {
-            widths.running.min(px(Dip(220)))
+            widths.running.min(px(JOB_TEXT_MAX_WIDTH))
         } else {
             widths.running
         };
@@ -2051,15 +2069,11 @@ impl StatusLayout {
         let groups = [widths.view + px(STATUS_PART_PADDING), minimum_middle];
         let centred = |control: Px| Px((height.0 - control.0) / 2);
         let button_height = font_height + px(STATUS_BUTTON_PADDING);
-        let cancel = Rect {
-            x: groups[0] + groups[1] - px(STATUS_INSET) - cancel_width,
-            y: centred(button_height),
+        let cancel = Size {
             width: cancel_width,
             height: button_height,
         };
-        let progress = Rect {
-            x: cancel.x - related - px(PROGRESS_WIDTH),
-            y: centred(px(PROGRESS_HEIGHT)),
+        let progress = Size {
             width: px(PROGRESS_WIDTH),
             height: px(PROGRESS_HEIGHT),
         };
@@ -2108,11 +2122,8 @@ impl StatusLayout {
     /// Leaves the left group out of the smallest width by giving it no width.
     /// [`Self::fit_groups`] gives it the room that its text needs.
     fn drop_view_group(&mut self) {
-        let width = self.groups[0];
         self.groups[0] = Px(0);
         self.middle.x = Px(0);
-        self.cancel.x = self.cancel.x - width;
-        self.progress.x = self.progress.x - width;
     }
 
     /// Which of the right group's parts show and in which form: the first
@@ -2205,7 +2216,7 @@ mod tests {
     fn indexing_stays_readable_beside_a_cancellable_job_at_minimum_width() {
         let dpi = Dpi::new(96).unwrap();
         let captions = captions(dpi, 5.0, false);
-        assert!(captions.status.indexing > Dip(220).to_px(dpi));
+        assert!(captions.status.indexing > JOB_TEXT_MAX_WIDTH.to_px(dpi));
         let end = WindowEnd {
             width: Px(800),
             memory: None,
@@ -2399,6 +2410,24 @@ mod tests {
         }
     }
 
+    /// Asserts that the two buttons under a message of two lines lie inside
+    /// the empty `list`: they must stay reachable even at the minimum window
+    /// size.
+    fn message_buttons_fit(list: Rect, captions: &CaptionWidths, dpi: Dpi, font_height: Px) {
+        let area = MessageArea::new(list, font_height + Dip(7).to_px(dpi), dpi);
+        let width = captions.message_button_width(dpi);
+        let (_, buttons) = area.place(Px(font_height.0 * 2), font_height, 2, width, true);
+        for button in &buttons {
+            assert!(
+                button.x >= list.x
+                    && button.right() <= list.right()
+                    && button.bottom() <= list.bottom(),
+                "{button:?} leaves {list:?} at {dpi:?}"
+            );
+        }
+        assert!(!overlaps(buttons[0], buttons[1]));
+    }
+
     /// A control that overlaps another or leaves the client area is cut off
     /// or hidden, and no compiler or other test sees it before a person
     /// does. English and the pseudo-language's longer captions, at 100, 150
@@ -2526,6 +2555,7 @@ mod tests {
                             search.list.height >= list_min
                                 && search.list.width >= Dip(300).to_px(dpi)
                         );
+                        message_buttons_fit(search.list, &captions, dpi, font_height);
                         let status = layout.status;
                         let [view, middle] = status.groups;
                         assert!(
@@ -2557,21 +2587,19 @@ mod tests {
                         // about 5 px after the part's edge, its progress bar
                         // and Cancel fit the middle group side by side,
                         // inside the status bar.
-                        let text_end = view + Dip(5).to_px(dpi) + status.running_text;
-                        let mut controls = [status.progress, status.cancel];
-                        controls.sort_by_key(|rect| rect.x);
+                        let gap = RELATED.to_px(dpi);
+                        let needed = Dip(5).to_px(dpi)
+                            + status.running_text
+                            + gap
+                            + status.progress.width
+                            + gap
+                            + status.cancel.width;
                         assert!(
-                            text_end <= controls[0].x
-                                && controls.windows(2).all(|pair| pair[0].right() <= pair[1].x)
-                                && status.cancel.right() <= view + middle,
+                            needed <= middle
+                                && status.progress.height <= status_height
+                                && status.cancel.height <= status_height,
                             "{status:?} at {dpi:?}, stretch {stretch}"
                         );
-                        for control in controls {
-                            assert!(
-                                control.y >= Px(0) && control.bottom() <= status_height,
-                                "{control:?} leaves the status bar at {dpi:?}"
-                            );
-                        }
                     }
                 }
             }
@@ -2662,21 +2690,7 @@ mod tests {
                         }
                         fits(&placed, client, status_height, dpi, stretch);
                     }
-                    // Recovery controls lie over the empty list and must
-                    // stay reachable even at the minimum window size.
-                    let area = MessageArea::new(panel.list, font_height + Dip(7).to_px(dpi), dpi);
-                    let button = captions.message_button_width(dpi);
-                    let (_, buttons) =
-                        area.place(Px(font_height.0 * 2), font_height, 2, button, true);
-                    for button in &buttons {
-                        assert!(
-                            button.x >= panel.list.x
-                                && button.right() <= panel.list.right()
-                                && button.bottom() <= panel.list.bottom(),
-                            "{button:?} at {dpi:?}"
-                        );
-                    }
-                    assert!(!overlaps(buttons[0], buttons[1]));
+                    message_buttons_fit(panel.list, &captions, dpi, font_height);
                     controls.extend(panel.tabs);
                     controls.extend(
                         (panel.filter)

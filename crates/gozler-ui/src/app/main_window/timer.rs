@@ -28,7 +28,8 @@ pub(super) enum Timer {
     Calculating,
     /// The wear request that failed is sent again.
     WearRetry,
-    /// Search's results sorted by writes refresh (DESIGN.md: Results list).
+    /// The shown lists read the values of their rows on screen again
+    /// ([`crate::core::model::Model::read_visible`]).
     Live,
     /// Failed files wait until the person can be shown them.
     Failures,

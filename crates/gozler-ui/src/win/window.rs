@@ -644,9 +644,8 @@ pub(super) fn offered_unnamed_key(msg: u32, wparam: WPARAM, lparam: LPARAM) -> O
 /// The screen point of a `WM_CONTEXTMENU` whose lparam is `lparam`, or
 /// `None` for the keyboard's.
 pub(super) fn context_point(lparam: LPARAM) -> Option<(i32, i32)> {
-    // -1, -1 is the keyboard's; the coordinates are signed words.
-    let word = |shift: u32| i32::from((lparam.0 as usize >> shift) as u16 as i16);
-    (lparam.0 != -1).then(|| (word(0), word(16)))
+    // -1, -1 is the keyboard's.
+    (lparam.0 != -1).then(|| point(lparam.0 as usize))
 }
 
 /// Gives `msg`, a message of the top-level window `root` besides the main
@@ -1231,27 +1230,24 @@ unsafe fn decode<'a>(msg: u32, wparam: WPARAM, lparam: LPARAM) -> Message<'a> {
         WM_MOUSEWHEEL => Message::MouseWheel {
             delta: i32::from(high(wparam.0) as i16),
             step: wheel_step(),
-            point: (
-                i32::from(low(lparam.0 as usize) as i16),
-                i32::from(high(lparam.0 as usize) as i16),
-            ),
+            point: point(lparam.0 as usize),
         },
         WM_SETCURSOR => Message::SetCursor {
             over: Hwnd(HWND(wparam.0 as *mut _)),
             client: u32::from(low(lparam.0 as usize)) == HTCLIENT,
         },
         WM_LBUTTONDOWN => Message::LeftButtonDown {
-            point: client_point(lparam),
+            point: point(lparam.0 as usize),
         },
         WM_MOUSEMOVE => Message::MouseMove {
-            point: client_point(lparam),
+            point: point(lparam.0 as usize),
         },
         WM_LBUTTONUP => Message::LeftButtonUp,
         WM_CAPTURECHANGED => Message::CaptureChanged,
         WM_INITMENUPOPUP => Message::InitMenuPopup,
         WM_PARENTNOTIFY if u32::from(low(wparam.0)) == WM_MBUTTONDOWN => {
             Message::MiddleButtonDown {
-                point: client_point(lparam),
+                point: point(lparam.0 as usize),
             }
         }
         // `DefWindowProcW` of the control under the pointer makes it of the
@@ -1394,13 +1390,13 @@ pub(crate) fn run_other_loop() {
     }
 }
 
-/// A mouse message's point, two signed words, because a captured mouse can
-/// be left of or above the window.
-fn client_point(lparam: LPARAM) -> (i32, i32) {
-    let value = lparam.0 as usize;
+/// The point in a message's parameter, two signed words, because a captured
+/// mouse can be left of or above the window, and a screen left of or above
+/// the main one.
+pub(super) fn point(value: usize) -> (i32, i32) {
     (
-        i32::from((value & 0xffff) as u16 as i16),
-        i32::from(((value >> 16) & 0xffff) as u16 as i16),
+        i32::from(value as u16 as i16),
+        i32::from((value >> 16) as u16 as i16),
     )
 }
 

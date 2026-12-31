@@ -7,8 +7,8 @@ use std::collections::HashSet;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GW_OWNER, GWL_EXSTYLE, GetLastActivePopup, GetShellWindow,
-    GetWindow, GetWindowLongPtrW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CLOSE, WM_NULL,
-    WS_EX_TOOLWINDOW,
+    GetWindow, GetWindowLongPtrW, IsIconic, SMTO_ABORTIFHUNG, SW_RESTORE, SendMessageTimeoutW,
+    ShowWindowAsync, WM_CLOSE, WM_NULL, WS_EX_TOOLWINDOW,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -106,8 +106,17 @@ pub(crate) fn answers(window: Hwnd) -> bool {
     answered.0 != 0
 }
 
-/// Brings `window` to the front, or the question it asks.
+/// Brings `window` to the front, or the question it asks. A minimized window
+/// is restored first, because it can ask inside itself, and restoring it also
+/// shows the dialogs that it owns.
 pub(crate) fn bring_forward(window: Hwnd) {
+    // SAFETY: plain values; the call does not wait for the other program,
+    // which can be busy.
+    unsafe {
+        if IsIconic(window.0).as_bool() {
+            let _ = ShowWindowAsync(window.0, SW_RESTORE);
+        }
+    }
     // SAFETY: plain values; the window itself when it has no popup.
     Hwnd(unsafe { GetLastActivePopup(window.0) }).set_foreground();
 }

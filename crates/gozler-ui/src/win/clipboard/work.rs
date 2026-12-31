@@ -1,8 +1,8 @@
 //! Paste keeps its OLE apartment until its captured source has been released.
 
 use super::{
-    CF_HDROP, ClipboardFiles, DROPEFFECT_MOVE, effect_block, open_retrying, paste_succeeded,
-    preferred_drop_effect, sequence,
+    CF_HDROP, ClipboardFiles, effect_block, open_retrying, paste_succeeded, preferred_drop_effect,
+    sequence,
 };
 use crate::win::shell::{self, Session};
 use crate::win::{wake, work::OffThread};
@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::DataExchange::EmptyClipboard;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use windows::Win32::System::Ole::{OleGetClipboard, ReleaseStgMedium};
+use windows::Win32::System::Ole::{DROPEFFECT_MOVE, OleGetClipboard, ReleaseStgMedium};
 use windows::Win32::UI::Shell::HDROP;
 use windows::core::AgileReference;
 
@@ -44,7 +44,7 @@ impl Read {
         // SAFETY: each successfully acquired medium is released on this apartment.
         let cut = unsafe {
             read_format(&data, preferred_drop_effect()).is_some_and(|mut effect| {
-                let cut = read_effect(&effect).is_some_and(|value| value & DROPEFFECT_MOVE != 0);
+                let cut = read_effect(&effect).is_some_and(|value| value & DROPEFFECT_MOVE.0 != 0);
                 ReleaseStgMedium(&mut effect);
                 cut
             })
@@ -115,7 +115,7 @@ fn tell_moved(data: &IDataObject, captured: u32, worker: &OffThread) {
     if sequence() != captured {
         return;
     }
-    set_effect(data, paste_succeeded(), DROPEFFECT_MOVE, worker);
+    set_effect(data, paste_succeeded(), DROPEFFECT_MOVE.0, worker);
     if let Some(_open) = open_retrying(worker)
         && sequence() == captured
     {
@@ -152,7 +152,7 @@ pub(crate) fn files_of(data: &IDataObject, _worker: &OffThread) -> Vec<PathBuf> 
         let Some(mut files) = read_format(data, CF_HDROP) else {
             return Vec::new();
         };
-        let paths = drop_paths(&files);
+        let paths = drop_paths(HDROP(files.u.hGlobal.0));
         ReleaseStgMedium(&mut files);
         paths
     }
@@ -184,13 +184,13 @@ unsafe fn read_format(data: &IDataObject, format: u32) -> Option<STGMEDIUM> {
     None
 }
 
-/// The paths of a `CF_HDROP` medium.
+/// The paths of a `CF_HDROP` block.
 ///
 /// # Safety
-/// `medium` holds a `CF_HDROP` block that `read_format` returned.
-unsafe fn drop_paths(medium: &STGMEDIUM) -> Vec<PathBuf> {
-    // SAFETY: the block is a DROPFILES.
-    let paths = unsafe { shell::drop_paths(HDROP(medium.u.hGlobal.0)) };
+/// As [`shell::drop_paths`].
+pub(super) unsafe fn drop_paths(drop: HDROP) -> Vec<PathBuf> {
+    // SAFETY: the caller's contract.
+    let paths = unsafe { shell::drop_paths(drop) };
     (paths.iter())
         .map(|path| PathBuf::from(OsString::from_wide(path)))
         .collect()

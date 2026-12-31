@@ -215,7 +215,11 @@ impl SettingsBridge {
             see_every_file: read.see_every_file,
         };
         let dialog = SettingsDialog::new(window, hwnd, strings, values);
+        // Settings runs its own steps while it is open. What follows it here
+        // can ask a question, and no step may open over that.
+        window.modal_running.set(false);
         window.open_dialog(hwnd, DialogId::Settings, &dialog);
+        window.modal_running.set(true);
         self.open.set(None);
         window.update_status();
         self.total_commander.replace(None);
@@ -524,8 +528,9 @@ impl SettingsBridge {
     /// for, the SID marked as unknown, as Windows' permission editor shows it;
     /// and the line itself while Windows has not answered, or when a hand edit
     /// stored a line that is not a SID, which the service ignores. Asks
-    /// Windows, off the window's thread, for the SIDs never asked about; the
-    /// answer tells the open Settings dialog.
+    /// Windows, off the window's thread, for the first SID without an answer;
+    /// each answer has the open Settings dialog ask for these rows again, and
+    /// so for the next SID.
     pub(in crate::app) fn account_rows(
         &self,
         window: &MainWindow,
@@ -534,10 +539,7 @@ impl SettingsBridge {
     ) -> Vec<TableRow<2>> {
         let known = self.account_names.borrow();
         let name = |sid: &String| known.iter().find(|(each, _)| each == sid);
-        let unasked: Vec<String> = (sids.iter())
-            .filter(|sid| name(sid).is_none())
-            .cloned()
-            .collect();
+        let unasked = sids.iter().find(|sid| name(sid).is_none()).cloned();
         let rows = (sids.iter())
             .map(|sid| {
                 let name = match name(sid) {
@@ -552,24 +554,22 @@ impl SettingsBridge {
             })
             .collect();
         drop(known);
-        if !unasked.is_empty() {
+        if let Some(sid) = unasked {
             window
                 .created()
                 .work
                 .borrow_mut()
                 .settings
-                .account_names(unasked);
+                .read_account_name(sid);
         }
         rows
     }
 
-    /// Keeps the names that a lookup answered.
-    pub(in crate::app) fn accept_account_names(&self, names: Vec<(String, Option<String>)>) {
+    /// Keeps the name that a lookup answered.
+    pub(in crate::app) fn accept_account_name(&self, (sid, name): (String, Option<String>)) {
         let mut known = self.account_names.borrow_mut();
-        for (sid, name) in names {
-            if !known.iter().any(|(each, _)| *each == sid) {
-                known.push((sid, name));
-            }
+        if !known.iter().any(|(each, _)| *each == sid) {
+            known.push((sid, name));
         }
         drop(known);
         self.account_names_dirty.set(true);

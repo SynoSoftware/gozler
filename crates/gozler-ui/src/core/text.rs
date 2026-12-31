@@ -261,6 +261,15 @@ impl Strings {
         fill(self.text(key), args)
     }
 
+    /// Those of `parts` that are not empty, with " · " between them.
+    pub(crate) fn join_parts(&self, parts: impl IntoIterator<Item = String>) -> String {
+        parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(self.text("status.separator"))
+    }
+
     /// The `_one` form for 1 and the `_other` form otherwise, with `count`
     /// as `{0}` and `args` as `{1}`, `{2}`, ….
     pub(crate) fn count(
@@ -616,7 +625,7 @@ pub(crate) fn any_writes(writes: Option<ItemWrites>) -> Option<ItemWrites> {
 /// them: [`at_least`] for a value that is only the least the writes put on
 /// the disk, and empty when no byte is known.
 pub(crate) fn written_cell(writes: ItemWrites, size: impl Fn(u64) -> String) -> String {
-    match Written::of(writes.written, writes.marks) {
+    match writes.written_bytes() {
         Written::Exact(bytes) => size(bytes),
         Written::AtLeast(bytes) => at_least(&size(bytes)),
         Written::Unknown => String::new(),
@@ -639,7 +648,7 @@ pub(crate) fn writes_in_words(
 ) -> String {
     let count = writes.writes.into();
     let bytes = |n| self::bytes(strings, numbers, n);
-    match Written::of(writes.written, writes.marks) {
+    match writes.written_bytes() {
         Written::Exact(n) => strings.count("inspector.written", count, numbers, &[&bytes(n)]),
         Written::AtLeast(n) => {
             let written = strings.format("cell.at_least", &[&bytes(n)]);

@@ -11,7 +11,8 @@ The presenter (`win::present`, `core::present`) decides when the window's
 pixels appear. Its model is sound, but it rests on three conventions that no
 code checks:
 
-- every window procedure enters each message once (`present::enter`);
+- every window procedure enters each message once (`present::enter`), and a
+  control's subclass only a timer that it set itself;
 - every nested message loop holds a guard (`present::modal_loop`);
 - every native call that paints at once runs through a wrapper.
 
@@ -41,7 +42,8 @@ the reason:
   `forget` already ends through `finish`.
 - `present::enter` in control subclasses: native controls run loops of their
   own with no message at their start or end, and an entered message would
-  keep its update open until the mouse goes up.
+  keep its update open until the mouse goes up. The one exception is a timer
+  that the subclass set itself, because that message runs no loop.
 - A cover for the compare window: no recording shows it painting in pieces.
 - An app fact for "a loop runs" beside the presenter's levels: the live
   refresh keeps stopping during a move or resize of the window, and a second

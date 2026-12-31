@@ -39,20 +39,14 @@ impl TrayEvent {
     /// The event of a [`TRAY`] message, as `NOTIFYICON_VERSION_4` sends it:
     /// the event in `lparam`'s low word and the point in `wparam`.
     pub(super) fn decode(wparam: WPARAM, lparam: LPARAM) -> Option<TrayEvent> {
-        let low = |v: usize| (v & 0xffff) as u16;
-        let high = |v: usize| ((v >> 16) & 0xffff) as u16;
-        match u32::from(low(lparam.0 as usize)) {
+        match u32::from(lparam.0 as u16) {
             NIN_SELECT => Some(TrayEvent::Show),
             event if event == NIN_SELECT | NINF_KEY => Some(TrayEvent::Show),
             NIN_BALLOONSHOW => Some(TrayEvent::NoticeShown),
             NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => Some(TrayEvent::NoticeClosed),
             NIN_BALLOONUSERCLICK => Some(TrayEvent::NoticeClicked),
             WM_CONTEXTMENU => Some(TrayEvent::Menu {
-                // The coordinates are signed words.
-                point: (
-                    i32::from(low(wparam.0) as i16),
-                    i32::from(high(wparam.0) as i16),
-                ),
+                point: super::window::point(wparam.0),
             }),
             _ => None,
         }
@@ -111,7 +105,7 @@ impl Endpoint {
             )
         }?;
         let _ = Box::into_raw(callbacks);
-        if super::instance::is_elevated() {
+        if gozler_winfs::is_elevated() {
             super::instance::accept_from_lower(super::Hwnd(window), &[TRAY]);
         }
         Ok(Self {

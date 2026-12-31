@@ -2,7 +2,7 @@
 //! Queue retains its own engine scheduling and recovery.
 
 use crate::core::fetch::{Generation, List, Purpose};
-use crate::core::panel::Side;
+use crate::core::panel::{Side, names_text};
 use crate::core::work::{Replacement, Retirement, Waiting};
 use crate::win::wake::OpenWaker;
 use crate::win::work::{OffThread, Task};
@@ -72,7 +72,9 @@ impl ReleasePurpose {
 }
 
 pub(super) enum ReleaseAnswer {
-    Newer(Option<String>),
+    /// GitHub answered, with the newer version when its release has one.
+    Checked(Option<String>),
+    Unreachable,
     Older(bool),
 }
 
@@ -485,7 +487,7 @@ pub(super) fn read_names(
     _worker: &OffThread,
     _cancel: &CancelToken,
 ) -> (PathBuf, io::Result<String>) {
-    let read = std::fs::read(&path).map(|bytes| crate::core::multi_rename::names_text(&bytes));
+    let read = shell::read_capped(&path, panels::LIST_LIMIT).map(|bytes| names_text(&bytes));
     (path, read)
 }
 
@@ -518,9 +520,12 @@ pub(super) fn finish_shutdown(
 fn check_release(purpose: ReleasePurpose, _worker: &OffThread, _: &CancelToken) -> ReleaseAnswer {
     let reply = crate::win::update::latest_release();
     match purpose {
-        ReleasePurpose::Update => ReleaseAnswer::Newer(reply.and_then(|reply| {
-            crate::core::update::newer_release(&reply, gozler_core::escompat::version())
-        })),
+        ReleasePurpose::Update => reply.map_or(ReleaseAnswer::Unreachable, |reply| {
+            ReleaseAnswer::Checked(crate::core::update::newer_release(
+                &reply,
+                gozler_core::escompat::version(),
+            ))
+        }),
         ReleasePurpose::ServiceVersion => ReleaseAnswer::Older(
             reply
                 .and_then(|reply| {

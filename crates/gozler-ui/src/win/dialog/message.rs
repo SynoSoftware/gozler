@@ -18,15 +18,18 @@ use crate::core::captions::{
     BoxButton, ButtonIcon, DialogCaptions, DialogItem, Guard, Question, QuestionBody,
 };
 use crate::core::ids::{ControlId, DialogId};
-use crate::core::layout::{Px, Rect, icon};
+use crate::core::layout::{Px, Rect, Size, centred, icon};
 use crate::win::controls::{Button, GlyphLabel};
 use crate::win::gdi::{Font, Icon, TextMeter};
 use crate::win::{Hwnd, move_children};
 use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::LoadIconWithScaleDown;
-use windows::Win32::UI::WindowsAndMessaging::{IDI_ERROR, IDI_INFORMATION, IDI_WARNING, IDOK};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IDI_ERROR, IDI_INFORMATION, IDI_WARNING, IDOK, MB_ICONERROR,
+};
 use windows::core::{PCWSTR, s, w};
 
 /// The width, in dialog units, at which sentences wrap. A dialog unit is a
@@ -88,10 +91,15 @@ pub(crate) fn choose(
     .run()
 }
 
-/// Shows an error message box. With no owner it blocks only the calling
-/// thread, as the panic hook needs (DESIGN.md: window rule 11), and shows
-/// light, because light and dark belong to the window's thread.
+/// Shows an error message box with Windows' error sound, as Windows' own
+/// does, so a failure is heard when the person looks elsewhere. With no
+/// owner it blocks only the calling thread, as the panic hook needs
+/// (DESIGN.md: window rule 11), and shows light, because light and dark
+/// belong to the window's thread.
 pub(crate) fn error_box(owner: Option<Hwnd>, text: &str, title: &str) {
+    // SAFETY: a plain value. Windows plays the sound on its own thread, and a
+    // sound that cannot play changes nothing.
+    let _ = unsafe { MessageBeep(MB_ICONERROR) };
     report(owner, title, text, IDI_ERROR);
 }
 
@@ -211,7 +219,6 @@ impl DialogProc for Showing<'_> {
     /// buttons; [`Showing::buttons_sized`] places them.
     fn init(&self, dialog: Hwnd) -> Opened {
         let message = self.message;
-        let dpi = dialog.dpi();
         let font = Font::of(dialog).ok();
         let mut fonts = Vec::new();
         if let Some(heading) = fill(dialog, ControlId::MessageHeading, message.heading)
@@ -235,18 +242,7 @@ impl DialogProc for Showing<'_> {
         {
             divider.destroy();
         }
-        self.show_icon(
-            dialog,
-            ControlId::MessageIcon,
-            message.icon,
-            icon::LARGE.to_px(dpi),
-        );
-        self.show_icon(
-            dialog,
-            ControlId::MessageFooterIcon,
-            footer.map(|_| IDI_INFORMATION),
-            icon::SMALL.to_px(dpi),
-        );
+        self.show_icons(dialog);
         for (id, BoxButton { caption, icon }) in message.buttons() {
             let Ok(button) = Button::create(dialog, id) else {
                 continue;
@@ -279,6 +275,7 @@ impl DialogProc for Showing<'_> {
     }
 
     fn icons_outdated(&self, dialog: Hwnd) {
+        self.show_icons(dialog);
         for (id, BoxButton { icon, .. }) in self.message.buttons() {
             if let Some(button) = Button::of_dialog(dialog, id) {
                 button.set_icon(*icon);
@@ -447,27 +444,33 @@ impl DialogProc for Showing<'_> {
         }
         move_children(&moves);
 
-        let width = content + margin + margin + frame.0;
-        let height = y + top + frame.1;
-        let around = message.owner.map_or(area, Hwnd::screen_rect);
-        let centred = |start: Px, length: Px, size: Px, (low, high): (Px, Px)| {
-            let start = start + Px((length.0 - size.0) / 2);
-            if high > low {
-                start.min(high - size).max(low)
-            } else {
-                start
-            }
+        let size = Size {
+            width: content + margin + margin + frame.0,
+            height: y + top + frame.1,
         };
-        dialog.set_rect(Rect {
-            x: centred(around.x, around.width, width, (area.x, area.right())),
-            y: centred(around.y, around.height, height, (area.y, area.bottom())),
-            width,
-            height,
-        });
+        let around = message.owner.map_or(area, Hwnd::screen_rect);
+        dialog.set_rect(centred(size, around, area));
     }
 }
 
 impl Showing<'_> {
+    /// Shows the box's icon and the footer's at the dialog's DPI of now.
+    fn show_icons(&self, dialog: Hwnd) {
+        let dpi = dialog.dpi();
+        self.show_icon(
+            dialog,
+            ControlId::MessageIcon,
+            self.message.icon,
+            icon::LARGE.to_px(dpi),
+        );
+        self.show_icon(
+            dialog,
+            ControlId::MessageFooterIcon,
+            item(dialog, ControlId::MessageFooter.id()).map(|_| IDI_INFORMATION),
+            icon::SMALL.to_px(dpi),
+        );
+    }
+
     /// Shows Windows' icon `name`, `side` pixels square, in the static
     /// control `id`, or removes the control for `None`, so it takes no room.
     fn show_icon(&self, dialog: Hwnd, id: ControlId, name: Option<PCWSTR>, side: Px) {

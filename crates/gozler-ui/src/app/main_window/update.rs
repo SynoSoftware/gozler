@@ -130,7 +130,7 @@ impl MainWindow {
                             .model
                             .borrow()
                             .list(list)
-                            .map_or(0, |shown| shown.results().count());
+                            .map_or(0, |shown| shown.results().total());
                         Effect::SetCount { list, count }
                     }
                     Effect::Rows { list, rows, .. } => {
@@ -138,7 +138,7 @@ impl MainWindow {
                             .model
                             .borrow()
                             .list(list)
-                            .map_or(0, |shown| shown.results().count());
+                            .map_or(0, |shown| shown.results().total());
                         Effect::Rows { list, rows, count }
                     }
                     effect => effect,

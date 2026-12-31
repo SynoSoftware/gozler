@@ -234,6 +234,15 @@ impl Needs {
     pub(crate) fn exceed(self, before: Needs) -> bool {
         (self.writes && !before.writes) || (self.counts && !before.counts)
     }
+
+    fn add_to(self, wants: &mut Vec<Want>) {
+        if self.writes {
+            wants.push(Want::Writes);
+        }
+        if self.counts {
+            wants.push(Want::Counts);
+        }
+    }
 }
 
 /// Whether a chunk comes from a result snapshot (DESIGN.md: Result
@@ -275,12 +284,7 @@ impl ChunkAsk {
         ];
         // The writes are thirteen bytes a row and the counts eight, so only a
         // list that shows them asks.
-        if self.needs.writes {
-            wants.push(Want::Writes);
-        }
-        if self.needs.counts {
-            wants.push(Want::Counts);
-        }
+        self.needs.add_to(&mut wants);
         // The status bar shows them beside the total. The service sums every
         // match for them, so only the first chunk asks, and the later chunks
         // keep its sums.
@@ -360,10 +364,8 @@ pub(crate) struct ExportAsk {
     pub(crate) want_attributes: bool,
     /// Whether the file has a Date created column, likewise.
     pub(crate) want_created: bool,
-    /// Whether the file has a Writes or a Written column, likewise.
-    pub(crate) want_writes: bool,
-    /// Whether the file has a Files or a Folders column, likewise.
-    pub(crate) want_counts: bool,
+    /// The optional values that the file's other columns need, likewise.
+    pub(crate) needs: Needs,
 }
 
 impl ExportAsk {
@@ -375,12 +377,7 @@ impl ExportAsk {
         if self.want_attributes {
             wants.push(Want::Attributes);
         }
-        if self.want_writes {
-            wants.push(Want::Writes);
-        }
-        if self.want_counts {
-            wants.push(Want::Counts);
-        }
+        self.needs.add_to(&mut wants);
         self.search.clone().request(Returns::Rows(Rows {
             sort: self.sort,
             offset: 0,
@@ -441,6 +438,9 @@ pub(crate) enum Outcome {
     },
     Exported {
         rows: u64,
+        /// The export's search can have left matches out, so the file is
+        /// right but not complete.
+        incomplete: bool,
     },
     /// Creating or writing the export's file failed; the partial file is
     /// deleted.
@@ -550,7 +550,8 @@ pub(crate) struct Chunk {
     pub(crate) total: u64,
     /// A volume in scope is not complete, as a page says.
     pub(crate) volumes_incomplete: bool,
-    /// Some sizes and dates in scope are unknown, as a page says.
+    /// The last build could not read all of a volume in scope, as a page
+    /// says.
     pub(crate) metadata_pending: bool,
     /// The writes of a volume in scope cover only part of the last hour, as
     /// a page says.

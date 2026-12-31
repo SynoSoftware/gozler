@@ -382,9 +382,14 @@ fn export(
                 gozler_winfs::local_time_zone(),
                 BufWriter::new(file),
             );
+            let tests_writes = ask.search.query.tests_writes();
+            let mut incomplete = false;
             let mut written = 0;
             let mut reported = Instant::now();
             let pages = client.query(ask.request(), |page| {
+                incomplete |= page.volumes_incomplete
+                    || page.metadata_pending
+                    || (page.writes_partial && tests_writes);
                 written += page.items.len() as u64;
                 writer.page(page).map_err(ExportStop::Write)?;
                 if reported.elapsed() >= EXPORT_PROGRESS {
@@ -398,7 +403,12 @@ fn export(
             match pages.and_then(|_| writer.finish().map_err(ExportStop::Write)) {
                 // Cancel export that comes after the last page still leaves
                 // no file, as the person asked.
-                Ok(()) if !cancel.is_cancelled() => return Outcome::Exported { rows: written },
+                Ok(()) if !cancel.is_cancelled() => {
+                    return Outcome::Exported {
+                        rows: written,
+                        incomplete,
+                    };
+                }
                 Ok(()) => ExportStop::Client(ClientError::Cancelled),
                 Err(stop) => stop,
             }

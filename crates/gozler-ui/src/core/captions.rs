@@ -454,6 +454,7 @@ impl CaptionTable {
                         Control(C::MultiRenameResultList),
                         "multi_rename.result_list",
                     ),
+                    (Ok, "multi_rename.start_button"),
                 ],
                 plain: &[
                     (
@@ -471,7 +472,6 @@ impl CaptionTable {
                     (Control(C::MultiRenameStepLabel), "multi_rename.step"),
                     (Control(C::MultiRenameDigitsLabel), "multi_rename.digits"),
                     (Control(C::MultiRenameNextStep), "multi_rename.next_step"),
-                    (Ok, "multi_rename.start_button"),
                     (Cancel, "button.close"),
                 ],
             },
@@ -1160,18 +1160,6 @@ pub(crate) fn title(model: &Model) -> String {
     }
 }
 
-/// Two texts of a status bar group with a dot between them, or the one
-/// that is not empty, such as the results and the selection.
-fn joined(strings: &Strings, first: String, second: String) -> String {
-    if second.is_empty() {
-        first
-    } else if first.is_empty() {
-        second
-    } else {
-        strings.format("status.view", &[&first, &second])
-    }
-}
-
 /// The sum of the known sizes, `None` when no size is known, and how many
 /// items have no known size: "3.4 GB", "3.4 GB, 12 unknown", or "12
 /// unknown"; the noun beside it says what is counted. It never says only
@@ -1473,6 +1461,34 @@ mod tests {
                 "operations_page.by_reason",
                 "operations_page.by_folder",
             ]),
+            // The menu of the files that were not done.
+            vec![
+                "command.show_in_commander",
+                "command.copy_as_path",
+                "operations_page.replace",
+                "operations_page.keep_both",
+                "operations_page.retry",
+                "operations_page.clear_list",
+            ],
+            // The compare window.
+            vec![
+                "compare.browse",
+                "compare.browse_right",
+                "compare.compare",
+                "compare.next",
+                "compare.previous",
+                "compare.find",
+                "compare.find_next",
+                "compare.binary",
+                "compare.case_sensitive",
+                "compare.ignore_spaces",
+                "compare.ignore_frequent",
+                "compare.edit_mode_box",
+                "compare.only_differences",
+                "compare.extra_lines",
+                "compare.stacked",
+                "compare.save_button",
+            ],
         ];
         for hold in [
             "file_operations.pause",
@@ -1489,6 +1505,17 @@ mod tests {
                     "operations_page.retry",
                     "operations_page.clear_list",
                 ]));
+                // The menu of an operation.
+                sets.push(vec![
+                    hold,
+                    "operations_page.run_first",
+                    "operations_page.edit",
+                    end,
+                    "operations_page.retry",
+                    "operations_page.clear_list",
+                    "file_operations.menu_move_up",
+                    "file_operations.menu_move_down",
+                ]);
             }
         }
         sets
@@ -1586,7 +1613,8 @@ mod tests {
                     };
                     let is_key = |part: &str| {
                         !part.is_empty()
-                            && part.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                            && (part.bytes())
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
                     };
                     if groups.contains(group)
                         && is_key(group)

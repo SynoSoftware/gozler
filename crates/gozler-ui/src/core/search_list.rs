@@ -210,13 +210,13 @@ impl SearchList {
         if self.observing == Some(evidence.generation) {
             self.observing = None;
         }
-        if self.results.generation() != Some(evidence.generation) || ended.is_none() {
+        let current = self.results.generation() == Some(evidence.generation);
+        let Some(ended) = ended.filter(|_| current) else {
             let items = evidence.items();
             self.retired.push(evidence, items);
             return;
-        }
-        self.pending
-            .record(ended.expect("a current end has evidence"), evidence.rows);
+        };
+        self.pending.record(ended, evidence.rows);
         if self.keeping.is_none() {
             let items = self.pending.items().saturating_add(self.kept.len());
             let _ = work::pass(items, self, |shown| {

@@ -163,7 +163,7 @@ pub(crate) fn run() {
         let Some(process) = process.filter(|process| {
             !arguments.sign_in
                 && (runs_another_program(process)
-                    || win::instance::is_elevated() && !process.is_elevated())
+                    || gozler_winfs::is_elevated() && !process.is_elevated())
         }) else {
             hand_over(window, show_message, arguments.request.as_ref());
             return;
@@ -200,7 +200,7 @@ pub(crate) fn run() {
         .language
         .resolve(&win::locale::display_languages());
     set_panic_report(|report| report.language = Some(language));
-    let elevated = win::instance::is_elevated();
+    let elevated = gozler_winfs::is_elevated();
     let mut model = Model::new(Strings::load(language), settings, instance, elevated);
     // Before the first window, so it is created dark and never shows light.
     let system_theme = win::dark::system_theme(win::dark::initial_apps_dark());

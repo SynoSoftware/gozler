@@ -580,8 +580,8 @@ BEGIN
     PUSHBUTTON      "", IDCANCEL, 193, 83, 50, 14
 END
 
-// Multi-Rename's Edit…: the new names, one per line, which the person
-// types or pastes.
+// Multi-Rename's Edit names…: the new names, one per line, which the
+// person types or pastes.
 IDD_EDIT_NAMES DIALOGEX 0, 0, 320, 240
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 FONT 9, "Segoe UI", 400, 0, 0x1
@@ -593,14 +593,14 @@ BEGIN
 END
 
 // Multi-Rename's Save…: the name of the saved rename.
-IDD_SAVE_RENAME DIALOGEX 0, 0, 200, 58
+IDD_SAVE_RENAME DIALOGEX 0, 0, 220, 58
 STYLE DS_SHELLFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 FONT 9, "Segoe UI", 400, 0, 0x1
 BEGIN
-    LTEXT           "", IDC_SAVE_RENAME_LABEL, 7, 7, 186, 8
-    EDITTEXT        IDC_SAVE_RENAME_NAME, 7, 17, 186, 14, ES_AUTOHSCROLL
-    DEFPUSHBUTTON   "", IDOK, 89, 37, 50, 14
-    PUSHBUTTON      "", IDCANCEL, 143, 37, 50, 14
+    LTEXT           "", IDC_SAVE_RENAME_LABEL, 7, 7, 206, 8
+    EDITTEXT        IDC_SAVE_RENAME_NAME, 7, 17, 206, 14, ES_AUTOHSCROLL
+    DEFPUSHBUTTON   "", IDOK, 109, 37, 50, 14
+    PUSHBUTTON      "", IDCANCEL, 163, 37, 50, 14
 END
 
 // Multi-Rename's ?: what Search for and Replace with take with Regular

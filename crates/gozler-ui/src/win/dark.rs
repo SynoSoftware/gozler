@@ -16,10 +16,11 @@
 
 mod button;
 
-use super::Hwnd;
 use super::controls::ListView;
-use super::gdi::{draw_text, glyph_icon};
+use super::gdi::{draw_text, glyph_icon, rgb};
 use super::menu::bar_icon_side;
+use super::notify::CLR_DEFAULT;
+use super::{Hwnd, thread_windows};
 use crate::core::glyph::Glyph;
 use crate::core::layout::{Dpi, Px};
 use crate::core::theme::SystemTheme;
@@ -41,7 +42,6 @@ use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::System::Registry::RRF_RT_REG_DWORD;
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::RichEdit::EM_SETBKGNDCOLOR;
 use windows::Win32::UI::Controls::{
     BP_CHECKBOX, BP_PUSHBUTTON, CBS_UNCHECKEDNORMAL, CDDS_ITEMPREPAINT, CDDS_PREPAINT,
@@ -58,15 +58,14 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DI_NORMAL, DefWindowProcW, DrawIconEx, EnumThreadWindows, GCLP_HBRBACKGROUND, GCW_ATOM,
-    GWL_EXSTYLE, GWL_STYLE, GetClassLongPtrW, GetClassNameW, GetMenu, GetMenuBarInfo,
-    GetMenuItemInfoW, GetPropW, GetWindowLongPtrW, GetWindowRect, HMENU, MENUBARINFO,
-    MENUITEMINFOW, MIIM_DATA, MIIM_STRING, OBJID_MENU, RegisterClassExW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetClassLongPtrW, SetPropW, SetWindowLongPtrW, SetWindowPos, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORMSGBOX, WM_CTLCOLORSCROLLBAR,
-    WM_CTLCOLORSTATIC, WM_NCACTIVATE, WM_NCDESTROY, WM_NCPAINT, WM_NOTIFY, WM_SYSCOLORCHANGE,
-    WNDCLASSEXW, WS_BORDER, WS_EX_CLIENTEDGE, WS_VSCROLL,
+    DI_NORMAL, DefWindowProcW, DrawIconEx, GCLP_HBRBACKGROUND, GCW_ATOM, GWL_EXSTYLE, GWL_STYLE,
+    GetClassLongPtrW, GetClassNameW, GetMenu, GetMenuBarInfo, GetMenuItemInfoW, GetPropW,
+    GetWindowLongPtrW, GetWindowRect, HMENU, MENUBARINFO, MENUITEMINFOW, MIIM_DATA, MIIM_STRING,
+    OBJID_MENU, RegisterClassExW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetClassLongPtrW, SetPropW, SetWindowLongPtrW,
+    SetWindowPos, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORMSGBOX, WM_CTLCOLORSCROLLBAR, WM_CTLCOLORSTATIC, WM_NCACTIVATE, WM_NCDESTROY,
+    WM_NCPAINT, WM_NOTIFY, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_BORDER, WS_EX_CLIENTEDGE, WS_VSCROLL,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR, w};
 
@@ -323,10 +322,6 @@ struct MenuBar {
     /// An unavailable item's, and every item's while the window is
     /// inactive.
     gray: COLORREF,
-}
-
-const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
-    COLORREF(red as u32 | (green as u32) << 8 | (blue as u32) << 16)
 }
 
 /// Fluent's divider on the ground `ground`: white at 0x15 of 0xFF opacity
@@ -771,7 +766,7 @@ pub(super) fn progress_colours(bar: Hwnd) {
             };
             (fill.0 as isize, rgb(61, 61, 61).0 as isize)
         }
-        None => (CLR_DEFAULT, CLR_DEFAULT),
+        None => (CLR_DEFAULT.0 as isize, CLR_DEFAULT.0 as isize),
     };
     super::controls::send(bar, PBM_SETBARCOLOR, 0, fill);
     super::controls::send(bar, PBM_SETBKCOLOR, 0, track);
@@ -877,15 +872,13 @@ fn list_colours(list: Hwnd, record: usize) -> usize {
     record
 }
 
-/// Windows' own colour, for the controls that take a colour by message.
-const CLR_DEFAULT: isize = 0xFF00_0000;
-
 /// A tree's ground, text and lines: the palette's while dark; while light,
 /// -1 and `CLR_DEFAULT` give the tree the system colours back, as
 /// documented.
 fn tree_colours(tree: Hwnd) {
     const SYSTEM: isize = -1;
-    let (ground, text, lines) = palette().map_or((SYSTEM, SYSTEM, CLR_DEFAULT), |palette| {
+    let system = (SYSTEM, SYSTEM, CLR_DEFAULT.0 as isize);
+    let (ground, text, lines) = palette().map_or(system, |palette| {
         (
             palette.list.0 as isize,
             palette.window_text.0 as isize,
@@ -1137,30 +1130,10 @@ pub(crate) fn theme(window: Hwnd) {
     keep_class_brush(window);
     for tip in thread_windows()
         .into_iter()
-        .filter(|tip| class_name(*tip) == "tooltips_class32")
+        .filter(|tip| tip.is_class("tooltips_class32"))
     {
         control(tip);
     }
-}
-
-/// Every top-level window of this thread, shown or hidden.
-fn thread_windows() -> Vec<Hwnd> {
-    unsafe extern "system" fn add(window: HWND, found: LPARAM) -> BOOL {
-        // SAFETY: `found` is the vector that `thread_windows` passed, alive
-        // while EnumThreadWindows runs.
-        unsafe { (*(found.0 as *mut Vec<Hwnd>)).push(Hwnd(window)) };
-        BOOL(1)
-    }
-    let mut windows = Vec::new();
-    // SAFETY: the callback writes only to `windows`, which outlives the call.
-    let _ = unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(add),
-            LPARAM(std::ptr::from_mut(&mut windows) as isize),
-        )
-    };
-    windows
 }
 
 /// Shows the thread's windows dark or light (DESIGN.md: Look). Every entry
@@ -1205,9 +1178,7 @@ pub(crate) fn show(dark: bool) {
     }
     let windows: Vec<Hwnd> = thread_windows()
         .into_iter()
-        .filter(|window| {
-            !super::present::is_cover(*window) && class_name(*window) != "tooltips_class32"
-        })
+        .filter(|window| !super::present::is_cover(*window) && !window.is_class("tooltips_class32"))
         .collect();
     // The main window's handlers of the messages below can paint before
     // the update ends, so the cover holds the old picture from the start.

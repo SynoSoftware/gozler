@@ -227,18 +227,18 @@ impl Kind {
     }
 
     fn clause(self) -> Option<String> {
-        let extensions = match self {
+        let function = match self {
             Kind::All => return None,
-            Kind::Folders => return Some("folder:".to_owned()),
-            Kind::Files => return Some("file:".to_owned()),
-            Kind::Audio => "mp3;wav;flac;aac;ogg;opus;wma;m4a",
-            Kind::Archives => "zip;7z;rar;tar;gz;bz2;xz;zst;cab;iso",
-            Kind::Documents => "pdf;doc;docx;xls;xlsx;ppt;pptx;odt;ods;odp;rtf;txt;md;csv",
-            Kind::Executables => "exe;msi;bat;cmd;ps1;com;scr",
-            Kind::Pictures => "jpg;jpeg;png;gif;bmp;webp;tif;tiff;heic;svg;ico",
-            Kind::Videos => "mp4;mkv;avi;mov;wmv;webm;m4v;mpg;mpeg",
+            Kind::Folders => "folder:",
+            Kind::Files => "file:",
+            Kind::Audio => "audio:",
+            Kind::Archives => "zip:",
+            Kind::Documents => "doc:",
+            Kind::Executables => "exe:",
+            Kind::Pictures => "image:",
+            Kind::Videos => "video:",
         };
-        Some(format!("ext:{extensions}"))
+        Some(function.to_owned())
     }
 }
 
@@ -802,7 +802,6 @@ mod tests {
             now: "2026-03-04T12:00:00Z".parse().expect("an instant"),
             time_zone: jiff::tz::TimeZone::UTC,
         };
-        let documents = "ext:pdf;doc;docx;xls;xlsx;ppt;pptx;odt;ods;odp;rtf;txt;md;csv";
         let folder = r"C:\repo".to_owned();
         let mut attributes = [AttributeChoice::Any; 6];
         attributes[0] = AttributeChoice::Exclude;
@@ -814,7 +813,7 @@ mod tests {
                     kind: Kind::Documents,
                     ..Filters::default()
                 },
-                &["report", documents],
+                &["report", "doc:"],
             ),
             (
                 "report",
@@ -893,25 +892,6 @@ mod tests {
                 "{filters:?}"
             );
         }
-        // On one command line the last `ext:` wins, so a typed `ext:rs`
-        // joined to Kind would be lost; the window keeps both clauses.
-        let documents_only = Filters {
-            kind: Kind::Documents,
-            ..Filters::default()
-        };
-        let window = search("ext:rs", anywhere, &documents_only, &start).expect("parses");
-        let extensions: Vec<&Test> = window
-            .query
-            .clauses
-            .iter()
-            .flat_map(|clause| &clause.terms)
-            .map(|term| &term.test)
-            .collect();
-        assert!(
-            matches!(extensions.as_slice(), [Test::Extension(rs), Test::Extension(documents)]
-                if rs == &["rs"] && documents.len() == 14),
-            "{extensions:?}"
-        );
     }
 
     /// A chosen folder that replaced the one before would make the person

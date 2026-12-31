@@ -49,21 +49,22 @@ use windows::Win32::Graphics::Gdi::{
     InvalidateRect, MapWindowPoints, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE,
     RedrawWindow,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, INPUT, INPUT_0, INPUT_MOUSE, IsWindowEnabled, MOUSEINPUT, SendInput, SetFocus,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    BeginDeferWindowPos, DeferWindowPos, DestroyWindow, EndDeferWindowPos, FLASHW_TIMERNOFG,
-    FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetClientRect,
-    GetParent, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, IsChild, IsIconic, IsWindowVisible, PostMessageW, SET_WINDOW_POS_FLAGS,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
-    SW_SHOWNORMAL, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOREDRAW,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowPos,
-    SetWindowTextW, ShowWindow, UIS_CLEAR, UISF_HIDEFOCUS, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WINDOWPLACEMENT, WM_CHANGEUISTATE, WPF_RESTORETOMAXIMIZED, WS_VISIBLE,
+    BeginDeferWindowPos, DeferWindowPos, DestroyWindow, EndDeferWindowPos, EnumThreadWindows,
+    FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GWL_STYLE,
+    GetClassNameW, GetClientRect, GetParent, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, IsChild, IsIconic, IsWindowVisible, PostMessageW,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWDEFAULT, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
+    SetWindowPos, SetWindowTextW, ShowWindow, UIS_CLEAR, UISF_HIDEFOCUS, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WINDOWPLACEMENT, WM_CHANGEUISTATE, WPF_RESTORETOMAXIMIZED, WS_VISIBLE,
 };
-use windows::core::HSTRING;
+use windows::core::{BOOL, HSTRING};
 
 /// A window handle that does not own its window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -589,6 +590,26 @@ pub(crate) fn place_children(moves: &[(Hwnd, Rect)], shown: &[(Hwnd, bool)]) {
             }
         }
     }
+}
+
+/// Every top-level window of this thread, shown or hidden.
+fn thread_windows() -> Vec<Hwnd> {
+    unsafe extern "system" fn add(window: HWND, found: LPARAM) -> BOOL {
+        // SAFETY: `found` is the vector that `thread_windows` passed, alive
+        // while EnumThreadWindows runs.
+        unsafe { (*(found.0 as *mut Vec<Hwnd>)).push(Hwnd(window)) };
+        BOOL(1)
+    }
+    let mut windows: Vec<Hwnd> = Vec::new();
+    // SAFETY: the callback writes only to `windows`, which outlives the call.
+    let _ = unsafe {
+        EnumThreadWindows(
+            GetCurrentThreadId(),
+            Some(add),
+            LPARAM(std::ptr::from_mut(&mut windows) as isize),
+        )
+    };
+    windows
 }
 
 /// Windows' own text for an operating-system error, in the Windows display

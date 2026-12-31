@@ -249,7 +249,7 @@ impl ListView {
         (place, String::from_utf16_lossy(&buffer[..end]))
     }
 
-    fn cell_text(self, row: u64, column: usize) -> String {
+    pub(in crate::win::controls) fn cell_text(self, row: u64, column: usize) -> String {
         let mut buffer = [0u16; TEXT_UNITS];
         let mut item = LVITEMW {
             iSubItem: column as i32,

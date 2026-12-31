@@ -1,7 +1,7 @@
-// The resource and control IDs, the one source for gozler-ui.rc, the code
-// (build.rs generates core::ids from this file) and probe.ps1. build.rs
-// refuses two controls with one ID, a control with ID 1 or 2, which are
-// IDOK and IDCANCEL, and a dialog that gozler-ui.rc does not define.
+// The resource and control IDs, the one source for gozler-ui.rc and the code
+// (build.rs generates core::ids from this file). build.rs refuses two controls
+// with one ID, a control with ID 1 or 2, which are IDOK and IDCANCEL, and a
+// dialog that gozler-ui.rc does not define.
 
 #define IDI_GOZLER 1
 
@@ -447,7 +447,7 @@
 #define IDC_PICK_RANGE_LENGTH 4154
 #define IDC_PICK_RANGE_PREVIEW 4155
 
-// Multi-Rename's Edit…: one new name per line.
+// Multi-Rename's Edit names…: one new name per line.
 #define IDD_EDIT_NAMES 130
 #define IDC_EDIT_NAMES_LABEL 4161
 #define IDC_EDIT_NAMES_TEXT 4162

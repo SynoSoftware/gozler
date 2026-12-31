@@ -17,7 +17,7 @@
 //! window's thread never writes the file. A release build never calls it.
 
 use super::wake::{DEFERRED, PRESENT};
-use super::{Hwnd, from_rect};
+use super::{Hwnd, from_rect, thread_windows};
 use crate::core::layout::{Dpi, Px};
 use crate::core::present::{Call, Cause, Cover, Frame, Marked, Start, Updates};
 use std::cell::{Cell, RefCell};
@@ -36,21 +36,20 @@ use windows::Win32::Graphics::Gdi::{
     UpdateWindow,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{
     CDDS_PREPAINT, LVN_GETDISPINFOW, LVN_GETEMPTYMARKUP, LVN_ODCACHEHINT, LVN_ODFINDITEMW,
     NM_CUSTOMDRAW, NMCUSTOMDRAW, NMHDR, STATE_SYSTEM_INVISIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, EnumThreadWindows, GA_ROOT, GW_HWNDPREV, GetAncestor, GetClientRect,
-    GetMenuBarInfo, GetQueueStatus, GetScrollBarInfo, GetWindow, GetWindowRect, HWND_NOTOPMOST,
-    HWND_TOPMOST, IMAGE_BITMAP, MENUBARINFO, OBJID_HSCROLL, OBJID_MENU, OBJID_VSCROLL, QS_INPUT,
-    QS_PAINT, QS_POSTMESSAGE, QUEUE_STATUS_FLAGS, SCROLLBARINFO, SET_WINDOW_POS_FLAGS,
-    STM_SETIMAGE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetWindowPos, WINDOW_STYLE, WM_CTLCOLORMSGBOX,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND,
-    WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_NCPAINT, WM_NOTIFY, WM_PRINTCLIENT, WM_SETCURSOR, WM_SETREDRAW, WM_SIZE, WM_SYNCPAINT,
+    CreateWindowExW, GA_ROOT, GW_HWNDPREV, GetAncestor, GetClientRect, GetMenuBarInfo,
+    GetQueueStatus, GetScrollBarInfo, GetWindow, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
+    IMAGE_BITMAP, MENUBARINFO, OBJID_HSCROLL, OBJID_MENU, OBJID_VSCROLL, QS_INPUT, QS_PAINT,
+    QS_POSTMESSAGE, QUEUE_STATUS_FLAGS, SCROLLBARINFO, SET_WINDOW_POS_FLAGS, STM_SETIMAGE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOREDRAW, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageW, SetWindowPos, WINDOW_STYLE, WM_CTLCOLORMSGBOX, WM_CTLCOLORSTATIC,
+    WM_DESTROY, WM_ENTERMENULOOP, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCPAINT,
+    WM_NOTIFY, WM_PRINTCLIENT, WM_SETCURSOR, WM_SETREDRAW, WM_SIZE, WM_SYNCPAINT,
     WM_WINDOWPOSCHANGING, WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_HSCROLL,
     WS_POPUP, WS_VISIBLE, WS_VSCROLL,
 };
@@ -768,21 +767,7 @@ fn finish(ended: Option<Start>) {
 /// cover: the main window, the Viewers and the dialogs, and the windows
 /// that Windows shows for the thread, such as a message box or a tooltip.
 fn shown_windows() -> Vec<Hwnd> {
-    unsafe extern "system" fn add(window: HWND, found: LPARAM) -> BOOL {
-        // SAFETY: `found` is the vector that `shown_windows` passed, alive
-        // while EnumThreadWindows runs.
-        unsafe { (*(found.0 as *mut Vec<Hwnd>)).push(Hwnd(window)) };
-        BOOL(1)
-    }
-    let mut windows = Vec::new();
-    // SAFETY: the callback writes only to `windows`, which outlives the call.
-    let _ = unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(add),
-            LPARAM(std::ptr::from_mut(&mut windows) as isize),
-        )
-    };
+    let mut windows = thread_windows();
     let cover = MAIN.get().and_then(|main| main.cover);
     windows.retain(|&window| Some(window) != cover && window.is_on_screen());
     windows

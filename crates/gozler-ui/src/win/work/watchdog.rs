@@ -4,11 +4,12 @@ use crate::core::work::watchdog::{HEARTBEAT, LOG_BYTES, Watchdog, retain_log};
 use crate::win::watchdog::Delivery;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM};
 use windows::Win32::System::Threading::{OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
 use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 use windows::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, IsIconic, IsWindowVisible};
@@ -47,30 +48,25 @@ impl Drop for Thread {
     }
 }
 
-struct UiThread(HANDLE);
+struct UiThread(OwnedHandle);
 
 impl UiThread {
     fn open(id: u32, _worker: &OffThread) -> Option<Self> {
         // SAFETY: only querying a thread's cycle counter; this owned handle
         // remains valid even after its original numeric thread ID is reused.
-        unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id) }
-            .ok()
-            .map(Self)
+        unsafe {
+            OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id)
+                .ok()
+                .map(|thread| Self(OwnedHandle::from_raw_handle(thread.0)))
+        }
     }
 
     fn cycles(&self, _worker: &OffThread) -> Option<u64> {
         let mut cycles = 0;
         // SAFETY: the owned thread handle and writable counter outlive the call.
-        unsafe { QueryThreadCycleTime(self.0, &mut cycles) }
+        unsafe { QueryThreadCycleTime(HANDLE(self.0.as_raw_handle()), &mut cycles) }
             .ok()
             .map(|()| cycles)
-    }
-}
-
-impl Drop for UiThread {
-    fn drop(&mut self) {
-        // SAFETY: this worker is the only owner of the query handle.
-        let _ = unsafe { CloseHandle(self.0) };
     }
 }
 

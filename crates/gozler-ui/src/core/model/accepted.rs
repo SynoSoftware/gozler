@@ -32,6 +32,13 @@ impl Areas {
             | Self::RIGHT_PANEL.0
             | Self::KEY_BAR.0,
     );
+    /// What a job's start, progress or end changes: its text in the status
+    /// bar, and the buttons and commands that it enables or disables.
+    pub(crate) const JOB: Self =
+        Self(Self::STATUS.0 | Self::SEARCH.0 | Self::INSPECTOR.0 | Self::KEY_BAR.0);
+    /// What the service's state changes.
+    pub(crate) const SERVICE: Self =
+        Self(Self::JOB.0 | Self::LOCATIONS.0 | Self::LEFT_PANEL.0 | Self::RIGHT_PANEL.0);
 
     pub(crate) fn contains(self, area: Self) -> bool {
         self.0 & area.0 == area.0

@@ -37,6 +37,7 @@
 - **Hear about an unusual day.** You can get a warning when a disk writes far more than it usually does. It names the programs that wrote the most.
 - **Get fewer false alarms.** The limits for files and folders now watch only drives on an SSD.
 - **Find settings faster.** They are now on the pages **Search**, **Files**, **Index** and **Service**.
+- **Find more of your files with one filter.** The filter **Pictures** now also shows .heif, .avif and .psd files, and the other kinds of file show more types too.
 - **Read results in straight columns.** `gozler` now lines them up in the console.
 
 ### Changed
@@ -45,6 +46,7 @@
 - **The speed settings are gone.** The best number of files to copy at once is now measured for a drive that isn't recognized, such as a share.
 - **New installs keep your newer files.** They start with **Replace older files**. If you're updating, check your rule in **File > Settings > Files**.
 - **New installs don't limit what one program writes.** Windows also counts its writes to other drives, so the limit gave false alarms.
+- **The filter Documents also shows source files,** such as .js and .json, and **Videos** shows .ts files, as in Everything. To see only some types, search for them, such as `ext:pdf;docx`.
 
 ### Fixed
 

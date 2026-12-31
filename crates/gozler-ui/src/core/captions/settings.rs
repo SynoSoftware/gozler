@@ -588,10 +588,7 @@ impl ServicePages<'_> {
         };
         let mut state = self.text(key);
         let mut entries = volume.entries;
-        if matches!(
-            volume.phase,
-            VolumePhase::Bootstrapping | VolumePhase::Rescanning
-        ) {
+        if volume.phase.is_indexing() {
             match volume.progress {
                 Some(IndexProgress::Scanning {
                     entries: found,

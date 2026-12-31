@@ -76,6 +76,9 @@ pub(super) fn query_error(strings: &Strings, error: &QueryError) -> String {
             Malformed::Count(value) => strings.format("query.count", &[value]),
             Malformed::MisplacedNot => strings.text("query.misplaced_not").to_owned(),
             Malformed::NotWithoutTerm => strings.text("query.not_without_term").to_owned(),
+            Malformed::GroupAsValue(function) => {
+                strings.format("query.group_as_value", &[function])
+            }
             Malformed::OrWithoutTerms => strings.text("query.or_without_terms").to_owned(),
             Malformed::OperatorOnNothing(term) => {
                 strings.format("query.operator_on_nothing", &[term])

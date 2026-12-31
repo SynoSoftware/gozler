@@ -95,13 +95,9 @@ impl DialogProc for About<'_> {
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
         match message {
             DialogMessage::Reply => {
-                if let Some(enabled) = self
-                    .transparency
-                    .borrow_mut()
-                    .as_mut()
-                    .and_then(Transparency::take)
-                    && let Some(surface) = self.surface.get()
-                {
+                let enabled =
+                    (self.transparency.borrow_mut().as_mut()).and_then(Transparency::take);
+                if let (Some(enabled), Some(surface)) = (enabled, self.surface.get()) {
                     surface.set_transparency(enabled);
                 }
                 true
@@ -206,12 +202,16 @@ impl DialogProc for ServiceReport<'_> {
     }
 }
 
-/// Focuses `control`, also when Windows made no `balloon`, and points the
-/// balloon `text` at it.
-pub(super) fn point_at(balloon: &OnceCell<Balloon>, control: Hwnd, text: &str) {
+/// Focuses `control` and points the balloon `text` at it.
+pub(super) fn point_at(balloon: &Balloon, control: Hwnd, text: &str) {
     control.focus();
-    if let Some(balloon) = balloon.get() {
-        balloon.show(control, text);
+    balloon.show(control, text);
+}
+
+/// As [`point_at`], for `dialog`'s control `field`.
+fn refuse(dialog: Hwnd, balloon: &Balloon, field: ControlId, text: &str) {
+    if let Some(field) = dialog::item(dialog, field.id()) {
+        point_at(balloon, field, text);
     }
 }
 
@@ -226,7 +226,7 @@ pub(super) struct CustomDate {
     cue: String,
     not_a_date: String,
     order: String,
-    balloon: OnceCell<Balloon>,
+    balloon: Balloon,
     chosen: Cell<Option<DateRange>>,
 }
 
@@ -242,7 +242,7 @@ impl CustomDate {
             cue: strings.text("custom_date.cue").to_owned(),
             not_a_date: strings.format("custom_date.not_a_date", &[&week_ago.to_string()]),
             order: strings.text("custom_date.order").to_owned(),
-            balloon: OnceCell::new(),
+            balloon: Balloon::default(),
             chosen: Cell::new(None),
         }
     }
@@ -271,13 +271,6 @@ impl CustomDate {
             !matches!(Self::read(dialog), Err(DateRangeError::Neither)),
         );
     }
-
-    /// Points the balloon `text` at the box `field` and focuses it.
-    fn refuse(&self, dialog: Hwnd, field: ControlId, text: &str) {
-        if let Some(field) = dialog::item(dialog, field.id()) {
-            point_at(&self.balloon, field, text);
-        }
-    }
 }
 
 impl DialogProc for CustomDate {
@@ -293,9 +286,6 @@ impl DialogProc for CustomDate {
                 field.hwnd().set_text(&text);
             }
         }
-        if let Ok(balloon) = Balloon::create(dialog) {
-            let _ = self.balloon.set(balloon);
-        }
         Self::update_ok(dialog);
         Opened {
             focus: ControlId::CustomDateFrom.id(),
@@ -303,12 +293,14 @@ impl DialogProc for CustomDate {
         }
     }
 
+    fn balloon(&self) -> Option<&Balloon> {
+        Some(&self.balloon)
+    }
+
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
         match message {
             DialogMessage::Edited { .. } => {
-                if let Some(balloon) = self.balloon.get() {
-                    balloon.hide();
-                }
+                self.balloon.hide();
                 Self::update_ok(dialog);
                 true
             }
@@ -319,13 +311,15 @@ impl DialogProc for CustomDate {
                         dialog::end(dialog, DialogEnd::Ok);
                     }
                     Err(DateRangeError::FromNotADate) => {
-                        self.refuse(dialog, ControlId::CustomDateFrom, &self.not_a_date);
+                        let from = ControlId::CustomDateFrom;
+                        refuse(dialog, &self.balloon, from, &self.not_a_date);
                     }
                     Err(DateRangeError::ToNotADate) => {
-                        self.refuse(dialog, ControlId::CustomDateTo, &self.not_a_date);
+                        let to = ControlId::CustomDateTo;
+                        refuse(dialog, &self.balloon, to, &self.not_a_date);
                     }
                     Err(DateRangeError::FromAfterTo) => {
-                        self.refuse(dialog, ControlId::CustomDateTo, &self.order);
+                        refuse(dialog, &self.balloon, ControlId::CustomDateTo, &self.order);
                     }
                     // OK is disabled then.
                     Err(DateRangeError::Neither) => {}
@@ -347,7 +341,7 @@ pub(super) struct CustomSize {
     units: [String; 3],
     not_a_number: String,
     order: String,
-    balloon: OnceCell<Balloon>,
+    balloon: Balloon,
     chosen: Cell<Option<SizeRange>>,
 }
 
@@ -359,7 +353,7 @@ impl CustomSize {
             units: SizeUnit::ALL.map(|unit| strings.text(unit.label()).to_owned()),
             not_a_number: strings.format("custom_size.not_a_number", &[&format!("1{separator}5")]),
             order: strings.text("custom_size.order").to_owned(),
-            balloon: OnceCell::new(),
+            balloon: Balloon::default(),
             chosen: Cell::new(None),
         }
     }
@@ -394,13 +388,6 @@ impl CustomSize {
             !matches!(self.read(dialog), Err(SizeRangeError::Neither)),
         );
     }
-
-    /// Points the balloon `text` at the field `field` and focuses it.
-    fn refuse(&self, dialog: Hwnd, field: ControlId, text: &str) {
-        if let Some(field) = dialog::item(dialog, field.id()) {
-            point_at(&self.balloon, field, text);
-        }
-    }
 }
 
 impl DialogProc for CustomSize {
@@ -424,9 +411,6 @@ impl DialogProc for CustomSize {
                 .expect("ALL holds every unit");
             units.set_items(&self.units, index);
         }
-        if let Ok(balloon) = Balloon::create(dialog) {
-            let _ = self.balloon.set(balloon);
-        }
         self.update_ok(dialog);
         Opened {
             focus: ControlId::CustomSizeMinimum.id(),
@@ -434,12 +418,14 @@ impl DialogProc for CustomSize {
         }
     }
 
+    fn balloon(&self) -> Option<&Balloon> {
+        Some(&self.balloon)
+    }
+
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
         match message {
             DialogMessage::Edited { .. } => {
-                if let Some(balloon) = self.balloon.get() {
-                    balloon.hide();
-                }
+                self.balloon.hide();
                 self.update_ok(dialog);
                 true
             }
@@ -450,13 +436,16 @@ impl DialogProc for CustomSize {
                         dialog::end(dialog, DialogEnd::Ok);
                     }
                     Err(SizeRangeError::MinimumNotANumber) => {
-                        self.refuse(dialog, ControlId::CustomSizeMinimum, &self.not_a_number);
+                        let minimum = ControlId::CustomSizeMinimum;
+                        refuse(dialog, &self.balloon, minimum, &self.not_a_number);
                     }
                     Err(SizeRangeError::MaximumNotANumber) => {
-                        self.refuse(dialog, ControlId::CustomSizeMaximum, &self.not_a_number);
+                        let maximum = ControlId::CustomSizeMaximum;
+                        refuse(dialog, &self.balloon, maximum, &self.not_a_number);
                     }
                     Err(SizeRangeError::MinimumAboveMaximum) => {
-                        self.refuse(dialog, ControlId::CustomSizeMinimum, &self.order);
+                        let minimum = ControlId::CustomSizeMinimum;
+                        refuse(dialog, &self.balloon, minimum, &self.order);
                     }
                     // OK is disabled then.
                     Err(SizeRangeError::Neither) => {}
@@ -476,10 +465,41 @@ pub(super) fn refusal_text(refusal: &Refusal, characters: &str, reserved: &str) 
     }
 }
 
-/// Takes out of `name` the characters that no name holds, as they are typed;
-/// whether it held one, which the caller's balloon then explains, as File
-/// Explorer does.
-pub(super) fn refuse_characters(name: Edit) -> bool {
+/// Keeps the characters that no name holds out of a box as they are typed,
+/// and explains them in a balloon, as File Explorer does.
+#[derive(Default)]
+pub(super) struct NameCharacters {
+    balloon: Balloon,
+    /// Whether [`refuse_characters`] is setting the box's text.
+    refusing: Cell<bool>,
+}
+
+impl NameCharacters {
+    /// The text of `name` changed; the balloon says `text` when it held such
+    /// a character, and goes otherwise.
+    pub(super) fn edited(&self, name: Edit, text: &str) {
+        // The text that `refuse_characters` sets comes here too. It must not
+        // hide the balloon, which would then flash at each such character.
+        if self.refusing.replace(true) {
+            return;
+        }
+        let refused = refuse_characters(name);
+        self.refusing.set(false);
+        if refused {
+            self.balloon.show(name.hwnd(), text);
+        } else {
+            self.balloon.hide();
+        }
+    }
+
+    pub(super) fn hide_balloon(&self) {
+        self.balloon.hide();
+    }
+}
+
+/// Takes out of `name` the characters that no name holds; whether it held
+/// one.
+fn refuse_characters(name: Edit) -> bool {
     let text = name.text();
     if text.chars().all(typed::allowed_in_name) {
         return false;
@@ -509,7 +529,7 @@ pub(super) struct NewFolder<'a> {
     characters: String,
     reserved: String,
     exists: String,
-    balloon: OnceCell<Balloon>,
+    refused: NameCharacters,
     chosen: RefCell<Option<String>>,
 }
 
@@ -524,7 +544,7 @@ impl<'a> NewFolder<'a> {
             characters: strings.text("name.characters").to_owned(),
             reserved: strings.text("name.reserved").to_owned(),
             exists: strings.text("new_folder.exists").to_owned(),
-            balloon: OnceCell::new(),
+            refused: NameCharacters::default(),
             chosen: RefCell::new(None),
         }
     }
@@ -548,9 +568,6 @@ impl<'a> NewFolder<'a> {
 
 impl DialogProc for NewFolder<'_> {
     fn init(&self, dialog: Hwnd) -> Opened {
-        if let Ok(balloon) = Balloon::create(dialog) {
-            let _ = self.balloon.set(balloon);
-        }
         NewFolder::update_ok(dialog);
         Opened {
             focus: ControlId::NewFolderName.id(),
@@ -558,14 +575,15 @@ impl DialogProc for NewFolder<'_> {
         }
     }
 
+    fn balloon(&self) -> Option<&Balloon> {
+        Some(&self.refused.balloon)
+    }
+
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
         match message {
             DialogMessage::Edited { .. } => {
-                if let Some(name) = NewFolder::name(dialog)
-                    && refuse_characters(name)
-                    && let Some(balloon) = self.balloon.get()
-                {
-                    balloon.show(name.hwnd(), &self.characters);
+                if let Some(name) = NewFolder::name(dialog) {
+                    self.refused.edited(name, &self.characters);
                 }
                 NewFolder::update_ok(dialog);
                 true
@@ -574,7 +592,6 @@ impl DialogProc for NewFolder<'_> {
                 let Some(name) = NewFolder::name(dialog) else {
                     return true;
                 };
-                // A pasted name reaches here with any character.
                 let text = match typed::entry_name(&name.text()) {
                     Ok(chosen) => match (self.shown_name)(&chosen) {
                         Some(shown) => self.exists.replace("{0}", &shown),

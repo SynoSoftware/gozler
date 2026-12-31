@@ -550,7 +550,7 @@ impl Search {
     /// first row when none is focused (DESIGN.md: window rule 8).
     pub(super) fn enter_first_or_focused(&self, window: &MainWindow) {
         let list = self.list;
-        if list.focused().is_none() && window.model.borrow().search_list().results().count() > 0 {
+        if list.focused().is_none() && window.model.borrow().search_list().results().total() > 0 {
             list.set_focused(Some(0));
         }
         self.enter_result(window);

@@ -34,6 +34,9 @@ pub(crate) struct Session {
     icon: Option<isize>,
     presence: Presence,
     tip: String,
+    /// The last notification asked for, until the icon that shows it is
+    /// there: Explorer can be too busy to add the icon.
+    notice: Option<Notice>,
 }
 
 /// Whether the notification area holds the icon.
@@ -53,6 +56,7 @@ impl Session {
             icon: None,
             presence: Presence::Absent,
             tip: String::new(),
+            notice: None,
         }
     }
 
@@ -61,6 +65,9 @@ impl Session {
         if !update.enabled {
             self.remove(worker);
             return;
+        }
+        if update.notice.is_some() {
+            self.notice = update.notice;
         }
         if self.icon.is_none() {
             // SAFETY: the identifier names a module resource; this Session
@@ -96,7 +103,7 @@ impl Session {
                 self.tip = update.tip;
             }
         }
-        if let Some(notice) = update.notice {
+        if let Some(notice) = self.notice.take() {
             let mut data = self.data(NIF_INFO);
             copy(&mut data.szInfoTitle, &notice.title);
             copy(&mut data.szInfo, &notice.text);
@@ -106,6 +113,7 @@ impl Session {
     }
 
     pub(crate) fn remove(&mut self, worker: &OffThread) {
+        self.notice = None;
         if self.presence != Presence::Absent {
             notify_icon(NIM_DELETE, &self.data(NOTIFY_ICON_DATA_FLAGS(0)), worker);
             self.presence = Presence::Absent;

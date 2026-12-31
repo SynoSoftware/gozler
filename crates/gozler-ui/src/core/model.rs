@@ -38,7 +38,7 @@ use super::selection::{
 };
 use super::settings::{
     Changes, Choices, CompareState, Mode, MultiRenameState, Placement, SavedColumn, Settings,
-    SettingsPage, ViewerState,
+    SettingsPage, ViewerState, WindowState,
 };
 use super::text::{self, LanguageChoice, Strings};
 use super::theme::{SystemTheme, Theme};
@@ -50,9 +50,9 @@ use gozler_core::links::Links;
 use gozler_core::output::Format;
 use gozler_core::proto::{DaemonStatus, ResultItem, VolumeStatus};
 use gozler_core::query::{ParsedQuery, QueryStart};
-use gozler_core::scope::{Coverage, leaves_matches_out};
+use gozler_core::scope::Coverage;
 use gozler_core::search::Search;
-use gozler_core::types::{EsColumn, SortDir, SortKey, SortSpec, VolumePhase};
+use gozler_core::types::{EsColumn, SortDir, SortKey, SortSpec};
 use gozler_core::winpath::parent_of;
 use gozler_fileops::{KnownDrives, Operation, OperationId, Taken};
 use serde::{Deserialize, Serialize};
@@ -71,9 +71,10 @@ pub(crate) enum Instance {
     /// The first: it has the tray icon and the shortcut to show Gozler, and
     /// checks for updates.
     First,
-    /// A later start while "Allow only one Gozler window" is off: Close
-    /// ends it, and it saves only what Settings applies, so closing it
-    /// never undoes a setting that another window saved.
+    /// A later start while "Allow only one window at a time" is off: Close
+    /// ends it, and it saves only its favorites and what its Settings and
+    /// its Language menu apply, so closing it never undoes a setting that
+    /// another window saved.
     Another,
 }
 
@@ -231,6 +232,8 @@ pub(crate) enum Export {
     Done {
         path: PathBuf,
         rows: u64,
+        /// The export's search can have left matches out.
+        incomplete: bool,
     },
 }
 
@@ -571,7 +574,7 @@ impl Model {
         match list {
             List::Panel(side) => self.panels.selectable(side, row),
             List::Search => self.list(list).is_some_and(|shown| {
-                row < shown.results().count() && !shown.row_taken(row, self.panels.taken())
+                row < shown.results().total() && !shown.row_taken(row, self.panels.taken())
             }),
         }
     }
@@ -643,29 +646,24 @@ impl Model {
     pub(crate) fn set_taken(&mut self, taken: Arc<Taken>, focused: [Option<u64>; 2]) -> TakenShown {
         let mut panels = self.panels.set_taken(taken, focused);
         let search_selected = self.search.list.selection.files().is_some();
-        let mut search_deselect = self.search.list.deselect();
+        let mut search_deselect = Deselect::Nothing;
         for list in List::ALL {
             let filtered = if self.refilter_selection(list) {
                 self.inline_filter(list)
             } else {
                 None
             };
-            let deselect = match filtered {
-                Some(accepted) => accepted
-                    .effects
-                    .into_iter()
-                    .find_map(|effect| match effect {
+            let deselect = filtered
+                .and_then(|accepted| {
+                    (accepted.effects.into_iter()).find_map(|effect| match effect {
                         Effect::Deselect { rows, .. } => Some(rows),
                         _ => None,
                     })
-                    .unwrap_or_else(|| {
-                        self.list(list)
-                            .map_or(Deselect::Nothing, SearchList::deselect)
-                    }),
-                _ => self
-                    .list(list)
-                    .map_or(Deselect::Nothing, SearchList::deselect),
-            };
+                })
+                .unwrap_or_else(|| {
+                    self.list(list)
+                        .map_or(Deselect::Nothing, SearchList::deselect)
+                });
             if list == List::Search {
                 search_deselect = deselect;
             }
@@ -824,33 +822,31 @@ impl Model {
     }
 
     /// Whether Check for updates asks GitHub now, at `now` in seconds
-    /// since 1970: it is on, and the last check was a day ago or more, or
-    /// in the future of a clock that was set back. A check that is due
-    /// counts as done.
-    pub(crate) fn update_check_due(&mut self, now: i64) -> bool {
-        let window = &mut self.settings.window;
-        let due = self.settings.choices.check_for_updates
-            && window.last_update_check.is_none_or(|last| {
+    /// since 1970: it is on, and the last check that GitHub answered was a
+    /// day ago or more, or in the future of a clock that was set back. The
+    /// answer counts the check as done ([`Self::update_checked`]).
+    pub(crate) fn update_check_due(&self, now: i64) -> bool {
+        self.settings.choices.check_for_updates
+            && self.settings.window.last_update_check.is_none_or(|last| {
                 !(last..last.saturating_add(update::CHECK_INTERVAL_SECONDS)).contains(&now)
-            });
-        if due {
-            window.last_update_check = Some(now);
-        }
-        due
+            })
+    }
+
+    /// GitHub answered Check for updates at `now`, in seconds since 1970.
+    pub(crate) fn update_checked(&mut self, now: i64) {
+        self.settings.window.last_update_check = Some(now);
     }
 
     /// Check for updates found `version`, which the status bar's right
     /// group names.
     pub(crate) fn set_newer_release(&mut self, version: String) -> Accepted {
         self.newer_release = Some(version);
+        Self::service_changed()
+    }
+
+    fn service_changed() -> Accepted {
         Accepted {
-            touched: Areas::STATUS
-                | Areas::LOCATIONS
-                | Areas::SEARCH
-                | Areas::INSPECTOR
-                | Areas::LEFT_PANEL
-                | Areas::RIGHT_PANEL
-                | Areas::KEY_BAR,
+            touched: Areas::SERVICE,
             effects: vec![
                 Effect::PreparePanel(Side::Left),
                 Effect::PreparePanel(Side::Right),
@@ -868,7 +864,7 @@ impl Model {
     pub(crate) fn set_latest_release_older(&mut self, older: bool) -> Accepted {
         self.latest_release = LatestRelease::Known { older };
         Accepted {
-            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            touched: Areas::JOB,
             effects: vec![Effect::PostSettings],
         }
     }
@@ -937,14 +933,10 @@ impl Model {
     /// Settings closed, so the Use Total Commander link's search has nobody to
     /// answer; the window ends its request (rule 4).
     pub(crate) fn forget_total_commander(&mut self) -> Accepted {
-        {
-            let mut accepted = Accepted::default();
-            accepted.effects.extend(
-                self.program_asked
-                    .take()
-                    .map(|_| Effect::Cancel(Purpose::Program)),
-            );
-            accepted
+        let asked = self.program_asked.take();
+        Accepted {
+            touched: Areas::NONE,
+            effects: Vec::from_iter(asked.map(|_| Effect::Cancel(Purpose::Program))),
         }
     }
 
@@ -1242,7 +1234,7 @@ impl Model {
             return None;
         }
         let folder = self.panel_folder(side)?;
-        Some(Coverage::of(self.volumes(), Some(folder), true))
+        Some(Coverage::of(self.volumes(), Some(folder)))
     }
 
     /// The real path of the folder of the panel on `side`; `None` until a
@@ -1329,20 +1321,14 @@ impl Model {
             List::Search => {
                 // An open that waits is for the text before this one.
                 self.search.enter_on_answer = false;
-                self.search.due = self.choices().search_as_you_type;
-                self.search.due
+                self.search.due = true;
+                self.choices().search_as_you_type
             }
             List::Panel(_) => true,
         };
-        {
-            let mut accepted = Accepted {
-                touched: Areas::TITLE | Areas::SEARCH,
-                effects: vec![],
-            };
-            accepted
-                .effects
-                .extend(soon.then_some(Effect::SearchSoon(list)));
-            accepted
+        Accepted {
+            touched: Areas::TITLE | Areas::SEARCH,
+            effects: Vec::from_iter(soon.then_some(Effect::SearchSoon(list))),
         }
     }
 
@@ -2123,7 +2109,7 @@ impl Model {
     /// path not known yet counts as indexed, so gozlerd answers for it.
     fn indexes(&self, side: Side) -> bool {
         self.panel_folder(side).is_none_or(|folder| {
-            Coverage::of(self.volumes(), Some(folder), false)
+            Coverage::of(self.volumes(), Some(folder))
                 .volumes()
                 .next()
                 .is_some()
@@ -2603,6 +2589,8 @@ impl Model {
             .iter()
             .filter_map(|&index| self.columns.get(index)?.row().export_column)
             .collect();
+        let needs =
+            Needs::of((display_order.iter()).filter_map(|&index| self.columns.get(index).copied()));
         let plan = EsPlan {
             format: format.table_format(),
             columns,
@@ -2617,7 +2605,7 @@ impl Model {
         };
         self.job_started(Job::Export);
         Accepted {
-            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            touched: Areas::JOB,
             effects: vec![Effect::Fetch(Fetch {
                 generation,
                 ask: Ask::Export(ExportAsk {
@@ -2626,10 +2614,7 @@ impl Model {
                     path,
                     want_attributes: plan.columns.contains(&EsColumn::Attributes),
                     want_created: plan.columns.contains(&EsColumn::DateCreated),
-                    want_writes: plan.columns.contains(&EsColumn::Writes)
-                        || plan.columns.contains(&EsColumn::Written),
-                    want_counts: plan.columns.contains(&EsColumn::Files)
-                        || plan.columns.contains(&EsColumn::Folders),
+                    needs,
                     format: plan.result_format(),
                 }),
             })],
@@ -2644,21 +2629,23 @@ impl Model {
         }
         self.export = Export::Idle;
         Accepted {
-            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            touched: Areas::JOB,
             effects: vec![Effect::Cancel(Purpose::Export)],
         }
     }
 
     /// Whether the window must ask for status every 2 seconds: the service
-    /// is not running, not ready or lost, a volume in scope is indexing,
-    /// Settings shows a page about the service, or the window shows indexing
-    /// or memory while the window is `on_screen`, not minimized or hidden. A
-    /// refused request, a failed owner check, an older service and an
-    /// offline or failed volume end only by the person's action, so they
-    /// start no poll.
+    /// is not running, not ready or lost, or is older than the window until
+    /// the setup that replaces it ends the failure; a volume in scope is
+    /// indexing; Settings shows a page about the service; or the window
+    /// shows indexing or memory while it is `on_screen`, not minimized or
+    /// hidden. A refused request, a failed owner check and an offline or
+    /// failed volume end only by the person's action, so they start no poll.
     pub(crate) fn polls_status(&self, on_screen: bool) -> bool {
         self.failure.as_ref().is_some_and(DaemonFailure::recovers)
-            || (on_screen && self.failure.is_none() && self.volumes().iter().any(is_indexing))
+            || (on_screen
+                && self.failure.is_none()
+                && (self.volumes().iter()).any(|volume| volume.phase.is_indexing()))
             || List::ALL
                 .into_iter()
                 .any(|list| self.indexing_in_scope(list))
@@ -2710,7 +2697,13 @@ impl Model {
     pub(crate) fn refresh_job_notice(&mut self, now: Instant) -> Option<std::time::Duration> {
         for job in [Job::Export, Job::Fix, Job::Operation] {
             let transient = match job {
-                Job::Export => matches!(self.export, Export::Done { .. }),
+                Job::Export => matches!(
+                    self.export,
+                    Export::Done {
+                        incomplete: false,
+                        ..
+                    }
+                ),
                 Job::Fix => self.fix.succeeded(),
                 // The transfer summary keeps what failed, so the line about a
                 // transfer's lookup goes however the transfer ended.
@@ -2788,13 +2781,10 @@ impl Model {
             Job::Export => self.cancel_export(),
             Job::Fix => self.cancel_fix(),
             Job::Operation => match &self.operation {
-                Some(operation) if operation.can_cancel() => {
-                    let mut accepted = Accepted::default();
-                    accepted
-                        .effects
-                        .extend(Some(Effect::CancelOperation(operation.id())));
-                    accepted
-                }
+                Some(operation) if operation.can_cancel() => Accepted {
+                    touched: Areas::NONE,
+                    effects: vec![Effect::CancelOperation(operation.id())],
+                },
                 _ => Accepted::default(),
             },
         }
@@ -2847,7 +2837,7 @@ impl Model {
         let generation = self.generation();
         self.fix_generation = Some(generation);
         Accepted {
-            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            touched: Areas::JOB,
             effects: vec![Effect::PostSettings, Effect::RunFix { generation, work }],
         }
     }
@@ -2867,7 +2857,7 @@ impl Model {
         let mut effects = vec![Effect::PostSettings];
         effects.extend(effect);
         Accepted {
-            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            touched: Areas::JOB,
             effects,
         }
     }
@@ -2914,7 +2904,7 @@ impl Model {
         let mut effects = vec![Effect::PostSettings];
         effects.extend(effect);
         Accepted {
-            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            touched: Areas::JOB,
             effects,
         }
     }
@@ -2938,7 +2928,7 @@ impl Model {
             return Accepted::default();
         }
         Accepted {
-            touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+            touched: Areas::JOB,
             effects: vec![Effect::PostSettings, Effect::StopFix],
         }
     }
@@ -2957,14 +2947,7 @@ impl Model {
             self.list(list)
                 .and_then(|shown| shown.results.coverage_scope(self.links.fingerprint()))
         };
-        Coverage::of(volumes, scope, self.reads_size_or_date(list))
-    }
-
-    fn reads_size_or_date(&self, list: List) -> bool {
-        (self
-            .list(list)
-            .and_then(|shown| shown.results.shown_search()))
-        .is_some_and(|search| search.query.tests_size_or_date())
+        Coverage::of(volumes, scope)
     }
 
     /// Whether a volume that `list`'s shown search reaches completes by
@@ -2973,16 +2956,20 @@ impl Model {
         let searched = self
             .list(list)
             .and_then(|shown| shown.results.shown_search());
-        searched.is_some() && self.coverage(list).volumes().any(is_indexing)
+        searched.is_some()
+            && (self.coverage(list).volumes()).any(|volume| volume.phase.is_indexing())
     }
 
     /// Whether [`Model::coverage`] names only the volumes that `list`'s
     /// shown search reaches; through folder links it names every volume
-    /// until the mark has resolved the search's scope.
-    fn scope_known(&self, list: List) -> bool {
+    /// until the mark has resolved the search's scope. True without a shown
+    /// search, because the coverage then names every volume on purpose.
+    pub(crate) fn scope_known(&self, list: List) -> bool {
         let links = self.links.fingerprint();
         self.links.is_empty()
-            || (self.list(list)).is_some_and(|shown| shown.results.scope_resolved(links))
+            || (self.list(list)).is_none_or(|shown| {
+                shown.results.shown_search().is_none() || shown.results.scope_resolved(links)
+            })
     }
 
     /// Settles why `list`'s rows left matches out, once the volumes their
@@ -3107,12 +3094,9 @@ impl Model {
                 // A service that is not running reads the settings when it
                 // starts, so a failure needs nothing. Once applied, the
                 // drives' states change, which status shows.
-                {
-                    let mut accepted = Accepted::default();
-                    accepted
-                        .effects
-                        .extend(self.status_needed().map(Effect::Fetch));
-                    accepted
+                Accepted {
+                    touched: Areas::NONE,
+                    effects: Vec::from_iter(self.status_needed().map(Effect::Fetch)),
                 }
             }
             Purpose::FolderSizes(side) => {
@@ -3132,7 +3116,7 @@ impl Model {
         match outcome {
             Outcome::Rows(chunk) => {
                 self.failure = None;
-                let flags = (chunk.volumes_incomplete, chunk.metadata_pending);
+                let metadata_pending = chunk.metadata_pending;
                 let shown = self
                     .list_mut(list)
                     .expect("accept checked that the list waits");
@@ -3156,32 +3140,29 @@ impl Model {
                         shown.reset_kept();
                         let waits = list == List::Search
                             && std::mem::take(&mut self.search.enter_on_answer);
+                        let mut accepted = Accepted {
+                            touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
+                            effects: vec![
+                                Effect::ClearSelection(list),
+                                Effect::SetCount { list, count },
+                                Effect::FirstRow { list, generation },
+                                Effect::Cancel(Purpose::Selection(list)),
+                                Effect::ReleaseOperations,
+                                Effect::FetchVisible(list),
+                                Effect::NewRows(list, new_rows),
+                                Effect::MarkMatches(list),
+                            ],
+                        };
+                        if waits
+                            && count > 0
+                            && let Some(ask) = self
+                                .list(list)
+                                .and_then(|shown| shown.results().shown_ask())
+                                .cloned()
                         {
-                            let mut accepted = Accepted {
-                                touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
-                                effects: vec![
-                                    Effect::ClearSelection(list),
-                                    Effect::SetCount { list, count },
-                                    Effect::FirstRow { list, generation },
-                                    Effect::Cancel(Purpose::Selection(list)),
-                                    Effect::ReleaseOperations,
-                                    Effect::FetchVisible(list),
-                                    Effect::NewRows(list, new_rows),
-                                    Effect::MarkMatches(list),
-                                ],
-                            };
-                            if waits
-                                && count > 0
-                                && let Some(ask) = self
-                                    .list(list)
-                                    .and_then(|shown| shown.results().shown_ask())
-                                    .cloned()
-                            {
-                                accepted.effects.push(Effect::EnterFirst(ask));
-                            }
-
-                            accepted
+                            accepted.effects.push(Effect::EnterFirst(ask));
                         }
+                        accepted
                     }
                     RowsChange::Rows { rows, count } => Accepted {
                         touched: Areas::list(list) | Areas::STATUS | Areas::KEY_BAR,
@@ -3201,19 +3182,16 @@ impl Model {
                 // after the rows are accepted. Another list that shows a
                 // failure that ends by itself searches again when the status
                 // says the service answers ([`Model::accept_status`]).
-                let coverage = self.coverage(list);
-                let unexplained = flags.0 && coverage.incomplete().is_none()
-                    || leaves_matches_out(flags.1, self.reads_size_or_date(list))
-                        && coverage.sizes_or_dates_unknown().is_none();
-                let another_failed = (List::ALL.into_iter())
-                    .any(|other| other != list && self.shows_recovering_failure(other));
-                self.explain_incomplete(list, false);
-                let effect = if unexplained || another_failed {
-                    self.status_needed().map(Effect::Fetch)
-                } else {
-                    None
-                };
-                accepted.effects.extend(effect);
+                let mut ask = self.explain_or_ask(list);
+                if ask.is_none() {
+                    let unnamed = metadata_pending && self.coverage(list).partly_read().is_none();
+                    let another_failed = (List::ALL.into_iter())
+                        .any(|other| other != list && self.shows_recovering_failure(other));
+                    if unnamed || another_failed {
+                        ask = self.status_needed().map(Effect::Fetch);
+                    }
+                }
+                accepted.effects.extend(ask);
                 accepted
             }
             Outcome::ResultSnapshotGone => self.snapshot_gone(list),
@@ -3229,12 +3207,9 @@ impl Model {
             return Accepted::default();
         };
         shown.results.forget_snapshot();
-        {
-            let mut accepted = Accepted::default();
-            accepted
-                .effects
-                .extend(Some(Effect::SearchAgain(vec![list])));
-            accepted
+        Accepted {
+            touched: Areas::NONE,
+            effects: vec![Effect::SearchAgain(vec![list])],
         }
     }
 
@@ -3248,11 +3223,9 @@ impl Model {
         if list == List::Search {
             self.search.enter_on_answer = false;
         }
-        {
-            let mut accepted = self.show_message(list, ListMessage::Failure(failure));
-            accepted.effects.extend(effect);
-            accepted
-        }
+        let mut accepted = self.show_message(list, ListMessage::Failure(failure));
+        accepted.effects.extend(effect);
+        accepted
     }
 
     pub(crate) fn mark_matches(&self, list: List) -> Option<super::results::Mark> {
@@ -3311,7 +3284,7 @@ impl Model {
             results.accept_mark(answer.links, search);
             accepted.effects.push(Effect::Redraw {
                 list,
-                rows: 0..results.count(),
+                rows: 0..results.total(),
             });
             accepted.effects.extend(self.explain_or_ask(list));
         }
@@ -3359,28 +3332,12 @@ impl Model {
                         lists.push(list);
                     }
                 }
-                {
-                    let mut accepted = Accepted {
-                        touched: Areas::STATUS
-                            | Areas::LOCATIONS
-                            | Areas::SEARCH
-                            | Areas::INSPECTOR
-                            | Areas::LEFT_PANEL
-                            | Areas::RIGHT_PANEL
-                            | Areas::KEY_BAR,
-                        effects: vec![
-                            Effect::PreparePanel(Side::Left),
-                            Effect::PreparePanel(Side::Right),
-                            Effect::ReadMemory,
-                        ],
-                    };
-
-                    accepted
-                        .effects
-                        .extend((!lists.is_empty()).then_some(Effect::SearchAgain(lists)));
-                    accepted.effects.extend(redraw.into_iter().flatten());
-                    accepted
-                }
+                let mut accepted = Self::service_changed();
+                accepted
+                    .effects
+                    .extend((!lists.is_empty()).then_some(Effect::SearchAgain(lists)));
+                accepted.effects.extend(redraw.into_iter().flatten());
+                accepted
             }
             Outcome::Failed(failure) => {
                 // A failure a list shows follows the service, so its
@@ -3400,25 +3357,9 @@ impl Model {
                 }
                 let effect = self.ask_latest_release(&failure);
                 self.failure = Some(failure);
-                {
-                    let mut accepted = Accepted {
-                        touched: Areas::STATUS
-                            | Areas::LOCATIONS
-                            | Areas::SEARCH
-                            | Areas::INSPECTOR
-                            | Areas::LEFT_PANEL
-                            | Areas::RIGHT_PANEL
-                            | Areas::KEY_BAR,
-                        effects: vec![
-                            Effect::PreparePanel(Side::Left),
-                            Effect::PreparePanel(Side::Right),
-                            Effect::ReadMemory,
-                        ],
-                    };
-                    accepted.effects.extend(effect);
-
-                    accepted
-                }
+                let mut accepted = Self::service_changed();
+                accepted.effects.extend(effect);
+                accepted
             }
             other => unreachable!("a status request's reply is status or a failure: {other:?}"),
         }
@@ -3449,16 +3390,7 @@ impl Model {
         match outcome {
             Outcome::Selection(reply) if matches!(shown.selection, Selection::Reading { .. }) => {
                 shown.set_selection(Selection::None);
-                let adopted = reply
-                    .made
-                    .is_some_and(|id| shown.results.adopt_snapshot(id));
-                let rows = shown.results.replace_cached(reply.cached);
-                // The rows cached before are gone, so every row draws again.
-                let rows = if adopted {
-                    0..shown.results.count()
-                } else {
-                    rows
-                };
+                let rows = shown.results.accept_reading(reply.made, reply.cached);
                 let effects = if reply.files.is_empty() {
                     Vec::new()
                 } else {
@@ -3524,15 +3456,19 @@ impl Model {
             Outcome::ExportProgress { rows: written } => {
                 *rows = written;
                 return Accepted {
-                    touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+                    touched: Areas::JOB,
                     effects: Vec::new(),
                 };
             }
-            Outcome::Exported { rows } => {
+            Outcome::Exported { rows, incomplete } => {
                 let path = std::mem::take(path);
-                self.export = Export::Done { path, rows };
+                self.export = Export::Done {
+                    path,
+                    rows,
+                    incomplete,
+                };
                 return Accepted {
-                    touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+                    touched: Areas::JOB,
                     effects: Vec::new(),
                 };
             }
@@ -3612,7 +3548,10 @@ impl Model {
             SaveScope::Everything => self.settings.clone(),
             SaveScope::Choices => Settings {
                 choices: self.settings.choices.clone(),
-                window: self.saved.window.clone(),
+                window: WindowState {
+                    favorites: self.settings.window.favorites.clone(),
+                    ..self.saved.window.clone()
+                },
             },
         };
         if settings == self.saved {
@@ -3622,14 +3561,6 @@ impl Model {
         self.saved = settings;
         Some(changes)
     }
-}
-
-/// Whether `volume` is being read, so its state changes without the person.
-fn is_indexing(volume: &VolumeStatus) -> bool {
-    matches!(
-        volume.phase,
-        VolumePhase::Bootstrapping | VolumePhase::Rescanning
-    )
 }
 
 /// The parts of `ranges` inside `span`, from `span`'s start.
@@ -3645,9 +3576,9 @@ fn within(ranges: &[Range<usize>], span: &Range<usize>) -> Vec<Range<usize>> {
 }
 
 /// What a save writes: everything this window changed, or, from another
-/// window, only what its Settings and its Language menu apply, so closing
-/// it never undoes a setting that another window saved (DESIGN.md: Window
-/// lifetime).
+/// window, only its favorites and what its Settings and its Language menu
+/// apply, so closing it never undoes a setting that another window saved
+/// (DESIGN.md: Window lifetime).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SaveScope {
     Everything,
@@ -3874,6 +3805,7 @@ pub(crate) mod tests {
     use gozler_client::Repair;
     use gozler_core::escompat::{Command, parse_argv};
     use gozler_core::proto::{CallerSees, ResultSnapshotId, VolumeStatus};
+    use gozler_core::types::VolumePhase;
     use gozler_fileops::{Request, State};
     use std::collections::HashSet;
     use std::io;
@@ -3985,11 +3917,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// Another window saves only what its Settings apply, so closing it
-    /// never undoes the placement or the panels the first window saved
+    /// Closing another window never undoes the placement or the panels the
+    /// first window saved, and keeps the favorites the person changed in it
     /// (DESIGN.md: Window lifetime).
     #[test]
-    fn another_window_saves_only_its_choices() {
+    fn another_window_saves_only_its_choices_and_favorites() {
         let mut model = model();
         model.set_placement(Placement {
             left: 0,
@@ -4003,11 +3935,15 @@ pub(crate) mod tests {
             ..model.choices().clone()
         };
         model.set_choices(choices);
+        let mut favorites = Favorites::default();
+        favorites.toggle(r"C:\work");
+        model.save_favorites(favorites.clone());
         let changes = model
             .settings_changes(SaveScope::Choices)
-            .expect("choices changed");
+            .expect("choices and favorites changed");
         let saved = Settings::parse(&changes.apply(None));
         assert!(saved.choices.show_memory);
+        assert_eq!(saved.window.favorites, favorites);
         assert_eq!(saved.window.placement, None);
         assert!(model.settings_changes(SaveScope::Choices).is_none());
     }
@@ -4119,11 +4055,7 @@ pub(crate) mod tests {
         });
         model.prepare_search(crate::core::startup::Search::default());
         model.set_typed_search(List::Search, String::new());
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday,
-            now: jiff::Timestamp::UNIX_EPOCH,
-            time_zone: jiff::tz::TimeZone::UTC,
-        };
+        let start = query_start(jiff::Timestamp::UNIX_EPOCH);
         let accepted = model.start_search(List::Search, &start, ScopeCheck::Exists);
         assert!(
             accepted
@@ -4289,7 +4221,7 @@ pub(crate) mod tests {
             model
                 .panel_coverage()
                 .unwrap()
-                .sizes_or_dates_unknown()
+                .partly_read()
                 .unwrap()
                 .mounts,
             [r"D:\"]
@@ -4336,6 +4268,40 @@ pub(crate) mod tests {
         );
     }
 
+    /// The volumes that a search in a folder reaches are known only once its
+    /// mark answers from a worker, so a text shown before then names an
+    /// offline drive that the search does not read, at each character typed.
+    #[test]
+    fn an_offline_drive_outside_the_location_is_not_named_while_typing() {
+        let mut model = model();
+        model.choose_folder(r"C:\work".into());
+        let ask = model.status_needed().unwrap();
+        let mut reply = status(&ask, VolumePhase::Live);
+        if let Outcome::Status(status, _) = &mut reply.outcome {
+            let mut other = status.volumes[0].clone();
+            other.mounts = vec![r"D:\".into()];
+            other.phase = VolumePhase::Offline;
+            status.volumes.push(other);
+            status.links = Some(Links::new(vec![gozler_core::links::FolderLink {
+                link: r"C:\alias".into(),
+                target: r"C:\folder".into(),
+            }]));
+        }
+        model.accept(reply);
+        let first = search(&mut model, "r");
+        model.accept(rows(&first, 1));
+        assert_eq!(captions::index_status(&model), "");
+        let marked = model.mark_matches(List::Search).unwrap().run();
+        model.accept_marked(List::Search, marked);
+        let second = search(&mut model, "re");
+        model.accept(rows(&second, 1));
+        assert!(
+            model.scope_known(List::Search),
+            "the same scope needs no new mark"
+        );
+        assert_eq!(captions::index_status(&model), "");
+    }
+
     #[test]
     fn cancelling_a_search_rejects_its_late_answer_and_keeps_the_export() {
         let mut model = showing(10);
@@ -4379,6 +4345,14 @@ pub(crate) mod tests {
             SearchBoxEnter::Enter,
             "the rows on screen are the text's"
         );
+        let choices = |search_as_you_type| Choices {
+            search_as_you_type,
+            ..Choices::default()
+        };
+        model.set_choices(choices(false));
+        model.set_typed_search(List::Search, "typed with the setting off".into());
+        model.set_choices(choices(true));
+        assert_eq!(model.enter_in_search_box(), SearchBoxEnter::Search);
     }
 
     #[test]
@@ -4461,14 +4435,18 @@ pub(crate) mod tests {
         assert!(!model.polls_status(true));
     }
 
+    fn query_start(now: jiff::Timestamp) -> QueryStart {
+        QueryStart {
+            week_start: jiff::civil::Weekday::Monday,
+            now,
+            time_zone: jiff::tz::TimeZone::UTC,
+        }
+    }
+
     /// Types `text` and starts its search; returns the first chunk's fetch.
     pub(crate) fn search(model: &mut Model, text: &str) -> Fetch {
         model.set_typed_search(List::Search, text.to_owned());
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday,
-            now: "2026-03-04T12:00:00Z".parse().expect("an instant"),
-            time_zone: jiff::tz::TimeZone::UTC,
-        };
+        let start = query_start("2026-03-04T12:00:00Z".parse().expect("an instant"));
         fetch_of(model.start_search(List::Search, &start, ScopeCheck::Exists))
     }
 
@@ -4490,11 +4468,7 @@ pub(crate) mod tests {
         crate::core::panel::tests::list(model.panels_mut(), folder, Vec::new());
         model.panels_mut().enter_search(Side::Left);
         model.set_typed_search(List::Panel(Side::Left), text.to_owned());
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday,
-            now: "2026-03-04T12:00:00Z".parse().expect("an instant"),
-            time_zone: jiff::tz::TimeZone::UTC,
-        };
+        let start = query_start("2026-03-04T12:00:00Z".parse().expect("an instant"));
         model.start_search(List::Panel(Side::Left), &start, ScopeCheck::Exists)
     }
 
@@ -4562,7 +4536,7 @@ pub(crate) mod tests {
                 ]
             }
         );
-        assert_eq!(model.search_list().results().count(), 3);
+        assert_eq!(model.search_list().results().total(), 3);
     }
 
     /// T4: one list's new search must not show another list's deleted rows
@@ -4625,11 +4599,7 @@ pub(crate) mod tests {
             })
         );
         model.set_look_in(Side::Left, LookIn::AllDrives);
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday,
-            now: jiff::Timestamp::UNIX_EPOCH,
-            time_zone: jiff::tz::TimeZone::UTC,
-        };
+        let start = query_start(jiff::Timestamp::UNIX_EPOCH);
         model.start_search(List::Panel(Side::Left), &start, ScopeCheck::Exists);
         assert_eq!(message(&model), Some(ListMessage::TypeToSearch));
     }
@@ -4734,7 +4704,7 @@ pub(crate) mod tests {
         );
         let older = search(&mut model, "repo");
         assert_eq!(
-            model.search.list.results.count(),
+            model.search.list.results.total(),
             10,
             "the previous rows stay"
         );
@@ -4759,7 +4729,7 @@ pub(crate) mod tests {
                 effects: vec![]
             }
         );
-        assert_eq!(model.search.list.results.count(), 10);
+        assert_eq!(model.search.list.results.total(), 10);
     }
 
     #[test]
@@ -4812,7 +4782,7 @@ pub(crate) mod tests {
                 ]
             }
         );
-        assert_eq!(model.search.list.results.count(), 0);
+        assert_eq!(model.search.list.results.total(), 0);
         let strings = english();
         assert_eq!(
             message(&model),
@@ -4942,7 +4912,7 @@ pub(crate) mod tests {
                 ]
             }
         );
-        assert_eq!(model.search.list.results.count(), 10);
+        assert_eq!(model.search.list.results.total(), 10);
         assert_eq!(captions::index_status(&model), "");
         assert_eq!(
             captions::StatusCaptions::new(&model, &English)
@@ -5145,7 +5115,7 @@ pub(crate) mod tests {
                 ]
             }
         );
-        assert_eq!(model.search.list.results.count(), 10);
+        assert_eq!(model.search.list.results.total(), 10);
         assert_eq!(message(&model), None);
 
         let fetch = search(&mut model, "repo");
@@ -5167,7 +5137,7 @@ pub(crate) mod tests {
                 ]
             }
         );
-        assert_eq!(model.search.list.results.count(), 0);
+        assert_eq!(model.search.list.results.total(), 0);
     }
 
     /// The list would otherwise keep offering Start the service for a
@@ -5246,11 +5216,7 @@ pub(crate) mod tests {
     fn a_search_that_does_not_parse_starts_no_request() {
         let mut model = model();
         model.set_typed_search(List::Search, "dz:x".into());
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday,
-            now: jiff::Timestamp::UNIX_EPOCH,
-            time_zone: jiff::tz::TimeZone::UTC,
-        };
+        let start = query_start(jiff::Timestamp::UNIX_EPOCH);
         assert_eq!(
             model.start_search(List::Search, &start, ScopeCheck::Exists),
             Accepted {
@@ -5280,11 +5246,7 @@ pub(crate) mod tests {
     fn a_missing_location_folder_starts_no_request() {
         let mut model = showing(10);
         model.choose_folder(r"D:\Old".into());
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday,
-            now: jiff::Timestamp::UNIX_EPOCH,
-            time_zone: jiff::tz::TimeZone::UTC,
-        };
+        let start = query_start(jiff::Timestamp::UNIX_EPOCH);
         assert_eq!(
             model.start_search(List::Search, &start, ScopeCheck::Missing),
             Accepted {
@@ -5591,7 +5553,7 @@ pub(crate) mod tests {
                 .search
                 .list
                 .results
-                .adopt_snapshot(ResultSnapshotId(1))
+                .adopt_snapshot(ResultSnapshotId(1), &[])
         );
         let steps = model.accept_followed(pending.run(&English, &|_| String::new()));
         assert!(!steps.queue.contains(&QueueStep::Release(first)));
@@ -5775,6 +5737,30 @@ pub(crate) mod tests {
                 touched: Areas::NONE,
                 effects: vec![Effect::SearchAgain(vec![List::Search])]
             }
+        );
+    }
+
+    /// Select all in a list longer than the first chunk makes the result
+    /// snapshot. The rows on screen, which its reply read again, must stay
+    /// cached, or the list draws them empty until another request answers.
+    #[test]
+    fn a_selection_over_the_rows_on_screen_keeps_them_when_it_makes_a_result_snapshot() {
+        use gozler_core::proto::ResultSnapshotId;
+        let mut model = showing(40_000);
+        model.set_selection(List::Search, vec![0..40_000].into(), None);
+        let filter = (model.take_selection_filter(List::Search)).expect("a large selection");
+        model.accept_filtered(List::Search, filter.run());
+        let fetch = model
+            .read_selection(List::Search)
+            .expect("the selection is read");
+        let mut reply = selection_reply(&fetch, "D:");
+        if let Outcome::Selection(rows) = &mut reply.outcome {
+            rows.made = Some(ResultSnapshotId(9));
+        }
+        model.accept(reply);
+        assert_eq!(
+            (model.shown_row(List::Search, 5)).map(|row| row.path.as_str()),
+            Some(r"D:\row5")
         );
     }
 
@@ -5981,7 +5967,7 @@ pub(crate) mod tests {
         model.set_selection(List::Search, vec![3..5].into(), None);
         model.set_typed_search(List::Search, r"F:\ ext:cs".into());
         model.set_language(LanguageChoice::Tag("en".into()), english());
-        assert_eq!(model.search_list().results().count(), 50_000);
+        assert_eq!(model.search_list().results().total(), 50_000);
         assert_eq!(paths(&model), [r"C:\row3", r"C:\row4"]);
         assert_eq!(model.search.list.text, r"F:\ ext:cs");
         assert_eq!(model.choices().language, LanguageChoice::Tag("en".into()));
@@ -6090,11 +6076,15 @@ pub(crate) mod tests {
             captions::export_status(&model, &English),
             "Exporting… 4 rows"
         );
-        let ended = model.accept(export_reply(&fetch, Outcome::Exported { rows: 10 }));
+        let exported = |incomplete| Outcome::Exported {
+            rows: 10,
+            incomplete,
+        };
+        let ended = model.accept(export_reply(&fetch, exported(false)));
         assert_eq!(
             ended,
             Accepted {
-                touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+                touched: Areas::JOB,
                 effects: vec![]
             }
         );
@@ -6104,6 +6094,18 @@ pub(crate) mod tests {
         );
         assert_eq!(captions::results_status(&model, &English), "10 results");
         assert!(model.can_export());
+
+        let fetch = export(&mut model);
+        model.accept(export_reply(&fetch, exported(true)));
+        assert_eq!(
+            captions::export_status(&model, &English),
+            "Exported 10 rows to results.csv. Results might be incomplete."
+        );
+        assert_eq!(
+            model.refresh_job_notice(Instant::now()),
+            None,
+            "no timer clears a warning"
+        );
     }
 
     /// T10: the Service page must show that the service stopped while it is
@@ -6150,7 +6152,7 @@ pub(crate) mod tests {
             "the main window shows the failure behind the dialog"
         );
         assert!(model.polls_status(false));
-        assert_eq!(model.search.list.results.count(), 10);
+        assert_eq!(model.search.list.results.total(), 10);
         // The service answers again: the page shows its state, and the
         // poll ends with the page.
         let ask = model.status_needed().expect("no status request runs");
@@ -6268,7 +6270,7 @@ pub(crate) mod tests {
         assert_eq!(
             started,
             Accepted {
-                touched: Areas::STATUS | Areas::SEARCH | Areas::INSPECTOR | Areas::KEY_BAR,
+                touched: Areas::JOB,
                 effects: vec![
                     Effect::PostSettings,
                     Effect::RunFix {
@@ -6318,11 +6320,7 @@ pub(crate) mod tests {
                 ]
             }
         );
-        let start = QueryStart {
-            week_start: jiff::civil::Weekday::Monday,
-            now: jiff::Timestamp::UNIX_EPOCH,
-            time_zone: jiff::tz::TimeZone::UTC,
-        };
+        let start = query_start(jiff::Timestamp::UNIX_EPOCH);
         assert_eq!(
             model.start_search(List::Search, &start, ScopeCheck::Exists),
             Accepted {
@@ -6396,7 +6394,7 @@ pub(crate) mod tests {
             }
         );
         assert!(!model.polls_status(false));
-        assert_eq!(model.search.list.results.count(), 10);
+        assert_eq!(model.search.list.results.total(), 10);
         let fetch = model.find_total_commander();
         assert_eq!(
             model.forget_total_commander(),

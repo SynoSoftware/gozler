@@ -949,7 +949,7 @@ pub(crate) struct WindowState {
     /// default columns.
     #[serde(
         default,
-        deserialize_with = "or_default",
+        deserialize_with = "readable",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub(crate) columns: Vec<SavedColumn>,
@@ -976,8 +976,8 @@ pub(crate) struct WindowState {
     /// has shown, which it does once (DESIGN.md: Window lifetime).
     #[serde(default, deserialize_with = "or_default")]
     pub(crate) tray_notice_shown: bool,
-    /// When Gozler last asked for the latest release, in seconds since
-    /// 1970, so it asks at most once a day.
+    /// When GitHub last answered Check for updates, in seconds since 1970,
+    /// so Gozler asks at most once a day after an answer.
     #[serde(
         default,
         deserialize_with = "or_default",
@@ -1168,8 +1168,10 @@ impl Default for CompareState {
 }
 
 /// What Multi-Rename keeps (DESIGN.md: Multi-Rename): the dialog's size,
-/// the saved renames and the texts last used in its boxes. A damaged value
-/// gives the default, such as an empty list.
+/// the saved renames and the texts last used in its boxes. A saved rename
+/// that cannot be read, such as one with a case that only a newer version
+/// knows, is left out whole, because without that case it would give other
+/// names.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct MultiRenameState {
     #[serde(
@@ -1180,7 +1182,7 @@ pub(crate) struct MultiRenameState {
     pub(crate) size: Option<DialogSize>,
     #[serde(
         default,
-        deserialize_with = "or_default",
+        deserialize_with = "readable",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub(crate) saved: Vec<SavedRename>,
@@ -1334,11 +1336,24 @@ impl Changes {
 }
 
 /// Reads a value, or its default when the value is damaged.
-fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
+pub(crate) fn or_default<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(
     deserializer: D,
 ) -> Result<T, D::Error> {
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+/// Reads a list without the elements that are damaged or that only a newer
+/// version knows, so the others stay.
+pub(crate) fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Vec<T>, D::Error> {
+    let Value::Array(elements) = Value::deserialize(deserializer)? else {
+        return Ok(Vec::new());
+    };
+    Ok((elements.into_iter())
+        .filter_map(|element| serde_json::from_value(element).ok())
+        .collect())
 }
 
 /// The default of a setting that is on until the person turns it off, such
@@ -1749,6 +1764,36 @@ mod tests {
             saved,
             serde_json::json!({ "d": { "bytes": 500, "operations": 90 } })
         );
+    }
+
+    /// A person who starts an older version for a day must not lose every
+    /// saved rename, or a panel's folder and tabs, for one value that only
+    /// the newer version knows: the next save would write the empty list.
+    #[test]
+    fn an_unknown_element_loses_only_itself() {
+        let text = r#"{ "window": {
+            "multi_rename": { "saved": [
+                { "name": "newer", "fields": { "case": "sponge" } },
+                { "name": "kept", "fields": { "name": "[N]-[C]" } }
+            ] },
+            "panels": { "left": {
+                "folder": "C:\\work",
+                "tabs_before": [
+                    { "folder": "C:\\one", "sort": { "key": "color", "dir": "asc" } }
+                ],
+                "tabs_after": [ { "sort": {} }, { "folder": "C:\\two" } ]
+            } }
+        } }"#;
+        let settings: Settings = serde_json::from_str(text).expect("the file is an object");
+        let saved = &settings.window.multi_rename.saved;
+        let names: Vec<&str> = saved.iter().map(|rename| rename.name.as_str()).collect();
+        assert_eq!(names, ["kept"]);
+        let panel = &settings.window.panels.left;
+        assert_eq!(panel.folder.as_deref(), Some(r"C:\work"));
+        assert_eq!(panel.tabs_before[0].folder, r"C:\one");
+        assert_eq!(panel.tabs_before[0].sort, SortSpec::default());
+        assert_eq!(panel.tabs_after.len(), 1);
+        assert_eq!(panel.tabs_after[0].folder, r"C:\two");
     }
 
     /// The transfer pane had a layout of its own in the file. A person who

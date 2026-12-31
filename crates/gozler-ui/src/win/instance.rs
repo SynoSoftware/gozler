@@ -5,11 +5,11 @@
 use super::Hwnd;
 use crate::core::startup::{REQUEST_TAG, Request};
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, LPARAM,
-    WPARAM,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, LPARAM, WPARAM,
 };
 use windows::Win32::Security::{
     GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS,
@@ -32,13 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 /// The mutex that the first process holds until it exits.
-pub(crate) struct FirstInstance(HANDLE);
-
-impl Drop for FirstInstance {
-    fn drop(&mut self) {
-        // SAFETY: the handle is this value's own.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
+pub(crate) struct FirstInstance {
+    _mutex: OwnedHandle,
 }
 
 /// The mutex `name` if this process is the first to create it; `None` when
@@ -46,17 +41,15 @@ impl Drop for FirstInstance {
 /// Windows refuses to open for a process without those rights.
 pub(crate) fn claim(name: &str) -> windows::core::Result<Option<FirstInstance>> {
     // SAFETY: a named mutex with default security, not owned at creation.
-    let handle = match unsafe { CreateMutexW(None, false, &HSTRING::from(name)) } {
+    let mutex = match unsafe { CreateMutexW(None, false, &HSTRING::from(name)) } {
         Err(error) if error.code() == ERROR_ACCESS_DENIED.to_hresult() => return Ok(None),
         created => created?,
     };
     // SAFETY: no parameters; it reads the result of the call above.
-    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        // SAFETY: the handle is this function's own.
-        let _ = unsafe { CloseHandle(handle) };
-        return Ok(None);
-    }
-    Ok(Some(FirstInstance(handle)))
+    let exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    // SAFETY: CreateMutexW opened the handle, which nothing else owns.
+    let mutex = unsafe { OwnedHandle::from_raw_handle(mutex.0) };
+    Ok((!exists).then_some(FirstInstance { _mutex: mutex }))
 }
 
 /// The message ID that `name` stands for in every process of the session.
@@ -82,29 +75,27 @@ pub(crate) struct Program {
 
 /// The process of the first window, held open so this start can wait for it
 /// to end after it agreed to exit.
-pub(crate) struct Process(HANDLE);
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        // SAFETY: the handle is this value's own.
-        let _ = unsafe { CloseHandle(self.0) };
-    }
-}
+pub(crate) struct Process(OwnedHandle);
 
 impl Process {
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
     /// `window`'s process; `None` when Windows refuses it, as for a process
     /// this one may not query.
     pub(crate) fn of(window: Hwnd) -> Option<Process> {
         // SAFETY: plain values; the rights read only the name and the times,
-        // and wait for the end.
-        let handle = unsafe {
+        // and wait for the end. The new handle has no other owner.
+        unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                 false,
                 process_id(window),
             )
-        };
-        handle.ok().map(Process)
+            .ok()
+            .map(|process| Process(OwnedHandle::from_raw_handle(process.0)))
+        }
     }
 
     /// The process's program; `None` when Windows does not say.
@@ -115,7 +106,7 @@ impl Process {
         // name's length.
         unsafe {
             QueryFullProcessImageNameW(
-                self.0,
+                self.handle(),
                 PROCESS_NAME_WIN32,
                 PWSTR(name.as_mut_ptr()),
                 &mut length,
@@ -124,8 +115,16 @@ impl Process {
         .ok()?;
         let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
         // SAFETY: the four times are locals the call fills in.
-        unsafe { GetProcessTimes(self.0, &mut created, &mut exited, &mut kernel, &mut user) }
-            .ok()?;
+        unsafe {
+            GetProcessTimes(
+                self.handle(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .ok()?;
         Some(Program {
             path: PathBuf::from(std::ffi::OsString::from_wide(&name[..length as usize])),
             started: system_time(created)?,
@@ -135,7 +134,7 @@ impl Process {
     /// Waits, without a limit, until the process has ended.
     pub(crate) fn wait_for_end(&self) {
         // SAFETY: the handle is this value's own and has the right to wait.
-        let _ = unsafe { WaitForSingleObject(self.0, INFINITE) };
+        let _ = unsafe { WaitForSingleObject(self.handle(), INFINITE) };
     }
 
     /// Whether the process runs as administrator; `false` when Windows
@@ -143,17 +142,9 @@ impl Process {
     pub(crate) fn is_elevated(&self) -> bool {
         // SAFETY: the handle is this value's own, and Windows answers
         // `TokenElevation` with a `TOKEN_ELEVATION`.
-        unsafe { token_information::<TOKEN_ELEVATION>(self.0, TokenElevation) }
+        unsafe { token_information::<TOKEN_ELEVATION>(self.handle(), TokenElevation) }
             .is_some_and(|elevation| elevation.TokenIsElevated != 0)
     }
-}
-
-/// Whether this process runs as administrator.
-pub(crate) fn is_elevated() -> bool {
-    // SAFETY: the pseudo-handle of this process needs no closing, and
-    // Windows answers `TokenElevation` with a `TOKEN_ELEVATION`.
-    unsafe { token_information::<TOKEN_ELEVATION>(GetCurrentProcess(), TokenElevation) }
-        .is_some_and(|elevation| elevation.TokenIsElevated != 0)
 }
 
 /// Whether Windows can start this program again as administrator for the
@@ -189,26 +180,41 @@ unsafe fn token_information<T: Default>(
     process: HANDLE,
     class: TOKEN_INFORMATION_CLASS,
 ) -> Option<T> {
-    let mut token = HANDLE::default();
-    // SAFETY: the caller gives an open process; `token` is a local the call
-    // fills in.
-    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) }.ok()?;
+    // SAFETY: the caller gives an open process, and the call fills `token`
+    // with a new handle, which nothing else owns.
+    let token = unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        OwnedHandle::from_raw_handle(token.0)
+    };
     let mut answer = T::default();
     let mut length = 0;
     // SAFETY: `answer` holds the `T` that the caller says `class` answers
     // with, and the call writes at most its size.
-    let read = unsafe {
+    unsafe {
         GetTokenInformation(
-            token,
+            HANDLE(token.as_raw_handle()),
             class,
             Some((&raw mut answer).cast()),
             size_of::<T>() as u32,
             &mut length,
         )
-    };
-    // SAFETY: the token is this function's own.
-    let _ = unsafe { CloseHandle(token) };
-    read.ok().map(|()| answer)
+    }
+    .ok()
+    .map(|()| answer)
+}
+
+/// The taskbar's interface, for this thread; `None` while Windows has no
+/// taskbar, such as before Explorer runs.
+pub(super) fn taskbar() -> Option<ITaskbarList3> {
+    // SAFETY: COM is initialized on this thread at start; the instance is
+    // released when it drops, and HrInit comes before any other call.
+    unsafe {
+        let taskbar: ITaskbarList3 =
+            CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
+        taskbar.HrInit().ok()?;
+        Some(taskbar)
+    }
 }
 
 /// Puts the administrator shield on `window`'s taskbar button, because a
@@ -216,21 +222,17 @@ unsafe fn token_information<T: Default>(
 /// screen reader says for it. Explorer drops it when it makes the button
 /// again, which `TaskbarButtonCreated` tells.
 pub(crate) fn mark_taskbar_button(window: Hwnd, description: &str) {
-    // SAFETY: COM is initialized on this thread at start; the instance is
-    // released when it drops.
-    let taskbar: windows::core::Result<ITaskbarList3> =
-        unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) };
-    // SAFETY: Windows' own shield icon, loaded at the small icon size.
-    let shield = unsafe { LoadIconMetric(None, IDI_SHIELD, LIM_SMALL) };
-    let (Ok(taskbar), Ok(shield)) = (taskbar, shield) else {
+    let Some(taskbar) = taskbar() else {
         return;
     };
-    // SAFETY: HrInit comes before any other call; the taskbar keeps its own
-    // copy of the icon, so this one is destroyed after the call.
+    // SAFETY: Windows' own shield icon, loaded at the small icon size. The
+    // taskbar keeps its own copy of it, so this one is destroyed after the
+    // call.
     unsafe {
-        if taskbar.HrInit().is_ok() {
-            let _ = taskbar.SetOverlayIcon(window.0, shield, &HSTRING::from(description));
-        }
+        let Ok(shield) = LoadIconMetric(None, IDI_SHIELD, LIM_SMALL) else {
+            return;
+        };
+        let _ = taskbar.SetOverlayIcon(window.0, shield, &HSTRING::from(description));
         let _ = DestroyIcon(shield);
     }
 }

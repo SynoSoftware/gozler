@@ -8,11 +8,12 @@ use super::work::indexed::{Session, Subfolders};
 use crate::core::captions::DialogItem;
 use crate::core::ids::ControlId;
 use crate::core::include::{IncludeDrive, SummaryRow};
+use crate::core::panel::same_folder;
 use crate::core::text::Strings;
 use crate::core::work::{self, INLINE_ITEMS, Retirement, Waiting};
-use crate::win::Hwnd;
 use crate::win::controls::{FolderTree, ReportList, TreeItem};
 use crate::win::dialog::{self, DialogMessage, DialogProc, Opened, TreeChange};
+use crate::win::{self, Hwnd};
 use gozler_core::include::IndexSettings;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
@@ -82,6 +83,9 @@ pub(super) struct IndexedFolders<'a> {
     /// folders on the way are in it: the deepest folder reached, and the
     /// names of the folders below it.
     revealing: RefCell<Option<(TreeItem, VecDeque<String>)>>,
+    /// Why Windows did not list the folder opened last, which the hint's
+    /// place shows until another folder is opened.
+    unreadable: RefCell<Option<String>>,
     /// The summary's rows.
     rows: RefCell<Vec<SummaryRow>>,
     /// Whether the dialog is setting check boxes or rows, whose
@@ -106,6 +110,7 @@ impl<'a> IndexedFolders<'a> {
             pending: RefCell::new(HashMap::new()),
             jobs: RefCell::new(Vec::new()),
             revealing: RefCell::new(None),
+            unreadable: RefCell::new(None),
             rows: RefCell::new(Vec::new()),
             filling: Cell::new(false),
         }
@@ -207,6 +212,7 @@ impl<'a> IndexedFolders<'a> {
         let Some((node, drive, folder)) = self.start_listing(tree, item) else {
             return;
         };
+        self.unreadable.take();
         self.pending.borrow_mut().insert(node, item);
         self.main
             .indexed()
@@ -256,7 +262,14 @@ impl<'a> IndexedFolders<'a> {
                     && listed.folder == format!("{}{}", drive.prefix, node.path)
             });
             if let Some(item) = item.filter(|_| current) {
-                if let Some(adding) = self.listed(tree, item, listed.folders) {
+                let folders = listed.folders.unwrap_or_else(|error| {
+                    self.unreadable.replace(Some(self.strings.format(
+                        "indexed_folders.unreadable",
+                        &[&listed.folder, &win::error_text(&error)],
+                    )));
+                    Vec::new()
+                });
+                if let Some(adding) = self.listed(tree, item, folders) {
                     self.jobs.borrow_mut().push(Job::Add(adding));
                 }
             } else {
@@ -279,6 +292,8 @@ impl<'a> IndexedFolders<'a> {
         self.show_waiting(dialog);
     }
 
+    /// Shows the slow wait, else why a folder could not be read, else the
+    /// hint.
     fn show_waiting(&self, dialog: Hwnd) {
         let waiting = self
             .session
@@ -286,7 +301,8 @@ impl<'a> IndexedFolders<'a> {
             .and_then(|session| self.main.indexed().waiting(session, Instant::now()));
         let text = match waiting {
             Some((Waiting::Slow, path)) => work::waiting(self.strings, Some(&path)),
-            _ => self.strings.text("indexed_folders.hint").to_owned(),
+            _ => (self.unreadable.borrow().clone())
+                .unwrap_or_else(|| self.strings.text("indexed_folders.hint").to_owned()),
         };
         if let Some(hint) = dialog::item(dialog, ControlId::FoldersHint.id())
             && hint.text() != text
@@ -428,7 +444,7 @@ impl<'a> IndexedFolders<'a> {
             let child = tree.children(Some(item)).into_iter().find(|&child| {
                 self.node(tree, child).is_some_and(|(_, path)| {
                     let child_name = path.rsplit('\\').next().unwrap_or(&path);
-                    child_name.eq_ignore_ascii_case(name)
+                    same_folder(child_name, name)
                 })
             });
             match child {

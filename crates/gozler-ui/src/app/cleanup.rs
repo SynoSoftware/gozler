@@ -33,7 +33,7 @@ pub(super) fn run(cleanup: Cleanup) -> ! {
 }
 
 fn remove(worker: &win::work::OffThread) -> io::Result<()> {
-    if win::instance::is_elevated() {
+    if gozler_winfs::is_elevated() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Cleanup requires the desktop user",

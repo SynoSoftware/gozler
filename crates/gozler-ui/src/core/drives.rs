@@ -512,11 +512,8 @@ impl Card {
         numbers: &dyn Numbers,
         at_once: Option<AtOnce>,
     ) -> String {
-        let mut title = self.full_title(strings);
-        if let Some(model) = &self.model {
-            title.push_str(strings.text("file_operations.separator"));
-            title.push_str(model);
-        }
+        let title = [Some(self.full_title(strings)), self.model.clone()];
+        let title = strings.join_parts(title.into_iter().flatten());
         let mut lines = vec![title, self.status(strings), String::new()];
         let mut say = |label: &str, value: String| {
             if !value.is_empty() {

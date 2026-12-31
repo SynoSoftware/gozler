@@ -374,8 +374,8 @@ pub(crate) fn severity_color(severity: Severity) -> COLORREF {
     tone_color(severity.into())
 }
 
-fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
-    COLORREF(red | green << 8 | blue << 16)
+pub(super) const fn rgb(red: u8, green: u8, blue: u8) -> COLORREF {
+    COLORREF(red as u32 | (green as u32) << 8 | (blue as u32) << 16)
 }
 
 /// The colour of a drive card's arrow, and of the percentage that limits the

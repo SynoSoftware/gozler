@@ -22,8 +22,8 @@ use windows::Win32::UI::Controls::{
     BCN_DROPDOWN, CDDS_ITEMPOSTPAINT, CDDS_ITEMPREPAINT, CDDS_PREPAINT, CDDS_SUBITEM, CDIS_FOCUS,
     CDIS_SELECTED, CDIS_SHOWKEYBOARDCUES, CDRF_DODEFAULT, CDRF_NEWFONT, CDRF_NOTIFYITEMDRAW,
     CDRF_NOTIFYPOSTPAINT, CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, HDI_WIDTH,
-    HDN_DIVIDERDBLCLICKW, HDN_ENDDRAG, HDN_ITEMCHANGEDW, LVIF_IMAGE, LVIF_INDENT, LVIF_STATE,
-    LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED,
+    HDN_DIVIDERDBLCLICKW, HDN_ENDDRAG, HDN_ITEMCHANGEDW, I_IMAGENONE, LVIF_IMAGE, LVIF_INDENT,
+    LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED,
     LVIS_OVERLAYMASK, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW,
     LVM_GETSUBITEMRECT, LVM_GETTEXTBKCOLOR, LVM_GETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINRDRAG,
     LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_GETINFOTIPW, LVN_ITEMACTIVATE,
@@ -33,6 +33,7 @@ use windows::Win32::UI::Controls::{
     NMLVODSTATECHANGE, NMMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, SendMessageW};
+use windows::core::PWSTR;
 
 /// A `WM_COMMAND`.
 #[derive(Clone, Copy, Debug)]
@@ -376,21 +377,36 @@ impl<'a> InfoTip<'a> {
     /// Answers with `text`, cut to the room the list gives, and returns
     /// the notification's answer.
     pub(crate) fn set(self, text: &str) -> LRESULT {
-        let Ok(room) = usize::try_from(self.0.cchTextMax) else {
-            return LRESULT(0);
-        };
-        if room == 0 {
-            return LRESULT(0);
-        }
-        let units: Vec<u16> = text.encode_utf16().collect();
-        let kept = units.len().min(room - 1);
         // SAFETY: the list gives pszText with room for cchTextMax
         // characters, valid while it waits for the answer.
-        let buffer = unsafe { std::slice::from_raw_parts_mut(self.0.pszText.0, room) };
-        buffer[..kept].copy_from_slice(&units[..kept]);
-        buffer[kept] = 0;
+        unsafe { copy_text(self.0.pszText, self.0.cchTextMax, text) };
         LRESULT(0)
     }
+}
+
+/// Copies `text` into a control's `buffer` of `room` UTF-16 units, cut to it
+/// and with its zero at the end. It runs for each cell that a list draws, so
+/// it allocates nothing.
+///
+/// # Safety
+/// `buffer` is null, or has room for `room` units that nothing else reads or
+/// writes during the call.
+#[inline]
+pub(super) unsafe fn copy_text(buffer: PWSTR, room: i32, text: &str) {
+    let Ok(room) = usize::try_from(room) else {
+        return;
+    };
+    if room == 0 || buffer.is_null() {
+        return;
+    }
+    // SAFETY: the caller gives a buffer of `room` units.
+    let buffer = unsafe { std::slice::from_raw_parts_mut(buffer.0, room) };
+    let mut written = 0;
+    for (slot, unit) in buffer[..room - 1].iter_mut().zip(text.encode_utf16()) {
+        *slot = unit;
+        written += 1;
+    }
+    buffer[written] = 0;
 }
 
 /// `LVN_GETDISPINFOW`: the list asks for a cell.
@@ -416,28 +432,14 @@ impl DispInfo<'_> {
 
     /// Copies `text` into the list's buffer, cut to the buffer's length.
     pub(crate) fn set_text(&mut self, text: &str) {
-        let item = &mut self.0.item;
-        let Ok(capacity) = usize::try_from(item.cchTextMax) else {
-            return;
-        };
-        if capacity == 0 || item.pszText.is_null() {
-            return;
-        }
         // SAFETY: the list gives a buffer of `cchTextMax` UTF-16 units for
         // the length of the message.
-        let buffer = unsafe { std::slice::from_raw_parts_mut(item.pszText.0, capacity) };
-        let mut written = 0;
-        for (slot, unit) in buffer[..capacity - 1].iter_mut().zip(text.encode_utf16()) {
-            *slot = unit;
-            written += 1;
-        }
-        buffer[written] = 0;
+        unsafe { copy_text(self.0.item.pszText, self.0.item.cchTextMax, text) };
     }
 
     /// The row's icon, an index in the list's image list, or none.
     pub(crate) fn set_image(&mut self, image: Option<i32>) {
-        // I_IMAGENONE
-        self.0.item.iImage = image.unwrap_or(-2);
+        self.0.item.iImage = image.unwrap_or(I_IMAGENONE);
     }
 
     /// Indents the row by `level` widths of its icon, when the list asks.
@@ -506,8 +508,9 @@ impl DispInfo<'_> {
     }
 }
 
-/// `clrText` when the list gives the row no colour of its own.
-const CLR_DEFAULT: COLORREF = COLORREF(0xFF00_0000);
+/// Windows' own colour: `clrText` when the list gives the row no colour of its
+/// own, and what a control that takes a colour by message goes back to.
+pub(super) const CLR_DEFAULT: COLORREF = COLORREF(0xFF00_0000);
 
 /// `clrTextBk` that has the list draw text without filling behind it.
 const CLR_NONE: COLORREF = COLORREF(0xFFFF_FFFF);
