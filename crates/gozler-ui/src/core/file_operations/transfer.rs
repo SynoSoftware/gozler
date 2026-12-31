@@ -722,6 +722,7 @@ mod tests {
                 yielded: false,
                 waiting_for: None,
                 current: None,
+                calls: 0,
             }),
             restored: false,
             asks: false,

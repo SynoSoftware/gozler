@@ -136,6 +136,7 @@ fn all_pages(
         if read_full(source, offset, &mut expected[..read])? < read {
             return Ok(false);
         }
+        copying.progress.add_calls(2);
         let mut pages = expected[..read]
             .chunks(PAGE)
             .zip(found[..read].chunks(PAGE));

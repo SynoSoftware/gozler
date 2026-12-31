@@ -184,7 +184,7 @@ impl Operations {
                 if !running.is_active() {
                     meter.clear();
                 } else {
-                    meter.record(now, running.items, running.bytes);
+                    meter.record(now, running);
                 }
             }
         }
@@ -499,8 +499,8 @@ impl Operations {
                 return Some(caption);
             }
             let retried = file_operations::retries::caption(words, snapshot, operation.id());
-            if let Some(says) = retried {
-                caption.activity = says;
+            if let Some([activity, brief]) = retried {
+                (caption.activity, caption.brief) = (activity, brief);
             }
             let others = (file_operations::retries::split(&listed).iter())
                 .filter(|one| {
@@ -618,6 +618,7 @@ mod tests {
             yielded: false,
             waiting_for: None,
             current: None,
+            calls: 0,
         })
     }
 
@@ -984,6 +985,7 @@ mod tests {
             yielded: false,
             waiting_for: None,
             current: None,
+            calls: 0,
         })
     }
 

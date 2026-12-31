@@ -502,6 +502,7 @@ impl Walk<'_> {
     fn deleted(&self, size: u64) {
         // Items first: a report that stops the walk reads them.
         self.progress.add_items(1);
+        self.progress.add_calls(1);
         self.progress.add_bytes(size);
     }
 

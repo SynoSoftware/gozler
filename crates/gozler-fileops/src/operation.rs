@@ -425,6 +425,9 @@ pub struct Running {
     pub items: u64,
     /// Bytes copied so far.
     pub bytes: u64,
+    /// The blocks that it read and those that it wrote so far, and one for
+    /// each entry that it deleted. A block clone and a rename move no block.
+    pub calls: u64,
     /// The bytes of files counted in `items` but not copied: files that
     /// Continue finds done, and skipped and failed files. They count toward
     /// the total and not toward the speed, because a walk passes many at
@@ -926,6 +929,8 @@ pub enum Lookup {
 pub(crate) struct Progress {
     items: AtomicU64,
     bytes: AtomicU64,
+    /// [`Running::calls`].
+    calls: AtomicU64,
     passed: AtomicU64,
     /// Counted in `items`, although an earlier run of the operation counted
     /// them already.
@@ -1284,6 +1289,10 @@ impl Progress {
         }
     }
 
+    pub(crate) fn add_calls(&self, count: u64) {
+        self.calls.fetch_add(count, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     fn reported(&self) {
         if let Some(hook) = self.at_first_report.lock().expect("no hook panics").take() {
@@ -1344,6 +1353,10 @@ impl Progress {
 
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn calls(&self) -> u64 {
+        self.calls.load(Ordering::Relaxed)
     }
 
     pub(crate) fn passed(&self) -> u64 {

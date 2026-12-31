@@ -3942,6 +3942,7 @@ fn snapshot(
                     phase: run.phase,
                     items: progress.items(),
                     bytes: progress.bytes(),
+                    calls: progress.calls(),
                     passed: progress.passed(),
                     failures: progress.failures(),
                     total: operation.total,
@@ -3960,6 +3961,7 @@ fn snapshot(
                 phase: away.phase,
                 items: away.progress.items(),
                 bytes: away.progress.bytes(),
+                calls: away.progress.calls(),
                 passed: away.progress.passed(),
                 failures: away.progress.failures(),
                 total: operation.total,
@@ -4290,16 +4292,18 @@ fn delete_emptied(retry: &Rerun, reached: &[PathBuf], execution: &Execution<'_>)
         return Vec::new();
     }
     let _active = execution.pause.enter(execution.cancel);
+    let progress = Progress::default();
     let deleting = Deleting {
         workers: 1,
         cancel: execution.closing,
         closing: execution.closing,
         // Held as one step of the move, whose items do not count folders.
         pause: &Pause::default(),
-        progress: &Progress::default(),
+        progress: &progress,
         io: execution.io,
     };
     let (failed, _) = walk::delete_again(&[], branches, &deleting);
+    execution.progress.add_calls(progress.calls());
     (failed.into_iter())
         .map(|failed| Listed {
             to: retry.place_of(&failed.path),

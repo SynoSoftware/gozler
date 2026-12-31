@@ -28,13 +28,13 @@ pub(super) const SETTABLE: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x100 | 0x2000;
 /// Both are the ring's handles, which it reopens buffered and synchronous for
 /// this, as AngelCOPY reopens its destination to set the end of file. A file
 /// that has its size already is not cut again, because a NAS then waited
-/// 60 ms and more for its disks.
+/// 60 ms and more for its disks. Returns [`copy_streams`]' count.
 pub(super) fn finish_streams(
     source: &Entry,
     destination: &Entry,
     size: Option<u64>,
     basic: BasicInfo,
-) -> Result<(), u32> {
+) -> Result<u64, u32> {
     let code = |error: gozler_winfs::WinError| error.code;
     let from = source.reopen_for_streams(false).map_err(code)?;
     let to = destination.reopen_for_streams(true).map_err(code)?;
@@ -43,7 +43,7 @@ pub(super) fn finish_streams(
     if let Some(size) = size {
         to.set_end_of_file(size).map_err(code)?;
     }
-    copy_streams(&from, &to)?;
+    let calls = copy_streams(&from, &to)?;
     // The copy keeps the creation time of its own that `CopyFile2` leaves too.
     // Windows leaves alone what is zero. It is also marked for archiving, as by
     // `CopyFile2`, so a backup that goes by the mark takes it.
@@ -53,7 +53,8 @@ pub(super) fn finish_streams(
         last_access: 0,
         ..basic
     };
-    set_basic(&to, basic)
+    set_basic(&to, basic)?;
+    Ok(calls)
 }
 
 /// Gives `to` the attributes of `basic` that can be set, and its times.
@@ -136,8 +137,11 @@ fn next_copied(
     Ok(None)
 }
 
-fn copy_streams(from: &Entry, to: &Entry) -> Result<(), u32> {
+/// Copies the streams that the ring's own copy lacks. Returns how many blocks
+/// of their data it read and wrote.
+fn copy_streams(from: &Entry, to: &Entry) -> Result<u64, u32> {
     let code = |error: gozler_winfs::WinError| error.code;
+    let mut calls = 0;
     let mut reader = BackupReader::new(from);
     let mut writer = BackupWriter::new(to);
     let mut header = [0u8; BACKUP_HEADER_LEN];
@@ -157,10 +161,11 @@ fn copy_streams(from: &Entry, to: &Entry) -> Result<(), u32> {
                 return Err(ERROR_INVALID_DATA);
             }
             writer.write(&buffer[..read]).map_err(code)?;
+            calls += 2;
             left -= read as u64;
         }
     }
-    Ok(())
+    Ok(calls)
 }
 
 fn is_copied(stream: BackupStream) -> bool {

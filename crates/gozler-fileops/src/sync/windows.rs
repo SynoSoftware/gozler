@@ -460,7 +460,8 @@ impl Review {
                                         code,
                                         context: "Mirror revalidation",
                                     })
-                            }),
+                            })
+                            .inspect(|()| progress.add_calls(1)),
                         };
                         // An extra whose check a cancel ended stays, and did
                         // not fail.

@@ -6516,6 +6516,7 @@ pub(crate) mod tests {
                     yielded: false,
                     waiting_for: None,
                     current: None,
+                    calls: 0,
                 },
             })
         };

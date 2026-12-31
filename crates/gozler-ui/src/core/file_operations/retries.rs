@@ -266,13 +266,19 @@ pub(super) fn subject(words: &Words, retry: &Retrying) -> String {
     )
 }
 
-/// "Retrying Music", of the retry `id`; `None` for an operation of its own.
-pub(crate) fn caption(words: &Words, operations: &[Operation], id: OperationId) -> Option<String> {
+/// "Retrying Music", and "Retrying" where that has no room, of the retry `id`;
+/// `None` for an operation of its own.
+pub(crate) fn caption(
+    words: &Words,
+    operations: &[Operation],
+    id: OperationId,
+) -> Option<[String; 2]> {
     let retry = (operations.iter().flat_map(|one| &one.retries)).find(|retry| retry.id == id)?;
-    Some(words.strings.format(
+    let activity = words.strings.format(
         "file_operations.running_label",
         &[words.strings.text(doing(retry.how)), &subject(words, retry)],
-    ))
+    );
+    Some([activity, words.text(busy_text(retry.how))])
 }
 
 /// What retries came to.

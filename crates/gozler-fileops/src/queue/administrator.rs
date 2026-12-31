@@ -303,9 +303,14 @@ fn hand_over(
                     return Err(error);
                 }
             }
-            Some(ToWindow::Progress { items, bytes }) => {
+            Some(ToWindow::Progress {
+                items,
+                bytes,
+                calls,
+            }) => {
                 pause.beat();
                 count(progress, items, bytes);
+                progress.add_calls(calls.saturating_sub(progress.calls()));
             }
             Some(ToWindow::Quiet) => {
                 // This gives the drives back until Resume.
@@ -435,6 +440,7 @@ fn answer(
             channel.send(&ToWindow::Progress {
                 items: progress.items().saturating_sub(progress.known()),
                 bytes: progress.bytes(),
+                calls: progress.calls(),
             })?;
         }
     }

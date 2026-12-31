@@ -2232,7 +2232,10 @@ impl Walk<'_> {
         };
         let mut taken_back = false;
         let reason = match retry_to_end(|_| false, delete) {
-            Ok(true) => None,
+            Ok(true) => {
+                self.copying.progress.add_calls(1);
+                None
+            }
             Err(error) if self.is_gone(error) => None,
             Ok(false) => Some(Reason::SourceChanged),
             // The copy stays, and the source too, until the move runs
@@ -2308,7 +2311,10 @@ impl Walk<'_> {
                 } = &folder.opened;
                 let reopen = || entry.reopen(Access::delete(*attributes));
                 match retry_to_end(|_| false, || remove_once(&folder.disposition, reopen)) {
-                    Ok(()) => true,
+                    Ok(()) => {
+                        self.copying.progress.add_calls(1);
+                        true
+                    }
                     Err(error) => {
                         self.fail_folder(folder.walk.left(&folder.path), error, None);
                         false
@@ -2436,6 +2442,7 @@ impl Attempt<'_, '_> {
                 match short::copy(&file.from, to, file.size, unbuffered) {
                     Ok(Short::Whole) => {
                         copying.pause.beat();
+                        copying.progress.add_calls(2);
                         begun.set(true);
                         self.report(file.size);
                         current.set_done(file.size);
@@ -2460,6 +2467,8 @@ impl Attempt<'_, '_> {
             loop {
                 let mut on_chunk = |copied: u64| {
                     copying.pause.beat();
+                    // One block, read and written.
+                    copying.progress.add_calls(2);
                     begun.set(true);
                     self.removed |= options.overwrite;
                     // The total also counts the alternate data streams.

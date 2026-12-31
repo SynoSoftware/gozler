@@ -30,6 +30,7 @@ pub(crate) enum ToWindow {
     Progress {
         items: u64,
         bytes: u64,
+        calls: u64,
     },
     /// After Pause: nothing uses a drive now.
     Quiet,

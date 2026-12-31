@@ -340,6 +340,7 @@ mod tests {
         let caption = |id, running: bool| Caption {
             id: gozler_fileops::OperationId::for_tests(id),
             activity: String::new(),
+            brief: String::new(),
             glyph: None,
             progress: Default::default(),
             gap: None,
@@ -347,7 +348,7 @@ mod tests {
             percent: String::new(),
             left: String::new(),
             byte_rate: String::new(),
-            file_rate: String::new(),
+            iops: String::new(),
             pause: running.then_some(QueueAction::Pause),
             cancel: running.then_some(QueueAction::Cancel),
             report: None,

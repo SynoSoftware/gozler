@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{WM_NCDESTROY, WM_NCHITTEST};
 const WIDEST_PERCENT: &str = "100%";
 
 /// The columns that hold their width: the activity, the percent, the time
-/// left, the byte rate and the file rate.
+/// left, the byte rate and the IOPS.
 const HELD: usize = 5;
 
 struct State {
@@ -66,7 +66,7 @@ pub(crate) struct Transfer {
     percent: Label,
     left: Label,
     byte_rate: Label,
-    file_rate: Label,
+    iops: Label,
 }
 
 impl Transfer {
@@ -100,7 +100,7 @@ impl Transfer {
             percent: Label::create_right_line(parent, ControlId::StatusTransferPercent.id())?,
             left: Label::create_right_line(parent, ControlId::StatusTransferLeft.id())?,
             byte_rate: Label::create_right_line(parent, ControlId::StatusTransferByteRate.id())?,
-            file_rate: Label::create_right_line(parent, ControlId::StatusTransferFileRate.id())?,
+            iops: Label::create_right_line(parent, ControlId::StatusTransferIops.id())?,
         };
         transfer.hide();
         Ok(transfer)
@@ -112,7 +112,7 @@ impl Transfer {
             self.percent.hwnd(),
             self.left.hwnd(),
             self.byte_rate.hwnd(),
-            self.file_rate.hwnd(),
+            self.iops.hwnd(),
         ]
     }
 
@@ -125,7 +125,7 @@ impl Transfer {
             self.percent.hwnd(),
             self.left.hwnd(),
             self.byte_rate.hwnd(),
-            self.file_rate.hwnd(),
+            self.iops.hwnd(),
         ]
     }
 
@@ -190,6 +190,7 @@ impl Transfer {
                 Px(0)
             },
             activity: hold(0, LinkLabel::width(&caption.activity, &meter)),
+            brief: LinkLabel::width(&caption.brief, &meter),
             percent: hold(
                 1,
                 if caption.percent.is_empty() {
@@ -202,7 +203,7 @@ impl Transfer {
             ),
             left: hold(2, meter.plain_width(&caption.left)),
             byte_rate: hold(3, meter.plain_width(&caption.byte_rate)),
-            file_rate: hold(4, meter.plain_width(&caption.file_rate)),
+            iops: hold(4, meter.plain_width(&caption.iops)),
             bar: caption.progress != JobProgress::None,
             line: meter.height(),
         };
@@ -245,14 +246,18 @@ impl Transfer {
         });
         if let Ok(font) = Font::of(self.activity.hwnd()) {
             let meter = TextMeter::new(&font);
-            let activity = LinkLabel::fit(&caption.activity, layout.activity.width, &meter);
-            self.activity.set_text(&activity);
+            let room = layout.activity.width;
+            let text = match LinkLabel::width(&caption.activity, &meter) <= room {
+                true => &caption.activity,
+                false => &caption.brief,
+            };
+            self.activity.set_text(&LinkLabel::fit(text, room, &meter));
         }
         for (control, text) in [
             (self.percent.hwnd(), caption.percent.as_str()),
             (self.left.hwnd(), caption.left.as_str()),
             (self.byte_rate.hwnd(), caption.byte_rate.as_str()),
-            (self.file_rate.hwnd(), caption.file_rate.as_str()),
+            (self.iops.hwnd(), caption.iops.as_str()),
         ] {
             control.set_text(text);
         }
@@ -266,7 +271,7 @@ impl Transfer {
             (self.percent.hwnd(), layout.percent),
             (self.left.hwnd(), layout.left),
             (self.byte_rate.hwnd(), layout.byte_rate),
-            (self.file_rate.hwnd(), layout.file_rate),
+            (self.iops.hwnd(), layout.iops),
         ];
         children.extend(
             optional
@@ -282,9 +287,7 @@ impl Transfer {
         self.byte_rate
             .hwnd()
             .set_visible(layout.byte_rate.is_some());
-        self.file_rate
-            .hwnd()
-            .set_visible(layout.file_rate.is_some());
+        self.iops.hwnd().set_visible(layout.iops.is_some());
         if previous_progress != Some(caption.progress) || previous_paused != caption.paused {
             match caption.progress {
                 JobProgress::None => self.progress.set_moving(false),

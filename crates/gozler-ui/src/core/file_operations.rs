@@ -100,19 +100,27 @@ struct Sample {
     at: Instant,
     items: u64,
     bytes: u64,
+    calls: u64,
 }
 
-/// Items and bytes per second.
+/// What an operation does in a second.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Speed {
+    /// Only the time left of work without bytes needs it.
     pub(crate) items: f64,
     pub(crate) bytes: f64,
+    pub(crate) iops: f64,
 }
 
 impl Meter {
-    /// Adds the counts polled `at`.
-    pub(crate) fn record(&mut self, at: Instant, items: u64, bytes: u64) {
-        self.samples.push_back(Sample { at, items, bytes });
+    /// Adds the counts of `running`, polled `at`.
+    pub(crate) fn record(&mut self, at: Instant, running: &Running) {
+        self.samples.push_back(Sample {
+            at,
+            items: running.items,
+            bytes: running.bytes,
+            calls: running.calls,
+        });
         while let Some(first) = self.samples.front()
             && at.duration_since(first.at) > SPEED_SPAN
         {
@@ -134,12 +142,20 @@ impl Meter {
         if span < SPEED_START {
             return None;
         }
-        let seconds = span.as_secs_f64();
+        let rate =
+            |of: fn(&Sample) -> u64| of(last).saturating_sub(of(first)) as f64 / span.as_secs_f64();
         Some(Speed {
-            items: last.items.saturating_sub(first.items) as f64 / seconds,
-            bytes: last.bytes.saturating_sub(first.bytes) as f64 / seconds,
+            items: rate(|sample| sample.items),
+            bytes: rate(|sample| sample.bytes),
+            iops: rate(|sample| sample.calls),
         })
     }
+}
+
+/// "177 IOPS".
+pub(crate) fn iops_text(strings: &Strings, numbers: &dyn Numbers, iops: f64) -> String {
+    let number = numbers.integer(iops.round() as u64);
+    strings.format("file_operations.iops", &[&number])
 }
 
 /// A speed in bytes, as "5.10 MB/s".
@@ -911,6 +927,7 @@ pub(crate) fn transfer_caption(
     Some(Caption {
         id: operation.id(),
         activity,
+        brief: strings.text(state).to_owned(),
         glyph: Some(glyph_of(request)),
         progress,
         gap,
@@ -920,7 +937,7 @@ pub(crate) fn transfer_caption(
             strings.format("operations_page.time", &[&page::time_text(words, time)])
         }),
         byte_rate: rate.map_or_else(String::new, |s| bytes_per_second(strings, numbers, s.bytes)),
-        file_rate: rate.map_or_else(String::new, |s| items_per_second(strings, numbers, s)),
+        iops: rate.map_or_else(String::new, |s| iops_text(strings, numbers, s.iops)),
         pause: paused.map(|paused| {
             if paused {
                 QueueAction::Resume
@@ -948,6 +965,7 @@ pub(crate) fn kept_caption(
     super::status_transfer::Caption {
         id: report.id,
         activity,
+        brief: says,
         glyph: Some(glyph_of(&report.request)),
         progress: super::captions::JobProgress::None,
         gap: None,
@@ -955,7 +973,7 @@ pub(crate) fn kept_caption(
         percent: String::new(),
         left: String::new(),
         byte_rate: String::new(),
-        file_rate: String::new(),
+        iops: String::new(),
         pause: None,
         cancel: None,
         report: Some(QueueAction::Report),
@@ -1287,7 +1305,7 @@ fn running_line(
     let paused = held(running).map(|key| strings.text(key).to_owned());
     let rate = speed
         .filter(|_| running.is_active() && matches!(request, Request::Delete { .. }))
-        .map(|speed| items_per_second(strings, numbers, speed));
+        .map(|speed| iops_text(strings, numbers, speed.iops));
     let text = strings.join_parts(
         [
             if running.is_active() {
@@ -1334,6 +1352,7 @@ pub(crate) fn status_widest(strings: &Strings, numbers: &dyn Numbers, total: u64
                 yielded: false,
                 waiting_for: None,
                 current: None,
+                calls: 0,
             };
             running_line(strings, numbers, request, &running, None).0
         })
@@ -1798,21 +1817,38 @@ mod tests {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut meter = Meter::default();
-        meter.record(at(0), 0, 0);
-        meter.record(at(500), 50, 5_000);
-        assert_eq!(meter.speed(), None);
-        meter.record(at(1_000), 100, 10_000);
+        let mut record = |ms, items, bytes, calls| {
+            let running = Running {
+                phase: gozler_fileops::RunningPhase::Executing,
+                items,
+                bytes,
+                passed: 0,
+                failures: Default::default(),
+                total: None,
+                renames: false,
+                paused: false,
+                yielded: false,
+                waiting_for: None,
+                current: None,
+                calls,
+            };
+            meter.record(at(ms), &running);
+            meter.speed()
+        };
+        record(0, 0, 0, 0);
+        assert_eq!(record(500, 50, 5_000, 150), None);
         assert_eq!(
-            meter.speed(),
+            record(1_000, 100, 10_000, 300),
             Some(Speed {
                 items: 100.0,
-                bytes: 10_000.0
+                bytes: 10_000.0,
+                iops: 300.0,
             })
         );
         // Ten seconds on, the first samples no longer count: 200 items in
         // the last 5 seconds.
         for second in 2..=10 {
-            meter.record(at(second * 1_000), 100 + (second - 1) * 40, 0);
+            record(second * 1_000, 100 + (second - 1) * 40, 0, 0);
         }
         assert_eq!(meter.speed().map(|speed| speed.items), Some(40.0));
     }
@@ -1836,6 +1872,7 @@ mod tests {
             yielded: false,
             waiting_for: None,
             current: None,
+            calls: 0,
         };
         let done = |running: Running| done_of(&running).map(|(of, _)| (of.items, of.bytes));
         assert_eq!(done(running(10, 10, 80)), Some((10, 90)));

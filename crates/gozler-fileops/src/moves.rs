@@ -409,6 +409,7 @@ impl Run<'_> {
         match remove(self.moving.cancel, &self.disposition, reopen) {
             Ok(()) => {
                 self.moving.progress.add_items(1);
+                self.moving.progress.add_calls(1);
                 true
             }
             Err(error) => {

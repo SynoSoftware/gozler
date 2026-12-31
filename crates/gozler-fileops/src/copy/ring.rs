@@ -550,6 +550,8 @@ impl Ring {
             // the queue that the drive does not answer.
             if let Some(kept) = kept {
                 progress.add_bytes(kept - *written);
+                // One block of each file.
+                progress.add_calls(2);
                 *written = kept;
                 current.set_done(kept);
                 pause.wait(walk.copying.cancel);
@@ -793,12 +795,14 @@ impl Ring {
     /// attributes and times, then [`Walk::finish`].
     fn close(&self, walk: &Walk, job: Job) {
         let cut = job.in_sectors.then_some(job.size);
-        let finished = finish_streams(&job.source, &job.destination, cut, job.basic);
-        if let Err(error) = finished {
-            if let Some(handed) = self.give_up(walk, job, error) {
-                self.windows(walk, handed, error);
+        match finish_streams(&job.source, &job.destination, cut, job.basic) {
+            Ok(calls) => walk.copying.progress.add_calls(calls),
+            Err(error) => {
+                if let Some(handed) = self.give_up(walk, job, error) {
+                    self.windows(walk, handed, error);
+                }
+                return;
             }
-            return;
         }
         // The empty parts of a sparse file, which the loop did not write.
         let empty = job.size.saturating_sub(job.written);
@@ -1215,6 +1219,7 @@ impl Loop<'_, '_> {
             } else {
                 match self.io.read_sync(&source, offset, at, room) {
                     Ok(read) => {
+                        self.walk.copying.progress.add_calls(1);
                         self.chunks.get(chunk).read = read;
                         self.filled.push_back(chunk);
                     }
@@ -1312,6 +1317,7 @@ impl Loop<'_, '_> {
         match (write, result) {
             (true, Ok(bytes)) => self.written(chunk, bytes),
             (false, Ok(bytes)) => {
+                self.walk.copying.progress.add_calls(1);
                 let id = self.chunks.get(chunk).job;
                 if self.stopped || self.jobs.get(id).failed.is_some() {
                     let job = self.free(chunk);
@@ -1343,6 +1349,7 @@ impl Loop<'_, '_> {
 
     /// A chunk's write ended with `bytes` written.
     fn written(&mut self, chunk: usize, bytes: usize) {
+        self.walk.copying.progress.add_calls(1);
         let entry = self.chunks.get(chunk);
         let (asked, len) = (entry.writing, entry.len as u64);
         if bytes < asked {

@@ -397,6 +397,20 @@ changes. It is not synchronization's Comparison.
 A person's command to copy, move, synchronize, delete, rename or create a
 folder. An operation includes its whole selection; every delete is permanent.
 
+**Item**:
+A file or folder that a file operation handles. An operation counts its
+progress in items.
+_Avoid_: operation, for one file
+
+**Speed**:
+The bytes that a transfer copies in a second. A delete moves no bytes, so it
+has IOPS and no speed.
+
+**IOPS**:
+The reads, writes and deletes done in a second. Those of a file operation are
+its own; those of a drive are of every program on the PC.
+_Avoid_: items per second, operations per second
+
 **Transfer**:
 The work of a copy, move or synchronization between one source volume and
 one destination volume. An operation can contain several transfers.
