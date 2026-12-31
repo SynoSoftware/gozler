@@ -2,7 +2,7 @@
 //! popup. The dialog and its native buttons retain ownership, accessibility,
 //! Tab order and activation; this module supplies their appearance only.
 
-use super::gdi::Font;
+use super::gdi::{Font, coverage, mix};
 use super::{Hwnd, dialog, wide};
 use crate::core::captions::DialogItem;
 use crate::core::ids::{ControlId, IconId};
@@ -826,33 +826,4 @@ impl Drop for Canvas {
             }
         }
     }
-}
-
-fn coverage(bounds: RECT, radius: i32, x: i32, y: i32) -> f64 {
-    if x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom {
-        return 0.0;
-    }
-    let x = f64::from(x) + 0.5;
-    let y = f64::from(y) + 0.5;
-    let dx = 0.0f64
-        .max(f64::from(bounds.left + radius) - x)
-        .max(x - f64::from(bounds.right - radius));
-    let dy = 0.0f64
-        .max(f64::from(bounds.top + radius) - y)
-        .max(y - f64::from(bounds.bottom - radius));
-    if dx > 0.0 && dy > 0.0 {
-        (f64::from(radius) + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
-    } else {
-        1.0
-    }
-}
-
-fn mix(over: COLORREF, under: COLORREF, alpha: u8) -> COLORREF {
-    let mut color = 0;
-    for shift in [0, 8, 16] {
-        let top = (over.0 >> shift) & 255;
-        let bottom = (under.0 >> shift) & 255;
-        color |= ((top * u32::from(alpha) + bottom * (255 - u32::from(alpha))) / 255) << shift;
-    }
-    COLORREF(color)
 }

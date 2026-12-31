@@ -6,7 +6,7 @@
 use super::Hwnd;
 use crate::core::drives::State;
 use crate::core::glyph::{Glyph, Tone};
-use crate::core::layout::{Dpi, Px};
+use crate::core::layout::{Dip, Dpi, Px, Size};
 use crate::core::text::align_values;
 use gozler_core::alarm::Severity;
 use std::cell::{Cell, RefCell};
@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Gdi::{
     GGI_MARK_NONEXISTING_GLYPHS, GdiFlush, GetDC, GetGlyphIndicesW, GetObjectW, GetSysColor,
     GetSysColorBrush, GetTextFaceW, GetTextMetricsW, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
     LOGFONTW, PAINTSTRUCT, ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, TEXTMETRICW, TRANSPARENT,
+    SetPixelV, SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -348,6 +348,85 @@ pub(super) fn system_color(index: SYS_COLOR_INDEX) -> COLORREF {
     })
 }
 
+/// The radius of the corners of what Gozler paints, as Windows 11 rounds its
+/// buttons. The owner asked for round corners on 2026-12-31.
+pub(super) const CORNER: Dip = Dip(4);
+
+/// How much of the pixel at `x` and `y` lies in `bounds` with corners of
+/// `radius`, from 0 to 1.
+pub(super) fn coverage(bounds: RECT, radius: i32, x: i32, y: i32) -> f64 {
+    if x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom {
+        return 0.0;
+    }
+    let x = f64::from(x) + 0.5;
+    let y = f64::from(y) + 0.5;
+    let dx = 0.0f64
+        .max(f64::from(bounds.left + radius) - x)
+        .max(x - f64::from(bounds.right - radius));
+    let dy = 0.0f64
+        .max(f64::from(bounds.top + radius) - y)
+        .max(y - f64::from(bounds.bottom - radius));
+    if dx > 0.0 && dy > 0.0 {
+        (f64::from(radius) + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// `over` on `under`, where 255 for `alpha` hides `under`.
+pub(super) fn mix(over: COLORREF, under: COLORREF, alpha: u8) -> COLORREF {
+    let mut color = 0;
+    for shift in [0, 8, 16] {
+        let top = (over.0 >> shift) & 255;
+        let bottom = (under.0 >> shift) & 255;
+        color |= ((top * u32::from(alpha) + bottom * (255 - u32::from(alpha))) / 255) << shift;
+    }
+    COLORREF(color)
+}
+
+/// The colours that meet at a round corner.
+#[derive(Clone, Copy)]
+pub(super) struct Corners {
+    pub(super) behind: COLORREF,
+    pub(super) fill: COLORREF,
+    /// The colour of a line one pixel wide around the fill.
+    pub(super) line: Option<COLORREF>,
+}
+
+/// Rounds the corners of `area`, which is painted with square ones. GDI's own
+/// round rectangle has jagged corners.
+pub(super) fn round_corners(dc: HDC, area: RECT, radius: Px, colours: Corners) {
+    let radius = radius.0;
+    if area.right - area.left < 2 * radius || area.bottom - area.top < 2 * radius {
+        return;
+    }
+    let inner = RECT {
+        left: area.left + 1,
+        top: area.top + 1,
+        right: area.right - 1,
+        bottom: area.bottom - 1,
+    };
+    let share = |part: f64| (part * 255.0).round() as u8;
+    for y in (area.top..area.top + radius).chain(area.bottom - radius..area.bottom) {
+        for x in (area.left..area.left + radius).chain(area.right - radius..area.right) {
+            let inside = coverage(area, radius, x, y);
+            let within = coverage(inner, radius - 1, x, y);
+            // Nothing meets here.
+            if inside == 1.0 && (colours.line.is_none() || within == 1.0) {
+                continue;
+            }
+            let body = match colours.line {
+                Some(line) => mix(colours.fill, line, share(within)),
+                None => colours.fill,
+            };
+            let colour = mix(body, colours.behind, share(inside));
+            // SAFETY: plain values; a pixel outside the DC's clip stays as it
+            // is.
+            let _ = unsafe { SetPixelV(dc, x, y, colour) };
+        }
+    }
+}
+
 /// The colour of an icon that shows `tone` beside text, in the system
 /// colours of now; the text keeps its own colour. They are WinUI's success
 /// green, caution yellow and critical red, the lighter ones on a dark
@@ -608,11 +687,20 @@ pub(super) struct Bitmap {
 impl Bitmap {
     /// A black `side`-pixel square.
     pub(super) fn new(side: Px) -> Option<Bitmap> {
+        Bitmap::of_size(Size {
+            width: side,
+            height: side,
+        })
+    }
+
+    /// A black bitmap.
+    pub(super) fn of_size(size: Size) -> Option<Bitmap> {
+        let (width, height) = (size.width.0, size.height.0);
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: side.0,
-                biHeight: -side.0,
+                biWidth: width,
+                biHeight: -height,
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -628,7 +716,7 @@ impl Bitmap {
         Some(Bitmap {
             handle,
             bits: bits.cast(),
-            length: usize::try_from(side.0 * side.0).unwrap_or(0),
+            length: usize::try_from(width * height).unwrap_or(0),
         })
     }
 
@@ -637,7 +725,7 @@ impl Bitmap {
         unsafe { std::slice::from_raw_parts(self.bits, self.length) }
     }
 
-    fn pixels_mut(&mut self) -> &mut [u32] {
+    pub(super) fn pixels_mut(&mut self) -> &mut [u32] {
         // SAFETY: as in `pixels`, borrowed once.
         unsafe { std::slice::from_raw_parts_mut(self.bits, self.length) }
     }

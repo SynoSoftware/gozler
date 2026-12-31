@@ -17,7 +17,7 @@
 mod button;
 
 use super::controls::ListView;
-use super::gdi::{draw_text, glyph_icon, rgb};
+use super::gdi::{CORNER, Corners, draw_text, glyph_icon, rgb, round_corners};
 use super::menu::bar_icon_side;
 use super::notify::CLR_DEFAULT;
 use super::{Hwnd, thread_windows};
@@ -1282,7 +1282,7 @@ pub(crate) unsafe fn menu_bar(
             if item.draw.CtlType != ODT_MENU || item.menu.menu != menu {
                 return None;
             }
-            draw_menu_item(item, colours);
+            draw_menu_item(window, item, colours);
             Some(LRESULT(1))
         }
         WM_NCPAINT | WM_NCACTIVATE => {
@@ -1323,7 +1323,7 @@ fn draw_menu_bar(window: Hwnd, dc: HDC, colours: MenuBar) {
     }
 }
 
-fn draw_menu_item(item: &UahDrawMenuItem, colours: MenuBar) {
+fn draw_menu_item(window: Hwnd, item: &UahDrawMenuItem, colours: MenuBar) {
     let mut text = [0u16; 256];
     let mut info = MENUITEMINFOW {
         cbSize: size_of::<MENUITEMINFOW>() as u32,
@@ -1366,6 +1366,14 @@ fn draw_menu_item(item: &UahDrawMenuItem, colours: MenuBar) {
         FillRect(dc, &rect, brush(ground));
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, foreground);
+    }
+    if ground != colours.ground {
+        let corners = Corners {
+            behind: colours.ground,
+            fill: ground,
+            line: None,
+        };
+        round_corners(dc, rect, CORNER.to_px(window.dpi()), corners);
     }
     draw_text(dc, &title, &mut rect, flags);
     // The item that shows only an icon, centred, in the colour its text

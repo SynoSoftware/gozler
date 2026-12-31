@@ -6,7 +6,9 @@
 use super::Hwnd;
 use super::controls::{Button, IconList, ListView, StatusBar};
 use super::dark::RowColours;
-use super::gdi::{Font, ImageList, draw_text, high_contrast, system_color};
+use super::gdi::{
+    CORNER, Corners, Font, ImageList, draw_text, high_contrast, round_corners, system_color,
+};
 use crate::core::layout::Px;
 use crate::core::selection::RowsChange;
 use std::cell::Cell;
@@ -24,13 +26,13 @@ use windows::Win32::UI::Controls::{
     CDRF_NOTIFYPOSTPAINT, CDRF_NOTIFYSUBITEMDRAW, CDRF_SKIPDEFAULT, HDI_WIDTH,
     HDN_DIVIDERDBLCLICKW, HDN_ENDDRAG, HDN_ITEMCHANGEDW, I_IMAGENONE, LVIF_IMAGE, LVIF_INDENT,
     LVIF_STATE, LVIF_TEXT, LVIR_BOUNDS, LVIR_ICON, LVIR_LABEL, LVIS_DROPHILITED, LVIS_FOCUSED,
-    LVIS_OVERLAYMASK, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETITEMRECT, LVM_GETITEMW,
-    LVM_GETSUBITEMRECT, LVM_GETTEXTBKCOLOR, LVM_GETTEXTCOLOR, LVN_BEGINDRAG, LVN_BEGINRDRAG,
-    LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_GETINFOTIPW, LVN_ITEMACTIVATE,
-    LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_ODCACHEHINT, LVN_ODFINDITEMW, LVN_ODSTATECHANGED,
-    LVS_OWNERDATA, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RCLICK, NM_SETFOCUS, NMHDR,
-    NMHEADERW, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW, NMLVGETINFOTIPW,
-    NMLVODSTATECHANGE, NMMOUSE,
+    LVIS_OVERLAYMASK, LVIS_SELECTED, LVIS_STATEIMAGEMASK, LVITEMW, LVM_GETBKCOLOR, LVM_GETITEMRECT,
+    LVM_GETITEMW, LVM_GETSUBITEMRECT, LVM_GETTEXTBKCOLOR, LVM_GETTEXTCOLOR, LVN_BEGINDRAG,
+    LVN_BEGINRDRAG, LVN_COLUMNCLICK, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_GETINFOTIPW,
+    LVN_ITEMACTIVATE, LVN_ITEMCHANGED, LVN_ITEMCHANGING, LVN_ODCACHEHINT, LVN_ODFINDITEMW,
+    LVN_ODSTATECHANGED, LVS_OWNERDATA, NM_CLICK, NM_CUSTOMDRAW, NM_DBLCLK, NM_KILLFOCUS, NM_RCLICK,
+    NM_SETFOCUS, NMHDR, NMHEADERW, NMLISTVIEW, NMLVCACHEHINT, NMLVCUSTOMDRAW, NMLVDISPINFOW,
+    NMLVGETINFOTIPW, NMLVODSTATECHANGE, NMMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongPtrW, SendMessageW};
 use windows::core::PWSTR;
@@ -644,8 +646,9 @@ impl CustomDraw<'_> {
                 if let Some(colour) = look.fill {
                     self.draw_icon_on(colour);
                 }
-                if look.outlined {
-                    self.draw_focus();
+                let line = look.outlined.then(|| self.draw_focus()).flatten();
+                if look.fill.is_some() || line.is_some() {
+                    self.round(look.fill, line);
                 }
             }
             return LRESULT(flags as isize);
@@ -723,11 +726,13 @@ impl CustomDraw<'_> {
     /// After the list drew the focused row without its focus rectangle:
     /// draws it over the whole row, where Windows shows focus rectangles.
     /// While dark it is a solid outline, shown also after the mouse moved the
-    /// focus, so the row stays easy to find (`dark::RowColours::outline`).
-    fn draw_focus(&self) {
+    /// focus, so the row stays easy to find (`dark::RowColours::outline`), and
+    /// its colour is returned.
+    fn draw_focus(&self) -> Option<COLORREF> {
         let row = self.row_part(LVIR_BOUNDS);
         let dc = self.draw.nmcd.hdc;
-        match super::dark::row_colours().and_then(|colours| colours.outline) {
+        let outline = super::dark::row_colours().and_then(|colours| colours.outline);
+        match outline {
             // SAFETY: the list's DC for the length of its paint; its brush
             // colour is restored before the block ends.
             Some(colour) => unsafe {
@@ -741,6 +746,24 @@ impl CustomDraw<'_> {
             }
             None => {}
         }
+        outline
+    }
+
+    /// Rounds the corners of the row that `fill` or `line` gave a shape.
+    fn round(&self, fill: Option<COLORREF>, line: Option<COLORREF>) {
+        let behind = self.list_colour(LVM_GETBKCOLOR);
+        let corner = CORNER.to_px(self.list.hwnd().dpi());
+        let colours = Corners {
+            behind,
+            fill: fill.unwrap_or(behind),
+            line,
+        };
+        round_corners(
+            self.draw.nmcd.hdc,
+            self.row_part(LVIR_BOUNDS),
+            corner,
+            colours,
+        );
     }
 
     fn fill(&self, area: RECT, colour: COLORREF) {
@@ -782,8 +805,8 @@ impl CustomDraw<'_> {
         (index, (overlay != 0).then_some(overlay))
     }
 
-    /// The colour that `message`, `LVM_GETTEXTCOLOR` or `LVM_GETTEXTBKCOLOR`,
-    /// reads of the list being drawn.
+    /// The colour that `message`, such as `LVM_GETTEXTCOLOR`, reads of the list
+    /// being drawn.
     fn list_colour(&self, message: u32) -> COLORREF {
         // SAFETY: plain values, sent to the list that is drawing.
         let colour = unsafe { SendMessageW(self.list.hwnd().0, message, None, None) };

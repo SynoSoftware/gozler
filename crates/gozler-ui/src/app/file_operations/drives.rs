@@ -6,11 +6,12 @@ use crate::app::work::QueueEngine;
 use crate::core::drives::{self, Card, State};
 use crate::core::file_operations::{DriveRow, Metrics};
 use crate::core::glyph::Glyph;
-use crate::core::layout::{Dip, Px, Rect, icon};
+use crate::core::layout::{Dip, Px, Rect, Size, icon};
 use crate::core::text::Strings;
 use crate::core::unlock::Words;
-use crate::win::controls::{Divider, GlyphLabel, Label, Tooltip};
+use crate::win::controls::{GlyphLabel, Label, Tooltip};
 use crate::win::drive_arrow::Arrows;
+use crate::win::drive_ground::Ground;
 use crate::win::gdi::{StaticColors, TextMeter, drive_color, icons_shown};
 use crate::win::{self, Hwnd};
 use gozler_fileops::Disk;
@@ -23,40 +24,8 @@ const BADGE: Dip = Dip(28);
 /// The tooltip's area over the last place; those of the cards follow it.
 const MORE: usize = 0;
 
-/// The white ground of a place of the row, over a ground 1 pixel larger in the
-/// colour of a line, which shows as its frame.
-struct Ground {
-    /// Made first, so it lies over the other.
-    inside: Divider,
-    frame: Divider,
-}
-
-impl Ground {
-    fn create(page: Hwnd) -> windows::core::Result<Ground> {
-        Ok(Ground {
-            inside: Divider::create(page)?,
-            frame: Divider::create(page)?,
-        })
-    }
-
-    /// In the order of [`DriveRow::frame`].
-    fn hwnds(&self) -> [Hwnd; 2] {
-        [self.frame.hwnd(), self.inside.hwnd()]
-    }
-
-    fn ink(&self, control: Hwnd) -> Option<Ink> {
-        if control == self.frame.hwnd() {
-            Some(Ink::Line)
-        } else {
-            (control == self.inside.hwnd()).then_some(Ink::Ground)
-        }
-    }
-}
-
-/// The colour of a card's control.
+/// The colour of a card's text.
 pub(super) enum Ink {
-    Line,
-    Ground,
     Muted,
     State(State),
 }
@@ -65,8 +34,6 @@ impl Ink {
     /// The answer to `WM_CTLCOLORSTATIC`.
     pub(super) fn answer(self, colors: StaticColors) -> LRESULT {
         match self {
-            Ink::Line => colors.divider(),
-            Ink::Ground => colors.window_background(),
             Ink::Muted => colors.muted_text(),
             Ink::State(state) => colors.drive(state),
         }
@@ -121,14 +88,14 @@ impl Slot {
     }
 
     fn hwnds(&self) -> impl Iterator<Item = Hwnd> {
-        (self.ground.hwnds().into_iter())
-            .chain([self.badge.hwnd(), self.arrow.hwnd()])
+        [self.ground.hwnd(), self.badge.hwnd(), self.arrow.hwnd()]
+            .into_iter()
             .chain(self.labels().map(Label::hwnd))
     }
 
     /// Writes what `card` says, and returns the widths of its name and its
     /// letters.
-    fn fill(&self, card: &Card, low: bool, fonts: &Fonts, words: &Words) -> [Px; 2] {
+    fn fill(&self, card: &Card, fonts: &Fonts, words: &Words) -> [Px; 2] {
         let title = card.title(words.strings);
         let [name, letters] = &title;
         self.name.hwnd().set_text(name);
@@ -139,7 +106,7 @@ impl Slot {
         let limits = (card.load.and_then(|load| load.limit())).map(|figure| figure.measure);
         let mut limit = None;
         let figures =
-            (card.load.filter(|_| word.is_empty())).map_or([None, None], |load| load.lines(low));
+            (card.load.filter(|_| word.is_empty())).map_or([None, None], |load| load.lines());
         for (at, (line, figure)) in self.lines.iter().zip(figures).enumerate() {
             let is_limit = figure.is_some_and(|figure| Some(figure.measure) == limits);
             if is_limit {
@@ -185,9 +152,6 @@ impl Slot {
     }
 
     fn ink(&self, control: Hwnd) -> Option<Ink> {
-        if let Some(ink) = self.ground.ink(control) {
-            return Some(ink);
-        }
         let look = self.look.get()?;
         for (at, [_, unit, percent, of_peak]) in self.lines.iter().enumerate() {
             if control == percent.hwnd() && look.limit == Some(at) {
@@ -262,6 +226,11 @@ impl DriveCards {
         let (shown, rest) = cards.split_at(row.cards.min(cards.len()));
         self.make(shown.len());
         let slots = self.slots.borrow();
+        let last = row.place(shown.len());
+        let size = Size {
+            width: last.width,
+            height: last.height,
+        };
         let mut moves = Vec::new();
         let mut shows = Vec::new();
         let mut place = |control: Hwnd, rect: Rect, visible: bool| {
@@ -280,12 +249,11 @@ impl DriveCards {
                 self.tips.set_area(area, "");
                 continue;
             };
-            let title = slot.fill(card, row.low, fonts, words);
+            let title = slot.fill(card, fonts, words);
             self.show_pictures(slot, card, metrics);
             let l = row.card(at, metrics, title);
-            for (ground, rect) in slot.ground.hwnds().into_iter().zip(l.frame) {
-                place(ground, rect, true);
-            }
+            slot.ground.show(size);
+            place(slot.ground.hwnd(), row.place(at), true);
             place(slot.badge.hwnd(), l.badge, card.glyph().is_some());
             place(slot.name.hwnd(), l.name, true);
             place(slot.letters.hwnd(), l.letters, true);
@@ -305,7 +273,6 @@ impl DriveCards {
             self.tips.set_area(area, &tip);
         }
 
-        let last = row.place(shown.len());
         let [text, tip] = if rest.is_empty() {
             Default::default()
         } else {
@@ -321,9 +288,10 @@ impl DriveCards {
             height: metrics.font,
         };
         place(self.more.hwnd(), middle, !rest.is_empty());
-        for (ground, rect) in (self.more_ground.hwnds().into_iter()).zip(DriveRow::frame(last)) {
-            place(ground, rect, !rest.is_empty());
+        if !rest.is_empty() {
+            self.more_ground.show(size);
         }
+        place(self.more_ground.hwnd(), last, !rest.is_empty());
         self.tips.place_area(MORE, last);
         self.tips.set_area(MORE, &tip);
         win::place_children(&moves, &shows);
@@ -356,10 +324,13 @@ impl DriveCards {
         }
     }
 
-    /// Lets go of the arrows, after the colours or the DPI changed;
+    /// Lets go of the pictures, after the colours or the DPI changed;
     /// [`DriveCards::show`] draws those of now.
-    pub(super) fn clear_arrows(&self) {
+    pub(super) fn clear_pictures(&self) {
         let slots = self.slots.borrow();
+        for ground in (slots.iter().map(|slot| &slot.ground)).chain([&self.more_ground]) {
+            ground.clear();
+        }
         let controls = slots.iter().map(|slot| slot.arrow);
         self.arrows.borrow_mut().clear(controls);
     }
@@ -367,9 +338,6 @@ impl DriveCards {
     /// The colour of `control`; `None` for one of the page's own, and for a
     /// text in the normal colour.
     pub(super) fn ink(&self, control: Hwnd) -> Option<Ink> {
-        if let Some(ink) = self.more_ground.ink(control) {
-            return Some(ink);
-        }
         if control == self.more.hwnd() {
             return Some(Ink::Muted);
         }

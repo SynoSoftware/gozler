@@ -369,12 +369,8 @@ impl Load {
         }
     }
 
-    /// The figures of a card's two lines. A low window has room for one,
-    /// which says how full the drive is.
-    pub(crate) fn lines(&self, low: bool) -> [Option<Figure>; 2] {
-        if low {
-            return [self.limit().or(Some(self.speed)), None];
-        }
+    /// The figures of a card's two lines.
+    pub(crate) fn lines(&self) -> [Option<Figure>; 2] {
         Measure::ALL.map(|measure| self.figure(measure))
     }
 

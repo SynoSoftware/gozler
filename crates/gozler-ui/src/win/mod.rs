@@ -14,6 +14,7 @@ pub(crate) mod controls;
 pub(crate) mod dark;
 pub(crate) mod dialog;
 pub(crate) mod drive_arrow;
+pub(crate) mod drive_ground;
 pub(crate) mod drop_target;
 pub(crate) mod file_operations;
 pub(crate) mod folder;

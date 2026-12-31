@@ -149,6 +149,7 @@ const PAINTING: &[&str] = &[
     "TextOutW",
     "FillRect",
     "FrameRect",
+    "SetPixel",
     "FillRgn",
     "PaintRgn",
     "Rectangle(",
@@ -181,8 +182,9 @@ fn allowed(file: &str, function: &str) -> bool {
     match file {
         // Measuring text and turning a glyph into the bitmap of a native
         // button's or menu's icon paint nothing on screen; `draw_text`,
-        // `draw` and `paint_buffered` are the helpers the surfaces below
-        // paint through.
+        // `draw`, `paint_buffered` and `round_corners` are the helpers the
+        // surfaces below paint through. The owner asked for round corners on
+        // what Gozler paints, on 2026-12-31.
         "win/gdi.rs" => matches!(
             function,
             "draw_text"
@@ -190,6 +192,7 @@ fn allowed(file: &str, function: &str) -> bool {
                 | "wrapped_height"
                 | "plain_width"
                 | "glyph_coverage"
+                | "round_corners"
                 | "draw"
                 | "paint_buffered"
         ),
@@ -364,6 +367,7 @@ fn presents(call: &str, file: &str, function: &str) -> bool {
                 | ("win/toolbar.rs", "set_checked" | "set_enabled")
                 | ("win/pane.rs", "set_vertical_scroll")
                 | ("win/present.rs", "send_image")
+                | ("win/drive_ground.rs", "set")
                 | ("win/file_operations.rs", "show_paused")
                 | ("win/viewer.rs", "area_procedure" | "set_area_scroll")
         ),

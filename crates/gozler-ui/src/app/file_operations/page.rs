@@ -2356,7 +2356,7 @@ impl Page {
         let shown = (self.shown.take(), self.listed.take());
         self.retired.borrow_mut().push(shown, INLINE_ITEMS + 1);
         if let Some(controls) = self.controls.get() {
-            controls.drives.clear_arrows();
+            controls.drives.clear_pictures();
         }
         if let Some(hwnd) = self.hwnd.take() {
             hwnd.destroy();
