@@ -466,7 +466,8 @@ impl Running {
     }
 }
 
-/// The file a running operation most recently started.
+/// The file that a running operation copies or deletes: of several at once,
+/// one that stays the current one until its copy ends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Current {
     /// For a delete, the entry being deleted.
@@ -953,7 +954,7 @@ pub(crate) struct Progress {
     /// The sizes of the files started, which the drive's free space lacks
     /// already.
     started: AtomicU64,
-    current: Mutex<Option<Arc<CurrentFile>>>,
+    current: Mutex<Shown>,
     /// Runs once, on the engine's thread, at the operation's first report
     /// that counts an item or a byte, while the engine waits for it, so a
     /// test acts at a point the engine cannot have passed.
@@ -961,8 +962,46 @@ pub(crate) struct Progress {
     pub(crate) at_first_report: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// The file an engine works on, which [`Progress`] shows as the current one
-/// while no later file has started.
+/// Which of the files that the workers copy at the same time is the current
+/// one. It stays until its copy ends. A file that started later would
+/// otherwise take the place of one that is almost done, or a small one that of
+/// a large one, and the person would see a bar that jumps back to 0%.
+#[derive(Default)]
+struct Shown {
+    file: Option<Arc<CurrentFile>>,
+    /// The largest file that started beside it, which comes after it.
+    next: Option<Arc<CurrentFile>>,
+}
+
+impl Shown {
+    /// Whether a worker still holds `file`, and not only this list.
+    fn is_copied(file: &Option<Arc<CurrentFile>>) -> bool {
+        (file.as_ref()).is_some_and(|file| Arc::strong_count(file) > 1)
+    }
+
+    /// Goes on to the next file once the current one ended, and returns that
+    /// one.
+    fn advance(&mut self) -> Option<Arc<CurrentFile>> {
+        if Shown::is_copied(&self.file) || !Shown::is_copied(&self.next) {
+            return None;
+        }
+        std::mem::replace(&mut self.file, self.next.take())
+    }
+
+    /// Adds `file`, and returns the one whose place it took.
+    fn start(&mut self, file: &Arc<CurrentFile>) -> Option<Arc<CurrentFile>> {
+        if !Shown::is_copied(&self.file) {
+            return self.file.replace(Arc::clone(file));
+        }
+        let is_larger = (self.next.as_ref()).is_none_or(|next| next.size < file.size);
+        if is_larger || !Shown::is_copied(&self.next) {
+            return self.next.replace(Arc::clone(file));
+        }
+        None
+    }
+}
+
+/// The file an engine works on, which holds it until its work on it ends.
 pub(crate) struct CurrentFile {
     /// As the window gave it.
     pub(crate) source: Vec<u16>,
@@ -1310,8 +1349,8 @@ impl Progress {
     #[cfg(not(test))]
     fn reported(&self) {}
 
-    /// Makes `source` the current file, which `destination` receives, and
-    /// returns it so the engine can count its bytes.
+    /// Starts `source`, which `destination` receives, and returns it so the
+    /// engine can count its bytes.
     pub(crate) fn start_file(
         &self,
         source: &[u16],
@@ -1325,14 +1364,11 @@ impl Progress {
             size,
             done: AtomicU64::new(0),
         });
-        let earlier = self
-            .current
-            .lock()
-            .expect("no engine thread panics")
-            .replace(Arc::clone(&file));
-        // The earlier file's last owner may be this slot, so it drops after
-        // the lock.
-        drop(earlier);
+        let mut current = self.current.lock().expect("no engine thread panics");
+        let ended = [current.advance(), current.start(&file)];
+        // This list may be their last owner, so they drop after the lock.
+        drop(current);
+        drop(ended);
         file
     }
 
@@ -1343,10 +1379,13 @@ impl Progress {
     }
 
     pub(crate) fn current(&self) -> Option<Arc<CurrentFile>> {
-        self.current
-            .lock()
-            .expect("no engine thread panics")
-            .clone()
+        let mut current = self.current.lock().expect("no engine thread panics");
+        // The file before it may have ended with no other started since.
+        let ended = current.advance();
+        let file = current.file.clone();
+        drop(current);
+        drop(ended);
+        file
     }
 
     /// Takes back the bytes of a file that was not copied after all.
@@ -1378,6 +1417,30 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Beside a file of 40 GB the other workers start hundreds of small ones a
+    /// second. Each would take its place, and the person would see a bar at 0%
+    /// for as long as the large one lasts.
+    #[test]
+    fn a_file_stays_the_current_one_until_its_copy_ends() {
+        let progress = Progress::default();
+        let start = |size: u64| progress.start_file(&[], None, size);
+        let shown = || progress.current().expect("a file was started").size;
+        let large = start(40_000);
+        drop(start(1));
+        assert_eq!(shown(), 40_000);
+        // Also while the next one has more left.
+        large.set_done(39_990);
+        let next = start(500);
+        drop(start(1));
+        assert_eq!(shown(), 40_000);
+        // The next one was started long ago, and no other file starts now.
+        drop(large);
+        assert_eq!(shown(), 500);
+        drop(next);
+        drop(start(1));
+        assert_eq!(shown(), 1);
+    }
 
     #[test]
     fn cancellation_cannot_enter_a_device_while_its_grant_is_yielded() {

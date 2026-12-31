@@ -21,7 +21,7 @@ pub(crate) mod unseen;
 #[cfg(windows)]
 pub(crate) use drive_row::{DriveMetrics, DriveRow};
 #[cfg(windows)]
-pub(crate) use layout::{FactRects, Labels, Layout, LineRects, Metrics, Parts, SilentParts};
+pub(crate) use layout::{Cells, FactRects, Labels, Layout, LineRects, Metrics, Parts};
 
 use super::captions::{BoxButton, Guard, Question, QuestionBody};
 use super::commands::{Mark, MenuNode};
@@ -44,7 +44,6 @@ use std::time::{Duration, Instant};
 #[cfg(not(windows))]
 pub(crate) mod cost {
     use super::Words;
-    use super::page::Value;
 
     #[derive(Debug)]
     pub(crate) enum Cost {}
@@ -59,7 +58,7 @@ pub(crate) mod cost {
             match *self {}
         }
 
-        pub(super) fn uses_value(&self, _: &Words) -> Value {
+        pub(crate) fn uses(&self, _: &Words) -> Line {
             match *self {}
         }
     }
@@ -316,6 +315,8 @@ pub(crate) struct Row {
     /// queue, or one that runs, which it can go before. Not one whose drive
     /// went away, because the queue lets nothing go before that.
     pub(crate) movable: bool,
+    /// It has not started.
+    pub(crate) waits: bool,
     /// Why the operation cannot go on now, while its location does not
     /// answer ([`stuck`]).
     pub(crate) stuck: Option<String>,
@@ -404,16 +405,38 @@ pub(crate) fn stays_in_place(rows: &Rows, id: OperationId, before: Option<Operat
     before == Some(id) || before == next
 }
 
-/// The place before which Move up or Move down puts `id`,
-/// or `None` when it is first or last already. The
-/// inner `None` is the end of the queue.
-pub(crate) fn move_step(rows: &Rows, id: OperationId, up: bool) -> Option<Option<OperationId>> {
+/// Where a key or the row's menu puts an operation in the queue's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Shift {
+    /// Before all that wait.
+    Next,
+    Up,
+    Down,
+    /// After all.
+    Last,
+}
+
+impl Shift {
+    pub(crate) const ALL: [Shift; 4] = [Shift::Next, Shift::Up, Shift::Down, Shift::Last];
+}
+
+/// The place before which `shift` puts `id`, or `None` when it stands there
+/// already. The inner `None` is the end of the queue.
+pub(crate) fn move_step(rows: &Rows, id: OperationId, shift: Shift) -> Option<Option<OperationId>> {
     let index = rows.movable.binary_search(&rows.position(id)?).ok()?;
-    if up {
-        Some(Some(rows[*rows.movable.get(index.checked_sub(1)?)?].id))
-    } else {
-        rows.movable.get(index + 1)?;
-        Some(rows.movable.get(index + 2).map(|&at| rows[at].id))
+    let at = |index: usize| rows.movable.get(index).map(|&at| &rows[at]);
+    match shift {
+        Shift::Next => {
+            let mut movable = rows.movable.iter().map(|&at| &rows[at]);
+            let next = movable.find(|row| row.waits)?.id;
+            (next != id).then_some(Some(next))
+        }
+        Shift::Up => Some(Some(at(index.checked_sub(1)?)?.id)),
+        Shift::Down => {
+            at(index + 1)?;
+            Some(at(index + 2).map(|row| row.id))
+        }
+        Shift::Last => at(index + 1).map(|_| None),
     }
 }
 
@@ -476,7 +499,7 @@ fn renamed(request: &Request) -> Option<(String, String)> {
 }
 
 /// The icons the queue list shows, in the order [`icon_index`] numbers.
-pub(crate) const ROW_GLYPHS: [Glyph; 9] = [
+pub(crate) const ROW_GLYPHS: [Glyph; 11] = [
     Glyph::Refresh,
     Glyph::CopyTo,
     Glyph::MoveToFolder,
@@ -485,6 +508,8 @@ pub(crate) const ROW_GLYPHS: [Glyph; 9] = [
     Glyph::Folder,
     Glyph::Recent,
     Glyph::Pause,
+    Glyph::Completed,
+    Glyph::Cancel,
     Glyph::Warning,
 ];
 
@@ -619,46 +644,6 @@ fn card_ends(strings: &Strings, numbers: &dyn Numbers, operation: &Operation) ->
     }
 }
 
-fn card_for(strings: &Strings, numbers: &dyn Numbers, operation: &Operation) -> Card {
-    let total = match &operation.state {
-        State::Running(running) => return card(strings, numbers, operation, running),
-        State::Prepared(prepared) => prepared.total,
-        State::Waiting { total, .. } => *total,
-        _ => None,
-    };
-    let (total_bar, items, bytes) = match &operation.state {
-        State::Ended(outcome) => (
-            Bar::Measured(Measure { done: 1, total: 1 }),
-            strings.count("file_operations.done", outcome.completed, numbers, &[]),
-            bytes(strings, numbers, outcome.bytes),
-        ),
-        _ => (
-            total.map_or(Bar::Moving, |total| {
-                Bar::Measured(Measure {
-                    done: 0,
-                    total: if total.bytes > 0 {
-                        total.bytes
-                    } else {
-                        total.items
-                    },
-                })
-            }),
-            String::new(),
-            String::new(),
-        ),
-    };
-    Card {
-        paused: false,
-        file: String::new(),
-        file_tip: String::new(),
-        file_bar: None,
-        file_bytes: String::new(),
-        total_bar,
-        items,
-        bytes,
-    }
-}
-
 /// Whether a running operation's progress is in bytes: a copy or a move
 /// across volumes with data to move. A move by rename and a copy of empty
 /// files count their entries.
@@ -678,6 +663,28 @@ fn done_of(running: &Running) -> Option<(Total, Total)> {
         bytes: (running.bytes + running.passed).min(total.bytes),
     };
     Some((done, total))
+}
+
+/// What a running operation has done, also without a total.
+fn reached(running: &Running) -> (Total, Option<Total>) {
+    match done_of(running) {
+        Some((done, total)) => (done, Some(total)),
+        None => {
+            let done = Total {
+                items: running.items,
+                bytes: running.bytes + running.passed,
+            };
+            (done, None)
+        }
+    }
+}
+
+/// The larger count of each.
+fn most(one: Total, other: Total) -> Total {
+    Total {
+        items: one.items.max(other.items),
+        bytes: one.bytes.max(other.bytes),
+    }
 }
 
 /// How much of a running operation is done: its bytes where it moves bytes,
@@ -735,76 +742,6 @@ pub(crate) fn taskbar(operations: &[Operation]) -> Taskbar {
         Taskbar::Paused(total)
     } else {
         Taskbar::Measured(total)
-    }
-}
-
-fn card(
-    strings: &Strings,
-    numbers: &dyn Numbers,
-    operation: &Operation,
-    running: &Running,
-) -> Card {
-    let measure = measure_of(running);
-    let (file, file_tip, file_bar) = match &running.current {
-        Some(current) => {
-            let source = text_of(&current.source);
-            let tip = match &current.destination {
-                Some(destination) => format!("{source}\n→ {}", text_of(destination)),
-                None => source.clone(),
-            };
-            let bar = current
-                .destination
-                .is_some()
-                .then_some(Bar::Measured(Measure {
-                    done: current.done,
-                    total: current.size,
-                }));
-            (source, tip, bar)
-        }
-        // A delete and a move by rename report no current file, so the
-        // line names their one selected entry, as it does before a copy's
-        // first file.
-        None => {
-            let one = match &*operation.request {
-                Request::Copy { sources, .. }
-                | Request::Move { sources, .. }
-                | Request::Delete { sources } => match sources.as_slice() {
-                    [one] => text_of(one),
-                    _ => String::new(),
-                },
-                Request::Rename { entries, .. } => match entries.as_slice() {
-                    [one] => text_of(&one.path),
-                    _ => String::new(),
-                },
-                Request::NewFolder { .. } | Request::Synchronize { .. } => String::new(),
-            };
-            (
-                one.clone(),
-                one,
-                moves_bytes(running).then_some(Bar::Moving),
-            )
-        }
-    };
-    let (items, bytes_text) = counts(strings, numbers, &operation.request, running);
-    Card {
-        paused: held(running).is_some(),
-        file,
-        file_tip,
-        file_bytes: match file_bar {
-            Some(Bar::Measured(m)) => strings.format(
-                "file_operations.bytes_of",
-                &[
-                    &bytes(strings, numbers, m.done),
-                    &bytes(strings, numbers, m.total),
-                ],
-            ),
-            Some(Bar::Moving) => strings.text("file_operations.total_unknown").to_owned(),
-            None => String::new(),
-        },
-        file_bar,
-        total_bar: measure.map_or(Bar::Moving, Bar::Measured),
-        items,
-        bytes: bytes_text,
     }
 }
 
@@ -970,49 +907,6 @@ pub(crate) fn kept_caption(
         report: Some(QueueAction::Report),
         summary_tip: String::new(),
     }
-}
-
-fn counts(
-    strings: &Strings,
-    numbers: &dyn Numbers,
-    request: &Request,
-    running: &Running,
-) -> (String, String) {
-    match done_of(running) {
-        Some((done, total)) => (
-            strings.count(
-                "file_operations.items_of",
-                total.items,
-                numbers,
-                &[&numbers.integer(done.items)],
-            ),
-            if !running.renames && total.bytes > 0 {
-                strings.format(
-                    "file_operations.bytes_of",
-                    &[
-                        &bytes(strings, numbers, done.bytes),
-                        &bytes(strings, numbers, total.bytes),
-                    ],
-                )
-            } else {
-                String::new()
-            },
-        ),
-        None => (
-            items_done(strings, numbers, request, running.items),
-            String::new(),
-        ),
-    }
-}
-
-/// A speed in entries, as "120 items/s".
-fn items_per_second(strings: &Strings, numbers: &dyn Numbers, speed: Speed) -> String {
-    strings.count(
-        "file_operations.items_per_second",
-        speed.items.round() as u64,
-        numbers,
-        &[],
-    )
 }
 
 /// The items a running operation without a total has done: "6,240
@@ -1641,6 +1535,14 @@ impl failed::Cause {
     }
 }
 
+/// Whether an entry listed for `reason` failed, so that the window warns of
+/// it. A link that the drive can't hold is listed and counted as not copied:
+/// no retry changes that, and one folder of packages can hold hundreds, which
+/// would hide the one file that did fail.
+fn has_failed(reason: Reason) -> bool {
+    reason.is_failure() && reason != Reason::LinkUnsupported
+}
+
 /// Whether an operation that ended as `outcome` has something to report:
 /// something failed or was skipped, the disk filled, or the engine refused
 /// the operation.
@@ -1913,24 +1815,12 @@ mod tests {
             paused: false,
             yielded: false,
             waiting_for: None,
-            current: Some(gozler_fileops::Current {
-                source: PathBuf::from(r"C:\source\a.txt"),
-                destination: Some(PathBuf::from(r"D:\backup\a.txt")),
-                done: 100,
-                size: 100,
-            }),
+            current: None,
+            calls: 0,
         };
-        operation.state = State::Running(running.clone());
+        operation.state = State::Running(running);
         batch.record(std::slice::from_ref(&operation));
         assert_eq!(batch.bar(), Bar::Measured(Measure { done: 1, total: 2 }));
-        let card = card(&english(), &English, &operation, &running);
-        assert_eq!(
-            card.file_bar,
-            Some(Bar::Measured(Measure {
-                done: 100,
-                total: 100
-            }))
-        );
     }
 
     #[test]
@@ -1940,6 +1830,7 @@ mod tests {
             id: id(n),
             glyph: Glyph::Copy,
             movable,
+            waits: n > 1,
             stuck: None,
             cells: Default::default(),
         };
@@ -1957,10 +1848,15 @@ mod tests {
         assert!(stays_in_place(&rows, id(3), Some(id(4))));
         assert!(stays_in_place(&rows, id(4), None));
         assert!(!stays_in_place(&rows, id(3), Some(id(2))));
-        assert_eq!(move_step(&rows, id(3), true), Some(Some(id(2))));
-        assert_eq!(move_step(&rows, id(3), false), Some(None));
-        assert_eq!(move_step(&rows, id(2), false), Some(Some(id(4))));
-        assert_eq!(move_step(&rows, id(2), true), Some(Some(id(1))));
-        assert_eq!(move_step(&rows, id(4), false), None);
+        assert_eq!(move_step(&rows, id(3), Shift::Up), Some(Some(id(2))));
+        assert_eq!(move_step(&rows, id(3), Shift::Down), Some(None));
+        assert_eq!(move_step(&rows, id(2), Shift::Down), Some(Some(id(4))));
+        assert_eq!(move_step(&rows, id(2), Shift::Up), Some(Some(id(1))));
+        assert_eq!(move_step(&rows, id(4), Shift::Down), None);
+        // Run next must not stop the copy that runs.
+        assert_eq!(move_step(&rows, id(4), Shift::Next), Some(Some(id(2))));
+        assert_eq!(move_step(&rows, id(2), Shift::Next), None);
+        assert_eq!(move_step(&rows, id(2), Shift::Last), Some(None));
+        assert_eq!(move_step(&rows, id(4), Shift::Last), None);
     }
 }

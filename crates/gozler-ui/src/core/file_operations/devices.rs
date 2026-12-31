@@ -1,21 +1,21 @@
 //! What the operations need of each drive, which the drive cards show.
 
 use super::Meter;
-use super::page::{is_live, name};
+use super::page::name;
 use crate::core::drives::{Device, Flow, Need, Use};
 use crate::core::unlock::Words;
 use gozler_fileops::{Access, Disk, Hold, Operation, OperationId};
 use std::collections::HashMap;
 
-/// Every device of every operation of `listed` that is not done, a device once
-/// for each operation.
+/// Every device of every operation of `listed`, a device once for each
+/// operation.
 pub(super) fn uses<'a>(
     words: &Words,
     listed: impl IntoIterator<Item = &'a Operation>,
     meters: &HashMap<OperationId, Meter>,
 ) -> Vec<Use> {
     let mut uses: Vec<Use> = Vec::new();
-    for operation in listed.into_iter().filter(|one| is_live(one)) {
+    for operation in listed {
         let first = uses.len();
         for used in &operation.devices {
             let shown = used.name.to_string_lossy();
@@ -126,10 +126,13 @@ mod tests {
                 yielded: false,
                 waiting_for: None,
                 current: None,
+                calls: 0,
             }),
             restored: false,
             asks: false,
             editable: false,
+            can_continue: false,
+            removed: false,
             devices,
             retries: Vec::new(),
         }

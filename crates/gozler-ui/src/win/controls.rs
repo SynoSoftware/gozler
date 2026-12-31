@@ -1806,25 +1806,25 @@ impl CheckBox {
     }
 }
 
-/// One of two option buttons, of which one is on.
+/// One of a group of option buttons, of which one is on.
 #[derive(Clone, Copy)]
 pub(crate) struct OptionButton(Hwnd);
 
 impl OptionButton {
-    /// Makes the two, between which the arrow keys move. A text box made
-    /// after them ends their group ([`Edit::create_after_options`]).
-    pub(crate) fn create_two(
-        parent: Hwnd,
-        ids: [u16; 2],
-    ) -> windows::core::Result<[OptionButton; 2]> {
-        let option = |id: u16, group: u32| {
-            let style = BS_AUTORADIOBUTTON as u32 | group;
-            child(parent, w!("BUTTON"), style, WINDOW_EX_STYLE(0), id).map(OptionButton)
-        };
-        Ok([
-            option(ids[0], WS_GROUP.0 | WS_TABSTOP.0)?,
-            option(ids[1], 0)?,
-        ])
+    /// Makes the first of a group, between which the arrow keys move.
+    pub(crate) fn create_first(parent: Hwnd, id: u16) -> windows::core::Result<OptionButton> {
+        OptionButton::create(parent, id, WS_GROUP.0 | WS_TABSTOP.0)
+    }
+
+    /// Makes another of the group of the one made before it. A text box made
+    /// after the last ends the group ([`Edit::create_after_options`]).
+    pub(crate) fn create_next(parent: Hwnd, id: u16) -> windows::core::Result<OptionButton> {
+        OptionButton::create(parent, id, 0)
+    }
+
+    fn create(parent: Hwnd, id: u16, group: u32) -> windows::core::Result<OptionButton> {
+        let style = BS_AUTORADIOBUTTON as u32 | group;
+        child(parent, w!("BUTTON"), style, WINDOW_EX_STYLE(0), id).map(OptionButton)
     }
 
     pub(crate) fn hwnd(self) -> Hwnd {
@@ -2124,7 +2124,7 @@ fn selected_row(list: Hwnd) -> Option<usize> {
 }
 
 /// The width of a vertical scroll bar at `dpi`.
-pub(super) fn scroll_bar_width(dpi: Dpi) -> Px {
+pub(crate) fn scroll_bar_width(dpi: Dpi) -> Px {
     // SAFETY: plain values.
     Px(unsafe { GetSystemMetricsForDpi(SM_CXVSCROLL, dpi.get()) })
 }

@@ -3,7 +3,6 @@
 //! uses of the drive. The dialog and the File operations page both say it
 //! from here.
 
-use super::page::Value;
 use super::*;
 use gozler_fileops::{Amount, Classes, Drive, Facts, Policy};
 
@@ -296,20 +295,6 @@ impl Cost {
             words.numbers.integer(percent.round() as u64)
         };
         Some((words.strings).format("file_operations.percent", &[&number]))
-    }
-
-    /// [`Cost::uses`] in the columns of the page.
-    pub(super) fn uses_value(&self, words: &Words) -> Value {
-        let size = |n| bytes(words.strings, words.numbers, n);
-        let amount = Said::of(self.uses).text(words, size);
-        match (amount, self.share(words), &self.drive) {
-            (Some(amount), Some(share), Some(drive)) => {
-                let name = text_of(&drive.name);
-                let of = (words.strings).format("operations_page.share_of", &[&name]);
-                Value::Parts([amount, share, of])
-            }
-            _ => Value::Text(self.uses(words).text),
-        }
     }
 }
 

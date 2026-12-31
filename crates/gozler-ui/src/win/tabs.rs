@@ -4,28 +4,25 @@
 //! they show, as in a property sheet.
 
 use super::controls::{Tooltip, child, send, send_pointer, set_tab_stop};
-use super::gdi::{Font, colored_glyph_list, icons_shown, severity_color};
+use super::gdi::Font;
 use super::notify::Notification;
 use super::{Hwnd, from_rect, present, wide};
-use crate::core::file_operations::page::{Tab, TabLabel};
-use crate::core::glyph::Glyph;
-use crate::core::layout::{Px, Rect, icon};
-use gozler_core::alarm::Severity;
+use crate::core::file_operations::page::TabLabel;
+use crate::core::layout::{Px, Rect};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, EqualRgn, GetWindowRgn, HGDIOBJ, RGN_ERROR, RGN_OR,
     SetWindowRgn,
 };
 use windows::Win32::UI::Controls::{
-    TCIF_IMAGE, TCIF_TEXT, TCITEMW, TCM_DELETEITEM, TCM_GETCURSEL, TCM_GETITEMCOUNT,
-    TCM_GETITEMRECT, TCM_INSERTITEMW, TCM_SETCURSEL, TCM_SETIMAGELIST, TCM_SETITEMSIZE,
-    TCM_SETITEMW, TCN_SELCHANGE, TCS_FIXEDWIDTH, WC_TABCONTROLW,
+    TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_GETITEMCOUNT, TCM_GETITEMRECT, TCM_INSERTITEMW,
+    TCM_SETCURSEL, TCM_SETITEMSIZE, TCM_SETITEMW, TCN_SELCHANGE, TCS_FIXEDWIDTH, WC_TABCONTROLW,
 };
 use windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE;
 use windows::core::PWSTR;
 
-/// How many tabs the page has at most.
-const MOST: usize = 3;
+/// How many tabs the page has.
+const MOST: usize = 2;
 
 /// A width and a height that no tab has.
 const PASSING_SIZE: isize = 1 | (1 << 16);
@@ -46,6 +43,7 @@ impl Tabs {
             WINDOW_EX_STYLE(0),
             id,
         )?;
+        set_tab_stop(control, true);
         Ok(Tabs {
             control,
             tips: Tooltip::create_areas(control, MOST)?,
@@ -56,41 +54,24 @@ impl Tabs {
         self.control
     }
 
-    /// Makes every tab `width` wide and `height` tall, in `font`, with the
-    /// warning icon for the DPI and the colours of now.
+    /// Makes every tab `width` wide and `height` tall, in `font`.
     pub(crate) fn set_look(self, font: &Font, width: Px, height: Px) {
         self.control.set_font(font);
-        let side = icon::TEXT_HEIGHT.to_px(self.control.dpi());
-        let images = icons_shown()
-            .then(|| {
-                let warning = (Glyph::Warning, severity_color(Severity::Elevated));
-                colored_glyph_list(&[warning], side, Px(0))
-            })
-            .flatten()
-            .unwrap_or_default();
         let size = (width.0 & 0xffff) | ((height.0 & 0xffff) << 16);
         present::mark_after(self.control, || {
-            send(self.control, TCM_SETIMAGELIST, 0, images.0);
             send(self.control, TCM_SETITEMSIZE, 0, size as isize);
         });
-        self.follow_places();
     }
 
-    /// Names the tabs `labels`, in their order. The `Tab` key stops at them
-    /// while there is another to turn to.
-    pub(crate) fn set_labels(self, labels: &[TabLabel]) {
-        set_tab_stop(self.control, labels.len() > 1);
+    /// Names the tabs `labels`, in their order.
+    pub(crate) fn set_labels(self, labels: &[TabLabel; MOST]) {
         let count = usize::try_from(send(self.control, TCM_GETITEMCOUNT, 0, 0)).unwrap_or(0);
         present::mark_after(self.control, || {
-            for index in (labels.len()..count).rev() {
-                send(self.control, TCM_DELETEITEM, index, 0);
-            }
             for (index, label) in labels.iter().enumerate() {
                 let mut text = wide(&label.caption);
                 let item = TCITEMW {
-                    mask: TCIF_TEXT | TCIF_IMAGE,
+                    mask: TCIF_TEXT,
                     pszText: PWSTR(text.as_mut_ptr()),
-                    iImage: if label.tab == Tab::Failures { 0 } else { -1 },
                     ..Default::default()
                 };
                 let message = if index < count {
@@ -107,11 +88,9 @@ impl Tabs {
             let size = send(self.control, TCM_SETITEMSIZE, 0, PASSING_SIZE);
             send(self.control, TCM_SETITEMSIZE, 0, size);
         });
-        for area in 0..MOST {
-            let tip = labels.get(area).map_or("", |label| label.tip.as_str());
-            self.tips.set_area(area, tip);
+        for (area, label) in labels.iter().enumerate() {
+            self.tips.set_area(area, &label.tip);
         }
-        self.follow_places();
     }
 
     /// Puts the tab at `index` in front, which sends no notification.
@@ -120,7 +99,6 @@ impl Tabs {
             present::mark_after(self.control, || {
                 send(self.control, TCM_SETCURSEL, index, 0);
             });
-            self.cut();
         }
     }
 
@@ -148,7 +126,11 @@ impl Tabs {
         found.then(|| from_rect(rect))
     }
 
-    fn follow_places(self) {
+    /// Gives the tips and the control's shape the places of the tabs. The
+    /// owner calls it once the control has its size: while the page opens it
+    /// has none, and the control then scrolls the tab in front to its left
+    /// edge.
+    pub(crate) fn follow_places(self) {
         for area in 0..MOST {
             // An empty place shows no tip.
             (self.tips).place_area(area, self.place(area).unwrap_or_default());

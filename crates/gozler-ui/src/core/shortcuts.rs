@@ -324,6 +324,10 @@ const LATER_DEFAULTS: &[(CommandId, Keystroke)] = &[
         CommandId::FileOperations,
         Keystroke::ctrl(Key::Letter(b'J')),
     ),
+    (
+        CommandId::Failures,
+        Keystroke::ctrl_shift(Key::Letter(b'J')),
+    ),
 ];
 
 impl<'de> Deserialize<'de> for CommandShortcuts {

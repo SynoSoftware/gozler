@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::core::drives::{Answer, Card, Wanted};
-use crate::core::file_operations::page::{Change, Tab};
+use crate::core::file_operations::page::{Change, View};
 use crate::core::file_operations::retries::LocalDrives;
 use crate::core::file_operations::unseen::{Moment, Tell, Unseen};
 use crate::core::operations::{
@@ -411,18 +411,11 @@ impl Model {
         }
         self.following.presentation.as_ref()?.outcome(id)
     }
-    /// Opens the File operations page, which shows once the follower has
-    /// prepared it. With `list`, an unfinished operation of that tab goes
-    /// before the others ([`Change::Open`]).
-    pub(crate) fn open_page(&mut self, list: Option<Tab>) {
-        self.change_page(Change::Open(list));
-        self.following.page = Some(self.following.version);
-    }
-
-    /// Opens the page, or turns the open one, to what `operations` left
-    /// ([`Change::Attend`]).
-    pub(crate) fn attend_page(&mut self, operations: Vec<OperationId>) {
-        self.change_page(Change::Attend(operations));
+    /// Opens the File operations page with `change`, which is
+    /// [`Change::Open`], [`Change::Failures`] or [`Change::Attend`], or turns
+    /// the open page. It shows once the follower has prepared it.
+    pub(crate) fn open_page(&mut self, change: Change) {
+        self.change_page(change);
         // An open page keeps showing what it has until it turns.
         self.following.page.get_or_insert(self.following.version);
     }
@@ -506,11 +499,15 @@ impl Model {
         self.drives.cards(&self.settings.window.drive_peaks)
     }
 
-    /// Whether the page shows the Failures tab, which has the Find box.
+    /// Which of its two sides the open page shows.
+    pub(crate) fn page_view(&self) -> Option<View> {
+        let (shown, _) = self.page()?;
+        shown.page.as_ref().map(|sheet| sheet.view)
+    }
+
+    /// Whether the page shows the failures, which have the Find box.
     pub(crate) fn page_finds(&self) -> bool {
-        self.page().is_some_and(|(shown, _)| {
-            (shown.page.as_ref()).is_some_and(|sheet| sheet.tab == Tab::Failures)
-        })
+        self.page_view() == Some(View::Failures)
     }
 
     pub(crate) fn transfer_caption(&self) -> Option<super::super::status_transfer::Caption> {

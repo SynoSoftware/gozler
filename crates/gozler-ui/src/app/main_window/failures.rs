@@ -1,7 +1,8 @@
 //! Carries out how the person learns of failed files, which
 //! [`crate::core::file_operations::unseen`] decides.
 
-use super::{FileOperations, Hwnd, MainWindow, Side, Timer, Words, win};
+use super::{Hwnd, MainWindow, Side, Timer, Words, win};
+use crate::core::file_operations::page::Change;
 use crate::core::file_operations::unseen::{Moment, Tell};
 use gozler_fileops::OperationId;
 
@@ -9,8 +10,8 @@ use gozler_fileops::OperationId;
 const AGAIN_MS: u32 = 250;
 
 impl MainWindow {
-    /// Opens the Failures tab, or notifies of the failed files, when it is time
-    /// to.
+    /// Opens the page Failures, or notifies of the failed files, when it is
+    /// time to.
     pub(super) fn tell_failures(&self, hwnd: Hwnd) {
         let in_front = win::window::is_in_front(hwnd);
         let busy = !hwnd.is_enabled()
@@ -73,9 +74,6 @@ impl MainWindow {
 
     /// Opens the page, or turns the open one, to what `operations` left.
     pub(super) fn attend_page(&self, operations: Vec<OperationId>) {
-        if (self.file_operations.get()).is_some_and(FileOperations::make_page) {
-            self.model.borrow_mut().attend_page(operations);
-            self.refresh_operations();
-        }
+        self.open_page(Change::Attend(operations));
     }
 }

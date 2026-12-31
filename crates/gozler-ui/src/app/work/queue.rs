@@ -1,10 +1,10 @@
 //! Ordered access to Queue from the common work owner. The UI retains published
 //! snapshots and reserves ids; only the session worker calls engine decisions.
 
-use crate::core::file_operations::ExitCounts;
 use crate::core::file_operations::cost::Cost;
 use crate::core::file_operations::retries::{Chosen, LocalDrives, Retrial};
 use crate::core::file_operations::transfer::offered;
+use crate::core::file_operations::{ExitCounts, Shift};
 use crate::core::work::{INLINE_ITEMS, Replacement, Retirement, Waiting};
 use crate::win::instance;
 use crate::win::wake::OpenWaker;
@@ -123,17 +123,17 @@ const BATCH: usize = 32;
 
 #[derive(Clone, Copy)]
 pub(in crate::app) enum CheckPurpose {
-    Up,
-    Down,
+    Shift(Shift),
     Drag,
 }
 
 impl CheckPurpose {
+    const COUNT: usize = Shift::ALL.len() + 1;
+
     fn index(self) -> usize {
         match self {
-            Self::Up => 0,
-            Self::Down => 1,
-            Self::Drag => 2,
+            Self::Shift(shift) => shift as usize,
+            Self::Drag => Shift::ALL.len(),
         }
     }
 }
@@ -278,7 +278,7 @@ struct Seed {
     queue: Arc<ManuallyDrop<Queue>>,
     sender: Sender<Command>,
     refresh: Arc<AtomicBool>,
-    checks: [SyncSender<Check>; 3],
+    checks: [SyncSender<Check>; CheckPurpose::COUNT],
     replies: Receiver<Update>,
     snapshot: Arc<Snapshot>,
     waker: OpenWaker,
@@ -290,7 +290,8 @@ pub(in crate::app) struct Session {
     queue: Arc<ManuallyDrop<Queue>>,
     commands: Receiver<Command>,
     refresh: Arc<AtomicBool>,
-    checks: [Receiver<Check>; 3],
+    /// In the order of [`CheckPurpose::index`].
+    checks: Vec<Receiver<Check>>,
     replies: SyncSender<Update>,
     waker: OpenWaker,
     rights: Rights,
@@ -308,14 +309,18 @@ pub(in crate::app) fn restore(path: PathBuf, waker: OpenWaker, _worker: &OffThre
     let mut rights = Rights::new();
     let snapshot = Arc::new(Snapshot::read(&queue, &mut rights));
     let (replies, incoming) = sync_channel(1);
-    let [(up, up_read), (down, down_read), (drag, drag_read)] =
-        std::array::from_fn(|_| sync_channel(1));
+    let mut asked = Vec::new();
+    let checks = std::array::from_fn(|_| {
+        let (check, read) = sync_channel(1);
+        asked.push(read);
+        check
+    });
     Ready {
         seed: Seed {
             queue: Arc::clone(&queue),
             sender,
             refresh: Arc::clone(&refresh),
-            checks: [up, down, drag],
+            checks,
             replies: incoming,
             snapshot,
             waker: waker.clone(),
@@ -324,7 +329,7 @@ pub(in crate::app) fn restore(path: PathBuf, waker: OpenWaker, _worker: &OffThre
             queue,
             commands,
             refresh,
-            checks: [up_read, down_read, drag_read],
+            checks: asked,
             replies,
             waker,
             rights,
@@ -477,7 +482,7 @@ struct Cache {
     snapshot: Arc<Snapshot>,
     revision: u64,
     serial: u64,
-    checks: [Option<CheckAnswer>; 3],
+    checks: [Option<CheckAnswer>; CheckPurpose::COUNT],
     pending: HashSet<OperationId>,
     synchronized: HashMap<OperationId, Option<bool>>,
     retired: Retirement,
@@ -491,7 +496,7 @@ pub(in crate::app) struct Client {
     queue: Arc<ManuallyDrop<Queue>>,
     sender: Sender<Command>,
     refresh: Arc<AtomicBool>,
-    checks: [SyncSender<Check>; 3],
+    checks: [SyncSender<Check>; CheckPurpose::COUNT],
     replies: Rc<RefCell<Option<Receiver<Update>>>>,
     cache: Rc<RefCell<Cache>>,
     closed: Rc<Cell<bool>>,

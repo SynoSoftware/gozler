@@ -44,7 +44,7 @@ use crate::core::drop_target::{
 use crate::core::fetch::{
     ChunkAsk, DaemonFailure, Fetch, List, LocalService, Purpose, WriteFailure,
 };
-use crate::core::file_operations::page::{Change, Step, Tab, clear_question};
+use crate::core::file_operations::page::{Change, Step, Tab, View, clear_question};
 use crate::core::file_operations::retries::{self, Press};
 use crate::core::file_operations::{
     QueueAction, delete_question, exit_question, menu_nodes, new_folder_failure,
@@ -2393,7 +2393,8 @@ impl MainWindow {
                 CommandId::CloseTab => return controls.panels.close_tab(self, active, None),
                 CommandId::Cut => return self.copy(hwnd, list, ClipboardFormat::CutFiles),
                 CommandId::Paste => return self.paste(list),
-                CommandId::FileOperations => return self.toggle_page(),
+                CommandId::FileOperations => return self.toggle_page(View::Operations),
+                CommandId::Failures => return self.toggle_page(View::Failures),
                 CommandId::Commander => {
                     return self.show_mode(hwnd, Mode::Commander);
                 }
@@ -3029,9 +3030,10 @@ impl MainWindow {
                     if win::dialog::ask(hwnd, &question)
                         && let Some(operations) = self.file_operations.get()
                     {
-                        for id in ended {
-                            operations.step(Step::Clear(id));
-                        }
+                        let ended = (ended.into_iter())
+                            .filter_map(|id| operations.operation(id))
+                            .map(|operation| (operation, Arc::default()));
+                        operations.clear(retries::Chosen::Operations(ended.collect()));
                     }
                 }
                 ModalStep::Retry(press, question) => self.ask_retry(hwnd, press, &question),
@@ -3759,7 +3761,7 @@ impl MainWindow {
     /// A press on the status bar's transfer entry (DESIGN.md: Status bar).
     fn on_transfer_click(&self, hwnd: Hwnd, click: Click) {
         match click {
-            Click::Open => self.open_page(Some(Tab::Queue)),
+            Click::Open => self.open_page(Change::Open(Some(Tab::Queue))),
             Click::Warning(at) => self.show_warned(at),
             Click::Menu => self.transfer_menu(hwnd),
             Click::WarningMenu(at) => self.warning_menu(hwnd, at),
@@ -3813,8 +3815,8 @@ impl MainWindow {
         }
     }
 
-    /// Clear after the status bar's warning: asks as Clear on the page does,
-    /// then takes off the list what the ended operations still list.
+    /// Clear after the status bar's warning: asks as Clear on Failures does,
+    /// then takes off the list what the ended operations still list. They stay.
     fn clear_warned(&self, hwnd: Hwnd) {
         let (model, numbers) = (self.model.borrow(), self.numbers.borrow());
         let clear = (model.transfer_warnings().iter())
@@ -3828,7 +3830,7 @@ impl MainWindow {
             numbers: &*numbers,
             windows: &win::code_text,
         };
-        let question = clear_question(&words, clear.items, 0);
+        let question = clear_question(&words, clear.items);
         let operations = clear.operations.clone();
         drop((model, numbers));
         self.defer(hwnd, ModalStep::ClearListed(operations, question));
@@ -3850,7 +3852,7 @@ impl MainWindow {
         // The menu runs its own message loop, so nothing is borrowed here.
         let chosen = win::menu::Menu::track_popup(hwnd, &nodes, point, &[], None);
         match chosen.and_then(QueueAction::from_id) {
-            Some(QueueAction::Report) => self.open_page(None),
+            Some(QueueAction::Report) => self.attend_page(vec![id]),
             Some(action) => self.act_operation(id, action),
             None => {}
         }
@@ -4769,29 +4771,26 @@ impl MainWindow {
         }
     }
 
-    fn toggle_page(&self) {
-        if self.model.borrow().page_is_open() {
+    /// Shows `view` of the File operations page, or closes the page when it
+    /// shows that already.
+    fn toggle_page(&self, view: View) {
+        let shown = self.model.borrow().page_view();
+        if shown == Some(view) {
             self.model.borrow_mut().close_page();
-            self.refresh_operations();
-        } else {
-            self.open_page(None);
+            return self.refresh_operations();
         }
+        self.open_page(match view {
+            View::Operations => Change::Open(None),
+            View::Failures => Change::Failures,
+        });
     }
 
-    /// Opens the File operations page on what the core chooses, which with
-    /// `list` is first an unfinished operation of that tab. A page that is
-    /// open already goes to that tab.
-    fn open_page(&self, list: Option<Tab>) {
-        if !(self.file_operations.get()).is_some_and(FileOperations::make_page) {
-            return;
+    /// Opens the File operations page with `change`, or turns the open one.
+    fn open_page(&self, change: Change) {
+        if (self.file_operations.get()).is_some_and(FileOperations::make_page) {
+            self.model.borrow_mut().open_page(change);
+            self.refresh_operations();
         }
-        let is_open = self.model.borrow().page_is_open();
-        match list {
-            Some(tab) if is_open => self.model.borrow_mut().change_page(Change::Turn(tab)),
-            None if is_open => return,
-            list => self.model.borrow_mut().open_page(list),
-        }
-        self.refresh_operations();
     }
 
     /// Shows the follower's newest sheet on the page, and brings the page to
@@ -4923,12 +4922,24 @@ impl MainWindow {
             _ => return,
         };
         let steps = operations.with_sheet(|sheet| sheet.steps(command, &targets));
-        for step in steps.unwrap_or_default() {
+        let steps = steps.unwrap_or_default();
+        let paused: Vec<OperationId> = (steps.iter())
+            .filter_map(|step| match step {
+                Step::Pause(id, true) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if !paused.is_empty() {
+            (self.model.borrow_mut()).change_page(Change::Paused(paused));
+        }
+        for step in steps {
             match step {
+                // One that was cancelled goes on without the dialog.
                 Step::Continue(id)
-                    if operations
-                        .operation(id)
-                        .is_some_and(|operation| operation.asks) =>
+                    if operations.operation(id).is_some_and(|operation| {
+                        operation.asks
+                            && !matches!(operation.state, gozler_fileops::State::Ended(_))
+                    }) =>
                 {
                     self.defer(hwnd, ModalStep::Synchronize(id));
                     continue;
@@ -6037,7 +6048,7 @@ impl WindowProc for MainWindow {
                     return Some(LRESULT(isize::from(click.is_menu())));
                 }
                 if controls.status.work_click(&notification) == Some(WorkId::Job(Job::Operation)) {
-                    self.open_page(Some(Tab::Deletes));
+                    self.open_page(Change::Open(Some(Tab::Deletes)));
                     return Some(LRESULT(0));
                 }
                 if controls.status.service_clicked(&notification) {

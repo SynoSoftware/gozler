@@ -42,13 +42,19 @@ impl PathLabel {
         PathLabel::with(parent, id, SS_ENDELLIPSIS)
     }
 
-    fn with(parent: Hwnd, id: u16, ellipsis: u32) -> windows::core::Result<PathLabel> {
+    /// A number against its right edge, whose tooltip says more of it.
+    pub(crate) fn create_number(parent: Hwnd, id: u16) -> windows::core::Result<PathLabel> {
+        const SS_RIGHT: u32 = 0x2;
+        PathLabel::with(parent, id, SS_RIGHT)
+    }
+
+    fn with(parent: Hwnd, id: u16, style: u32) -> windows::core::Result<PathLabel> {
         const SS_NOTIFY: u32 = 0x100;
         const SS_NOPREFIX: u32 = 0x80;
         child(
             parent,
             w!("STATIC"),
-            SS_NOTIFY | SS_NOPREFIX | ellipsis,
+            SS_NOTIFY | SS_NOPREFIX | style,
             WINDOW_EX_STYLE(0),
             id,
         )
@@ -139,8 +145,9 @@ impl LinkLabel {
         child(parent, w!("SysLink"), style, WINDOW_EX_STYLE(0), id).map(LinkLabel)
     }
 
-    /// A link that `Tab` does not reach, as nothing in the status bar.
-    pub(super) fn create_untabbed(parent: Hwnd, id: u16) -> windows::core::Result<LinkLabel> {
+    /// A link that `Tab` does not reach, because the keyboard has another way
+    /// to what it does.
+    pub(crate) fn create_untabbed(parent: Hwnd, id: u16) -> windows::core::Result<LinkLabel> {
         child(parent, w!("SysLink"), LWS_NOPREFIX, WINDOW_EX_STYLE(0), id).map(LinkLabel)
     }
 

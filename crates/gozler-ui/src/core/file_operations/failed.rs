@@ -1,8 +1,8 @@
-//! The Failures tab (DESIGN.md: What the queue and its failed files say): the
-//! files that operations could not do, in groups by reason or by folder. A
-//! list can hold 100,000 files, so everything here is built with the
-//! presentation, off the window's thread, and the window asks for one cell at
-//! a time.
+//! The page's Failures (DESIGN.md: What the queue and its failed files say):
+//! the files that operations could not do, in groups by reason, by folder or
+//! by operation. A list can hold 100,000 files, so everything here is built
+//! with the presentation, off the window's thread, and the window asks for one
+//! cell at a time.
 
 use super::page::{LookAt, clear_question, commas, name};
 use super::retries::{self, Busy, Hold, LocalDrives, Tried, Tries};
@@ -11,7 +11,10 @@ use crate::core::unlock::{Words, may_hold};
 use gozler_fileops::Place;
 use std::ops::Range;
 
-/// Why files are listed. Each cause is one group.
+/// Windows' `ERROR_IO_DEVICE`, whose message is too long for a group.
+const DRIVE_ERROR: u32 = 1117;
+
+/// Why files are listed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Cause {
     InUse,
@@ -56,8 +59,8 @@ impl Cause {
             Cause::InUse => Glyph::Lock,
             Cause::Denied => Glyph::Shield,
             Cause::TooLarge | Cause::NoSpace => Glyph::HardDrive,
-            Cause::Unreadable | Cause::Link | Cause::Other(_) => Glyph::Warning,
-            Cause::Newer | Cause::Exists | Cause::Another => Glyph::Info,
+            Cause::Unreadable | Cause::Other(_) => Glyph::Warning,
+            Cause::Link | Cause::Newer | Cause::Exists | Cause::Another => Glyph::Info,
         }
     }
 
@@ -82,6 +85,9 @@ impl Cause {
             Cause::Another => ["operations_page.another", "operations_page.another_tip"],
             Cause::Other(reason) => {
                 let text = reason_text(words.strings, words.numbers, reason, words.windows);
+                if reason == Reason::Failed(DRIVE_ERROR) {
+                    return [words.text("operations_page.drive_error"), text];
+                }
                 // Windows' message is a sentence, and a count follows the words.
                 return [text.trim_end_matches('.').to_owned(), text];
             }
@@ -183,25 +189,43 @@ pub(super) fn causes_text(words: &Words, causes: &[(Cause, u64)]) -> String {
     commas(words, counted)
 }
 
+/// What the files are grouped by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Grouping {
+    #[default]
+    Reason,
+    Folder,
+    Operation,
+}
+
+impl Grouping {
+    pub(crate) const ALL: [Grouping; 3] = [Grouping::Reason, Grouping::Folder, Grouping::Operation];
+
+    /// The header of the groups.
+    pub(crate) fn header(self) -> &'static str {
+        match self {
+            Grouping::Reason => "file_operations.column_reason",
+            Grouping::Folder => "operations_page.folder",
+            Grouping::Operation => "operations_page.operation",
+        }
+    }
+}
+
 /// A group in the list at the left.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
-    /// Its group shows only when no single group holds every file. The one
-    /// that does stands for it otherwise.
+    /// The files of [`Tree::all`]. Its group shows only when no single group
+    /// holds them. The one that does stands for it otherwise.
     All,
     Operation(OperationId),
-    Cause(OperationId, Cause),
-    /// The folder by its path below the operation's own, folded.
-    Folder(OperationId, Vec<u16>),
-}
-
-impl Key {
-    fn operation(&self) -> Option<OperationId> {
-        match self {
-            Key::All => None,
-            Key::Operation(id) | Key::Cause(id, _) | Key::Folder(id, _) => Some(*id),
-        }
-    }
+    Cause {
+        cause: Cause,
+        /// The dialog can leave a file out for the same cause that another
+        /// fails for, and only the second is a failure.
+        failed: bool,
+    },
+    /// The path of the folder, folded.
+    Folder(Vec<u16>),
 }
 
 /// The files that an operation lists: with its outcome once it ended, and
@@ -265,26 +289,27 @@ pub(super) fn sources(listed: &[Operation]) -> impl Iterator<Item = (&Operation,
     (listed.iter()).filter_map(|operation| Some((operation, Source::of(operation)?)))
 }
 
-/// What the person chose on the Failures tab.
+/// What the person chose in Failures.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Choice {
-    pub(super) by_folder: bool,
+    grouping: Grouping,
+    /// The grouping that the person chose. The files of one operation show
+    /// under it whatever that is.
+    chosen: Grouping,
     groups: Vec<Key>,
     folded: HashSet<Key>,
     pub(super) sort: Option<HeaderSort>,
     find: String,
     /// The groups that were selected before Find, which come back after it.
     before: Option<Vec<Key>>,
-    /// The page opened with one file listed that no other can join, so it
-    /// shows no groups and no Find until it closes.
-    pub(super) is_lone: bool,
 }
 
 impl Choice {
-    /// The choice when the page opens again, which keeps the grouping.
+    /// The choice when the page opens again, which keeps the person's grouping.
     pub(super) fn anew(&self) -> Choice {
         Choice {
-            by_folder: self.by_folder,
+            grouping: self.chosen,
+            chosen: self.chosen,
             ..Choice::default()
         }
     }
@@ -294,31 +319,30 @@ impl Choice {
         &self.find
     }
 
-    /// Shows the files of `keys`, or all of them when it is empty.
-    pub(super) fn show(&mut self, keys: Vec<Key>) {
-        self.groups = if keys.is_empty() {
-            vec![Key::All]
+    /// Shows the files of the operations `ids`, or all of them when it is
+    /// empty.
+    pub(super) fn show(&mut self, ids: Vec<OperationId>) {
+        if ids.is_empty() {
+            self.grouping = self.chosen;
+            self.groups = vec![Key::All];
         } else {
-            keys
-        };
+            self.grouping = Grouping::Operation;
+            self.groups = ids.into_iter().map(Key::Operation).collect();
+        }
         self.find.clear();
         self.before = None;
     }
 
-    /// Groups by folder, or by reason. The groups of one are not those of the
-    /// other, so their operations stay selected.
-    pub(super) fn regroup(&mut self, by_folder: bool) {
-        let operations = |keys: &[Key]| {
-            let mut ids: Vec<OperationId> = keys.iter().filter_map(Key::operation).collect();
-            ids.dedup();
-            match ids.is_empty() {
-                true => vec![Key::All],
-                false => ids.into_iter().map(Key::Operation).collect(),
-            }
-        };
-        self.by_folder = by_folder;
-        self.groups = operations(&self.groups);
-        self.before = self.before.as_deref().map(operations);
+    /// Whether that changed the groups. Those of one grouping are not those of
+    /// another, so none of them stays selected.
+    pub(super) fn regroup(&mut self, grouping: Grouping) -> bool {
+        if self.grouping == grouping {
+            return false;
+        }
+        (self.grouping, self.chosen) = (grouping, grouping);
+        self.groups = vec![Key::All];
+        self.before = self.before.take().map(|_| vec![Key::All]);
+        true
     }
 
     /// All files and a group beside it say two things, so the one that was
@@ -576,6 +600,11 @@ impl Group {
 struct Tree {
     groups: Vec<Group>,
     order: Vec<u32>,
+    /// What [`Key::All`] stands for: by reason only the files that failed,
+    /// when some did, because the others are as the person chose.
+    all: Range<usize>,
+    /// Whether it stands for the files that failed.
+    is_failures: bool,
 }
 
 /// The files of each folder, by the folded names of its path, with the names
@@ -592,53 +621,39 @@ struct Spot {
 impl Tree {
     fn of(words: &Words, files: &Files, choice: &Choice) -> Tree {
         let find = folded(&choice.find);
+        let found: Vec<u32> = (0..files.files.len() as u32)
+            .filter(|&at| find.is_empty() || files.matches(at, &find))
+            .collect();
         let mut tree = Tree {
             groups: Vec::new(),
             order: Vec::new(),
+            all: 0..found.len(),
+            is_failures: false,
         };
-        let mut at = 0;
-        for owner in &files.owners {
-            let all = at..at + owner.source.len() as u32;
-            at = all.end;
-            let found: Vec<u32> = all
-                .filter(|&at| find.is_empty() || files.matches(at, &find))
-                .collect();
-            if found.is_empty() {
-                continue;
+        let mut all = "operations_page.all_items";
+        match choice.grouping {
+            Grouping::Reason => {
+                let failed = tree.add_causes(files, found);
+                if failed > 0 {
+                    tree.all = 0..failed;
+                    tree.is_failures = true;
+                    all = "operations_page.all_failures";
+                }
             }
-            let start = tree.order.len();
-            let several = files.owners.len() > 1;
-            if several {
-                tree.groups.push(Group {
-                    key: Key::Operation(owner.id),
-                    label: owner.name.clone(),
-                    tip: route(words, owner),
-                    glyph: owner.glyph,
-                    level: 0,
-                    open: Some(true),
-                    files: start..start + found.len(),
-                });
-            }
-            let level = usize::from(several);
-            if choice.by_folder {
-                tree.add_folders(files, owner, found, level);
-            } else {
-                tree.add_causes(files, owner, found, level);
-            }
+            Grouping::Folder => tree.add_folders(files, found),
+            Grouping::Operation => tree.add_operations(words, files, &found),
         }
-        // Files that stand in the operation's own folder have no group.
-        let lacks_some = |first: &Group| first.count() < tree.order.len();
-        if tree.groups.first().is_some_and(lacks_some) {
+        if !tree.all.is_empty() && !tree.groups.iter().any(|group| group.files == tree.all) {
             tree.groups.insert(
                 0,
                 Group {
                     key: Key::All,
-                    label: words.text("operations_page.all_items"),
+                    label: words.text(all),
                     tip: String::new(),
                     glyph: Glyph::View,
                     level: 0,
                     open: None,
-                    files: 0..tree.order.len(),
+                    files: tree.all.clone(),
                 },
             );
         }
@@ -651,40 +666,63 @@ impl Tree {
         tree
     }
 
-    fn add_causes(&mut self, files: &Files, owner: &Owner, found: Vec<u32>, level: usize) {
-        let mut groups: Vec<(Cause, Vec<u32>)> = Vec::new();
+    /// Adds a group for each cause, those of failures first, and returns how
+    /// many files failed.
+    fn add_causes(&mut self, files: &Files, found: Vec<u32>) -> usize {
+        let mut groups: Vec<((Cause, bool), Vec<u32>)> = Vec::new();
         for at in found {
-            let cause = files.cause(at);
-            match groups.iter_mut().find(|(other, _)| *other == cause) {
+            let kind = (files.cause(at), has_failed(files.entry(at).reason));
+            match groups.iter_mut().find(|(other, _)| *other == kind) {
                 Some((_, these)) => these.push(at),
-                None => groups.push((cause, vec![at])),
+                None => groups.push((kind, vec![at])),
             }
         }
-        groups.sort_by_key(|(cause, _)| (cause.rank(), &files.causes[cause][0]));
-        for (cause, these) in groups {
+        groups.sort_by_key(|((cause, failed), _)| (!failed, cause.rank(), &files.causes[cause][0]));
+        let mut count = 0;
+        for ((cause, failed), these) in groups {
             let [label, tip] = files.causes[&cause].clone();
             let start = self.order.len();
             self.order.extend(these);
+            if failed {
+                count = self.order.len();
+            }
             self.groups.push(Group {
-                key: Key::Cause(owner.id, cause),
+                key: Key::Cause { cause, failed },
                 label,
                 tip,
                 glyph: cause.glyph(),
-                level,
+                level: 0,
+                open: None,
+                files: start..self.order.len(),
+            });
+        }
+        count
+    }
+
+    /// Adds a group for each operation, in whose order `found` is.
+    fn add_operations(&mut self, words: &Words, files: &Files, found: &[u32]) {
+        let owner = |at: &u32| files.files[*at as usize].owner;
+        for these in found.chunk_by(|one, next| owner(one) == owner(next)) {
+            let one = files.owner(these[0]);
+            let start = self.order.len();
+            self.order.extend(these);
+            self.groups.push(Group {
+                key: Key::Operation(one.id),
+                label: one.name.clone(),
+                tip: route(words, one),
+                glyph: one.glyph,
+                level: 0,
                 open: None,
                 files: start..self.order.len(),
             });
         }
     }
 
-    fn add_folders(&mut self, files: &Files, owner: &Owner, found: Vec<u32>, level: usize) {
+    fn add_folders(&mut self, files: &Files, found: Vec<u32>) {
         let mut folders = Folders::new();
         for at in found {
             let path = text_of(&files.entry(at).path);
-            let folder = parent_of(&path);
-            let inside = relative_to(folder, &owner.from);
-            let is_own = !owner.from.is_empty() && folded(folder) == folded(&owner.from);
-            let names: Vec<String> = if is_own { Vec::new() } else { split(inside) };
+            let names = split(parent_of(&path));
             let parts = names.iter().map(|name| folded(name)).collect();
             (folders.entry(parts).or_insert((names, Vec::new())).1).push(at);
         }
@@ -695,7 +733,7 @@ impl Tree {
         for (parts, (names, these)) in folders {
             let start = self.order.len();
             self.order.extend(these);
-            // The files of the operation's own folder stand under no group.
+            // A name without a folder stands under no group.
             if !parts.is_empty() {
                 spots.push(Spot {
                     parts,
@@ -704,12 +742,12 @@ impl Tree {
                 });
             }
         }
-        self.add_branches(&spots, owner, 0, level);
+        self.add_branches(&spots, 0, 0);
     }
 
     /// Adds the folders of `spots` from the part `depth` on. A folder that
     /// holds only the next one is joined with it.
-    fn add_branches(&mut self, spots: &[Spot], owner: &Owner, depth: usize, level: usize) {
+    fn add_branches(&mut self, spots: &[Spot], depth: usize, level: usize) {
         let mut rest = spots;
         while let Some(first) = rest.first() {
             let count = rest.partition_point(|spot| spot.parts[depth] <= first.parts[depth]);
@@ -723,24 +761,18 @@ impl Tree {
             {
                 end += 1;
             }
-            let label = first.names[depth..end].join("\\");
-            let below = first.names[..end].join("\\");
             let last = branch.last().expect("a branch holds its first folder");
             self.groups.push(Group {
-                key: Key::Folder(owner.id, first.parts[..end].join(&u16::from(b'\\'))),
-                tip: if owner.from.is_empty() {
-                    below
-                } else {
-                    join(&owner.from, &below)
-                },
-                label,
+                key: Key::Folder(first.parts[..end].join(&u16::from(b'\\'))),
+                tip: first.names[..end].join("\\"),
+                label: first.names[depth..end].join("\\"),
                 glyph: Glyph::Folder,
                 level,
                 open: None,
                 files: first.files.start..last.files.end,
             });
             let own = usize::from(first.parts.len() == end);
-            self.add_branches(&branch[own..], owner, end, level + 1);
+            self.add_branches(&branch[own..], end, level + 1);
         }
     }
 }
@@ -795,7 +827,7 @@ fn route(words: &Words, owner: &Owner) -> String {
     words.strings.format(key, &[&owner.name, place])
 }
 
-/// The two lists of the Failures tab.
+/// The two lists of Failures.
 #[derive(Debug)]
 pub(crate) struct Lists {
     choice: Choice,
@@ -807,9 +839,11 @@ pub(crate) struct Lists {
     rows: Vec<u32>,
     /// For each of the owners of the files.
     busy: Vec<Arc<Busy>>,
-    /// Whether the groups leave the reason and the folder of a file open.
+    /// Whether the chosen groups leave the reason, the folder and the operation
+    /// of a file open.
     says_reason: bool,
     says_folder: bool,
+    says_operation: bool,
 }
 
 /// The line under the files.
@@ -824,6 +858,8 @@ pub(crate) struct Footer {
     pub(crate) tip: String,
     /// What Retry, Replace and Keep both can do with the files.
     pub(crate) tries: Tries,
+    /// The size of the files whose size is known.
+    pub(super) size: u64,
     /// Why the files are listed, with how many for each cause.
     causes: Vec<(Cause, u64)>,
     /// The operations that list them.
@@ -852,18 +888,10 @@ impl Lists {
             || Arc::new(Files::of(words, listed)),
             |prior| Arc::clone(&prior.files),
         );
-        // With one operation its groups stand without it.
-        if let [only] = files.owners.as_slice() {
-            for key in &mut choice.groups {
-                if *key == Key::Operation(only.id) {
-                    *key = Key::All;
-                }
-            }
-        }
         let same_tree = same.filter(|prior| {
             let prior = &prior.choice;
-            (prior.by_folder, &prior.find, &prior.folded)
-                == (choice.by_folder, &choice.find, &choice.folded)
+            (prior.grouping, &prior.find, &prior.folded)
+                == (choice.grouping, &choice.find, &choice.folded)
         });
         let tree = same_tree.map_or_else(
             || Arc::new(Tree::of(words, &files, choice)),
@@ -876,13 +904,20 @@ impl Lists {
             .iter()
             .map(|one| (&one.key, &one.files))
             .collect();
-        let all = 0..tree.order.len();
-        choice
-            .groups
-            .retain(|key| *key == Key::All || ranges.contains_key(key));
+        let is_done = !tree.is_failures
+            && !tree.order.is_empty()
+            && prior.is_some_and(|prior| {
+                prior.tree.is_failures
+                    && (prior.choice.grouping, &prior.choice.find)
+                        == (choice.grouping, &choice.find)
+            });
+        choice.groups.retain(|key| match key {
+            Key::All => !is_done,
+            key => ranges.contains_key(key),
+        });
         let mut shows = vec![false; files.files.len()];
         for key in &choice.groups {
-            let range = ranges.get(key).copied().unwrap_or(&all);
+            let range = ranges.get(key).copied().unwrap_or(&tree.all);
             for &at in &tree.order[range.clone()] {
                 shows[at as usize] = true;
             }
@@ -917,22 +952,29 @@ impl Lists {
             tree,
             says_reason: true,
             says_folder: true,
+            says_operation: true,
         };
         // A column that the person has seen stays until they choose other
         // files, so a retry that ends moves no column.
         let before = prior.filter(|prior| {
             let prior = &prior.choice;
-            (prior.by_folder, &prior.find, &prior.groups)
-                == (choice.by_folder, &choice.find, &choice.groups)
+            (prior.grouping, &prior.find, &prior.groups)
+                == (choice.grouping, &choice.find, &choice.groups)
         });
-        if lists.is_grouped() && choice.by_folder {
-            lists.says_folder = before.is_some_and(|prior| prior.says_folder)
-                || lists.differ(|at| lists.files.entry(at).path.parent());
-        } else if lists.is_grouped() {
-            // The column also says which files a retry has.
-            lists.says_reason = before.is_some_and(|prior| prior.says_reason)
-                || lists.differ(|at| lists.files.cause(at))
-                || lists.rows.iter().any(|&at| lists.busy(at).is_some());
+        let stays = |says: fn(&Lists) -> bool| before.is_some_and(says);
+        lists.says_operation = stays(|prior| prior.says_operation)
+            || lists.differ(|at| lists.files.files[at as usize].owner)
+            || lists.files.owners.len() > 1 && choice.grouping != Grouping::Operation;
+        match choice.grouping {
+            Grouping::Reason => {
+                lists.says_reason =
+                    stays(|prior| prior.says_reason) || lists.differ(|at| lists.files.cause(at));
+            }
+            Grouping::Folder => {
+                lists.says_folder = stays(|prior| prior.says_folder)
+                    || lists.differ(|at| lists.files.entry(at).path.parent());
+            }
+            Grouping::Operation => {}
         }
         Some(lists)
     }
@@ -944,9 +986,9 @@ impl Lists {
         values.any(|other| Some(other) != first)
     }
 
-    /// Whether the groups and Find show beside the files.
-    pub(crate) fn is_grouped(&self) -> bool {
-        !self.choice.is_lone
+    /// Whether there is no file to show, also without Find.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.files.is_empty()
     }
 
     /// Whether the rows show the same files as those of `other`. What a row
@@ -985,33 +1027,30 @@ impl Lists {
     }
 
     pub(super) fn is_filtered(&self) -> bool {
-        !self.choice.find.is_empty() && !self.files.files.is_empty()
+        !self.choice.find.is_empty() && !self.is_empty()
     }
 
     pub(crate) fn is_selected(&self, group: &Group) -> bool {
-        let has_all = (self.groups.first()).is_some_and(|first| first.key == Key::All);
         self.choice.groups.contains(&group.key)
-            || !has_all && group.level == 0 && self.choice.groups.contains(&Key::All)
+            || group.files == self.tree.all && self.choice.groups.contains(&Key::All)
     }
 
     pub(crate) fn sort(&self) -> Option<HeaderSort> {
         self.choice.sort
     }
 
-    /// Whether the files are grouped by folder instead of by reason.
-    pub(crate) fn by_folder(&self) -> bool {
-        self.choice.by_folder
+    pub(crate) fn grouping(&self) -> Grouping {
+        self.choice.grouping
     }
 
     /// The columns that say something. In a small window the operation leaves
     /// its room to the names.
     pub(crate) fn columns(&self, is_small: bool) -> Vec<Column> {
-        let has_operation = self.files.owners.len() > 1 && !is_small;
         (Column::ALL.into_iter())
             .filter(|column| match column {
                 Column::Reason => self.says_reason,
                 Column::Folder => self.says_folder,
-                Column::Operation => has_operation,
+                Column::Operation => self.says_operation && !is_small,
                 Column::Name | Column::Size => true,
             })
             .collect()
@@ -1023,7 +1062,14 @@ impl Lists {
         };
         let files = &self.files;
         match column {
-            Column::Name => files.name(at),
+            // Without the Reason column the name says what a retry does.
+            Column::Name => match self.busy(at).filter(|_| !self.says_reason) {
+                Some(key) => (words.strings).format(
+                    "operations_page.file_state",
+                    &[&files.name(at), words.strings.text(key)],
+                ),
+                None => files.name(at),
+            },
             Column::Reason => match self.busy(at) {
                 Some(key) => words.text(key),
                 None => files.causes[&files.cause(at)][0].clone(),
@@ -1196,6 +1242,7 @@ impl Lists {
                 .collect::<Vec<_>>()
                 .join("\n"),
             tries,
+            size,
             causes,
             owners: these.iter().map(|(one, _)| one.id).collect(),
             one: one.and_then(|at| self.look_at(at)),
@@ -1224,7 +1271,7 @@ impl Lists {
     /// without those that the buttons can't take.
     pub(crate) fn question(&self, words: &Words, rows: Option<&[usize]>) -> Option<Question> {
         let count = self.free(rows).count() as u64;
-        (count > 0).then(|| clear_question(words, count, 0))
+        (count > 0).then(|| clear_question(words, count))
     }
 }
 

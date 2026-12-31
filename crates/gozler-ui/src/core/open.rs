@@ -58,7 +58,7 @@ pub(crate) enum Entries {
     Ready(Vec<Selected>),
     Results(Arc<[ResultItem]>),
     Panel(super::panel::PanelEntries),
-    /// These rows of the files on the Failures tab.
+    /// These rows of the files that were not done.
     Failed(Arc<Lists>, Vec<usize>),
 }
 

@@ -1460,6 +1460,7 @@ mod tests {
                 "operations_page.clear_list",
                 "operations_page.by_reason",
                 "operations_page.by_folder",
+                "operations_page.by_operation",
             ]),
             // The menu of the files that were not done.
             vec![
@@ -1513,6 +1514,8 @@ mod tests {
                     end,
                     "operations_page.retry",
                     "operations_page.clear_list",
+                    "operations_page.run_next",
+                    "operations_page.show_failures",
                     "file_operations.menu_move_up",
                     "file_operations.menu_move_down",
                 ]);

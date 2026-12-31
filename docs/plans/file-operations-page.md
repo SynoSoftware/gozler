@@ -23,6 +23,10 @@ list, which wins over both: a tab only for a list that has something, "Queue"
 named Copies and moves, and the facts under the failed files. "File operations"
 and the two sections after it in `docs/DESIGN.md` have the rules of both.
 
+On 2026-12-31 the owner chose a page of its own for the failures, two tabs that
+always show, and MB/s and IOPS beside the progress. "File operations" in
+`docs/DESIGN.md` has the rules, and wins over every stage below.
+
 Their sizes, speeds and files are invented, and their code does not move to Rust.
 `process/README.md` records what the owner rejected, with the owner's words.
 Read it before you change a text or a control.

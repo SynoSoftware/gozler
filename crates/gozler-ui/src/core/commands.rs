@@ -61,6 +61,7 @@ pub(crate) enum CommandId {
     Cut,
     Paste,
     FileOperations,
+    Failures,
     Commander,
     ClearSelection,
     View,
@@ -121,7 +122,7 @@ pub(crate) enum CommandId {
 }
 
 impl CommandId {
-    pub(crate) const ALL: [CommandId; 85] = [
+    pub(crate) const ALL: [CommandId; 86] = [
         CommandId::Open,
         CommandId::OpenFileLocation,
         CommandId::ShowInCommander,
@@ -157,6 +158,7 @@ impl CommandId {
         CommandId::Cut,
         CommandId::Paste,
         CommandId::FileOperations,
+        CommandId::Failures,
         CommandId::Commander,
         CommandId::ClearSelection,
         CommandId::View,
@@ -499,6 +501,14 @@ impl CommandId {
             C::FileOperations => (
                 "command.file_operations",
                 const { &[Keystroke::ctrl(Key::Letter(b'J'))] },
+                operations_available,
+                None,
+                None,
+                Both,
+            ),
+            C::Failures => (
+                "command.failures",
+                const { &[Keystroke::ctrl_shift(Key::Letter(b'J'))] },
                 operations_available,
                 None,
                 None,
@@ -2051,6 +2061,7 @@ impl MenuItem {
                 | C::ShowCommander
                 | C::Commander
                 | C::FileOperations
+                | C::Failures
                 | C::Synchronize,
             ) => false,
             MenuItem::Run(C::Copy | C::SelectAll) => !matches!(focus, Focus::PageFind { .. }),
@@ -2353,7 +2364,7 @@ fn every_menu() -> Vec<Menu> {
                     ],
                 }],
                 run(&[C::Refresh]),
-                run(&[C::FileOperations]),
+                run(&[C::FileOperations, C::Failures]),
             ],
         ),
         menu(
@@ -2718,6 +2729,7 @@ pub(crate) fn accelerators(shortcuts: &CommandShortcuts, mode: Mode) -> Vec<(Key
 mod tests {
     use super::*;
     use crate::core::fetch::List;
+    use crate::core::file_operations::page;
     use crate::core::model::tests::{rows, search, showing};
     use crate::core::model::{Effect, ExportFormat};
     use crate::core::results::{Fix, ListButton};
@@ -3035,7 +3047,7 @@ mod tests {
         model.accept(rows(&fetch, 10));
         model.set_selection(List::Search, vec![0..1].into(), None);
         assert!(enabled(&model, CommandId::Delete));
-        model.open_page(None);
+        model.open_page(page::Change::Open(None));
         let pass = model.take_following().expect("the page needs a sheet");
         model.accept_followed(pass.run(&English, &|_| String::new()));
         assert!(model.page_shown());
@@ -3054,6 +3066,7 @@ mod tests {
                 CommandId::ShowSearch,
                 CommandId::ShowCommander,
                 CommandId::FileOperations,
+                CommandId::Failures,
                 CommandId::Commander,
                 CommandId::Synchronize,
                 CommandId::Update,
@@ -3088,7 +3101,7 @@ mod tests {
         use crate::core::text::tests::English;
         for mode in Mode::ALL {
             let mut model = showing(10);
-            model.open_page(None);
+            model.open_page(page::Change::Open(None));
             let pass = model.take_following().expect("the page needs a sheet");
             model.accept_followed(pass.run(&English, &|_| String::new()));
             assert!(model.page_shown());

@@ -5,8 +5,8 @@
 use super::*;
 
 /// How long the person must leave the keys and the mouse alone before the
-/// Failures tab opens by itself, so it takes no key or click that was meant
-/// for what it covers.
+/// failures open by themselves, so they take no key or click that was meant for
+/// what they cover.
 const QUIET: Duration = Duration::from_secs(2);
 
 /// An operation of this window, or a retry of one, that ended with failed
@@ -23,7 +23,7 @@ impl Failing {
     /// is no failure, and after a Cancel, which the person knows of.
     pub(crate) fn of(id: OperationId, request: &Arc<Request>, outcome: &Outcome) -> Option<Self> {
         let files = (outcome.listed.iter())
-            .filter(|entry| entry.reason.is_failure())
+            .filter(|entry| has_failed(entry.reason))
             .count() as u64;
         (outcome.end != End::Cancelled && files > 0).then(|| Failing {
             id,
@@ -42,7 +42,7 @@ pub(crate) struct Moment {
     pub(crate) busy: bool,
     /// The time since the last key, click or mouse movement in the window.
     pub(crate) quiet: Duration,
-    /// The Failures tab is open.
+    /// The failures are open.
     pub(crate) in_sight: bool,
     /// Work goes on, so more can fail.
     pub(crate) runs: bool,
@@ -55,7 +55,7 @@ pub(crate) enum Tell {
     /// Asks again soon, because no event comes when the person stops typing or
     /// closes a menu.
     Later,
-    /// Opens the Failures tab on the files of these operations.
+    /// Opens the page on the files of these operations.
     Open(Vec<OperationId>),
     /// Shows [`Unseen::notification`] and the red taskbar button.
     Notify,

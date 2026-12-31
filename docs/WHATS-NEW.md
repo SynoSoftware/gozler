@@ -9,7 +9,7 @@
 ### Copy and move
 
 - **Know what a copy will do before it starts.** The dialog shows how many files it replaces, how much space it uses and what won't fit.
-- **Finish the files that failed.** Open the tab **Failures** and select **Retry**, **Replace** or **Keep both**. You don't have to wait for the copy to end.
+- **Finish the files that failed.** When the copy ends, press Ctrl+Shift+J and select **Retry**, **Replace** or **Keep both**. You don't have to copy everything again.
 - **Get past "access denied".** **Retry** can run those files again as administrator.
 - **Follow everything on one page.** Press Ctrl+J to see every copy, move and delete, and how fast each drive works.
 - **Put a copy first.** Press Ctrl+J, select the copy, then select **Run first**.

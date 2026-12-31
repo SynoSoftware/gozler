@@ -1,8 +1,9 @@
 //! Work counters over every operation of one kind: one [`Batch`] counts the
 //! queue's transfers, another the deletes. Finished contributions stay until
-//! the next queue starts; retained reports never enter a fresh denominator.
+//! the next queue starts; what ended before it never enters a fresh
+//! denominator.
 
-use super::{Bar, Gap, Measure, is_delete, is_transfer, measure_of, moves_bytes};
+use super::{Bar, Gap, Measure, is_delete, is_transfer, most, moves_bytes, reached};
 use gozler_fileops::{End, Operation, OperationId, Request, State, Total};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -14,10 +15,46 @@ enum Unit {
     Items,
 }
 
+impl Unit {
+    /// The unit that measures work of `total` for `request`. A synchronization
+    /// and a delete are measured by their items.
+    fn of(request: &Request, total: Total) -> Unit {
+        match request {
+            Request::Synchronize { .. } | Request::Delete { .. } => Unit::Items,
+            _ if total.bytes == 0 => Unit::Items,
+            _ => Unit::Bytes,
+        }
+    }
+}
+
+/// What one operation is of the whole.
 #[derive(Clone, Copy, Debug)]
 struct Contribution {
     unit: Unit,
-    measure: Measure,
+    done: Total,
+    total: Total,
+    ended: bool,
+}
+
+impl Contribution {
+    fn measure(&self) -> Measure {
+        let [done, total] = [self.done, self.total].map(|all| match self.unit {
+            Unit::Bytes => all.bytes,
+            Unit::Items => all.items,
+        });
+        Measure { done, total }
+    }
+}
+
+/// What is known of all the work together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Known {
+    /// Also by operations without a total.
+    pub(crate) done: Total,
+    /// `None` while some of it is not known.
+    pub(crate) total: Option<Total>,
+    /// How many operations have no total.
+    pub(crate) unknown: u64,
 }
 
 #[derive(Debug, Default)]
@@ -33,54 +70,14 @@ pub(crate) struct Batch {
     waits: Option<(Arc<Request>, PathBuf)>,
     /// An operation waits for its location, and no other can run.
     stalled: bool,
-    /// What running operations without a total have done.
-    loose: Total,
-    ended: BTreeMap<OperationId, Ended>,
+    /// What each operation without a total has done. After Continue it counts
+    /// from nothing again, so the most that it reached stays.
+    loose: HashMap<OperationId, Total>,
 }
 
-/// What one operation of the batch came to.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Ended {
-    pub(crate) kind: Kind,
-    pub(crate) bytes: u64,
-    pub(crate) cancelled: bool,
-    /// It listed files once. Clear takes them off its list, so an empty list
-    /// does not say that nothing failed.
-    pub(crate) has_listed: bool,
-}
-
-/// What the head of the page counts apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Copy,
-    Move,
-    Delete,
-    Other,
-    /// It ran again what an operation left, and is none of its own.
-    Retry,
-}
-
-impl Kind {
-    fn of(operation: &Operation) -> Kind {
-        match &*operation.request {
-            _ if !operation.retries.is_empty() => Kind::Retry,
-            Request::Copy { .. } => Kind::Copy,
-            Request::Move { .. } => Kind::Move,
-            Request::Delete { .. } => Kind::Delete,
-            Request::Rename { .. } | Request::Synchronize { .. } | Request::NewFolder { .. } => {
-                Kind::Other
-            }
-        }
-    }
-}
-
-/// Whether the bytes of an operation for `request` measure it. A
-/// synchronization and a delete are measured by their items.
-fn counts_bytes(request: &Request) -> bool {
-    !matches!(
-        request,
-        Request::Synchronize { .. } | Request::Delete { .. }
-    )
+/// Whether the queue still has work with `operation`.
+fn is_live(operation: &Operation) -> bool {
+    !matches!(operation.state, State::Ended(_) | State::Interrupted)
 }
 
 impl Batch {
@@ -105,7 +102,6 @@ impl Batch {
                 || !matches!(op.state, State::Ended(_))
                 || self.seen.contains(&op.id)
         });
-        self.loose = Total::default();
         let new: HashSet<_> = counted
             .iter()
             .filter(|op| !self.seen.contains(&op.id) && !matches!(op.state, State::Interrupted))
@@ -113,16 +109,10 @@ impl Batch {
             .collect();
         if !self.active && !new.is_empty() {
             self.work.clear();
+            self.loose.clear();
             self.skipped.clear();
-            // A retry finishes what the last queue left, so its result goes on.
-            let mut started = counted.iter().filter(|op| new.contains(&op.id));
-            if !started.all(|op| Kind::of(op) == Kind::Retry) {
-                self.ended.clear();
-            }
         }
-        self.active = counted
-            .iter()
-            .any(|op| !matches!(op.state, State::Ended(_) | State::Interrupted));
+        self.active = counted.iter().any(|op| is_live(op));
         self.waits = None;
         let mut moves = false;
         for op in &counted {
@@ -146,66 +136,58 @@ impl Batch {
         }
         self.stalled = self.waits.is_some() && !moves;
         for op in &counted {
-            if let (State::Ended(outcome), Some(ended)) = (&op.state, self.ended.get_mut(&op.id)) {
-                ended.bytes = outcome.bytes;
-            }
-            if !self.work.contains_key(&op.id) && !new.contains(&op.id) {
+            // Continue goes on with a cancelled one that was counted before.
+            if !self.work.contains_key(&op.id) && !new.contains(&op.id) && !is_live(op) {
                 continue;
             }
             match &op.state {
                 State::Interrupted => {}
                 State::Ended(outcome) => {
-                    let has_listed = !outcome.listed.is_empty()
-                        || (self.ended.get(&op.id)).is_some_and(|before| before.has_listed);
-                    self.ended.insert(
-                        op.id,
-                        Ended {
-                            kind: Kind::of(op),
-                            bytes: outcome.bytes,
-                            cancelled: outcome.end == End::Cancelled,
-                            has_listed,
-                        },
-                    );
+                    let came_to = Total {
+                        items: outcome.items,
+                        bytes: outcome.bytes,
+                    };
+                    // The outcome leaves out the bytes of what it passed.
+                    let reached =
+                        (self.loose.remove(&op.id)).map_or(came_to, |loose| most(came_to, loose));
                     let work = self.work.entry(op.id).or_insert(None);
-                    if work.is_none() {
-                        let bytes = outcome.bytes > 0 && counts_bytes(&op.request);
-                        let done = if bytes { outcome.bytes } else { outcome.items };
-                        *work = Some(Contribution {
-                            unit: if bytes { Unit::Bytes } else { Unit::Items },
-                            measure: Measure { done, total: done },
-                        });
-                    }
-                    if let Some(Contribution { unit, measure }) = work {
-                        match outcome.end {
-                            End::Complete => measure.done = measure.total,
-                            End::Cancelled => measure.total = measure.done,
-                            // What it left is not done, and Retry can still
-                            // do it, so it stays in the total.
-                            End::DiskFull(_) | End::Refused(_) => {
-                                let reached = match unit {
-                                    Unit::Bytes => outcome.bytes,
-                                    Unit::Items => outcome.items,
-                                };
-                                measure.done = measure.done.max(reached).min(measure.total);
-                            }
+                    let Contribution {
+                        done, total, ended, ..
+                    } = work.get_or_insert(Contribution {
+                        unit: Unit::of(&op.request, reached),
+                        done: reached,
+                        total: reached,
+                        ended: false,
+                    });
+                    *ended = true;
+                    match outcome.end {
+                        End::Complete => *done = *total,
+                        End::Cancelled => *total = *done,
+                        // What it left is not done, and Retry can still do
+                        // it, so it stays in the total.
+                        End::DiskFull(_) | End::Refused(_) => {
+                            done.items = done.items.max(reached.items).min(total.items);
+                            done.bytes = done.bytes.max(reached.bytes).min(total.bytes);
                         }
                     }
                 }
                 State::Running(running) => {
-                    let measure = measure_of(running);
-                    if measure.is_none() {
-                        self.loose.items += running.items;
-                        self.loose.bytes += running.bytes + running.passed;
+                    let (done, total) = reached(running);
+                    if total.is_none() {
+                        let loose = self.loose.entry(op.id).or_default();
+                        *loose = most(*loose, done);
                     }
                     self.work.insert(
                         op.id,
-                        measure.map(|measure| Contribution {
+                        total.map(|total| Contribution {
                             unit: if moves_bytes(running) {
                                 Unit::Bytes
                             } else {
                                 Unit::Items
                             },
-                            measure,
+                            done,
+                            total,
+                            ended: false,
                         }),
                     );
                 }
@@ -219,16 +201,19 @@ impl Batch {
                         _ => None,
                     };
                     let contribution = self.work.entry(op.id).or_insert(None);
+                    // What Cancel closed says nothing of the whole that Continue
+                    // goes on with.
+                    if let Some(ended) = contribution.take_if(|one| one.ended) {
+                        self.loose.insert(op.id, ended.done);
+                    }
                     if let Some(total) = total {
                         // An entry that a move only renames has no bytes in
-                        // the total, so these units are those of the run.
-                        let bytes = total.bytes > 0 && counts_bytes(&op.request);
+                        // the total, so this unit is that of the run.
                         contribution.get_or_insert(Contribution {
-                            unit: if bytes { Unit::Bytes } else { Unit::Items },
-                            measure: Measure {
-                                done: 0,
-                                total: if bytes { total.bytes } else { total.items },
-                            },
+                            unit: Unit::of(&op.request, total),
+                            done: Total::default(),
+                            total,
+                            ended: false,
                         });
                     }
                 }
@@ -241,17 +226,6 @@ impl Batch {
             .collect();
     }
 
-    /// What the operations that ended came to, until the next queue starts.
-    /// `record` has each retry as an operation of its own.
-    pub(crate) fn ended(&self) -> impl Iterator<Item = Ended> + '_ {
-        self.ended.values().copied()
-    }
-
-    /// Whether [`Self::ended`] has the operation `id`.
-    pub(crate) fn has_ended(&self, id: OperationId) -> bool {
-        self.ended.contains_key(&id)
-    }
-
     /// What is left to do and whether that is bytes, without the operations
     /// that wait for a location; `None` as for [`Self::amount`].
     pub(crate) fn left(&self) -> Option<(u64, bool)> {
@@ -259,19 +233,9 @@ impl Batch {
         let left = |measure: Measure| measure.total.saturating_sub(measure.done);
         let waits: u64 = (self.work.iter())
             .filter(|(id, _)| self.skipped.get(id) == Some(&true))
-            .filter_map(|(_, work)| Some(left(work.as_ref()?.measure)))
+            .filter_map(|(_, work)| Some(left(work.as_ref()?.measure())))
             .sum();
         Some((left(all).saturating_sub(waits), is_bytes))
-    }
-
-    /// Whether the bar counts the operation or the retry `id`.
-    pub(crate) fn has(&self, id: OperationId) -> bool {
-        self.work.contains_key(&id)
-    }
-
-    /// How many operations the bar counts.
-    pub(crate) fn count(&self) -> usize {
-        self.work.len()
     }
 
     /// What is done of everything that the bar counts, and whether that is
@@ -288,22 +252,30 @@ impl Batch {
         Some(measure)
     }
 
-    /// The items and the bytes done so far, also by operations without a total,
-    /// and how many totals are not known. Each operation with a total counts in
-    /// the one unit that measures it.
-    pub(crate) fn known(&self) -> (Total, u64) {
-        let of = |unit: Unit| -> u64 {
-            (self.work.values().flatten())
-                .filter(|work| work.unit == unit)
-                .map(|work| work.measure.done)
-                .sum()
+    pub(crate) fn has(&self, id: OperationId) -> bool {
+        self.work.contains_key(&id)
+    }
+
+    pub(crate) fn known(&self) -> Known {
+        let add = |all: Total, more: Total| Total {
+            items: all.items.saturating_add(more.items),
+            bytes: all.bytes.saturating_add(more.bytes),
         };
+        let (mut done, mut total) = (Total::default(), Total::default());
+        for (id, work) in &self.work {
+            if let Some(work) = work {
+                done = add(done, work.done);
+                total = add(total, work.total);
+            } else if let Some(&loose) = self.loose.get(id) {
+                done = add(done, loose);
+            }
+        }
         let unknown = self.work.values().filter(|work| work.is_none()).count();
-        let done = Total {
-            items: self.loose.items + of(Unit::Items),
-            bytes: self.loose.bytes + of(Unit::Bytes),
-        };
-        (done, unknown as u64)
+        Known {
+            done,
+            total: (unknown == 0).then_some(total),
+            unknown: unknown as u64,
+        }
     }
 
     pub(crate) fn bar(&self) -> Bar {
@@ -330,15 +302,16 @@ impl Batch {
                 }
                 return None;
             };
-            if contribution.measure.total == 0 {
+            let measure = contribution.measure();
+            if measure.total == 0 {
                 continue;
             }
             if unit.is_some_and(|unit| unit != contribution.unit) {
                 return None;
             }
             unit = Some(contribution.unit);
-            result.done = result.done.saturating_add(contribution.measure.done);
-            result.total = result.total.saturating_add(contribution.measure.total);
+            result.done = result.done.saturating_add(measure.done);
+            result.total = result.total.saturating_add(measure.total);
         }
         Some((result, unit))
     }
@@ -375,7 +348,7 @@ impl Batch {
         };
         let (mut before, mut waits, mut resumed) = (0, 0, 0);
         for (id, contribution) in &self.work {
-            let Some(Contribution { measure, .. }) = contribution else {
+            let Some(measure) = contribution.as_ref().map(Contribution::measure) else {
                 continue;
             };
             let skipped = self.skipped.get(id);

@@ -35,6 +35,8 @@ fn copy(n: u64, source: &str, state: State) -> Operation {
         restored: false,
         asks: false,
         editable: false,
+        can_continue: false,
+        removed: false,
         devices: Vec::new(),
         retries: Vec::new(),
     }
@@ -53,6 +55,7 @@ fn running(done: u64, total: Option<u64>) -> Running {
         yielded: false,
         waiting_for: None,
         current: None,
+        calls: 0,
     }
 }
 
@@ -111,12 +114,18 @@ fn opened(operations: &[Operation]) -> (Page, Batch, Sheet) {
     (page, batch, sheet)
 }
 
-/// The row of the operation in the progress: the one before its current file,
-/// or the last.
-fn operation(sheet: &Sheet) -> &Line {
-    (sheet.progress.iter())
-        .rfind(|line| !line.is_file)
-        .expect("the page shows the work since it opened")
+/// The page on the files that were not done.
+fn failures(operations: &[Operation]) -> (Page, Batch, Sheet) {
+    let (mut page, mut batch) = (Page::default(), Batch::default());
+    page.change(Change::Failures, operations);
+    let sheet = follow(&mut page, &mut batch, operations);
+    (page, batch, sheet)
+}
+
+/// The row of the operation at work, or of the whole once nothing works.
+fn line(sheet: &Sheet) -> &Line {
+    let [whole, operation, _] = &sheet.progress;
+    (operation.as_ref().or(whole.as_ref())).expect("the tab lists an operation")
 }
 
 fn labels(lists: &failed::Lists) -> Vec<(String, usize)> {
@@ -126,31 +135,31 @@ fn labels(lists: &failed::Lists) -> Vec<(String, usize)> {
 }
 
 /// A code that no group names keeps Windows' own words, so no file is missing
-/// from Failures or stands under a cause that it does not have.
+/// from Failures or stands under a cause that it does not have. All failures
+/// that counted the files a rule kept would alarm for files that are fine.
 #[test]
 fn an_unknown_error_code_gets_its_own_group() {
     let listed = [
         (r"C:\f\a", Reason::Failed(32)),
-        (r"C:\f\b", Reason::Failed(1117)),
+        (r"C:\f\b", Reason::Failed(1300)),
         (r"C:\f\c", Reason::Skipped(Skipped::Newer)),
     ];
-    let (_, _, sheet) = opened(&[copy(1, r"C:\f", ended(End::Complete, &listed))]);
-    assert_eq!(sheet.tab, Tab::Failures);
-    assert_eq!(sheet.tabs[0].caption, "Failures (2)");
+    let (_, _, sheet) = failures(&[copy(1, r"C:\f", ended(End::Complete, &listed))]);
+    assert_eq!(sheet.title, "2 failed · 1 not copied");
     let expected = [
-        ("All items", 3),
+        ("All failures", 2),
         ("In use", 1),
-        ("Windows says 1117", 1),
+        ("Windows says 1300", 1),
         ("Newer at destination", 1),
     ];
     assert_eq!(
-        labels(&sheet.lists.expect("the tab has lists")),
+        labels(&sheet.lists.expect("the page has lists")),
         expected.map(|(label, count)| (label.to_owned(), count))
     );
 }
 
 /// A copy that waits and no longer fits says so before its turn comes, or
-/// the person finds its files on the Failures tab hours later.
+/// the person finds its files among the failures hours later.
 #[test]
 fn a_waiting_copy_that_no_longer_fits_says_so_and_lacks_its_cost() {
     let short = State::Waiting {
@@ -203,7 +212,11 @@ fn a_waiting_operation_names_every_operation_that_holds_its_drives() {
 /// Any other time would be invented, or a division by zero.
 #[test]
 fn time_left_needs_a_total_and_a_speed() {
-    let speed = |bytes| Speed { items: 1.0, bytes };
+    let speed = |bytes| Speed {
+        items: 1.0,
+        bytes,
+        iops: 1.0,
+    };
     let left = |total, bytes| remaining(&running(100, total), speed(bytes));
     assert_eq!(left(Some(700), 10.0), Some(Duration::from_secs(60)));
     assert_eq!(left(None, 10.0), None);
@@ -250,8 +263,8 @@ fn delete_cancels_what_waits_clears_what_ended_and_stops_nothing() {
     let strings = english();
     let question = sheet
         .question(&words(&strings), Command::Delete, &targets)
-        .expect("Clear always asks");
-    assert_eq!(question.instruction, "Clear 1 item from the list?");
+        .expect("the list of files goes too");
+    assert_eq!(question.instruction, "Clear Copy c?");
 }
 
 /// The queue puts each one before those put first earlier, so the other way
@@ -302,31 +315,25 @@ fn edit_takes_one_copy_that_has_not_started() {
 fn a_cancelled_copy_keeps_its_bar_where_it_was() {
     let before = [copy(1, r"C:\a", State::Running(running(38, Some(100))))];
     let (mut page, mut batch, _) = opened(&before);
-    batch.record(&before);
     let after = [copy(1, r"C:\a", ended(End::Cancelled, &[]))];
-    batch.record(&after);
-    let now = Now {
-        snapshot: &after,
-        listed: Vec::new(),
-        meters: &HashMap::new(),
-        batch: &batch,
-        deletes: &Batch::default(),
-    };
-    let sheet = page.sheet(&words(&english()), now);
-    assert_eq!(sheet.head.outcome, "Cancelled");
-    assert_eq!(operation(&sheet).name, "Cancelled · Copy a");
-    assert_eq!(operation(&sheet).share, "38%");
+    let sheet = follow(&mut page, &mut batch, &after);
+    assert_eq!(sheet.title, "Cancelled");
+    assert_eq!(sheet.rows[0].cells[3], "Cancelled 38%");
+    assert_eq!(line(&sheet).share, "38%");
 }
 
-/// A bar that moves on after the Cancel says that the copy still runs.
+/// A bar that moves on after the Cancel says that the copy still runs, and a
+/// full one that it did everything.
 #[test]
 fn a_copy_that_ended_without_a_total_has_no_bar() {
     let works = State::Running(running(38, None));
     let (mut page, mut batch, sheet) = opened(&[copy(1, r"C:\a", works)]);
-    assert!(matches!(operation(&sheet).bar, Some(Bar::Moving)));
+    let whole = sheet.progress[0].as_ref().expect("a copy runs");
+    assert!(matches!(whole.bar, Some(Bar::Moving)));
     let after = [copy(1, r"C:\a", ended(End::Cancelled, &[]))];
     let sheet = follow(&mut page, &mut batch, &after);
-    assert!(operation(&sheet).bar.is_none());
+    assert!(line(&sheet).bar.is_none());
+    assert_eq!(line(&sheet).items, "9 items");
 }
 
 /// 100% beside a failed file tells the person that everything arrived, and
@@ -335,10 +342,61 @@ fn a_copy_that_ended_without_a_total_has_no_bar() {
 fn a_copy_that_left_a_file_undone_does_not_show_as_all_done() {
     let before = [copy(1, r"C:\a", State::Running(running(38, Some(100))))];
     let (mut page, mut batch, _) = opened(&before);
-    let left = ended(End::Complete, &[(r"C:\a\b", Reason::Failed(5))]);
-    let sheet = follow(&mut page, &mut batch, &[copy(1, r"C:\a", left)]);
-    assert_eq!(operation(&sheet).share, "99%");
-    assert_eq!(operation(&sheet).note, "1 failed");
+    // The size of the file is not known.
+    let left = vec![Listed::new(PathBuf::from(r"C:\a\b"), Reason::Failed(5))];
+    let outcome = Outcome::new(End::Complete, 9, 100, left, Shortfalls::default());
+    let after = [copy(1, r"C:\a", State::Ended(Arc::new(outcome)))];
+    let sheet = follow(&mut page, &mut batch, &after);
+    assert_eq!(line(&sheet).share, "99%");
+    assert_eq!(line(&sheet).time, "1 not done");
+}
+
+/// What a copy did before Cancel counts as passed once Continue runs it again.
+/// Without it a copy of 100 GB ends as one of 40.
+#[test]
+fn a_copy_that_was_continued_ends_with_its_whole_size() {
+    let runs = |done| copy(1, r"C:\a", State::Running(running(done, Some(100))));
+    let (mut page, mut batch, _) = opened(&[runs(60)]);
+    let cancelled = copy(1, r"C:\a", ended(End::Cancelled, &[]));
+    follow(&mut page, &mut batch, &[cancelled]);
+    follow(&mut page, &mut batch, &[runs(90)]);
+    let outcome = Outcome::new(End::Complete, 9, 40, Vec::new(), Shortfalls::default());
+    let after = [copy(1, r"C:\a", State::Ended(Arc::new(outcome)))];
+    let sheet = follow(&mut page, &mut batch, &after);
+    assert_eq!(line(&sheet).size, "100 bytes of 100 bytes");
+}
+
+/// The size of a share is not known, and most of its files can be at the
+/// destination already. When their bytes leave the count as the copy ends, the
+/// row of all falls from 752 MB to 37 while the next copy runs.
+#[test]
+fn what_a_copy_without_a_total_did_stays_counted_as_it_ends() {
+    let passes = Running {
+        passed: 60,
+        ..running(0, None)
+    };
+    let next = copy(2, r"C:\b", State::Running(running(5, None)));
+    let before = [copy(1, r"C:\a", State::Running(passes)), next.clone()];
+    let (mut page, mut batch, sheet) = opened(&before);
+    let all = |sheet: &Sheet| sheet.progress[0].as_ref().map(|all| all.size.clone());
+    assert_eq!(all(&sheet).as_deref(), Some("65 bytes"));
+    let after = [copy(1, r"C:\a", ended(End::Complete, &[])), next];
+    let sheet = follow(&mut page, &mut batch, &after);
+    assert_eq!(all(&sheet).as_deref(), Some("65 bytes"));
+}
+
+/// The work that Cancel cut counts as all of it. When Continue keeps that, the
+/// bar is full before the copy goes on.
+#[test]
+fn a_copy_that_continues_is_not_full_before_it_runs() {
+    let mut batch = Batch::default();
+    let mut bar = |state| {
+        batch.record(&[copy(1, r"C:\a", state)]);
+        batch.bar()
+    };
+    bar(State::Running(running(17, Some(100))));
+    bar(ended(End::Cancelled, &[]));
+    assert_eq!(bar(State::Preparing), Bar::Moving);
 }
 
 /// The facts say how much arrived. Another share in the progress above them
@@ -355,55 +413,7 @@ fn a_copy_that_left_a_file_says_the_share_that_arrived() {
     let outcome = Outcome::new(End::Complete, 9, 75, listed, Shortfalls::default());
     let after = [copy(1, r"C:\a", State::Ended(Arc::new(outcome)))];
     let sheet = follow(&mut page, &mut batch, &after);
-    assert_eq!(operation(&sheet).share, "75%");
-}
-
-/// The result is what the person comes back for. A page that lost it when it
-/// closed would leave only an empty queue.
-#[test]
-fn the_result_is_there_when_the_page_opens_again() {
-    let before = [copy(1, r"C:\a", State::Running(running(38, Some(100))))];
-    let (mut page, mut batch, _) = opened(&before);
-    // The queue drops an operation that left nothing.
-    follow(
-        &mut page,
-        &mut batch,
-        &[copy(1, r"C:\a", ended(End::Complete, &[]))],
-    );
-    page.change(Change::Close, &[]);
-    page.change(Change::Open(None), &[]);
-    let sheet = follow(&mut page, &mut batch, &[]);
-    assert_eq!(sheet.head.outcome, "Finished");
-    assert_eq!(sheet.head.rest, "1 copy, none failed");
-}
-
-/// "none failed" after Clear says that the files the person took off the list
-/// were copied, and they delete the originals.
-#[test]
-fn clear_does_not_turn_failures_into_none_failed() {
-    let failed = [(r"C:\a\x", Reason::Failed(32))];
-    let before = [copy(1, r"C:\a", ended(End::Complete, &failed))];
-    let (mut page, mut batch, sheet) = opened(&before);
-    assert_eq!(sheet.head.outcome, "Finished with 1 failure");
-    let sheet = follow(&mut page, &mut batch, &[]);
-    assert_eq!(sheet.head.outcome, "Finished");
-    assert_eq!(sheet.head.rest, "1 copy");
-}
-
-/// "Finished with 1 failure" over a copy that did all its work sends the
-/// person to look for a file that it never lost.
-#[test]
-fn a_copy_does_not_take_over_the_failures_of_an_earlier_queue() {
-    let failed = [(r"C:\a\x", Reason::Failed(32))];
-    let earlier = || copy(1, r"C:\a", ended(End::Complete, &failed));
-    let (mut page, mut batch, sheet) = opened(&[earlier()]);
-    assert_eq!(sheet.head.outcome, "Finished with 1 failure");
-    let works = State::Running(running(38, Some(100)));
-    follow(&mut page, &mut batch, &[earlier(), copy(2, r"C:\b", works)]);
-    let done = copy(2, r"C:\b", ended(End::Complete, &[]));
-    let sheet = follow(&mut page, &mut batch, &[earlier(), done]);
-    assert_eq!(sheet.head.outcome, "Finished");
-    assert!(!sheet.head.warns);
+    assert_eq!(line(&sheet).share, "75%");
 }
 
 /// A file that failed in the first minute of a copy of hours must not wait for
@@ -418,11 +428,11 @@ fn a_failed_file_is_listed_while_its_copy_runs_and_no_button_takes_it() {
     };
     let operations = [copy(1, r"C:\f", State::Running(run))];
     let (mut page, mut batch, sheet) = opened(&operations);
-    assert_eq!(sheet.tab, Tab::Queue);
-    page.change(Change::Turn(Tab::Failures), &operations);
+    assert_eq!(sheet.flip.expect("a file failed").text, "1 failed");
+    page.change(Change::Failures, &operations);
     let sheet = follow(&mut page, &mut batch, &operations);
-    assert_eq!(sheet.lists.expect("the tab has lists").count(), 1);
-    let footer = sheet.footer.expect("the tab has a footer");
+    assert_eq!(sheet.lists.expect("the page has lists").count(), 1);
+    let footer = sheet.footer.expect("the page has a footer");
     assert_eq!(
         (footer.tries.can(Retry::Again), footer.tries.free()),
         (0, 0)
@@ -445,7 +455,7 @@ fn a_copy_that_filled_the_disk_keeps_its_bar_where_it_was() {
     });
     let after = [copy(1, r"C:\a", ended(full, &[(r"C:\a", Reason::NoSpace)]))];
     let sheet = follow(&mut page, &mut batch, &after);
-    assert_eq!(operation(&sheet).share, "38%");
+    assert_eq!(line(&sheet).share, "38%");
 }
 
 /// A copy of 9 GB that left a file, with a retry of that file in `state`.
@@ -480,18 +490,14 @@ fn retried(state: State) -> Operation {
     }
 }
 
-/// The bytes of the whole copy beside "1 done" say that the retry copied them.
-/// The bar shares its row with what failed of the whole copy, so a bar of the
-/// retry alone reads 99% over facts that say 75%.
+/// The bar of the retry alone reads 99% over facts that say 75%.
 #[test]
-fn a_retry_that_ended_shows_only_its_own_bytes() {
+fn a_retry_that_ended_leaves_the_bar_of_its_copy() {
     let (mut page, mut batch, _) = opened(&[retried(State::Running(running(1, Some(2048))))]);
     let outcome = Outcome::new(End::Complete, 1, 2048, Vec::new(), Shortfalls::default());
     let after = [retried(State::Ended(Arc::new(outcome)))];
     let sheet = follow(&mut page, &mut batch, &after);
-    assert_eq!(operation(&sheet).name, "Copy Music · 1 done");
-    assert_eq!(operation(&sheet).amount, "2 KB");
-    assert_eq!(operation(&sheet).share, "75%");
+    assert_eq!(line(&sheet).share, "75%");
 }
 
 /// "1 done" of an old retry beside the files of a later copy says that the
@@ -502,9 +508,9 @@ fn the_result_of_a_retry_goes_when_the_page_opens_again() {
     let later = copy(3, r"E:\b", State::Running(running(1, Some(9))));
     let says = |page: &mut Page, batch: &mut Batch, operations: &[Operation]| {
         follow(page, batch, operations);
-        page.change(Change::Turn(Tab::Failures), operations);
+        page.change(Change::Failures, operations);
         let footer = follow(page, batch, operations).footer;
-        let footer = footer.expect("the tab has a footer");
+        let footer = footer.expect("the page has a footer");
         footer.forms.concat().contains("1 done")
     };
     for operations in [vec![after()], vec![after(), later]] {
@@ -530,12 +536,11 @@ fn nothing_goes_before_an_operation_whose_drive_went_away() {
     let sheet = follow(&mut page, &mut batch, &operations);
     let first = (sheet.buttons.iter()).find(|one| one.command == Command::First);
     assert!(!first.expect("the page has Run first").enabled);
-    assert_eq!(move_step(&sheet.rows, id(1), false), None);
+    assert_eq!(move_step(&sheet.rows, id(1), Shift::Down), None);
 }
 
-/// "Finished" alone says that every file was copied, and "Newer at
-/// destination" that the destination has the file, which it lacks when the
-/// dialog left that out.
+/// "Newer at destination" says that the destination has the file, which it
+/// lacks when the dialog left that out.
 #[test]
 fn a_copy_that_left_files_alone_says_so_and_which_the_destination_has() {
     let listed = [
@@ -544,7 +549,7 @@ fn a_copy_that_left_files_alone_says_so_and_which_the_destination_has() {
     ];
     let operations = [copy(1, r"C:\f", ended(End::Complete, &listed))];
     let (page, _, sheet) = opened(&operations);
-    assert_eq!(sheet.head.outcome, "Finished, 2 not copied");
+    assert_eq!(sheet.flip.expect("the copy left both").text, "2 not copied");
     let strings = english();
     let kept = page.kept(&words(&strings), &operations);
     assert_eq!(
@@ -553,50 +558,24 @@ fn a_copy_that_left_files_alone_says_so_and_which_the_destination_has() {
     );
 }
 
-/// "13.9 GB of 13.9 GB" beside a file that failed says that everything
-/// arrived, and the person deletes the originals.
+/// One folder of packages holds hundreds of links. A warning of "632 items
+/// failed" for them alarms the person when every file arrived, and hides the
+/// one that did not.
 #[test]
-fn what_is_missing_shows_where_both_sizes_read_the_same() {
-    // 13.93 GB.
-    let total = (14 << 30) - (1 << 26);
-    let done = |missing| {
-        let measure = Measure {
-            done: total - missing,
-            total,
-        };
-        done_of_all(&words(&english()), measure)
-    };
-    assert_eq!(done(463), "All but 463 bytes");
-    assert_eq!(done(2 << 30), "11.9 GB of 13.9 GB");
-}
-
-/// A tab that stands before the others moves them under the mouse, and one
-/// that leaves takes what the person reads away.
-#[test]
-fn a_tab_that_comes_stands_last_and_stays_until_the_page_closes() {
-    let works = || State::Running(running(1, Some(9)));
-    let before = [delete(1, r"C:\Old", works())];
-    let (mut page, mut batch, sheet) = opened(&before);
-    let tabs = |sheet: &Sheet| sheet.tabs.iter().map(|one| one.tab).collect::<Vec<_>>();
-    assert_eq!(tabs(&sheet), [Tab::Deletes]);
-
-    let failed = ended(End::Complete, &[(r"C:\Old\a", Reason::Failed(5))]);
-    let after = [delete(1, r"C:\Old", failed), copy(2, r"C:\Music", works())];
-    let start = Instant::now();
-    page.clock(&after, start);
-    let sheet = follow(&mut page, &mut batch, &after);
-    assert_eq!(tabs(&sheet), [Tab::Deletes, Tab::Failures]);
-    page.clock(&after, start + BUSY);
-    let sheet = follow(&mut page, &mut batch, &after);
-    assert_eq!(tabs(&sheet), [Tab::Deletes, Tab::Failures, Tab::Queue]);
-    // The delete ended on this page, so its row stays too.
-    assert_eq!(sheet.tab, Tab::Deletes);
-    assert_eq!(sheet.rows.len(), 1);
-
-    page.change(Change::Close, &after);
-    page.change(Change::Open(None), &after);
-    let sheet = follow(&mut page, &mut batch, &after);
-    assert_eq!(tabs(&sheet), [Tab::Queue, Tab::Failures]);
+fn links_that_the_drive_cannot_hold_are_not_copied_and_warn_of_nothing() {
+    let listed = [
+        (r"C:\f\a", Reason::LinkUnsupported),
+        (r"C:\f\b", Reason::LinkUnsupported),
+    ];
+    let operations = [copy(1, r"C:\f", ended(End::Complete, &listed))];
+    let (page, _, sheet) = opened(&operations);
+    assert_eq!(sheet.title, "Finished");
+    let flip = sheet.flip.expect("the copy left both");
+    assert_eq!(
+        (flip.text.as_str(), flip.glyph),
+        ("2 not copied", Glyph::Info)
+    );
+    assert!(page.warnings(&words(&english()), &operations).is_empty());
 }
 
 /// A retry of a moment that shows its progress, a tab and another result for
@@ -619,14 +598,13 @@ fn a_retry_that_has_just_started_changes_nothing_around_the_files() {
     let start = Instant::now();
     page.clock(&work, start);
     let sheet = follow(&mut page, &mut batch, &operations);
-    assert_eq!(sheet.head, before.head);
+    assert_eq!(sheet.title, before.title);
     assert_eq!(sheet.progress, before.progress);
     assert_eq!(sheet.tabs, before.tabs);
 
-    page.clock(&work, start + BUSY);
+    page.clock(&work, start + SLOW);
     let sheet = follow(&mut page, &mut batch, &operations);
-    assert!(!sheet.progress.is_empty());
-    assert_eq!(sheet.head.outcome, "1 running");
+    assert_eq!(sheet.title, "1 retrying");
 }
 
 /// A Retry on a drive that does not answer prepares for minutes. A page that
@@ -662,8 +640,6 @@ fn what_is_left_says_how_many_sizes_are_unknown() {
         left.expect("a size is known").value,
         Value::Text("2 KB, 1 size unknown".to_owned())
     );
-    let amount = sheet.silent.expect("a drive does not answer").amount;
-    assert_eq!(amount, "2 KB blocked, 1 size unknown");
 }
 
 /// Without Continue only a Cancel would take a comparison that waits for the
@@ -689,23 +665,22 @@ fn a_comparison_that_waits_for_the_person_can_go_on() {
     );
 }
 
-/// Another copy's bar and bytes beside "Cancelled" say that the cancelled one
-/// did work that it never did.
+/// The share of another copy beside "Cancelled" says that the cancelled one did
+/// work that it never did.
 #[test]
-fn a_copy_cancelled_before_it_ran_shows_no_figures_of_another() {
+fn a_copy_cancelled_before_it_ran_shows_no_share() {
     let done = || copy(1, r"C:\a", ended(End::Complete, &[]));
     let before = [
         copy(1, r"C:\a", State::Running(running(38, Some(100)))),
         copy(2, r"E:\b", State::Preparing),
     ];
     let (mut page, mut batch, sheet) = opened(&before);
-    assert_eq!(operation(&sheet).share, "38%");
+    assert_eq!(line(&sheet).share, "38%");
     let between = [done(), copy(2, r"E:\b", State::Preparing)];
     follow(&mut page, &mut batch, &between);
     let after = [done(), copy(2, r"E:\b", ended(End::Cancelled, &[]))];
     let sheet = follow(&mut page, &mut batch, &after);
-    assert_eq!(operation(&sheet).name, "Cancelled · Copy b");
-    assert_eq!(operation(&sheet).share, "0%");
+    assert_eq!(sheet.rows[1].cells[3], "Cancelled");
 }
 
 /// Clear takes every file that shows when none is selected, so a file selected
@@ -717,8 +692,8 @@ fn a_file_selected_in_a_replaced_list_stays_selected() {
         (r"C:\f\b", Reason::Failed(5)),
     );
     let before = [copy(1, r"C:\f", ended(End::Complete, &[first, second]))];
-    let (mut page, mut batch, sheet) = opened(&before);
-    let old = sheet.lists.expect("the tab has lists");
+    let (mut page, mut batch, sheet) = failures(&before);
+    let old = sheet.lists.expect("the page has lists");
     let row = (0..old.count())
         .find(|&row| {
             old.file(row)
@@ -745,9 +720,9 @@ fn the_facts_stay_when_the_selected_files_leave_the_list() {
         (r"C:\f\b", Reason::Failed(5)),
     );
     let before = [copy(1, r"C:\f", ended(End::Complete, &[first, second]))];
-    let (mut page, mut batch, sheet) = opened(&before);
+    let (mut page, mut batch, sheet) = failures(&before);
     let files = Change::Files {
-        lists: sheet.lists.expect("the tab has lists"),
+        lists: sheet.lists.expect("the page has lists"),
         rows: Some(vec![0]),
     };
     page.change(files, &before);
@@ -757,44 +732,28 @@ fn the_facts_stay_when_the_selected_files_leave_the_list() {
     assert!(sheet.facts[Place::Operation as usize].is_some());
 }
 
-/// Groups that came while the page is open would move the file under the
-/// mouse, and a page without them could not sort out what a running copy
-/// still adds.
+/// A group of one reason has no column for it, and without another place nothing
+/// says which of the files a retry has.
 #[test]
-fn a_lone_file_has_no_groups_until_the_page_closes() {
-    let failed = |n, path| copy(n, path, ended(End::Complete, &[(path, Reason::Failed(5))]));
-    let grouped = |sheet: Sheet| sheet.lists.expect("the tab has lists").is_grouped();
-    let mut operations = vec![failed(1, r"C:\f\a")];
-    let (mut page, mut batch, sheet) = opened(&operations);
-    assert!(!grouped(sheet));
-    operations.push(failed(2, r"C:\f\b"));
-    assert!(!grouped(follow(&mut page, &mut batch, &operations)));
-
-    operations[1] = copy(2, r"E:\b", State::Running(running(1, Some(9))));
-    let (mut page, mut batch, _) = opened(&operations);
-    page.change(Change::Turn(Tab::Failures), &operations);
-    assert!(grouped(follow(&mut page, &mut batch, &operations)));
-}
-
-/// Without the column nothing says which of the files a retry has. A column
-/// that goes when the retry ends moves the others under the mouse.
-#[test]
-fn the_reason_of_one_group_shows_from_a_retry_on() {
+fn a_file_of_one_group_says_in_its_name_that_a_retry_has_it() {
     let listed = [
         (r"C:\f\a", Reason::Failed(5)),
         (r"C:\f\b", Reason::Failed(5)),
         (r"C:\f\c", Reason::Failed(32)),
     ];
     let mut operations = [copy(1, r"C:\f", ended(End::Complete, &listed))];
-    let has_reason = |sheet: Sheet| {
-        let lists = sheet.lists.expect("the tab has lists");
-        lists.columns(false).contains(&failed::Column::Reason)
+    let first = |sheet: Sheet| {
+        let lists = sheet.lists.expect("the page has lists");
+        assert!(!lists.columns(false).contains(&failed::Column::Reason));
+        lists.cell(&words(&english()), 0, failed::Column::Name)
     };
-    let (mut page, mut batch, sheet) = opened(&operations);
-    assert!(has_reason(sheet));
-    let group = Key::Cause(id(1), Cause::Denied);
+    let (mut page, mut batch, _) = failures(&operations);
+    let group = Key::Cause {
+        cause: Cause::Denied,
+        failed: true,
+    };
     page.change(Change::Groups(vec![group]), &operations);
-    assert!(!has_reason(follow(&mut page, &mut batch, &operations)));
+    assert_eq!(first(follow(&mut page, &mut batch, &operations)), "a");
 
     operations[0].retries = vec![Retrying {
         id: id(2),
@@ -809,9 +768,10 @@ fn the_reason_of_one_group_shows_from_a_retry_on() {
     page.clock(&work, start);
     page.clock(&work, start + SLOW);
     drop(work);
-    assert!(has_reason(follow(&mut page, &mut batch, &operations)));
+    let sheet = follow(&mut page, &mut batch, &operations);
+    assert_eq!(first(sheet), "a (Retrying)");
     operations[0].retries.clear();
-    assert!(has_reason(follow(&mut page, &mut batch, &operations)));
+    assert_eq!(first(follow(&mut page, &mut batch, &operations)), "a");
 }
 
 /// A step of a running copy that built the lists of 100,000 files again would
@@ -827,11 +787,13 @@ fn the_lists_change_only_with_the_files() {
         copy(1, r"C:\f", ended(End::Complete, &[denied, kept])),
         copy(2, r"E:\b", State::Running(running(1, Some(9)))),
     ];
-    let (mut page, mut batch, _) = opened(&operations);
-    page.change(Change::Turn(Tab::Failures), &operations);
-    let group = Key::Cause(id(1), Cause::Denied);
+    let (mut page, mut batch, _) = failures(&operations);
+    let group = Key::Cause {
+        cause: Cause::Denied,
+        failed: true,
+    };
     page.change(Change::Groups(vec![group]), &operations);
-    let lists = |sheet: Sheet| sheet.lists.expect("the tab has lists");
+    let lists = |sheet: Sheet| sheet.lists.expect("the page has lists");
     let first = lists(follow(&mut page, &mut batch, &operations));
     assert_eq!(first.count(), 1);
     operations[1] = copy(2, r"E:\b", State::Running(running(5, Some(9))));
@@ -840,6 +802,20 @@ fn the_lists_change_only_with_the_files() {
     operations[0] = copy(1, r"C:\f", ended(End::Complete, &[kept]));
     let third = lists(follow(&mut page, &mut batch, &operations));
     assert_eq!(third.count(), 0);
+}
+
+/// All failures stands for every file once none failed. When it stays selected
+/// after a Retry, the next press takes the files that a rule left alone.
+#[test]
+fn after_the_last_failure_is_done_no_other_file_is_chosen() {
+    let failed = (r"C:\f\a", Reason::Failed(5));
+    let kept = (r"C:\f\b", Reason::Skipped(Skipped::Exists));
+    let before = [copy(1, r"C:\f", ended(End::Complete, &[failed, kept]))];
+    let (mut page, mut batch, sheet) = failures(&before);
+    let count = |sheet: Sheet| sheet.lists.expect("the page has lists").count();
+    assert_eq!(count(sheet), 1);
+    let after = [copy(1, r"C:\f", ended(End::Complete, &[kept]))];
+    assert_eq!(count(follow(&mut page, &mut batch, &after)), 0);
 }
 
 /// A folder's group must hold the files of the folders in it, because Clear
@@ -857,18 +833,18 @@ fn a_folder_group_holds_every_file_below_it() {
     let mut operation = copy(1, r"C:\f", ended(End::Complete, &listed));
     operation.folder = SourcesFolder::Shared(r"C:\f".to_owned());
     let operations = [operation];
-    let (mut page, mut batch, _) = opened(&operations);
-    page.change(Change::Regroup { by_folder: true }, &operations);
+    let (mut page, mut batch, _) = failures(&operations);
+    page.change(Change::Regroup(Grouping::Folder), &operations);
     let sheet = follow(&mut page, &mut batch, &operations);
     let expected = [
-        ("All items", 5),
+        (r"C:\f", 5),
         (r"Work\2026", 3),
         ("June", 1),
         ("May", 1),
         ("Work 2", 1),
     ];
     assert_eq!(
-        labels(&sheet.lists.expect("the tab has lists")),
+        labels(&sheet.lists.expect("the page has lists")),
         expected.map(|(label, count)| (label.to_owned(), count))
     );
 }
@@ -882,38 +858,37 @@ fn the_last_click_on_a_grouping_decides() {
     let mut operation = copy(1, r"C:\f", ended(End::Complete, &listed));
     operation.folder = SourcesFolder::Shared(r"C:\f".to_owned());
     let operations = [operation];
-    let (mut page, mut batch, _) = opened(&operations);
-    page.change(Change::Regroup { by_folder: true }, &operations);
-    page.change(Change::Regroup { by_folder: false }, &operations);
+    let (mut page, mut batch, _) = failures(&operations);
+    page.change(Change::Regroup(Grouping::Folder), &operations);
+    page.change(Change::Regroup(Grouping::Reason), &operations);
     let sheet = follow(&mut page, &mut batch, &operations);
-    let lists = sheet.lists.expect("the tab has lists");
-    assert!(!lists.by_folder());
+    let lists = sheet.lists.expect("the page has lists");
+    assert_eq!(lists.grouping(), Grouping::Reason);
 
     let files = Change::Files {
         lists,
         rows: Some(vec![1]),
     };
     page.change(files, &operations);
-    page.change(Change::Regroup { by_folder: false }, &operations);
+    page.change(Change::Regroup(Grouping::Reason), &operations);
     let sheet = follow(&mut page, &mut batch, &operations);
     assert_eq!(sheet.marked.as_deref(), Some([1].as_slice()));
 }
 
-/// A file of the operation's own folder has no group, so with only the group
-/// of the other folder a click on that would leave no way back to the file.
+/// Without a group for all, a click on the folders of one drive would leave no
+/// way back to the files of both.
 #[test]
-fn all_items_shows_beside_one_folder_that_lacks_a_file() {
+fn all_items_shows_beside_folders_of_two_drives() {
     let denied = Reason::Failed(5);
-    let listed = [(r"C:\f\a", denied), (r"C:\f\X\b", denied)];
-    let mut operation = copy(1, r"C:\f", ended(End::Complete, &listed));
-    operation.folder = SourcesFolder::Shared(r"C:\f".to_owned());
-    let operations = [operation];
-    let (mut page, mut batch, _) = opened(&operations);
-    page.change(Change::Regroup { by_folder: true }, &operations);
+    let listed = [(r"C:\f\a", denied), (r"E:\g\b", denied)];
+    let operations = [copy(1, r"C:\f", ended(End::Complete, &listed))];
+    let (mut page, mut batch, _) = failures(&operations);
+    page.change(Change::Regroup(Grouping::Folder), &operations);
     let sheet = follow(&mut page, &mut batch, &operations);
+    let expected = [("All items", 2), (r"C:\f", 1), (r"E:\g", 1)];
     assert_eq!(
-        labels(&sheet.lists.expect("the tab has lists")),
-        [("All items".to_owned(), 2), ("X".to_owned(), 1)]
+        labels(&sheet.lists.expect("the page has lists")),
+        expected.map(|(label, count)| (label.to_owned(), count))
     );
 }
 
@@ -953,9 +928,8 @@ fn a_retry_works_in_the_row_of_its_operation() {
     failed.retries = vec![retry(State::Running(running(38, Some(100))))];
     let operations = [failed.clone()];
     let (mut page, mut batch, sheet) = opened(&operations);
-    assert_eq!(sheet.tab, Tab::Queue);
     assert_eq!(sheet.rows[0].cells[3], "Retrying 38%");
-    assert_eq!(operation(&sheet).name, "Retrying A");
+    assert_eq!(line(&sheet).name, "Retrying A");
     let steps = |sheet: &Sheet, command| sheet.steps(command, &[id(1)]);
     assert_eq!(steps(&sheet, Command::End), [Step::Cancel(id(1))]);
     // The retry keeps its own file on the list.
@@ -964,7 +938,10 @@ fn a_retry_works_in_the_row_of_its_operation() {
     page.clock(&work, start + SLOW);
     let sheet = follow(&mut page, &mut batch, &operations);
     let question = sheet.question(&words(&english()), Command::Clear, &[id(1)]);
-    assert_eq!(question.unwrap().instruction, "Clear 1 item from the list?");
+    let QuestionBody::Text(body) = question.expect("one file is free").body else {
+        panic!("Clear says what goes in words");
+    };
+    assert!(body.starts_with("The list of 1 item not done goes too."));
 
     failed.retries = vec![retry(ended(End::Cancelled, &[]))];
     let sheet = follow(&mut page, &mut batch, &[failed.clone()]);
@@ -1002,8 +979,8 @@ fn files_under_retry_say_so_in_place_and_no_button_takes_them() {
         destination: Destination::Typed(PathBuf::from(r"D:\Backup")),
         left_out: Vec::new(),
     });
-    let (mut page, mut batch, sheet) = opened(std::slice::from_ref(&operation));
-    let before = sheet.lists.expect("the tab has lists");
+    let (mut page, mut batch, sheet) = failures(std::slice::from_ref(&operation));
+    let before = sheet.lists.expect("the page has lists");
 
     let row_of = |lists: &failed::Lists, path: &str| {
         (0..lists.count())
@@ -1033,13 +1010,13 @@ fn files_under_retry_say_so_in_place_and_no_button_takes_them() {
     page.clock(&work, start);
     // A short retry must not turn the buttons off for a moment.
     let sheet = follow(&mut page, &mut batch, &operations);
-    let lists = sheet.lists.expect("the tab has lists");
+    let lists = sheet.lists.expect("the page has lists");
     let footer = lists.footer(&words(&english()), None, &local, None);
     assert_eq!(footer.tries.free(), 2);
 
     page.clock(&work, start + SLOW);
     let sheet = follow(&mut page, &mut batch, &operations);
-    let lists = sheet.lists.expect("the tab has lists");
+    let lists = sheet.lists.expect("the page has lists");
     assert!(lists.same_rows(&before));
     assert_eq!(sheet.marked.as_deref(), Some([free].as_slice()));
 
@@ -1068,17 +1045,18 @@ fn a_delete_is_listed_and_stopped_on_its_own_tab() {
         copy(1, r"C:\Music", State::Running(running(1, Some(9)))),
         delete(2, r"C:\Old", State::Running(running(0, Some(0)))),
     ];
-    let (mut page, mut batch, sheet) = opened(&operations);
+    let (mut page, mut batch, _) = opened(&operations);
+    // As the status bar's entry of the delete opens the page.
+    page.change(Change::Open(Some(Tab::Deletes)), &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
     let ids = |sheet: &Sheet| sheet.rows.iter().map(|row| row.id).collect::<Vec<_>>();
     let cancels = |sheet: &Sheet| {
         let mut buttons = sheet.buttons.iter();
         buttons.any(|button| button.command == Command::End && button.enabled)
     };
-    // The delete was started last, so the page opens on it.
-    assert_eq!(sheet.tab, Tab::Deletes);
     assert_eq!(ids(&sheet), [id(2)]);
     assert_eq!(sheet.rows[0].cells.len(), columns(Tab::Deletes).len());
-    assert_eq!(sheet.rows[0].cells[3], "1 of 2");
+    assert_eq!(sheet.rows[0].cells[2..4], ["Deleting 50%", "1 item"]);
     assert!(!cancels(&sheet));
     page.change(Change::Select(vec![id(2)]), &operations);
     assert!(cancels(&follow(&mut page, &mut batch, &operations)));
@@ -1095,10 +1073,39 @@ fn a_delete_is_listed_and_stopped_on_its_own_tab() {
 fn a_tab_names_its_share_once_its_work_has_run_for_a_moment() {
     let operations = [delete(1, r"C:\Old", State::Running(running(0, Some(0))))];
     let (mut page, mut batch, sheet) = opened(&operations);
-    assert_eq!(sheet.tabs[0].caption, "Deletes");
+    assert_eq!(sheet.tabs[1].caption, "Deletes");
     let start = Instant::now();
     page.clock(&operations, start);
     page.clock(&operations, start + BUSY);
     let sheet = follow(&mut page, &mut batch, &operations);
-    assert_eq!(sheet.tabs[0].caption, "Deletes 50%");
+    assert_eq!(sheet.tabs[1].caption, "Deletes 50%");
+}
+
+/// A Back that closes the page takes the person away from the copies they came
+/// from, and one that only goes to and fro never lets them leave.
+#[test]
+fn back_returns_to_the_view_that_the_person_came_from_and_then_leaves() {
+    let failed = ended(End::Complete, &[(r"C:\a\b", Reason::Failed(5))]);
+    let operations = [copy(1, r"C:\a", failed)];
+    let (mut page, mut batch, sheet) = opened(&operations);
+    assert!(!sheet.returns);
+    page.change(Change::Failures, &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
+    assert_eq!((sheet.view, sheet.returns), (View::Failures, true));
+    page.change(Change::Back, &operations);
+    let sheet = follow(&mut page, &mut batch, &operations);
+    assert_eq!((sheet.view, sheet.returns), (View::Operations, false));
+
+    // The status bar's warning opens the failures at once.
+    let (_, _, sheet) = failures(&operations);
+    assert!(!sheet.returns);
+}
+
+/// The command Failures is always there, so it can open a page without a file.
+/// Two empty lists say nothing.
+#[test]
+fn failures_without_a_file_say_that_nothing_failed() {
+    let (_, _, sheet) = failures(&[]);
+    assert_eq!(sheet.title, "Failures");
+    assert_eq!(sheet.nothing, "Nothing failed.");
 }
