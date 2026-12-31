@@ -3,8 +3,20 @@
 //! paths built from a folder and a name.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 pub(crate) const BACKSLASH: u16 = b'\\' as u16;
+
+#[cfg(windows)]
+pub(crate) fn units(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    path.as_os_str().encode_wide().collect()
+}
+
+#[cfg(not(windows))]
+pub(crate) fn units(path: &Path) -> Vec<u16> {
+    path.to_string_lossy().encode_utf16().collect()
+}
 
 /// The last name of `path`.
 pub(crate) fn name_of(path: &[u16]) -> &[u16] {

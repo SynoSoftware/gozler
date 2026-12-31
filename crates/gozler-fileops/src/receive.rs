@@ -4,16 +4,18 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use gozler_winfs::{Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, open_entry};
+use gozler_winfs::{
+    Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, open_entry, verbatim,
+};
 
-use crate::identity::{BACKSLASH, Identity, PathTrie, outermost};
+use crate::identity::{BACKSLASH, Identity, PathTrie, outermost, units};
 use crate::listing::{LISTING_WORDS, file_size, list, read_names};
 use crate::names::{Names, fold};
 use crate::operation::{Left, Listed, Pause, Place, Reason, Refusal};
@@ -145,7 +147,7 @@ pub(crate) fn receive(
     pause: Option<&Pause>,
 ) -> Result<(Received, Option<Destination>), Refusal> {
     let paths: Vec<Vec<u16>> = (sources.iter())
-        .map(|source| source.as_ref().as_os_str().encode_wide().collect())
+        .map(|source| units(source.as_ref()))
         .collect();
     let mut received = read_volumes(paths, cancel, pause);
     let mut selected = std::mem::take(&mut received.entries);
@@ -257,14 +259,20 @@ fn read_volumes(paths: Vec<Vec<u16>>, cancel: &AtomicBool, pause: Option<&Pause>
     received
 }
 
+/// Whether the volume of `root` is there. An entry that Windows does not find
+/// is gone only then, because it gives the same error for one on a drive that
+/// was unplugged.
+pub(crate) fn root_opens(root: &[u16]) -> bool {
+    open_entry(root, Access::Inspect, Reparse::Follow).is_ok()
+}
+
 /// Reads the entries at `paths`, all of them, in their order.
 fn read(paths: &[Vec<u16>], cancel: &AtomicBool, pause: Option<&Pause>) -> Received {
     let mut received = Received::default();
     let mut listed = read_listed(paths, cancel, pause);
     let mut roots: HashMap<Vec<u16>, bool> = HashMap::new();
     let mut is_there = |verbatim: &[u16]| {
-        *(roots.entry(volume_root(verbatim)))
-            .or_insert_with_key(|root| open_entry(root, Access::Inspect, Reparse::Follow).is_ok())
+        *(roots.entry(volume_root(verbatim))).or_insert_with_key(|root| root_opens(root))
     };
     for (index, (path, from_listing)) in paths.iter().zip(&mut listed).enumerate() {
         if let Some(pause) = pause {
@@ -428,7 +436,7 @@ pub(crate) fn open_destination(
     cancel: &AtomicBool,
     pause: Option<&Pause>,
 ) -> Result<Destination, Refusal> {
-    let path: Vec<u16> = destination.as_os_str().encode_wide().collect();
+    let path = units(destination);
     let mut verbatim = verbatim(&path);
     while verbatim.last() == Some(&BACKSLASH) && !is_volume_root(&verbatim) {
         verbatim.pop();
@@ -593,27 +601,6 @@ pub(crate) fn volume_root(verbatim: &[u16]) -> Vec<u16> {
         root.push(BACKSLASH);
     }
     root
-}
-
-/// `path` with the prefix that lets Windows take it longer than `MAX_PATH`.
-/// The prefix also turns off Windows' rewriting of the path, so a name that
-/// ends with a dot or a space reaches the file system as it is; a path that
-/// is not a full path then fails to open, and the entry is a failure.
-pub(crate) fn verbatim(path: &[u16]) -> Vec<u16> {
-    let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
-    if path.starts_with(&units(r"\\?\")) {
-        path.to_vec()
-    } else if let Some(share) = path.strip_prefix(&units(r"\\")[..]) {
-        units(r"\\?\UNC\")
-            .into_iter()
-            .chain(share.iter().copied())
-            .collect()
-    } else {
-        units(r"\\?\")
-            .into_iter()
-            .chain(path.iter().copied())
-            .collect()
-    }
 }
 
 /// A path that [`verbatim`] made, as the person writes it.

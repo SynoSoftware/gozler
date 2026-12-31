@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, TryLockError, Weak};
 
+use gozler_core::fold::upper;
+
 /// An operation the window asks for. Every path is a full path: the active
 /// panel's selection, or Search's selection, which is the files of one
 /// moment.
@@ -366,9 +368,10 @@ pub fn parent_of(path: &str) -> &str {
     }
 }
 
-/// Whether `a` and `b` are one name to Windows, which ignores case.
+/// Whether `a` and `b` are one name to Windows, by the rule of
+/// [`crate::names::fold`].
 fn same_name(a: &str, b: &str) -> bool {
-    a == b || (a.chars().flat_map(char::to_lowercase)).eq(b.chars().flat_map(char::to_lowercase))
+    a == b || (a.encode_utf16().map(upper)).eq(b.encode_utf16().map(upper))
 }
 
 /// An operation's state, as the window reads it.
@@ -544,6 +547,14 @@ impl End {
             End::DiskFull(_) => Some(Reason::NoSpace),
             End::Refused(refusal) => Some(Reason::Refused(*refusal)),
             End::Complete | End::Cancelled => None,
+        }
+    }
+
+    /// Takes in how another part of the operation ended. The first end that is
+    /// not complete stays, except that a cancel gives way to another reason.
+    pub(crate) fn merge(&mut self, other: End) {
+        if other != End::Complete && matches!(self, End::Complete | End::Cancelled) {
+            *self = other;
         }
     }
 
@@ -882,6 +893,20 @@ pub struct Shortfalls {
     pub lookup: Option<Lookup>,
 }
 
+impl Shortfalls {
+    /// Adds those of another part of the operation.
+    pub(crate) fn add(&mut self, other: Shortfalls) {
+        let Shortfalls {
+            to_windows,
+            clones_refused,
+            lookup,
+        } = other;
+        self.to_windows += to_windows;
+        self.clones_refused += clones_refused;
+        self.lookup = self.lookup.or(lookup);
+    }
+}
+
 /// How gozlerd's answer to the copy's question about the largest files fell
 /// short. Its index holds every size, so the answer is due within
 /// milliseconds, and a late or missing one is a defect that the person is
@@ -910,6 +935,9 @@ pub(crate) struct Progress {
     failures: Mutex<Arc<Vec<Arc<Listed>>>>,
     /// Every entry that a run listed, failed or not.
     listed: AtomicU64,
+    /// Counted in `items`, although the entry was not done
+    /// ([`Reason::is_item`]).
+    undone: AtomicU64,
     /// The sizes of the files started, which the drive's free space lacks
     /// already.
     started: AtomicU64,
@@ -1234,12 +1262,19 @@ impl Progress {
             let mut failures = self.failures.lock().expect("no engine thread panics");
             Arc::make_mut(&mut failures).push(failure);
         }
+        if entry.reason.is_item() {
+            self.undone.fetch_add(1, Ordering::Relaxed);
+        }
         self.listed.fetch_add(1, Ordering::Relaxed);
         entries.push(entry);
     }
 
     pub(crate) fn listed(&self) -> u64 {
         self.listed.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn undone(&self) -> u64 {
+        self.undone.load(Ordering::Relaxed)
     }
 
     pub(crate) fn add_bytes(&self, count: u64) {

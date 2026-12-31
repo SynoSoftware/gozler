@@ -2527,7 +2527,8 @@ too), and with a FAT or FAT32 drive at one end also when it is exactly one
 hour apart; the comparison and the run use the same rule. A folder that Windows
 cannot list is shown as "No access", which the comparison's summary counts when
 there is one, and listed as failed, and all others are synchronized. When it is
-at the source, Mirror deletes nothing at all: any extra can be what the folder
+at the source, Mirror deletes nothing at all, and the result lists that
+(`Reason::ExtrasKept`): any extra can be what the folder
 holds now, under its old name. Folders that are hidden and system folders at once, such as
 `System Volume Information`, are Windows' own and do not stop Mirror.
 
@@ -2537,7 +2538,7 @@ name that the destination already has gets it, and otherwise the first one
 listed. The comparison shows that name as "No access", the copy leaves the
 other one out, a folder with all that is in it, and the result lists it as
 failed at every run (`Review::unplaced`), so the person can rename it. Mirror
-then deletes nothing. The other one gets no number in its name, as a copy
+then deletes nothing, and the result lists that too. The other one gets no number in its name, as a copy
 would give it: each run would add one more file, and an edited file could not
 be told from the person's own `Readme (2).txt`. The comparison
 ends only when a root went away. An extra that changes after its folder was
@@ -2949,9 +2950,13 @@ failure, never a copy that nothing waited for or counted.
 
 1. A work item is one folder, or a package of up to 256 of its files. A
    worker lists the folder (D4), and while it lists, it queues the files and
-   the subfolders as new work items (D2). Each file is deleted as D1 says. The
+   the subfolders as new work items (D2). The worker that takes a subfolder
+   opens and lists it, so the workers share the round trips that this costs
+   on a share, and a folder that waits holds no handle of its own. Each file is
+   deleted as D1 says. The
    packages that wait are limited as a copy's are (Copy, step 1). A work
-   item carries its folder's open handle, not a path, so every open below
+   item carries the open handle of the folder that holds its files or its
+   subfolder, not a path, so every open below
    it is relative to that handle (D1) and a swap of a parent for a link
    cannot redirect it.
 2. Each folder counts what is still open below it: its own listing until
@@ -3103,8 +3108,8 @@ failure, never a copy that nothing waited for or counted.
    - An entry needs the bytes it writes less those of the files it replaces
      (`fit::Arrival::uses`, for the dialog and the run). For a folder that
      merges into an existing one, gozlerd's comparison gives both. Prepare
-     lets gozlerd count for 0.2 seconds, and compares no more than 256 such
-     folders, because it opens each for its file ID.
+     waits at most 50 ms for gozlerd (`totals::PATIENCE`), and compares no more
+     than 256 such folders, because it opens each for its file ID.
    - Only the known part of a need counts. It is 0 when gozlerd gave no total
      or comparison for the entry, or Continue merges it, and such an entry
      always goes. It is also 0 within one volume that can clone blocks, because
@@ -3669,7 +3674,7 @@ saved before 2026-12-24, when the person could still choose them.
 
 1. **Prepare** reads each entry's identity (D12) and its volume without following links, and resolves its new path. From 16 entries of one folder on it reads them from one listing of the folder, with their file IDs, and opens only one of them, which shows that the drive lists the IDs that it gives for an open file. A drive that does not has each entry opened. A new path on another volume is a listed failure for that entry.
 2. **It never replaces.** With `InUse::Number`, a new path that holds an entry outside the batch, or one that the batch does not move away, gets the first free numbered name, as the preview does. Undo's request uses `InUse::Fail`, which fails such an entry instead.
-3. **Order.** An entry is renamed only after the entry that holds its new name has moved away, so a shift such as `1→2`, `2→3`, `3→4` runs from the end. A cycle, such as a swap, moves one entry to a temporary name in its folder first, `~gozler-1` or the next free number; the engine records the name before it uses it. Names are compared by identity, so a change of case is a rename of one entry. An entry inside a folder of the batch, as Search can select both, is renamed before that folder, so the path it was prepared with still leads to it. An entry whose new name that folder holds cannot wait for it, so it gets the first free numbered name, and Undo's entry fails.
+3. **Order.** An entry is renamed only after the entry that holds its new name has moved away, so a shift such as `1→2`, `2→3`, `3→4` runs from the end. A cycle, such as a swap, moves one entry to a temporary name in its folder first, `~gozler-1` or the next free number; the engine records the name before it uses it. Names are compared by identity, so a change of case is a rename of one entry. An entry inside a folder of the batch, as Search can select both, is renamed before that folder, so the path it was prepared with still leads to it. An entry whose new name that folder holds cannot wait for it, so it gets the first free numbered name, and Undo's entry fails. A new path that goes into a folder of the batch means the folder as it was when the batch began, so the entry still goes into it when the folder has its new name already.
 4. **Missing folders** of a new path are created before the entry moves into them, as a copy creates a missing destination.
 5. **No device admission** (D14). The progress counts entries.
 6. **Cancel** takes effect between two renames. A cycle that has started finishes, so no entry keeps a temporary name. An entry whose rename fails at its temporary name takes its old name back, numbered when the other entry of a swap took it.
@@ -3724,7 +3729,7 @@ after recovery checks for completed and unfinished outputs.
 | Copy | A drive or share that went away | the files copied so far and the folders made, and the files that the ring was copying, unfinished as after Exit, which the next run resumes. `CopyFile2` deletes the file that it was copying when it still reaches the destination, except one whose copy was paused and cannot go on |
 | Move on one volume | anything | each entry in one place: a rename is complete or did not happen |
 | Move across volumes | Cancel or a failure | each file in one place: moved, or still at its source |
-| Move across volumes | Exit, power loss or a crash | each file in one place, except the file in progress, which is whole at its source and unfinished at the destination, and the files whose source delete had not run, which are at both: at most the 64 that wait and one for each thread that deletes |
+| Move across volumes | Exit, power loss or a crash | each file in one place, except the file in progress, which is whole at its source and unfinished at the destination, and the files whose source delete had not run, which are at both: at most one for each thread that copies |
 | Delete | anything | the entries not yet deleted |
 
 An unfinished file has the time 1980-03-24 when the ring copied it, or when the
@@ -3830,7 +3835,8 @@ retry those that it did. A
 new folder leaves when it is released, because the person waits for it and is
 told at once. The queue is the one owner of which operations exist.
 `Queue::operations()` lists each with its request: the running ones in the
-order they started, then the waiting ones in run order, then the rest in
+order they started, then the waiting ones in run order, with those that wait
+for a drive or prepare again at their place among them, then the rest in
 the order they were prepared. A retry is no row of its own: it is listed in
 the operation whose files it runs, and a waiting one puts that row before all
 others that wait.
@@ -3889,7 +3895,9 @@ being deleted, with no destination and 0 for both. With several workers it
 is the one that started last.
 
 **Taken entries.** The queue gives the sources of the deletes and moves
-that wait, run or ended, and which of them ended. A path is taken when it
+that wait, run or ended, and of the renames that ended, and which of them
+ended. A rename that waits or runs takes nothing, so each row stays until it
+has its new name. A path is taken when it
 equals or is below a source of a waiting or running one, or of an ended one
 that the list keeps, compared as Windows compares names, ignoring case. The
 window asks this, and nothing else, to leave those entries out of the panels
@@ -3998,8 +4006,9 @@ every later copy.
   operation leaves the saved file, and then its report is deleted.
 - The report is written before the saved file that names it. A crash between
   the two leaves an unused file, never a name without its report.
-- A report that is missing, malformed or larger than 256 MB loads as an
-  operation without entries, so the person still sees that it did not finish.
+- An operation whose report is missing, malformed or larger than 256 MB loads
+  as an operation that lists its report as the entry that could not be read, so
+  the person sees that it did not finish and can clear it.
 - A destination that the person typed, and that was refused before prepare
   decided whether it is a folder or a new name, is saved as it was typed.
 

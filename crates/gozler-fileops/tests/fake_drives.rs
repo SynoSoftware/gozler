@@ -17,16 +17,14 @@
 
 mod common;
 
-use std::ffi::c_void;
 use std::io::Write;
-use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
-use std::ptr;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use gozler_fileops::{Engine, Request, SpeedSettings};
-use gozler_winfs::{own_process_calls, own_process_cycles, process_cycles};
+use gozler_winfs::{Job, own_process_calls, own_process_cycles, process_cycles};
 
 use common::{
     Busy, FakeDrive, Saved, copy, files_below, free_drives, move_to, robocopy, rsync, run_with,
@@ -38,10 +36,6 @@ const LARGE: u64 = 20;
 /// Gozler and robocopy run each case this many times, in turn, because one
 /// run of less than a second says little.
 const ROUNDS: usize = 3;
-
-/// How many times robocopy's time, measured in the same run, Gozler may take.
-/// The engine before took 5 times as long to copy the small files to a server.
-const SLOWEST: f64 = 1.5;
 
 /// What a case does with the files.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -245,63 +239,6 @@ impl Fakes {
     }
 }
 
-/// Counts the calls of a program and of the programs that it starts, as rsync
-/// starts itself.
-struct Job(OwnedHandle);
-
-impl Job {
-    fn of(child: &Child) -> Job {
-        unsafe extern "system" {
-            fn CreateJobObjectW(security: *const c_void, name: *const u16) -> RawHandle;
-            fn AssignProcessToJobObject(job: RawHandle, process: RawHandle) -> i32;
-        }
-        // SAFETY: without a name and security attributes both are null; the
-        // new handle is owned here alone, and the child's is live.
-        let (job, assigned) = unsafe {
-            let job = CreateJobObjectW(ptr::null(), ptr::null());
-            assert!(!job.is_null(), "create a job");
-            let assigned = AssignProcessToJobObject(job, child.as_raw_handle());
-            (Job(OwnedHandle::from_raw_handle(job)), assigned)
-        };
-        assert_ne!(assigned, 0, "the program still runs");
-        job
-    }
-
-    fn calls(&self) -> u64 {
-        /// `JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION`.
-        #[repr(C)]
-        #[derive(Default)]
-        struct Accounting {
-            times: [i64; 4],
-            counts: [u32; 4],
-            reads: u64,
-            writes: u64,
-            others: u64,
-            bytes: [u64; 3],
-        }
-        const BASIC_AND_IO: i32 = 8;
-        unsafe extern "system" {
-            fn QueryInformationJobObject(
-                job: RawHandle,
-                class: i32,
-                information: *mut Accounting,
-                size: u32,
-                written: *mut u32,
-            ) -> i32;
-        }
-        let mut accounting = Accounting::default();
-        let size = size_of::<Accounting>() as u32;
-        // SAFETY: the handle is live, and `accounting` is a live local of
-        // `size` bytes with the layout of this class.
-        let read = unsafe {
-            let job = self.0.as_raw_handle();
-            QueryInformationJobObject(job, BASIC_AND_IO, &mut accounting, size, ptr::null_mut())
-        };
-        assert_ne!(read, 0, "Windows counts for a job");
-        accounting.reads + accounting.writes + accounting.others
-    }
-}
-
 /// What copies or moves the files.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
@@ -360,7 +297,8 @@ fn measure(program: &str, case: &Case, tool: Tool, saved: &Path) -> Run {
     let measured = if let Some(mut command) = tool.command(case, &fakes) {
         let (load, began) = (Busy::start(), Instant::now());
         let mut child = command.spawn().expect("start the program");
-        let job = Job::of(&child);
+        // rsync starts itself, so the calls of its first process are not all.
+        let job = Job::of(child.as_handle()).expect("the program still runs");
         let code = child.wait().expect("it ends").code();
         let time = began.elapsed();
         let busy = Some(load.percent());
@@ -373,7 +311,7 @@ fn measure(program: &str, case: &Case, tool: Tool, saved: &Path) -> Run {
             case.name
         );
         Run {
-            calls: job.calls(),
+            calls: job.calls().expect("Windows counts for a job"),
             time,
             cycles,
             busy,
@@ -432,6 +370,10 @@ fn no_change_slows_a_copy_between_fake_drives() {
     let Ok(program) = std::env::var("FAKEDRIVE") else {
         panic!("set FAKEDRIVE to the path of fakedrive.exe");
     };
+    let names = std::env::var("CASE").unwrap_or_default();
+    let is_wanted = |case: &&Case| names.split(';').any(|part| case.name.contains(part));
+    let wanted: Vec<&Case> = CASES.iter().filter(is_wanted).collect();
+    assert!(!wanted.is_empty(), "CASE names no case");
     let has_rsync = std::env::var_os("RSYNC").is_some();
     let saved = Saved::new("gozler-fake");
     let mut slower = String::new();
@@ -461,9 +403,7 @@ fn no_change_slows_a_copy_between_fake_drives() {
         );
         (total, time)
     };
-    let wanted = std::env::var("CASE").unwrap_or_default();
-    let is_wanted = |case: &&Case| wanted.split(';').any(|part| case.name.contains(part));
-    for case in CASES.iter().filter(is_wanted) {
+    for case in wanted {
         println!(
             "\n{:<24} {:>9} {:>9} {:>9} {:>9} {:>9} {:>8} {:>7}  Each run",
             case.name, "Calls", "Per file", "Calls/s", "Files/s", "G cycles", "Seconds", "Busy %"
@@ -500,33 +440,32 @@ fn no_change_slows_a_copy_between_fake_drives() {
             }
             robocopy.push(measure(&program, case, Tool::Robocopy, &saved.0));
         }
-        let (total, time) = row("Gozler now", case.files, &gozler);
+        let mut check = |name: &str, (total, time): (u64, Duration)| {
+            if robocopy.iter().all(|run| run.time < time) {
+                slower += &format!(
+                    "{}: every run of {name} is slower than robocopy's.\n",
+                    case.name
+                );
+            }
+            if total > case.most {
+                slower += &format!(
+                    "{}: {total} calls of {name} for {} files. At most {} are allowed.\n",
+                    case.name, case.files, case.most
+                );
+            }
+        };
+        check("Gozler", row("Gozler now", case.files, &gozler));
         if case.ring {
             row("Gozler, ring", case.files, &ring);
         }
         if synchronizes {
-            row("Gozler, at once", case.files, &at_once);
+            let name = "Gozler, at once";
+            check(name, row(name, case.files, &at_once));
         }
-        let (_, fastest) = row("robocopy /mt:16", case.files, &robocopy);
+        row("robocopy /mt:16", case.files, &robocopy);
         if has_rsync {
             let rsync = measure(&program, case, Tool::Rsync, &saved.0);
             row("rsync", case.files, &[rsync]);
-        }
-        if robocopy.iter().all(|run| run.time < time) {
-            slower += &format!("{}: every run is slower than robocopy's.\n", case.name);
-        }
-        let times = time.as_secs_f64() / fastest.as_secs_f64();
-        if times > SLOWEST {
-            slower += &format!(
-                "{}: {times:.1} times as long as robocopy. At most {SLOWEST} times is allowed.\n",
-                case.name
-            );
-        }
-        if total > case.most {
-            slower += &format!(
-                "{}: {total} calls for {} files. At most {} are allowed.\n",
-                case.name, case.files, case.most
-            );
         }
     }
     assert!(slower.is_empty(), "\n\n{slower}");

@@ -16,25 +16,25 @@
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use gozler_core::layout::FolderEntry;
-use gozler_winfs::{Access, Reparse, WinError, open_entry};
+use gozler_winfs::{Access, Reparse, WinError, open_entry, verbatim};
 
 use super::{Disposition, Stayed, remove, remove_once};
 use crate::again::Branch;
-use crate::identity::{join, name_of};
+use crate::identity::{join, name_of, units};
 use crate::io_threads::IoThreads;
 use crate::listing::{FILES_PER_ITEM, LISTING_WORDS, file_size, is_folder, list};
 use crate::names::fold;
 use crate::operation::{Listed, Pause, Progress, Reason};
 use crate::pool::{Lane, Pool};
-use crate::receive::{Selected, failure, plain, receive, verbatim, volume_root};
+use crate::receive::{Selected, failure, plain, receive, root_opens, volume_root};
 use crate::retry::Held;
-use crate::taken::units;
+use crate::tree::Opened;
 use crate::win32::{ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, is_gone};
 
 type Folder = crate::tree::Folder<Scope>;
@@ -68,7 +68,8 @@ pub(crate) struct Deleting<'a> {
     pub(crate) closing: &'a AtomicBool,
     /// It waits between entries while this holds it.
     pub(crate) pause: &'a Pause,
-    /// Counts each item deleted, with its file's size.
+    /// Counts each item deleted, with its file's size, and each one that
+    /// failed.
     pub(crate) progress: &'a Progress,
     pub(crate) io: &'a IoThreads,
 }
@@ -83,8 +84,8 @@ pub(crate) fn delete(
 ) -> Vec<Listed> {
     let mut silent: HashMap<Vec<u16>, Vec<PathBuf>> = HashMap::new();
     for path in late {
-        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
-        (silent.entry(volume_root(&verbatim(&units))).or_default()).push(path);
+        let root = volume_root(&verbatim(&units(&path)));
+        silent.entry(root).or_default().push(path);
     }
     gozler_winfs::threads::scope(|scope| {
         let later: Vec<_> = (silent.into_values())
@@ -108,7 +109,8 @@ fn delete_late(sources: &[PathBuf], deleting: &Deleting<'_>) -> Vec<Listed> {
     if deleting.cancel.load(Ordering::Relaxed) {
         return Vec::new();
     }
-    deleting.progress.add_items(received.missing.len() as u64);
+    let counted = received.missing.len() + received.failures.len();
+    deleting.progress.add_items(counted as u64);
     let mut failures = Vec::new();
     for (index, error) in received.failures {
         let failed = Listed::new(sources[index].clone(), Reason::Failed(error));
@@ -210,6 +212,8 @@ fn walk(
 enum Work {
     Selected(Selected, Arc<Disposition>, Option<Held>),
     List(Arc<Folder>),
+    /// A folder as the listing of its parent gave it, to open and to list.
+    Subfolder(Arc<Folder>, FolderEntry),
     Files(Arc<Folder>, Vec<FolderEntry>, Option<Held>),
     /// Of a retry: a selected entry, by its path.
     Root(Vec<u16>, Branch, Option<Held>),
@@ -239,10 +243,19 @@ impl Walk<'_> {
         while let Some(work) = self.pool.next(Lane::Workers) {
             self.pause.wait(self.cancel);
             match work {
+                // The others run after a cancel too, because each gives up its
+                // count of a folder.
+                Work::Selected(..) | Work::Root(..) if self.cancelled() => {}
                 Work::Selected(selected, disposition, held) => {
                     self.selected(selected, disposition, held);
                 }
                 Work::List(folder) => self.list(folder, &mut page),
+                Work::Subfolder(parent, listed) => {
+                    if !self.cancelled() {
+                        self.subfolder(&parent, listed, &mut page);
+                    }
+                    self.release(parent);
+                }
                 Work::Files(folder, names, held) => self.files(folder, names, held),
                 Work::Root(path, branch, held) => self.again(&path, branch, None, held),
                 Work::Again(folder, entries, held) => self.entries_again(folder, entries, held),
@@ -292,7 +305,7 @@ impl Walk<'_> {
         if self.stop(folder).load(Ordering::Relaxed) {
             return;
         }
-        let stayed = Stayed::of(&folder.entry, folder.walk.until);
+        let stayed = Stayed::of(&folder.opened.entry, folder.walk.until);
         self.list_failure(Listed {
             stayed: stayed.map(|stayed| Stayed { emptied, ..stayed }),
             ..failure(&folder.path, error)
@@ -300,6 +313,7 @@ impl Walk<'_> {
     }
 
     fn list_failure(&self, failed: Listed) {
+        self.progress.add_items(1);
         let mut failures = self.failures.lock().expect("no worker panics");
         self.progress.list(&mut failures, failed);
     }
@@ -321,7 +335,7 @@ impl Walk<'_> {
             .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
         let (tag, entry) = match opened {
             Ok(opened) => opened,
-            Err(error) => return self.lost(path, &error, selected.size(), None),
+            Err(error) => return self.lost(path, error.code, selected.size(), None),
         };
         if !is_folder(tag.attributes, tag.reparse_tag) {
             // A link's own size, not its target's, as a listing gives it.
@@ -340,41 +354,24 @@ impl Walk<'_> {
             }
             return;
         }
-        let folder = entry.reopen(Access::List).and_then(|entry| {
-            let view = if tag.reparse_tag == 0 {
-                None
-            } else {
-                Some(open_entry(
-                    &selected.verbatim,
-                    Access::List,
-                    Reparse::Follow,
-                )?)
-            };
-            Ok((entry, view))
-        });
-        let (entry, view) = match folder {
-            Ok(folder) => folder,
-            Err(error) => return self.lost(path, &error, None, None),
+        let follow = || open_entry(&selected.verbatim, Access::List, Reparse::Follow);
+        let opened = (entry.reopen(Access::List))
+            .map_err(|error| error.code)
+            .and_then(|entry| Opened::new(entry, tag, follow));
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(error) => return self.lost(path, error, None, None),
         };
-        match Folder::new(
-            entry,
-            view,
-            tag.attributes,
-            path.clone(),
-            None,
-            disposition,
-            Scope {
-                role: Role::Whole,
-                until: None,
-            },
-        ) {
-            Ok(folder) => self.push(Work::List(folder)),
-            Err(error) => self.fail(path, error, None, None),
-        }
+        let scope = Scope {
+            role: Role::Whole,
+            until: None,
+        };
+        let folder = Folder::top(opened, path.clone(), disposition, scope);
+        self.push(Work::List(folder));
     }
 
-    /// Lists `folder`, queues its files in items and its subfolders as their
-    /// own items, then gives up the listing's count.
+    /// Lists `folder`, queues its files in items and each subfolder as an item
+    /// of its own ([`Walk::subfolder`]), then gives up the listing's count.
     fn list(&self, folder: Arc<Folder>, page: &mut [u64]) {
         let mut names = Vec::new();
         let mut holds_later = false;
@@ -386,6 +383,10 @@ impl Walk<'_> {
                 self.cancelled()
             },
             |listed| {
+                // A cancel can come in the middle of a page.
+                if self.cancelled() {
+                    return;
+                }
                 let listed = match listed {
                     Ok(listed) => listed,
                     Err(error) => return self.fail_folder(&folder, error, false),
@@ -395,7 +396,10 @@ impl Walk<'_> {
                     return;
                 }
                 if is_folder(listed.attributes, listed.reparse_tag.unwrap_or(0)) {
-                    self.subfolder(&folder, listed);
+                    // To open one is a round trip or two on a share, which
+                    // the workers share.
+                    folder.hold();
+                    self.push(Work::Subfolder(Arc::clone(&folder), listed));
                 } else {
                     names.push(listed);
                     if names.len() == FILES_PER_ITEM {
@@ -425,10 +429,10 @@ impl Walk<'_> {
         }
     }
 
-    /// Opens a listed folder relative to its parent and reads what it is now,
-    /// not at the listing: a folder swapped for a link since is deleted as a
-    /// link.
-    fn subfolder(&self, parent: &Arc<Folder>, listed: FolderEntry) {
+    /// Opens a listed folder relative to its parent, reads what it is now, not
+    /// at the listing, and lists it. A folder swapped for a link since is
+    /// deleted as a link.
+    fn subfolder(&self, parent: &Arc<Folder>, listed: FolderEntry, page: &mut [u64]) {
         let path = join(&parent.path, &listed.name);
         let opened = parent
             .children()
@@ -436,7 +440,7 @@ impl Walk<'_> {
             .and_then(|entry| Ok((entry.attribute_tag()?, entry)));
         let (tag, entry) = match opened {
             Ok(opened) => opened,
-            Err(error) => return self.lost(&path, &error, None, Some(parent)),
+            Err(error) => return self.lost(&path, error.code, None, Some(parent)),
         };
         if !is_folder(tag.attributes, tag.reparse_tag) {
             let access = Access::delete(tag.attributes);
@@ -448,34 +452,16 @@ impl Walk<'_> {
             }
             return;
         }
-        let view = if tag.reparse_tag == 0 {
-            Ok(None)
-        } else {
-            (parent.children())
-                .open_child(&listed.name, Access::List, Reparse::Follow)
-                .map(Some)
+        let follow = || (parent.children()).open_child(&listed.name, Access::List, Reparse::Follow);
+        let opened = match Opened::new(entry, tag, follow) {
+            Ok(opened) => opened,
+            Err(error) => return self.lost(&path, error, None, Some(parent)),
         };
-        let view = match view {
-            Ok(view) => view,
-            Err(error) => return self.lost(&path, &error, None, Some(parent)),
+        let scope = Scope {
+            role: Role::Whole,
+            until: parent.walk.until,
         };
-        let disposition = Arc::clone(&parent.disposition);
-        let above = Some(Arc::clone(parent));
-        match Folder::new(
-            entry,
-            view,
-            tag.attributes,
-            path.clone(),
-            above,
-            disposition,
-            Scope {
-                role: Role::Whole,
-                until: parent.walk.until,
-            },
-        ) {
-            Ok(folder) => self.push(Work::List(folder)),
-            Err(error) => self.fail(&path, error, None, Some(parent)),
-        }
+        self.list(Folder::new(opened, path, parent, scope), page);
     }
 
     /// Deletes files of `folder`, and puts back those that another program
@@ -520,12 +506,15 @@ impl Walk<'_> {
     }
 
     /// An entry that failed to open: gone counts as deleted, anything else
-    /// keeps it and its folders.
-    fn lost(&self, path: &[u16], error: &WinError, size: Option<u64>, parent: Option<&Folder>) {
-        if is_gone(error.code) {
+    /// keeps it and its folders. A selected one is opened by its full path, so
+    /// it is gone only when its volume is there ([`root_opens`]).
+    fn lost(&self, path: &[u16], error: u32, size: Option<u64>, parent: Option<&Folder>) {
+        let is_deleted =
+            is_gone(error) && (parent.is_some() || root_opens(&volume_root(&verbatim(path))));
+        if is_deleted {
             self.progress.add_items(1);
         } else {
-            self.fail(path, error.code, size, parent);
+            self.fail(path, error, size, parent);
         }
     }
 
@@ -551,7 +540,10 @@ impl Walk<'_> {
             return false;
         }
         self.progress.start_file(&folder.path, None, 0);
-        let reopen = || folder.entry.reopen(Access::delete(folder.attributes));
+        let Opened {
+            entry, attributes, ..
+        } = &folder.opened;
+        let reopen = || entry.reopen(Access::delete(*attributes));
         match remove(stop, &folder.disposition, reopen) {
             Ok(()) => {
                 self.deleted(0);
@@ -706,31 +698,20 @@ impl Walk<'_> {
             }
             return self.gone(&branch);
         }
-        let view = if tag.reparse_tag == 0 {
-            Ok(None)
-        } else {
-            open(Access::List, Reparse::Follow).map(Some)
-        };
         let role = scope.role;
-        let folder = view
-            .and_then(|view| Ok((entry.reopen(Access::List)?, view)))
+        let follow = || open(Access::List, Reparse::Follow);
+        let opened = (entry.reopen(Access::List))
             .map_err(|error| error.code)
-            .and_then(|(entry, view)| {
-                Folder::new(
-                    entry,
-                    view,
-                    tag.attributes,
-                    path.to_vec(),
-                    parent.map(Arc::clone),
-                    parent.map_or_else(Arc::default, |parent| Arc::clone(&parent.disposition)),
-                    scope,
-                )
-            });
+            .and_then(|entry| Opened::new(entry, tag, follow));
         // With the classic delete a name stays until its last handle closes.
         drop(entry);
-        let folder = match folder {
-            Ok(folder) => folder,
+        let opened = match opened {
+            Ok(opened) => opened,
             Err(error) => return self.fail_again(&branch, error, parent),
+        };
+        let folder = match parent {
+            Some(parent) => Folder::new(opened, path.to_vec(), parent, scope),
+            None => Folder::top(opened, path.to_vec(), Arc::default(), scope),
         };
         if another {
             folder.keep();

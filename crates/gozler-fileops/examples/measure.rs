@@ -8,7 +8,9 @@
 //!     [--rmbrr <rmbrr.exe>] [--resume]
 //! ```
 //!
-//! With `--resume` the Dev Drive folder is not used.
+//! It works in a folder `gozler-measure` in each of the two folders, and
+//! deletes nothing outside it. With `--resume` the Dev Drive folder is not
+//! used.
 //!
 //! It runs elevated and counts CPU cycles, not time, as `timed` says. Before
 //! each case it empties the standby list, so the case reads from the disk
@@ -64,6 +66,11 @@ mod measure {
     const SIZED_COUNT: u64 = 20;
     const DEV_FILE: u64 = 64 * MIB;
     const DEV_COUNT: u64 = 20;
+
+    /// The folder in each named folder that holds all that the program writes
+    /// and deletes. The name is fixed, so a run finds the fixtures of one that
+    /// was stopped.
+    const OWN: &str = "gozler-measure";
 
     struct Args {
         work: PathBuf,
@@ -1032,11 +1039,12 @@ mod measure {
             println!("{volume}: {storage:?}");
         }
 
-        fs::create_dir_all(work).expect("create the work folder");
+        let (work, dev) = (work.join(OWN), dev.join(OWN));
+        fs::create_dir_all(&work).expect("create the work folder");
         if !args.resume {
-            fs::create_dir_all(dev).expect("create the Dev Drive folder");
+            fs::create_dir_all(&dev).expect("create the Dev Drive folder");
         }
-        let fixtures = fixtures(work, dev, args.resume);
+        let fixtures = fixtures(&work, &dev, args.resume);
         let engine = Engine::new(&work.join("queue.json"));
         let context = Context {
             engine: &engine,
@@ -1077,7 +1085,7 @@ mod measure {
         let _ = fs::remove_file(work.join("queue.json"));
         fs::remove_dir_all(work.join("fixtures")).expect("delete the fixtures");
         if !args.resume {
-            fs::remove_dir_all(dev).expect("delete the Dev Drive fixtures");
+            fs::remove_dir_all(&dev).expect("delete the Dev Drive fixtures");
         }
         println!(
             "fixtures deleted; the table is in {}",

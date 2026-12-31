@@ -11,14 +11,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use gozler_winfs::Entry;
+use gozler_winfs::{AttributeTag, Entry, WinError};
 
 use crate::delete::Disposition;
 use crate::win32::ERROR_REPARSE_POINT_ENCOUNTERED;
 
-/// Every open below it is relative to its handle, so a swap of a folder
-/// above it for a link cannot redirect the walk.
-pub(crate) struct Folder<T> {
+/// A folder opened to walk it.
+pub(crate) struct Opened {
     /// The folder itself, never a link's target.
     pub(crate) entry: Entry,
     /// The filter's view of a folder whose reparse tag is not a name
@@ -27,6 +26,46 @@ pub(crate) struct Folder<T> {
     view: Option<Entry>,
     /// Its own attributes, which decide the access its delete asks for.
     pub(crate) attributes: u32,
+}
+
+impl Opened {
+    /// The folder `entry`, opened for listing as itself, whose `tag` says
+    /// whether it needs the view that `follow` opens. Fails when that is
+    /// another entry than the folder ([`same_entry`]).
+    pub(crate) fn new(
+        entry: Entry,
+        tag: AttributeTag,
+        follow: impl FnOnce() -> Result<Entry, WinError>,
+    ) -> Result<Opened, u32> {
+        let view = if tag.reparse_tag == 0 {
+            None
+        } else {
+            let view = follow().map_err(|error| error.code)?;
+            same_entry(&entry, &view)?;
+            Some(view)
+        };
+        Ok(Opened {
+            entry,
+            view,
+            attributes: tag.attributes,
+        })
+    }
+
+    /// The handle to list it and open its children through.
+    pub(crate) fn children(&self) -> &Entry {
+        self.view.as_ref().unwrap_or(&self.entry)
+    }
+
+    /// Closes the filter's view and keeps the folder itself.
+    pub(crate) fn into_entry(self) -> Entry {
+        self.entry
+    }
+}
+
+/// Every open below it is relative to its handle, so a swap of a folder
+/// above it for a link cannot redirect the walk.
+pub(crate) struct Folder<T> {
+    pub(crate) opened: Opened,
     /// As the window gave it, for the result.
     pub(crate) path: Vec<u16>,
     parent: Option<Arc<Folder<T>>>,
@@ -43,40 +82,41 @@ pub(crate) struct Folder<T> {
 }
 
 impl<T> Folder<T> {
-    /// A folder opened for listing, holding its listing's count. Fails when
-    /// its filter's view is another entry than the folder ([`same_entry`]).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        entry: Entry,
-        view: Option<Entry>,
-        attributes: u32,
+    /// A folder below `parent`, holding its listing's count.
+    pub(crate) fn new(opened: Opened, path: Vec<u16>, parent: &Arc<Self>, walk: T) -> Arc<Self> {
+        parent.hold();
+        Arc::new(Folder {
+            opened,
+            path,
+            parent: Some(Arc::clone(parent)),
+            open: AtomicUsize::new(1),
+            kept: AtomicBool::new(false),
+            disposition: Arc::clone(&parent.disposition),
+            walk,
+        })
+    }
+
+    /// A selected folder, holding its listing's count.
+    pub(crate) fn top(
+        opened: Opened,
         path: Vec<u16>,
-        parent: Option<Arc<Folder<T>>>,
         disposition: Arc<Disposition>,
         walk: T,
-    ) -> Result<Arc<Self>, u32> {
-        if let Some(view) = &view {
-            same_entry(&entry, view)?;
-        }
-        if let Some(parent) = &parent {
-            parent.hold();
-        }
-        Ok(Arc::new(Folder {
-            entry,
-            view,
-            attributes,
+    ) -> Arc<Self> {
+        Arc::new(Folder {
+            opened,
             path,
-            parent,
+            parent: None,
             open: AtomicUsize::new(1),
             kept: AtomicBool::new(false),
             disposition,
             walk,
-        }))
+        })
     }
 
-    /// The handle to list it and open its children through.
+    /// [`Opened::children`].
     pub(crate) fn children(&self) -> &Entry {
-        self.view.as_ref().unwrap_or(&self.entry)
+        self.opened.children()
     }
 
     /// Counts one more item open below it.

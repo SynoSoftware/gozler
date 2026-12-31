@@ -22,14 +22,14 @@ use gozler_winfs::{Access, Reparse, WinError, free_space, open_entry, volume_tot
 use crate::conflicts::{Policy, time_there};
 use crate::copy::TargetVolume;
 use crate::fit::{Amount, Arrival, Need, NoFit, Space, fit, signed};
-use crate::identity::Identity;
+use crate::identity::{Identity, units};
 use crate::listing::{LISTING_WORDS, kind};
 use crate::location::Location;
 use crate::names::{Holder, Kind, Names, fold};
 use crate::operation::{
     self, Destination as Asked, Device, Hold, Operation, OperationId, Refusal, Request, State,
 };
-use crate::prepare::{copy_end, decide_typed, locations};
+use crate::prepare::{OneFolder, copy_end, decide_typed, locations};
 use crate::receive::{Destination, Selected, receive};
 use crate::totals::{Index, entered};
 use crate::volumes::read_volume;
@@ -514,7 +514,7 @@ pub(crate) fn facts(
     }
     let max_file = meeting.target.and_then(|target| target.max_file);
     let target = into.as_ref().map(|into| {
-        let given: Vec<u16> = decided.folder().as_os_str().encode_wide().collect();
+        let given = units(decided.folder());
         let volume = into.identity.volume();
         copy_end(&given, volume, read_volume(volume), operation::Access::None)
     });
@@ -582,6 +582,8 @@ fn plans(into: &Destination, target: &CopyEnd, entries: &[Selected], moving: boo
 /// other, as the run lets them.
 struct Meeting<'a> {
     into: Option<&'a Destination>,
+    /// Finds the entries that stand in it already.
+    one_folder: Option<OneFolder<'a>>,
     /// Its names, and those that earlier entries took; `None` when they
     /// cannot be read.
     held: Option<Names>,
@@ -595,6 +597,7 @@ impl<'a> Meeting<'a> {
         let stopped = || cancel.load(Ordering::Relaxed);
         Meeting {
             into,
+            one_folder: into.map(OneFolder::new),
             held: into.and_then(|into| into.names(&mut vec![0u64; LISTING_WORDS], stopped).ok()),
             target: into.map(TargetVolume::of),
             moving,
@@ -604,7 +607,8 @@ impl<'a> Meeting<'a> {
     /// What `selected` meets under `name`, by the disk: complete for a file
     /// and a link, and still without its files for a folder.
     fn meet(&mut self, selected: &Selected, name: &[u16]) -> EntryFacts {
-        let home = (self.into).is_some_and(|into| selected.stays_in(&into.identity, &fold(name)));
+        let home = (self.one_folder.as_mut())
+            .is_some_and(|one_folder| one_folder.is_home(selected, name, &fold(name)));
         let one_volume =
             (self.into).is_some_and(|into| selected.identity.volume() == into.identity.volume());
         let holder = self.held.as_ref().map(|names| names.get(name));

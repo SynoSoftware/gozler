@@ -1,8 +1,9 @@
 //! A batch rename's disk work. Prepare reads each entry without following
 //! links (D12), those of one folder from its listing, and lists each new
-//! path's folder once, and `super::plan` decides the names and the order; the
-//! run renames without replacement, so a name that another program took since
-//! prepare is numbered, or fails Undo's entry, and is never replaced.
+//! path's folder at most once, and `super::plan` decides the names and the
+//! order; the run renames without replacement, so a name that another program
+//! took since prepare is numbered, or fails Undo's entry, and is never
+//! replaced.
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -16,12 +17,13 @@ use gozler_core::types::Frn;
 use gozler_core::wtf8::to_utf16;
 use gozler_winfs::{
     Access, Existing, FileIdentity, Reparse, create_folder, open_entry, path_attributes, rename,
+    verbatim,
 };
 
 use super::{Decision, Entry, Folder, InUse, Step, plan};
 use crate::conflicts::Run;
 use crate::copy::is_folder_path;
-use crate::identity::{BACKSLASH, Identity, folder_of, join, name_of};
+use crate::identity::{BACKSLASH, Identity, folder_of, join, name_of, units};
 use crate::listing::LISTING_WORDS;
 use crate::names::{Holder, Names, fold, numbered_name};
 use crate::operation::{
@@ -29,7 +31,7 @@ use crate::operation::{
     Request, Total,
 };
 use crate::prepare::{Aside, Preparation, Ready, Work, locations};
-use crate::receive::{failure, find_listed, left, open_destination, plain, verbatim};
+use crate::receive::{failure, find_listed, left, open_destination, plain};
 use crate::waits::Plan;
 use crate::win32::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
@@ -123,8 +125,8 @@ pub(crate) fn entries(asked: &[Rename]) -> Vec<Left> {
     let mut shown = Shown::default();
     (asked.iter())
         .map(|rename| {
-            let path: Vec<u16> = rename.path.as_os_str().encode_wide().collect();
-            let name: Vec<u16> = rename.name.as_os_str().encode_wide().collect();
+            let path = units(&rename.path);
+            let name = units(&rename.name);
             let to = new_path(&path, &name).map(|(folder, name)| {
                 let folder = shown.folder(&folder);
                 Place::new(&folder, &rename.path, &OsString::from_wide(&name))
@@ -159,6 +161,9 @@ pub(crate) fn prepare(
     let mut folders = Vec::new();
     // Parallel to `targets`: each folder's volume, folded.
     let mut volumes: Vec<Vec<u16>> = Vec::new();
+    // The names decide a number, or an order. A single entry without a number
+    // needs neither, and listing its folder would only delay the rename.
+    let lists_names = asked.len() > 1 || in_use == InUse::Number;
     let mut by_path: HashMap<Vec<u16>, Result<usize, u32>> = HashMap::new();
     let mut shown = Shown::default();
     let mut page = vec![0u64; LISTING_WORDS];
@@ -176,8 +181,8 @@ pub(crate) fn prepare(
         if preparing.cancel.load(Ordering::Relaxed) {
             return Err(Refusal::SourceUnavailable);
         }
-        let path: Vec<u16> = rename.path.as_os_str().encode_wide().collect();
-        let name: Vec<u16> = rename.name.as_os_str().encode_wide().collect();
+        let path = units(&rename.path);
+        let name = units(&rename.name);
         let Some((folder_path, new_name)) = new_path(&path, &name) else {
             failures.push(failure(&path, ERROR_INVALID_NAME));
             continue;
@@ -203,11 +208,7 @@ pub(crate) fn prepare(
                     }
                     None => {
                         let asked_at = asked_at.get_or_insert_with(|| {
-                            let folded = |rename: &Rename| {
-                                let path: Vec<u16> =
-                                    rename.path.as_os_str().encode_wide().collect();
-                                fold(&verbatim(&path))
-                            };
+                            let folded = |rename: &Rename| fold(&verbatim(&units(&rename.path)));
                             (asked.iter().enumerate())
                                 .map(|(index, rename)| (folded(rename), index))
                                 .collect()
@@ -245,7 +246,8 @@ pub(crate) fn prepare(
             }
         };
         let folder = *by_path.entry(fold(&folder_path)).or_insert_with(|| {
-            let (target, folder, volume) = open_folder(&shown, &mut page, preparing)?;
+            let page = lists_names.then_some(page.as_mut_slice());
+            let (target, folder, volume) = open_folder(&shown, page, preparing)?;
             targets.push(target);
             folders.push(folder);
             volumes.push(volume);
@@ -364,9 +366,7 @@ type Known = (Identity, FileIdentity, u32);
 /// What the listings of their folders say of the `asked` entries. `None` for
 /// one that is to be opened itself.
 fn read_ids(asked: &[Rename], preparing: &Preparation<'_>) -> Vec<Option<Known>> {
-    let paths: Vec<Vec<u16>> = (asked.iter())
-        .map(|rename| rename.path.as_os_str().encode_wide().collect())
-        .collect();
+    let paths: Vec<Vec<u16>> = (asked.iter()).map(|rename| units(&rename.path)).collect();
     let mut read: Vec<Option<Known>> = asked.iter().map(|_| None).collect();
     let mut page = vec![0u64; LISTING_WORDS];
     find_listed(
@@ -412,11 +412,12 @@ fn read_ids(asked: &[Rename], preparing: &Preparation<'_>) -> Vec<Option<Known>>
     read
 }
 
-/// Opens and lists the folder `shown` of new paths, following links as a
-/// copy's destination does. Returns it with its volume, folded.
+/// Opens the folder `shown` of new paths, following links as a copy's
+/// destination does, and lists its names when it gets a `page` for them.
+/// Returns it with its volume, folded.
 fn open_folder(
     shown: &Arc<Path>,
-    page: &mut [u64],
+    page: Option<&mut [u64]>,
     preparing: &Preparation<'_>,
 ) -> Result<(Target, Folder, Vec<u16>), u32> {
     let opened = open_destination(shown, preparing.cancel, preparing.pause);
@@ -425,10 +426,11 @@ fn open_folder(
         Err(Refusal::DestinationUnreadable(code)) => return Err(code),
         Err(_) => return Err(ERROR_PATH_NOT_FOUND),
     };
-    // A folder that cannot be listed holds names prepare does not know; the
-    // run numbers a new name that meets one of them.
-    let names = destination
-        .names(page, || preparing.cancel.load(Ordering::Relaxed))
+    // The names of a folder that is not listed, or cannot be, are not known.
+    // The run then numbers a new name that meets one of them, or refuses it.
+    let stopped = || preparing.cancel.load(Ordering::Relaxed);
+    let names = page
+        .and_then(|page| destination.names(page, stopped).ok())
         .unwrap_or_default();
     let path = (destination.missing.iter())
         .fold(destination.verbatim.clone(), |path, name| join(&path, name));
@@ -561,9 +563,7 @@ fn moved_along(
         let Some(folder) = asked_at.get(&fold(above)).map(|&index| &asked[index]) else {
             continue;
         };
-        let path: Vec<u16> = folder.path.as_os_str().encode_wide().collect();
-        let name: Vec<u16> = folder.name.as_os_str().encode_wide().collect();
-        let (into, name) = new_path(&path, &name)?;
+        let (into, name) = new_path(&units(&folder.path), &units(&folder.name))?;
         let mut moved = join(&verbatim(&into), &name);
         moved.extend_from_slice(&target[above.len()..]);
         if holds(&moved, found) {
@@ -613,7 +613,9 @@ pub(crate) fn run(
                     .expect("the plan names a temporary for each temporary step");
                 match rename(&entry.at, &temporary, Existing::Refuse) {
                     Ok(()) => {
-                        record.moved(&entry.at, &temporary, entry.is_folder);
+                        if entry.is_folder {
+                            folder_moved(&entry.at, &temporary, &mut record, &mut folders);
+                        }
                         entry.at = temporary;
                         entry.at_temporary = true;
                         circling += 1;
@@ -642,7 +644,9 @@ pub(crate) fn run(
                 });
                 match renamed {
                     Ok(to) => {
-                        record.moved(&entry.at, &to, entry.is_folder);
+                        if entry.is_folder {
+                            folder_moved(&entry.at, &to, &mut record, &mut folders);
+                        }
                         record.add(Moved {
                             entry: entry.entry,
                             from: entry.original.clone(),
@@ -655,7 +659,9 @@ pub(crate) fn run(
                         if entry.at_temporary {
                             match rename_back(&entry.at, &entry.original, entry.is_folder) {
                                 Ok(back) => {
-                                    record.moved(&entry.at, &back, entry.is_folder);
+                                    if entry.is_folder {
+                                        folder_moved(&entry.at, &back, &mut record, &mut folders);
+                                    }
                                     if back != entry.original {
                                         record.add(Moved {
                                             entry: entry.entry,
@@ -690,6 +696,26 @@ pub(crate) fn run(
         }
     }
     (listed, record.renamed())
+}
+
+/// The batch renamed the folder at `from` to `to`. Every recorded path below it
+/// moves with it, and so does each folder that entries are still to go into, or
+/// they would look for it at the path that it had at prepare.
+fn folder_moved(from: &[u16], to: &[u16], record: &mut Record, folders: &mut [Target]) {
+    record.moved(from, to);
+    for folder in folders {
+        folder.follow(from, to);
+    }
+}
+
+/// `path` once the folder at `from` stands at `to`. `None` when `path` is
+/// neither that folder nor below it.
+fn along(path: &[u16], from: &[u16], to: &[u16]) -> Option<Vec<u16>> {
+    // Folding keeps each unit in place, so the folder part of the path is as
+    // long as `from`.
+    let (folder, below) = path.split_at_checked(from.len())?;
+    let is_along = matches!(below.first(), None | Some(&BACKSLASH)) && fold(folder) == fold(from);
+    is_along.then(|| [to, below].concat())
 }
 
 /// Renames the entry at `at` back to the name of `original`, or, when
@@ -728,7 +754,7 @@ fn rename_free(
         }
         match next() {
             Some(next) => name = next,
-            None => return Err(code),
+            None => break,
         }
     }
     Err(ERROR_ALREADY_EXISTS)
@@ -756,6 +782,18 @@ impl Target {
         }
         Ok(())
     }
+
+    /// The folder at `from` stands at `to` now. It was there at prepare, so it
+    /// is none of the `missing` ones.
+    fn follow(&mut self, from: &[u16], to: &[u16]) {
+        if let Some(path) = along(&self.path, from, to) {
+            self.shown = plain(&path).into();
+            self.path = path;
+        }
+        if let Some(opened) = along(&self.opened, from, to) {
+            self.opened = opened;
+        }
+    }
 }
 
 /// The renames of a run. A folder that moves moves each recorded path below
@@ -777,12 +815,9 @@ impl Record {
         self.moved.push(moved);
     }
 
-    /// An entry moved from `from` to `to`; for a folder, every recorded path
-    /// below it moves with it.
-    fn moved(&mut self, from: &[u16], to: &[u16], is_folder: bool) {
-        if !is_folder {
-            return;
-        }
+    /// A folder moved from `from` to `to`, and every recorded path below it
+    /// with it.
+    fn moved(&mut self, from: &[u16], to: &[u16]) {
         let mut prefix = fold(from);
         prefix.push(BACKSLASH);
         let below: Vec<_> = (self.by_path.range((prefix.clone(), 0, false)..))
@@ -798,9 +833,7 @@ impl Record {
             } else {
                 &mut moved.from
             };
-            // Folding keeps each unit in place, so the folder part of the
-            // path is as long as `from`.
-            *path = [to, &path[from.len()..]].concat();
+            *path = along(path, from, to).expect("the range holds only paths below it");
             self.by_path.insert((fold(path), index, is_to));
         }
     }
@@ -828,8 +861,7 @@ pub(crate) fn restore_temporaries(entries: &[Rename]) -> Vec<Listed> {
         let Some(temporary) = &found.temporary else {
             continue;
         };
-        let path: Vec<u16> = entry.path.as_os_str().encode_wide().collect();
-        let original = verbatim(&path);
+        let original = verbatim(&units(&entry.path));
         let at = sibling(&original, &temporary.encode_wide().collect::<Vec<_>>());
         if !holds(&at, found) {
             continue;

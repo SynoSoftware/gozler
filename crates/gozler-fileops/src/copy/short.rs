@@ -112,11 +112,11 @@ fn refused(error: u32) -> Result<Short, u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
 
+    use gozler_winfs::verbatim;
+
     use super::*;
-    use crate::receive::verbatim;
     use crate::tests::Scratch;
     use crate::win32::{FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY};
 
@@ -126,7 +126,7 @@ mod tests {
     #[test]
     fn a_short_copy_keeps_date_and_attributes_and_leaves_other_streams_to_windows() {
         let scratch = Scratch::new("short-copy");
-        let units = |path: &Path| verbatim(&path.as_os_str().encode_wide().collect::<Vec<_>>());
+        let units = |path: &Path| verbatim(&crate::identity::units(path));
         let from = units(&scratch.write("source.txt", b"gozler"));
         let to = units(&scratch.path("copy.txt"));
         let basic = BasicInfo {

@@ -5,7 +5,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::win32::{ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+use crate::win32::{
+    ERROR_DIR_NOT_EMPTY, ERROR_LOCK_VIOLATION, ERROR_OPERATION_ABORTED, ERROR_SHARING_VIOLATION,
+};
 
 /// Whether a refusal may pass within the retries. Access denied may not: the
 /// delete already deletes read-only files, so what remains is a permission,
@@ -109,6 +111,21 @@ pub(crate) fn retry_also<T>(
             result => return result,
         }
     }
+}
+
+/// [`retry_also`] for a step that is finished even after a cancel, because
+/// half of it would lose or leave behind a file. The cancel's
+/// `CancelSynchronousIo` may abort the step once, so that is retried too.
+pub(crate) fn retry_to_end<T>(
+    also: impl Fn(u32) -> bool,
+    attempt: impl FnMut() -> Result<T, u32>,
+) -> Result<T, u32> {
+    let never = AtomicBool::new(false);
+    retry_also(
+        &never,
+        |code| code == ERROR_OPERATION_ABORTED || also(code),
+        attempt,
+    )
 }
 
 #[cfg(test)]

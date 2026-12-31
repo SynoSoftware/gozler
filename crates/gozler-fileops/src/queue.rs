@@ -1423,23 +1423,7 @@ impl Queue {
     ) -> Result<(), OrderRefused> {
         let turn = {
             let mut operations = self.shared.lock();
-            let priority = operations.priority(id, before)?;
-            let order = if priority.is_some() {
-                let first = operations.waiting().first().copied();
-                operations.reordered(id, first)?
-            } else {
-                operations.reordered(id, before)?
-            };
-            for (place, id) in order.into_iter().enumerate() {
-                let operation = operations.by_id.get_mut(&id).expect("listed as waiting");
-                match &mut operation.phase {
-                    Phase::Queued(run) => run.order = place as u64,
-                    _ => operation.place = Some(place as u64),
-                }
-            }
-            if let Some(displaced) = priority {
-                operations.put_first(id, displaced);
-            }
+            operations.move_waiting(id, before)?;
             self.shared.schedule(&mut operations)
         };
         self.shared.start(turn);
@@ -2051,6 +2035,39 @@ impl Operations {
         Ok(Some(displaced))
     }
 
+    /// [`Queue::move_waiting`] without the schedule. The waiting operations
+    /// exchange the places that they have, because a running one keeps its
+    /// own for when it has to wait, and must then still go before those that
+    /// came after it.
+    fn move_waiting(
+        &mut self,
+        id: OperationId,
+        before: Option<OperationId>,
+    ) -> Result<(), OrderRefused> {
+        let displaced = self.priority(id, before)?;
+        let waiting = self.waiting();
+        let before = if displaced.is_some() {
+            waiting.first().copied()
+        } else {
+            before
+        };
+        let reordered = self.reordered(id, before)?;
+        let places: Vec<u64> = (waiting.iter())
+            .filter_map(|id| self.by_id[id].order())
+            .collect();
+        for (id, place) in reordered.into_iter().zip(places) {
+            let operation = self.by_id.get_mut(&id).expect("listed as waiting");
+            match &mut operation.phase {
+                Phase::Queued(run) => run.order = place,
+                _ => operation.place = Some(place),
+            }
+        }
+        if let Some(displaced) = displaced {
+            self.put_first(id, displaced);
+        }
+        Ok(())
+    }
+
     /// The operations that wait, in the run order. A retry has no place in
     /// it.
     fn waiting(&self) -> Vec<OperationId> {
@@ -2251,8 +2268,9 @@ impl Tracked {
             Vec::new(),
             Shortfalls::default(),
         );
-        let failed = progress.failures().len() as u64;
-        outcome.completed = outcome.completed.saturating_sub(failed);
+        outcome.completed = (outcome.completed)
+            .saturating_sub(progress.undone())
+            .saturating_sub(progress.known());
         outcome
     }
 
@@ -2287,6 +2305,17 @@ impl Tracked {
             Phase::Queued(run) => Some(run.order),
             Phase::Preparing | Phase::Away(_) => self.place,
             _ => None,
+        }
+    }
+
+    /// Where its row, as `id`, stands while it waits or prepares: at its place
+    /// among those that wait, also while its drive is away and while it
+    /// prepares again. A retry goes before all others that wait.
+    fn waiting_row(&self, id: OperationId) -> (u8, u64) {
+        match (self.order(), &self.retry) {
+            (None, _) => (2, id.0),
+            (Some(_), Some(_)) => (0, u64::MAX),
+            (Some(order), None) => (1, order),
         }
     }
 
@@ -2992,10 +3021,15 @@ impl Shared {
         if self.closing.load(Ordering::Relaxed) {
             return Turn::default();
         }
+        // One whose drive went away for a moment is first again once it is
+        // back, after it prepared again.
         operations.priorities.retain(|priority| {
-            operations.by_id.get(&priority.id).is_some_and(
-                |operation| matches!(&operation.phase, Phase::Queued(run) if run.unfinished()),
-            )
+            (operations.by_id.get(&priority.id)).is_some_and(|operation| {
+                matches!(
+                    operation.phase,
+                    Phase::Queued(_) | Phase::Away(_) | Phase::Preparing
+                )
+            })
         });
         let (displaced, decided) = {
             let (grants, decided) = operations.admission();
@@ -3366,15 +3400,8 @@ impl Shared {
             }
             completion.reached.extend(reached);
             completion.renamed.extend(outcome.renamed);
-            completion.shortfalls.to_windows += outcome.shortfalls.to_windows;
-            completion.shortfalls.clones_refused += outcome.shortfalls.clones_refused;
-            completion.shortfalls.lookup =
-                completion.shortfalls.lookup.or(outcome.shortfalls.lookup);
-            if outcome.end != End::Complete
-                && (completion.end == End::Complete || completion.end == End::Cancelled)
-            {
-                completion.end = outcome.end;
-            }
+            completion.shortfalls.add(outcome.shortfalls);
+            completion.end.merge(outcome.end);
             completion.remaining -= 1;
             completion.lost.extend(lost);
             completion.cut |= cut;
@@ -3816,7 +3843,9 @@ fn snapshot(
     grants: &Grants<'_>,
 ) -> ((u8, u64), Operation) {
     let (place, state) = match &operation.phase {
-        Phase::Receiving | Phase::Asking | Phase::Preparing => ((2, id.0), State::Preparing),
+        Phase::Receiving | Phase::Asking | Phase::Preparing => {
+            (operation.waiting_row(id), State::Preparing)
+        }
         Phase::Behind(_) => (
             (1, u64::MAX),
             State::Waiting {
@@ -3875,13 +3904,8 @@ fn snapshot(
                     }
                     Wait::Disk
                 };
-                // A retry goes before all others that wait.
-                let place = match operation.retry {
-                    Some(_) => (0, u64::MAX),
-                    None => (1, run.order),
-                };
                 (
-                    place,
+                    operation.waiting_row(id),
                     State::Waiting {
                         on,
                         reason,
@@ -3931,7 +3955,7 @@ fn snapshot(
             }
         }
         Phase::Away(away) => (
-            (1, u64::MAX),
+            operation.waiting_row(id),
             State::Running(Running {
                 phase: away.phase,
                 items: away.progress.items(),
@@ -4042,7 +4066,9 @@ fn current(file: &CurrentFile) -> Current {
 /// The operations that take their sources if they delete, move or rename
 /// them, each with whether it has ended: every one that prepares or was
 /// submitted and has not been released. One that ended before it was
-/// submitted, refused or cancelled, changed nothing and takes nothing.
+/// submitted, refused or cancelled, changed nothing and takes nothing. A
+/// rename takes its old names only once it has ended, because until then each
+/// row stays until it has its new name.
 fn takers(operations: &Operations) -> Vec<(OperationId, Arc<Request>, bool)> {
     let takes = |operation: &Tracked| {
         operation.takes || matches!(operation.phase, Phase::Preparing | Phase::Prepared(_))
@@ -4053,6 +4079,7 @@ fn takers(operations: &Operations) -> Vec<(OperationId, Arc<Request>, bool)> {
             let ended = matches!(operation.phase, Phase::Ended(_));
             (id, Arc::clone(&operation.request), ended)
         })
+        .filter(|(_, request, ended)| *ended || !matches!(**request, Request::Rename { .. }))
         .collect()
 }
 
@@ -4172,6 +4199,7 @@ fn run(start: Start, execution: &Execution<'_>) -> Done {
                     held.release(&reached);
                 }
                 for failed in delete_emptied(retry, &reached, execution) {
+                    progress.add_items(1);
                     progress.list(&mut listed, failed);
                 }
             }
@@ -4349,9 +4377,13 @@ fn run_synchronization(
         if cancel.load(Ordering::Relaxed) || reach.is_lost() {
             break;
         }
-        let Work::Transfer(transfer) = work else {
+        let Work::Transfer(mut transfer) = work else {
             unreachable!("a copy prepares only transfer work");
         };
+        // An entry that is gone since the comparison needs no copy, as one
+        // deeper in the source, which the copy does not meet.
+        let gone = std::mem::take(&mut transfer.missing);
+        progress.add_items(gone.len() as u64);
         kept.meet(&transfer.drives);
         let synchronizing = Synchronizing {
             omitted: review.omitted(),
@@ -4359,9 +4391,7 @@ fn run_synchronization(
         };
         let copied = run_transfer(*transfer, rule, execution, Some(synchronizing));
         listed.extend(copied.listed.into_iter().filter(is_of_synchronization));
-        shortfalls.to_windows += copied.shortfalls.to_windows;
-        shortfalls.clones_refused += copied.shortfalls.clones_refused;
-        shortfalls.lookup = shortfalls.lookup.or(copied.shortfalls.lookup);
+        shortfalls.add(copied.shortfalls);
         if let Some(end) = copied.end {
             return Outcome::new(end, progress.items(), progress.bytes(), listed, shortfalls);
         }
@@ -4396,7 +4426,7 @@ fn delete_extras(
         ..
     } = *execution;
     if !review.deletes() {
-        if review.keeps_for_conflicts() {
+        if review.keeps_extras {
             progress.list(listed, review.extras_kept());
         }
         return End::Complete;
@@ -5072,6 +5102,7 @@ mod tests {
                 drive: PathBuf::new(),
                 folder: Vec::new(),
                 net,
+                writes: net,
                 gross: net,
             });
             operations.by_id.insert(OperationId(id), operation);
@@ -5189,6 +5220,7 @@ mod tests {
                 drive: PathBuf::new(),
                 folder: Vec::new(),
                 net: 100,
+                writes: 100,
                 gross: 100,
             });
         }
@@ -5358,6 +5390,58 @@ mod tests {
             PartState::Still(Plan::new(vec![crate::volumes::Disk::Number(9)]));
         shared.schedule(&mut operations);
         assert!(runs(&operations, 1));
+
+        // Its drive goes away for a moment, and it prepares again.
+        let back = operations.by_id.get_mut(&OperationId(2)).unwrap();
+        back.place = back.order();
+        back.phase = Phase::Preparing;
+        shared.schedule(&mut operations);
+        assert!(runs(&operations, 1));
+        let files = [r"S:\a", r"D:\a"];
+        enter(&mut operations, (2, on(2, &[1, 9], false)), files);
+        stop(&mut operations, 1);
+        shared.schedule(&mut operations);
+        assert!(runs(&operations, 2) && !runs(&operations, 1));
+    }
+
+    /// Were the waiting copies numbered anew, each would go before the copy
+    /// that Run first stopped, which would then stand half done for all of
+    /// them.
+    #[test]
+    fn a_copy_that_run_first_stopped_goes_on_before_those_that_wait() {
+        let shared = shared();
+        let mut operations = queued([
+            (2, on(2, &[1], true)),
+            (3, on(3, &[1], false)),
+            (4, on(4, &[1], false)),
+        ]);
+        let [chosen, waiting] = [4, 3].map(OperationId);
+        operations.move_waiting(chosen, Some(waiting)).unwrap();
+        assert_eq!(operations.waiting(), [chosen, waiting]);
+
+        let running = Some(OperationId(2));
+        operations.move_waiting(chosen, running).unwrap();
+        shared.schedule(&mut operations);
+        stop(&mut operations, 2);
+        assert_eq!(admitted(&shared, &mut operations), [key(4, 0)]);
+        end(&mut operations, 4);
+        shared.schedule(&mut operations);
+        assert!(runs(&operations, 2) && !runs(&operations, 3));
+    }
+
+    /// The status bar keeps the end that shows at the press of Cancel, so a
+    /// wrong count in it stays.
+    #[test]
+    fn a_cancelled_copy_counts_no_skipped_file_as_copied() {
+        let operation = tracked(0, true);
+        let progress = &operation.progress;
+        progress.add_items(3);
+        let mut listed = Vec::new();
+        for name in ["a.txt", "b.txt"] {
+            let skipped = Reason::Skipped(crate::Skipped::Exists);
+            progress.list(&mut listed, Listed::new(PathBuf::from(name), skipped));
+        }
+        assert_eq!(operation.cut_short().completed, 1);
     }
 
     /// A copy of hours that a retry of one file stopped would end up behind
@@ -5888,9 +5972,7 @@ mod tests {
 
     /// The location of `folder`, which stands for a volume.
     fn location(folder: PathBuf, disk: u32) -> Location {
-        use std::os::windows::ffi::OsStrExt;
-        let path: Vec<u16> = folder.as_os_str().encode_wide().collect();
-        let mut root = crate::receive::verbatim(&path);
+        let mut root = gozler_winfs::verbatim(&crate::identity::units(&folder));
         root.push(BACKSLASH);
         Location {
             root,

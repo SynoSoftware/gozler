@@ -23,13 +23,12 @@ use crate::listing::{is_folder, read_names, read_names_with};
 use crate::names::{Found, Holder, Kind, Names, fold};
 use crate::operation::{Initialization, Left, Pause, Skipped};
 use crate::receive::{left, plain};
-use crate::retry::{retry, retry_also};
+use crate::retry::{retry, retry_also, retry_to_end};
 use crate::win32::{
-    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_OPERATION_ABORTED,
-    ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_ARCHIVE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM,
-    is_name_surrogate,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, ERROR_PATH_NOT_FOUND,
+    ERROR_SHARING_VIOLATION, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_SYSTEM, is_name_surrogate,
 };
 
 /// The attributes that make Windows refuse to write over a file.
@@ -461,19 +460,11 @@ pub(crate) fn replace_with(
     let is_free = open_entry(new, Access::Delete, Reparse::Open);
     drop(is_free.map_err(|error| kept(error.code))?);
     remove_replaced(cancel, disposition, old).map_err(kept)?;
-    // A deleted name can stay until the last program closes the file, and a
-    // cancel must not end the rename now.
-    let passes = |error| {
-        matches!(
-            error,
-            ERROR_ACCESS_DENIED | ERROR_ALREADY_EXISTS | ERROR_OPERATION_ABORTED
-        )
-    };
-    retry_also(&AtomicBool::new(false), passes, || rename(Existing::Refuse)).map_err(|error| {
-        Unplaced {
-            error,
-            is_alone: true,
-        }
+    // A deleted name can stay until the last program closes the file.
+    let passes = |error| matches!(error, ERROR_ACCESS_DENIED | ERROR_ALREADY_EXISTS);
+    retry_to_end(passes, || rename(Existing::Refuse)).map_err(|error| Unplaced {
+        error,
+        is_alone: true,
     })
 }
 

@@ -200,6 +200,16 @@ fn a_synchronization_leaves_the_right_files_on_real_drives() {
     let (Ok(program), Ok(drive)) = (std::env::var("FAKEDRIVE"), std::env::var("REAL_DRIVE")) else {
         panic!("set FAKEDRIVE to fakedrive.exe, and REAL_DRIVE to a folder on the drive");
     };
+    let mut cases = vec![
+        ("Synchronize, nothing changed", Case::Unchanged),
+        ("Synchronize, 200 files to copy", Case::Missing),
+        ("Mirror, 200 extra files", Case::Extras),
+    ];
+    cases.retain(|(title, _)| is_wanted(title));
+    if cases.is_empty() {
+        println!("CASE names no case of this test");
+        return;
+    }
     let has_rsync = std::env::var_os("RSYNC").is_some();
     let fake = Fake::start(&program, FILES, "64", FOLDERS);
     let name = format!("gozler-real-drives-{}", std::process::id());
@@ -267,12 +277,7 @@ fn a_synchronization_leaves_the_right_files_on_real_drives() {
         })
     };
 
-    let cases = [
-        ("Synchronize, nothing changed", Case::Unchanged),
-        ("Synchronize, 200 files to copy", Case::Missing),
-        ("Mirror, 200 extra files", Case::Extras),
-    ];
-    for (title, case) in cases.into_iter().filter(|(title, _)| is_wanted(title)) {
+    for (title, case) in cases {
         let mirror = matches!(case, Case::Extras);
         let mut times: Vec<Vec<Timing>> = destinations.iter().map(|_| Vec::new()).collect();
         for round in 0..ROUNDS {

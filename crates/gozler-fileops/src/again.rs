@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use crate::conflicts::{Before, Policy};
 use crate::fit::NoFit;
-use crate::identity::BACKSLASH;
+use crate::identity::{BACKSLASH, units};
 use crate::names::fold;
 use crate::operation::{
     Destination, Left, Listed, OperationId, Outcome, Place, Reason, Refusal, Request, Retried,
 };
-use crate::taken::{folded, units};
+use crate::taken::folded;
 use crate::win32::{ERROR_ACCESS_DENIED, ERROR_FILE_TOO_LARGE, ERROR_PRIVILEGE_NOT_HELD};
 
 /// The button that runs listed files again.

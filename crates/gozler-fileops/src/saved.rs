@@ -34,15 +34,16 @@ use serde::{Deserialize, Serialize};
 use crate::again::{self, Rerun, Retry};
 use crate::conflicts::Policy;
 use crate::fit::NoFit;
+use crate::identity::units;
 use crate::operation::{
-    Destination, End, Found, LeftOut, Listed, NoRoom, Outcome, Refusal, Rename, Request, Shortfalls,
+    Destination, End, Found, LeftOut, Listed, NoRoom, Outcome, Reason, Refusal, Rename, Request,
+    Shortfalls,
 };
 use crate::renames::InUse;
 use crate::settings::{
     CopyWorkers, Count, DeleteWorkers, Engine, LargeFileLimit, RingBlock, RingBuffer, RingHardDisk,
     RingSsd, SettingError, SpeedSettings,
 };
-use crate::taken::units;
 
 #[cfg(windows)]
 pub(crate) use report::name as report_name;
@@ -608,8 +609,10 @@ impl SavedEnded {
     }
 
     /// Reads its report from `folder`. Without one that can be read, the
-    /// operation has no entries and lists nothing. `None` when the operation
-    /// does not restore, or when `report` is not the name of a report.
+    /// operation has no entries and lists the report itself, because an
+    /// operation that lists nothing shows as complete. `None` when the
+    /// operation does not restore, or when `report` is not the name of a
+    /// report.
     fn restore(self, folder: &Path) -> Option<Ended> {
         if !report::is_name(&self.report) {
             return None;
@@ -619,8 +622,11 @@ impl SavedEnded {
             settings,
             ..
         } = self.operation.restore()?;
-        let report = report::read(&folder.join(&self.report), report::LIMIT).unwrap_or_default();
-        let listed = report.restore(&mut request);
+        let path = folder.join(&self.report);
+        let listed = match report::read(&path, report::LIMIT) {
+            Ok(report) => report.restore(&mut request),
+            Err(error) => vec![Listed::new(path, Reason::RecoveryFailed(error))],
+        };
         Some(Ended {
             report: self.report,
             request: Arc::new(request),

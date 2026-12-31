@@ -13,7 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use gozler_winfs::{
-    Access, Entry, Reparse, allocated_size, cluster_size, free_space, open_entry, windows_build,
+    Access, Entry, Reparse, allocated_size, cluster_size, free_space, open_entry, verbatim,
+    windows_build,
 };
 
 use crate::again::{Branch, Rerun};
@@ -21,7 +22,7 @@ use crate::at_once::Drives;
 use crate::conflicts::{Before, Policy, Rule};
 use crate::copy::{Source, TargetVolume};
 use crate::fit::{Arrival, Claim, NoFit, Space, fit};
-use crate::identity::{BACKSLASH, Identity, join, name_of};
+use crate::identity::{BACKSLASH, Identity, join, name_of, units};
 use crate::io_threads::IoThreads;
 use crate::location::Location;
 use crate::names::fold;
@@ -31,9 +32,7 @@ use crate::operation::{
 };
 use crate::place::{Below, Target};
 use crate::queue::Session;
-use crate::receive::{
-    Destination, Selected, can_be_one, file_identity, left, plain, receive, verbatim,
-};
+use crate::receive::{Destination, Selected, can_be_one, file_identity, left, plain, receive};
 use crate::settings::SpeedSettings;
 use crate::survey::{Surveyed, Surveying, survey};
 use crate::totals::{Counting, Index};
@@ -339,11 +338,11 @@ fn volume_serial(entry: &Entry) -> Option<u64> {
     Some(entry.current_identity().ok()?.volume_serial)
 }
 
-/// Finds the selected entries that stand in the destination already although
-/// their paths do not show it: a share gives a folder a second name, as
+/// Finds the selected entries that stand in the destination already, also
+/// when their paths do not show it: a share gives a folder a second name, as
 /// `\\PC\Data` for `D:\Data`. Such an entry goes into its own folder
 /// ([`Source::own_folder`]), where a Replace would delete the source itself.
-struct OneFolder<'a> {
+pub(crate) struct OneFolder<'a> {
     destination: &'a Destination,
     /// The destination's identity, read for the first entry that needs it.
     target: OnceCell<Option<gozler_winfs::FileIdentity>>,
@@ -352,9 +351,22 @@ struct OneFolder<'a> {
     holders: HashMap<Identity, bool>,
 }
 
-impl OneFolder<'_> {
+impl<'a> OneFolder<'a> {
+    pub(crate) fn new(destination: &'a Destination) -> OneFolder<'a> {
+        OneFolder {
+            destination,
+            target: OnceCell::new(),
+            holders: HashMap::new(),
+        }
+    }
+
     /// Whether `selected` stands in the destination under `name`, whose
     /// folded form is `folded`, the name it is to get there.
+    pub(crate) fn is_home(&mut self, selected: &Selected, name: &[u16], folded: &[u16]) -> bool {
+        selected.stays_in(&self.destination.identity, folded) || self.holds(selected, name, folded)
+    }
+
+    /// [`OneFolder::is_home`] for an entry whose path does not show it.
     fn holds(&mut self, selected: &Selected, name: &[u16], folded: &[u16]) -> bool {
         let destination = self.destination;
         let (from, to) = (&selected.identity, &destination.identity);
@@ -646,7 +658,7 @@ pub(crate) fn prepare(request: &Request, preparing: &Preparation<'_>) -> Result<
             Ok(ready)
         }
         Request::NewFolder { path } => {
-            let path: Vec<u16> = path.as_os_str().encode_wide().collect();
+            let path = units(path);
             let verbatim = verbatim(&path);
             Ok(one(Plan::default(), Work::NewFolder { path, verbatim }))
         }
@@ -791,7 +803,7 @@ pub(crate) fn synchronize(
 fn behind_link(path: &Path) -> PathBuf {
     let folder = (path.is_symlink().then(|| std::fs::canonicalize(path))).and_then(Result::ok);
     match folder {
-        Some(folder) => plain(&folder.as_os_str().encode_wide().collect::<Vec<_>>()),
+        Some(folder) => plain(&units(&folder)),
         None => path.to_owned(),
     }
 }
@@ -917,8 +929,7 @@ fn rename(path: Vec<u16>, name: Vec<u16>) -> Result<Ready, Refusal> {
 /// open also opens a file.
 pub(crate) fn decide_typed(sources: &[PathBuf], path: &Path) -> Asked {
     let identity = |path: &Path, reparse| {
-        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
-        open_entry(&verbatim(&units), Access::Inspect, reparse)
+        open_entry(&verbatim(&units(path)), Access::Inspect, reparse)
             .and_then(|entry| Ok((entry.attribute_tag()?, entry.final_path()?)))
     };
     let entry = sources
@@ -954,8 +965,7 @@ fn rename_in_place(sources: &[PathBuf], destination: &Asked) -> Option<Result<Re
         return None;
     }
     let same_folder = |path: &Path| {
-        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
-        open_entry(&verbatim(&units), Access::Inspect, Reparse::Follow)
+        open_entry(&verbatim(&units(path)), Access::Inspect, Reparse::Follow)
             .and_then(|entry| entry.final_path())
             .map(Identity::new)
     };
@@ -963,8 +973,7 @@ fn rename_in_place(sources: &[PathBuf], destination: &Asked) -> Option<Result<Re
     if same_folder(folder).ok()? != parent {
         return None;
     }
-    let path: Vec<u16> = source.as_os_str().encode_wide().collect();
-    Some(rename(path, name))
+    Some(rename(units(source), name))
 }
 
 /// Which folder of the destination tree each entry goes into, by the path of
@@ -1018,8 +1027,7 @@ impl Aiming {
 fn names_below(root: &Path, folder: &Path) -> Option<Vec<Vec<u16>>> {
     // The window can give the destination with the prefix, which a listed
     // place does not have.
-    let folder: Vec<u16> = folder.as_os_str().encode_wide().collect();
-    let folder = plain(&verbatim(&folder));
+    let folder = plain(&verbatim(&units(folder)));
     (folder.strip_prefix(root).ok()?.components())
         .map(|part| match part {
             Component::Normal(name) => Some(name.encode_wide().collect()),
@@ -1099,7 +1107,7 @@ fn transfer(
             failures.push(entry.clone().listed(Reason::Failed(ERROR_INVALID_NAME)));
             continue;
         };
-        let path: Vec<u16> = entry.path.as_os_str().encode_wide().collect();
+        let path = units(&entry.path);
         let name = name_at(entry, name_of(&path));
         missing.push(Gone {
             path,
@@ -1134,7 +1142,7 @@ fn transfer(
     let later: Vec<Vec<u16>> = (aside.entries.iter())
         .filter_map(|entry| {
             let below = aiming.below(entry.to.as_ref())?;
-            let path: Vec<u16> = entry.path.as_os_str().encode_wide().collect();
+            let path = units(&entry.path);
             Some(folded_path(&name_at(entry, name_of(&path)), &below))
         })
         .collect();
@@ -1144,11 +1152,7 @@ fn transfer(
     }
     // On a share the read is a round trip, so only a retried move makes it, once.
     let target_serial = LazyCell::new(|| volume_serial(&destination.entry));
-    let mut one_folder = OneFolder {
-        destination: &destination,
-        target: OnceCell::new(),
-        holders: HashMap::new(),
-    };
+    let mut one_folder = OneFolder::new(&destination);
     for ((selected, name, below), folded) in aimed.into_iter().zip(&folded) {
         if let Some(pause) = pause {
             pause.wait(cancel);
@@ -1160,8 +1164,7 @@ fn transfer(
         let own_folder = if name.is_empty() {
             false
         } else if below.names.is_empty() {
-            selected.stays_in(&destination.identity, folded)
-                || one_folder.holds(&selected, &name, folded)
+            one_folder.is_home(&selected, &name, folded)
         } else {
             let folder = (below.names.iter()).fold(destination.identity.clone(), |folder, name| {
                 folder.child(name)
@@ -1273,7 +1276,7 @@ fn transfer(
     }
     pairs.extend(copies);
     let missing_count = missing.len() as u64;
-    let given: Vec<u16> = root.as_os_str().encode_wide().collect();
+    let given = units(root);
     let target_location = Location::new(
         &given,
         target_volume,
@@ -1448,6 +1451,8 @@ fn claim(entries: &[Surveyed], destination: &Destination, location: &Location) -
         drive: location.name.clone(),
         folder: destination.verbatim.clone(),
         net,
+        // What a merge will skip is not known here.
+        writes: gross,
         gross,
     })
 }

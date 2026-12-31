@@ -9,23 +9,24 @@
 //! one of its parent paths is in a hash map, looked up only where a taken
 //! path of that length could end.
 //!
-//! A waiting or running operation takes its sources from every list. An
-//! ended one takes them only from the lists that keep it, because each
-//! list learns at its own time that the disk has the change: a folder panel
-//! when it has read its folder again, a search list at its next search. So
-//! one map holds both, with the operations that take each path, and each
-//! list names the ended operations it keeps.
+//! A waiting or running delete or move takes its sources from every list. An
+//! ended one, a rename too, takes them only from the lists that keep it,
+//! because each list learns at its own time that the disk has the change: a
+//! folder panel when it has read its folder again, a search list at its next
+//! search. So one map holds both, with the operations that take each path, and
+//! each list names the ended operations it keeps.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::identity::BACKSLASH;
+use crate::identity::{BACKSLASH, units};
 use crate::names::fold_into;
 use crate::operation::OperationId;
 
 /// The folded full paths of the sources of every waiting, running or ended
-/// delete, move or batch rename that is still in the queue. The window takes a snapshot
-/// of it at each wake, so a paint never waits for the engine's lock.
+/// delete or move, and of every ended rename, that is still in the queue. The
+/// window takes a snapshot of it at each wake, so a paint never waits for the
+/// engine's lock.
 #[derive(Debug, Default, Clone)]
 pub struct Taken {
     /// The operations that take each taken path: one, or several when an
@@ -192,17 +193,6 @@ fn trim_root(units: &mut Vec<u16>) {
     while units.last() == Some(&BACKSLASH) {
         units.pop();
     }
-}
-
-#[cfg(windows)]
-pub(crate) fn units(path: &Path) -> Vec<u16> {
-    use std::os::windows::ffi::OsStrExt;
-    path.as_os_str().encode_wide().collect()
-}
-
-#[cfg(not(windows))]
-pub(crate) fn units(path: &Path) -> Vec<u16> {
-    path.to_string_lossy().encode_utf16().collect()
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ use super::{SavedPath, saved_paths};
 use crate::conflicts::Before;
 use crate::delete::Stayed;
 use crate::operation::{Listed, OperationId, Place, Reason, Rename, Request};
+use crate::win32::ERROR_INVALID_DATA;
 
 /// The most bytes that are read of a report, far above one of 100,000
 /// entries, so a damaged file cannot take the memory of the window.
@@ -25,7 +26,7 @@ pub(super) const LIMIT: u64 = 256 * 1024 * 1024;
 const PREFIX: &str = "operations-report-";
 const SUFFIX: &str = ".json";
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct Report {
     sources: Vec<PathBuf>,
     renames: Vec<Rename>,
@@ -219,16 +220,22 @@ pub(super) fn text(request: &Request, listed: &[Listed]) -> io::Result<Vec<u8>> 
     serde_json::to_vec(&report).map_err(io::Error::other)
 }
 
-/// Reads the report file at `path`. `None` when it is missing, malformed or
-/// longer than `limit`.
-pub(super) fn read(path: &Path, limit: u64) -> Option<Report> {
+/// Reads the report file at `path`.
+///
+/// # Errors
+///
+/// Windows' code of the open or the read that failed, or
+/// [`ERROR_INVALID_DATA`] when the report is malformed or longer than `limit`.
+pub(super) fn read(path: &Path, limit: u64) -> Result<Report, u32> {
+    let code =
+        |error: io::Error| (error.raw_os_error()).map_or(ERROR_INVALID_DATA, |code| code as u32);
     let mut text = Vec::new();
-    let file = File::open(path).ok()?;
-    file.take(limit + 1).read_to_end(&mut text).ok()?;
+    let file = File::open(path).map_err(code)?;
+    (file.take(limit + 1).read_to_end(&mut text)).map_err(code)?;
     if text.len() as u64 > limit {
-        return None;
+        return Err(ERROR_INVALID_DATA);
     }
-    parse(&text)
+    parse(&text).ok_or(ERROR_INVALID_DATA)
 }
 
 fn parse(text: &[u8]) -> Option<Report> {
@@ -269,6 +276,7 @@ pub(super) fn is_name(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::operation::{Destination, Skipped};
+    use crate::win32::ERROR_FILE_NOT_FOUND;
     use crate::{Policy, Refusal};
 
     fn copy(sources: Vec<PathBuf>) -> Request {
@@ -360,10 +368,10 @@ mod tests {
         let text = text(&copy(Vec::new()), &[]).expect("serialize");
         std::fs::write(&path, &text).expect("write the report");
         let size = text.len() as u64;
-        let read_with = [size, size - 1].map(|limit| read(&path, limit).is_some());
+        let read_with = [size, size - 1].map(|limit| read(&path, limit).err());
         std::fs::remove_file(&path).expect("delete the report");
-        assert_eq!(read_with, [true, false]);
-        assert_eq!(read(&path, size), None);
+        assert_eq!(read_with, [None, Some(ERROR_INVALID_DATA)]);
+        assert_eq!(read(&path, size), Err(ERROR_FILE_NOT_FOUND));
     }
 
     /// The queue deletes the report that a saved operation names, so a name

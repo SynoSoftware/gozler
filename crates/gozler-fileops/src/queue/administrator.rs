@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use gozler_winfs::{
     ClientPipe, HeldFolder, Listener, Reparse, WinError, has_ended, mapped_share, open_entry,
-    own_new_files, random_u128, refuse_new_links, serves_this_program, system_time,
+    own_new_files, random_u128, refuse_new_links, serves_this_program, system_time, verbatim,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -25,15 +25,13 @@ use super::{Done, Execution, Start, not_in_work, run};
 use crate::again::{self, Paths, Rerun, Retry};
 use crate::at_once::Kept;
 use crate::conflicts::{Rule, Run};
-use crate::identity::Identity;
+use crate::identity::{Identity, units};
 use crate::io_threads::IoThreads;
 use crate::operation::{
     self, End, Listed, Outcome, Pause, Prepared, Progress, Reason, Request, Shortfalls,
 };
 use crate::prepare::{Aside, Preparation, Ready, Work, asked, locations, prepare};
-use crate::receive::verbatim;
 use crate::saved::orders::{Ordered, Orders, Report, ToAdministrator, ToWindow};
-use crate::taken::units;
 use crate::totals::Gozlerd;
 use crate::waits::Plan;
 use crate::win32::{
@@ -604,11 +602,7 @@ fn carry_out(ordered: &Ordered, controls: &Controls) -> Report {
                     listed.extend(done.outcome.listed);
                     left.extend(done.left);
                     reached.extend(done.reached);
-                    if matches!(end, End::Complete | End::Cancelled)
-                        && done.outcome.end != End::Complete
-                    {
-                        end = done.outcome.end;
-                    }
+                    end.merge(done.outcome.end);
                 }
                 listed.extend(not_in_work(failures, progress));
                 listed.extend(end.list(left));

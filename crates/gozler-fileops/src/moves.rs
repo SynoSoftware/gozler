@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gozler_winfs::{Access, Entry, Reparse, open_entry, rename};
+use gozler_winfs::{Access, AttributeTag, Entry, Reparse, open_entry, rename};
 
 use crate::conflicts::{Before, Decision, Rule, Wanted, decide, listed_name};
 use crate::copy::Source;
@@ -21,7 +21,7 @@ use crate::names::fold;
 use crate::operation::{Left, Listed, Pause, Progress, Reason};
 use crate::place::{Placed, Placing, Target, place};
 use crate::retry::retry_also;
-use crate::tree::same_entry;
+use crate::tree::Opened;
 use crate::win32::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, FILE_ATTRIBUTE_DIRECTORY, is_gone, is_name_surrogate,
 };
@@ -323,29 +323,22 @@ impl Run<'_> {
                 return false;
             }
         };
-        // A folder whose reparse tag is not a name surrogate, such as a
-        // OneDrive folder, is listed through its filter, as the delete does.
-        let source = moved.entry.reopen(Access::List).and_then(|source| {
-            if moved.reparse_tag == 0 {
-                return Ok((source, None));
-            }
-            let view = open_entry(moved.from, Access::List, Reparse::Follow)?;
-            Ok((source, Some(view)))
-        });
-        let (source, view) = match source {
+        let tag = AttributeTag {
+            attributes: moved.attributes,
+            reparse_tag: moved.reparse_tag,
+        };
+        let follow = || open_entry(moved.from, Access::List, Reparse::Follow);
+        let opened = (moved.entry.reopen(Access::List))
+            .map_err(|error| error.code)
+            .and_then(|source| Opened::new(source, tag, follow));
+        let source = match opened {
             Ok(source) => source,
             Err(error) => {
-                self.fail(left(), error.code);
+                self.fail(left(), error);
                 return false;
             }
         };
-        if let Some(view) = &view
-            && let Err(error) = same_entry(&source, view)
-        {
-            self.fail(left(), error);
-            return false;
-        }
-        let children_of = view.as_ref().unwrap_or(&source);
+        let children_of = source.children();
         let mut children = Vec::new();
         let mut page = std::mem::take(&mut self.page);
         let listed_all = list(
@@ -411,7 +404,7 @@ impl Run<'_> {
         if !emptied {
             return false;
         }
-        drop(view);
+        let source = source.into_entry();
         let reopen = || source.reopen(Access::delete(moved.attributes));
         match remove(self.moving.cancel, &self.disposition, reopen) {
             Ok(()) => {

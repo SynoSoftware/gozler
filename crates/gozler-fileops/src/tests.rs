@@ -5,7 +5,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, FileTimes};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -19,7 +18,7 @@ use gozler_core::proto::{
 };
 use gozler_winfs::{
     Access, FileIdentity, Reparse, RingOpen, allocated_size, create_ring_destination, open_entry,
-    path_attributes, set_path_attributes, system_time,
+    path_attributes, set_path_attributes, system_time, verbatim,
 };
 
 use crate::again::{self, Rerun};
@@ -27,7 +26,7 @@ use crate::at_once::{Drives, Kept};
 use crate::conflicts::{Before, Rule, Run, UNFINISHED};
 use crate::copy::{Copied, Copying, Source, TargetVolume, copy};
 use crate::delete::{Disposition, Stayed, walk::Deleting};
-use crate::identity::Identity;
+use crate::identity::{Identity, units};
 use crate::io_threads::IoThreads;
 use crate::listing::{FILES_PER_ITEM, LISTING_WORDS};
 use crate::location::{Location, Reach};
@@ -35,14 +34,14 @@ use crate::names::Names;
 use crate::operation::{Found, Pause, Progress};
 use crate::place::{Below, Target, replace_with};
 use crate::prepare::{Preparation, Work};
-use crate::receive::{read_listed, receive, verbatim};
+use crate::receive::{read_listed, receive};
 use crate::ring_plan::{Layout, OVERLAPPED_FROM};
 use crate::saved::{self, Saved};
 use crate::totals::Index;
 use crate::volumes::{CopyPlan, Local, VolumeClass};
 use crate::win32::{
-    ERROR_CANCELLED, ERROR_NOT_SAME_DEVICE, ERROR_REQUEST_ABORTED, FILE_ATTRIBUTE_ARCHIVE,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM,
+    ERROR_CANCELLED, ERROR_INVALID_DATA, ERROR_NOT_SAME_DEVICE, ERROR_REQUEST_ABORTED,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_SYSTEM,
 };
 use crate::{
     Count, Destination, End, Engine, InUse, LargeFileLimit, LeftOut, Listed, NoFit, OperationId,
@@ -114,10 +113,6 @@ fn make_read_only(path: &Path) {
     let mut permissions = fs::metadata(path).expect("metadata").permissions();
     permissions.set_readonly(true);
     fs::set_permissions(path, permissions).expect("make read-only");
-}
-
-fn units(path: &Path) -> Vec<u16> {
-    path.as_os_str().encode_wide().collect()
 }
 
 /// gozlerd as the tests see it: it gives no total and names no large file,
@@ -678,6 +673,56 @@ fn synchronization_deletes_only_unchanged_approved_extras_and_empty_folders() {
     assert!(rows(&outcome.listed).contains(&(changed, Reason::SynchronizationChanged)));
 }
 
+/// An extra that a program has open must be the only row of the result. A row
+/// for each folder above it, which stays because of it, hides the file that
+/// the person has to close.
+#[test]
+fn a_mirror_lists_an_extra_that_is_open_and_not_the_folders_above_it() {
+    let scratch = Scratch::new("sync-held-extra");
+    scratch.write(r"source\a.txt", b"source");
+    let held = scratch.write(r"destination\old\a\b\held.txt", b"held");
+    let watched = Watched::new(&scratch.saved());
+    let (id, comparison) =
+        watched.compared(&scratch.path("source"), &scratch.path("destination"), true);
+    drop(comparison);
+    let program = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ only
+        .open(&held)
+        .expect("hold the extra");
+    watched.queue.synchronize(id).expect("reviewed");
+    let outcome = watched.ended(id);
+    drop(program);
+    assert_eq!(outcome.end, End::Complete);
+    assert_eq!(
+        rows(&outcome.listed),
+        [failed(&held, ERROR_SHARING_VIOLATION)]
+    );
+    assert!(held.exists());
+}
+
+/// A file that the person deletes while the comparison is open needs no copy.
+/// A row that says it couldn't be copied sends the person to look for a
+/// problem that is none.
+#[test]
+fn a_synchronization_does_not_list_a_file_that_is_gone_since_the_comparison() {
+    let scratch = Scratch::new("sync-gone");
+    let gone = scratch.write(r"source\gone.txt", b"gone");
+    scratch.write(r"source\new.txt", b"new");
+    fs::create_dir(scratch.path("destination")).expect("a destination");
+    let watched = Watched::new(&scratch.saved());
+    let (id, comparison) =
+        watched.compared(&scratch.path("source"), &scratch.path("destination"), false);
+    drop(comparison);
+    fs::remove_file(gone).expect("delete it at the source");
+    watched.queue.synchronize(id).expect("reviewed");
+    let outcome = watched.ended(id);
+    assert!(outcome.succeeded, "{outcome:?}");
+    assert_eq!(rows(&outcome.listed), []);
+    let there = [PathBuf::from("new.txt")];
+    assert_eq!(files_below(&scratch.path("destination")), there);
+}
+
 #[test]
 fn synchronization_keeps_extras_when_a_required_copy_fails() {
     let scratch = Scratch::new("sync-failed-copy");
@@ -777,7 +822,11 @@ fn a_mirror_keeps_what_an_unreadable_source_could_hold() {
     assert!(old_name.exists());
 
     assert_eq!(folder.end, End::Complete);
-    assert_eq!(rows(&folder.listed), [failed(&secret, ERROR_ACCESS_DENIED)]);
+    let kept = (scratch.path("folder-out"), Reason::ExtrasKept);
+    assert_eq!(
+        rows(&folder.listed),
+        [failed(&secret, ERROR_ACCESS_DENIED), kept]
+    );
     assert!(inside.exists());
     assert!(extra.exists());
 
@@ -840,6 +889,7 @@ fn a_synchronization_leaves_out_names_that_differ_only_in_capitals() {
         failed(sub.parent().expect("its folder"), ERROR_ALREADY_EXISTS),
         failed(&new, ERROR_ALREADY_EXISTS),
         failed(&top, ERROR_ALREADY_EXISTS),
+        (out.clone(), Reason::ExtrasKept),
     ];
     for _ in 0..2 {
         assert_eq!(synchronized(), left_out);
@@ -2248,9 +2298,10 @@ fn reports(scratch: &Scratch) -> Vec<PathBuf> {
 }
 
 /// A crash or an edit can damage the report. The window still starts, and
-/// the operation shows, so the person can clear it.
+/// the operation lists the report, so it does not show as complete and the
+/// person can clear it.
 #[test]
-fn a_damaged_report_loads_as_an_operation_without_files() {
+fn a_damaged_report_is_what_its_operation_lists() {
     let scratch = Scratch::new("damaged-report");
     let copy = Request::Copy {
         policy: Policy::default(),
@@ -2268,7 +2319,13 @@ fn a_damaged_report_loads_as_an_operation_without_files() {
         panic!("one operation: {operations:?}");
     };
     assert!(matches!(&*operation.request, Request::Copy { sources, .. } if sources.is_empty()));
-    assert!(matches!(&operation.state, State::Ended(outcome) if outcome.listed.is_empty()));
+    let State::Ended(outcome) = &operation.state else {
+        panic!("ended: {operation:?}");
+    };
+    assert_eq!(
+        rows(&outcome.listed),
+        [(report.clone(), Reason::RecoveryFailed(ERROR_INVALID_DATA))]
+    );
 }
 
 /// A refused operation copied nothing, and only its list says what. A paste
@@ -2493,9 +2550,7 @@ fn many_entries_of_one_folder_are_read_from_its_listing() {
     let gone = scratch.path(r"many\gone.txt");
     sources.push(gone);
     let cancel = AtomicBool::new(false);
-    let paths: Vec<Vec<u16>> = (sources.iter())
-        .map(|source| source.as_os_str().encode_wide().collect())
-        .collect();
+    let paths: Vec<Vec<u16>> = (sources.iter()).map(|source| units(source)).collect();
 
     let listed = read_listed(&paths, &cancel, None);
     for (path, entry) in paths.iter().zip(&listed).take(20) {
@@ -2803,8 +2858,7 @@ fn a_replacement_that_became_a_folder_is_a_failure_even_when_its_date_would_skip
     let scratch = Scratch::new("policy-kind");
     let out = scratch.path("out");
     fs::create_dir_all(out.join("a.txt")).unwrap();
-    let path: Vec<u16> = out.as_os_str().encode_wide().collect();
-    let target = Target::new(verbatim(&path), Names::default(), false);
+    let target = Target::new(verbatim(&units(&out)), Names::default(), false);
     let name: Vec<u16> = "a.txt".encode_utf16().collect();
     let placing = crate::place::Placing {
         base: &name,
@@ -3651,19 +3705,74 @@ fn a_paused_copy_waits_until_resumed_or_cancelled() {
     assert_eq!(fs::read(&copy).expect("their file"), b"theirs");
 }
 
+/// A worker can take a file and wait in the pause before it copies it. After a
+/// cancel there, the Replace must not delete the old file any more.
+#[test]
+fn a_file_that_a_paused_copy_only_took_keeps_the_old_one() {
+    let scratch = Scratch::new("pause-taken");
+    let source = scratch.write(r"src\held.bin", b"new");
+    let other = scratch.write(r"src\other.bin", &vec![1u8; STOPPABLE]);
+    let old = scratch.write(r"out\held.bin", b"the old one");
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&source)
+        .expect("hold the source");
+    let [(_, windows), _] = stoppable_plans();
+    let plan = CopyPlan {
+        workers: 2,
+        searches: false,
+        ..windows
+    };
+    let fixture = Fixture::default();
+    let (copied, waiting) = pause_at_first_report(
+        &fixture.progress,
+        |pause| {
+            let copying = Copying {
+                pause,
+                ..fixture.copying(plan, first_run(Some(Policy::Replace)))
+            };
+            copy_with(&[source, other], &scratch.path("out"), &copying)
+        },
+        |pause| {
+            let until = Instant::now() + Duration::from_secs(10);
+            while pause.waiting.load(Ordering::Relaxed) < 2 && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            let waiting = pause.waiting.load(Ordering::Relaxed);
+            drop(holder);
+            fixture.cancel.store(true, Ordering::Relaxed);
+            pause.wake();
+            waiting
+        },
+    );
+    assert_eq!(waiting, 2, "the held file is not at the pause");
+    assert_eq!(copied.listed, []);
+    assert_eq!(fs::read(&old).expect("the old file"), b"the old one");
+}
+
 /// A paused delete holds between entries. Cancelled while paused, it leaves
-/// every entry it had not deleted when it paused; resumed, it deletes them.
+/// every entry it had not deleted when it paused, also when each was selected
+/// itself; resumed, it deletes them.
 #[test]
 fn a_paused_delete_waits_between_entries() {
     let scratch = Scratch::new("pause-delete");
-    for cancelled in [false, true] {
-        let tree = scratch.path(format!("tree-{cancelled}"));
-        for i in 0..200 {
-            scratch.file(tree.join(format!("{i}.txt")));
-        }
+    for (selected, count, cancelled) in [
+        ("tree", 200, false),
+        ("tree", 200, true),
+        ("files", 3, true),
+    ] {
+        let tree = scratch.path(format!("{selected}-{cancelled}"));
+        let files: Vec<PathBuf> = (0..count)
+            .map(|i| scratch.file(tree.join(format!("{i}.txt"))))
+            .collect();
+        let sources = if selected == "tree" {
+            vec![tree.clone()]
+        } else {
+            files
+        };
         let (cancel, progress) = (AtomicBool::new(false), Progress::default());
-        let (received, _) =
-            receive(std::slice::from_ref(&tree), None, &cancel, None).expect("received");
+        let (received, _) = receive(&sources, None, &cancel, None).expect("received");
         let (listed, (left, items)) = pause_at_first_report(
             &progress,
             |pause| {
@@ -3688,12 +3797,12 @@ fn a_paused_delete_waits_between_entries() {
                 read
             },
         );
-        assert!(left > 0 && left < 200, "{left} at the pause");
-        assert_eq!(items, 200 - left as u64);
+        assert!(left > 0 && left < count, "{selected}: {left} at the pause");
+        assert_eq!(items, (count - left) as u64);
         assert_eq!(listed, []);
         if cancelled {
-            assert_eq!(files_below(&tree).len(), left);
-            assert_eq!(progress.items(), 200 - left as u64);
+            assert_eq!(files_below(&tree).len(), left, "{selected}");
+            assert_eq!(progress.items(), (count - left) as u64);
         } else {
             assert!(!tree.exists());
         }
@@ -4554,45 +4663,47 @@ fn a_paused_move_locks_no_file() {
     }
     let (source, out) = (scratch.path("src"), scratch.path("out"));
     fs::create_dir(&out).expect("a destination");
-    let (fixture, pause) = (Fixture::default(), Pause::default());
+    let fixture = Fixture::default();
     let plan = CopyPlan::new(
         VolumeClass::Ssd,
         &SpeedSettings::automatic(),
         Layout::TwoDisks,
     );
-    let (listed, locked) = std::thread::scope(|scope| {
-        let running = scope.spawn(|| {
+    let is_locked = |path: &Path, access| {
+        let opened = fs::OpenOptions::new().access_mode(access).open(path);
+        opened.is_err_and(|error| error.raw_os_error() == Some(32))
+    };
+    let locked = |folder: &Path, access| {
+        (fs::read_dir(folder).into_iter().flatten().flatten())
+            .filter(|entry| is_locked(&entry.path(), access))
+            .count()
+    };
+    let (listed, (locked, is_unfinished)) = pause_at_first_report(
+        &fixture.progress,
+        |pause| {
             let copying = Copying {
                 moving: true,
-                pause: &pause,
+                pause,
                 ..fixture.copying(plan, first_run(None))
             };
             copy_with(std::slice::from_ref(&source), &out, &copying).listed
-        });
-        // By then the move is in the middle of its files.
-        while !running.is_finished() && !out.join(r"src\3.txt").exists() {
-            std::thread::yield_now();
-        }
-        pause.set(true);
-        let is_locked = |path: &Path, access| {
-            let opened = fs::OpenOptions::new().access_mode(access).open(path);
-            opened.is_err_and(|error| error.raw_os_error() == Some(32))
-        };
-        let locked = |folder: &Path, access| {
-            (fs::read_dir(folder).into_iter().flatten().flatten())
-                .filter(|entry| is_locked(&entry.path(), access))
-                .count()
-        };
-        let count = || locked(&source, DELETE) + locked(&out.join("src"), 0x8000_0000);
-        // The copies that were whole when the pause came are finished.
-        let until = Instant::now() + Duration::from_secs(5);
-        while count() > 0 && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let locked = count();
-        pause.set(false);
-        (running.join().expect("the move ends"), locked)
-    });
+        },
+        |pause| {
+            let count = || locked(&source, DELETE) + locked(&out.join("src"), 0x8000_0000);
+            // The copies that were whole when the pause came are finished.
+            let until = Instant::now() + Duration::from_secs(5);
+            while count() > 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let read = (
+                count(),
+                fs::read_dir(&source).is_ok_and(|mut left| left.next().is_some()),
+            );
+            pause.set(false);
+            read
+        },
+    );
+    assert!(is_unfinished, "the pause came after the last file");
     assert_eq!((rows(&listed), locked), (Vec::new(), 0));
     assert!(!source.exists());
 }
@@ -4704,6 +4815,53 @@ fn a_file_on_a_drive_that_is_not_there_is_not_gone() {
     let (received, _) = receive(&[away], None, &cancel, None).expect("no destination");
     assert!(received.missing.is_empty());
     assert_eq!(received.failures.len(), 1);
+}
+
+/// Windows gives "not found" for a file on a drive that was unplugged during
+/// the delete. The file is still there, so it does not count as deleted.
+#[test]
+fn a_selected_file_whose_drive_went_away_does_not_count_as_deleted() {
+    let scratch = Scratch::new("delete-away");
+    let cancel = AtomicBool::new(false);
+    let (mut received, _) =
+        receive(&[scratch.file("a.txt")], None, &cancel, None).expect("received");
+    let away = Path::new(r"\\?\Volume{00000000-0000-0000-0000-000000000000}\a.txt");
+    received.entries[0].path = units(away);
+    received.entries[0].verbatim = units(away);
+    let deleting = Deleting {
+        workers: 1,
+        cancel: &cancel,
+        closing: &AtomicBool::new(false),
+        pause: &Pause::default(),
+        progress: &Progress::default(),
+        io: &IoThreads::default(),
+    };
+    let listed = crate::delete::walk::delete(received.entries, Vec::new(), &deleting);
+    let [entry] = &listed[..] else {
+        panic!("one failure: {listed:?}");
+    };
+    assert_eq!(entry.path, away);
+    assert!(matches!(entry.reason, Reason::Failed(_)));
+}
+
+/// A file that a program holds stays, and the count of the deleted ones leaves
+/// out only that one.
+#[test]
+fn a_delete_counts_each_file_it_deleted_beside_a_failure() {
+    let scratch = Scratch::new("delete-counts");
+    let (held, free) = (scratch.file("held.txt"), scratch.file("free.txt"));
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&held)
+        .expect("hold the file");
+    let outcome = delete(&[held.clone(), free]);
+    drop(holder);
+    assert_eq!(
+        rows(&outcome.listed),
+        [failed(&held, ERROR_SHARING_VIOLATION)]
+    );
+    assert_eq!(outcome.completed, 1);
 }
 
 /// A move on one volume renames: the file keeps its file ID. A folder that
@@ -5453,6 +5611,33 @@ fn a_batch_renames_inside_a_folder_it_renames() {
     );
     assert_eq!(read_text(&scratch, r"e\y.txt").as_deref(), Some("x"));
     assert_eq!(read_text(&scratch, r"new\sub\z.txt").as_deref(), Some("z"));
+}
+
+/// An entry leaves a folder that the same batch then moves. Undo moves the
+/// folder back first, and must still put the entry back into it.
+#[test]
+fn an_undo_puts_an_entry_back_into_a_folder_that_moved_too() {
+    let scratch = Scratch::new("renames-undo-folder");
+    scratch.write(r"d\a\x", b"x");
+    let watched = Watched::new(&scratch.saved());
+    let renames = [(r"d\a", r"..\a"), (r"d\a\x", r"..\x")];
+    let outcome = watched.run(renaming(&scratch, &renames, InUse::Number), None);
+    assert_eq!((outcome.end, outcome.listed), (End::Complete, Vec::new()));
+    let moved = |entry: usize, from: &str, to: &str| Renamed {
+        entry,
+        from: scratch.path(from),
+        to: scratch.path(to),
+    };
+    assert_eq!(
+        outcome.renamed,
+        [moved(1, r"a\x", r"d\x"), moved(0, r"d\a", "a")]
+    );
+
+    let undo = [("a", r"d\a"), (r"d\x", r"..\a\x")];
+    let outcome = watched.run(renaming(&scratch, &undo, InUse::Fail), None);
+    assert_eq!((outcome.end, outcome.listed), (End::Complete, Vec::new()));
+    assert_eq!(read_text(&scratch, r"d\a\x").as_deref(), Some("x"));
+    assert!(!scratch.path("a").exists());
 }
 
 /// A name that another program takes after prepare is numbered and never

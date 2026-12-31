@@ -29,6 +29,10 @@ const REPLACE: &str = "Copy that replaces changed files";
 const SYNCHRONIZE: &str = "Synchronize with nothing changed";
 const SYNCHRONIZE_NEW: &str = "Synchronize with new files";
 const MIRROR: &str = "Mirror that deletes extra files";
+/// The same three as the Copy dialog runs them, without a comparison first.
+const AT_ONCE: &str = "Sync of the Copy dialog with nothing changed";
+const AT_ONCE_NEW: &str = "Sync of the Copy dialog with new files";
+const AT_ONCE_MIRROR: &str = "Mirror of the Copy dialog that deletes extra files";
 const MOVE_FOLDER: &str = "Move of a folder on the same drive";
 const MOVE_FILES: &str = "Move of selected files on the same drive";
 const MOVE_AWAY: &str = "Move to another drive";
@@ -47,13 +51,16 @@ enum Limit {
     Beside(&'static str, u64),
 }
 
-const LIMITS: [(&str, Limit); 10] = [
+const LIMITS: [(&str, Limit); 13] = [
     (COPY, Limit::Beside(WINDOWS_COPY, 0)),
     (COPY_AGAIN, Limit::Calls(0)),
     (REPLACE, Limit::Beside(WINDOWS_COPY, 5)),
     (SYNCHRONIZE, Limit::Calls(0)),
     (SYNCHRONIZE_NEW, Limit::Beside(WINDOWS_COPY, 0)),
     (MIRROR, Limit::Calls(5)),
+    (AT_ONCE, Limit::Calls(0)),
+    (AT_ONCE_NEW, Limit::Beside(WINDOWS_COPY, 0)),
+    (AT_ONCE_MIRROR, Limit::Calls(5)),
     (MOVE_FOLDER, Limit::Calls(0)),
     (MOVE_FILES, Limit::Beside(WINDOWS_RENAME, 3)),
     (MOVE_AWAY, Limit::Beside(WINDOWS_COPY, 3)),
@@ -161,67 +168,64 @@ fn costs(scratch: &Path, files: u64) -> Vec<(&'static str, u64)> {
 
     let saved = scratch.join("operations.json");
     let mut costs = Vec::new();
-    // `there` is where the files then are.
-    let mut count = |name, request, there: &Path| {
+    // `there` is where the files are after `work`.
+    let mut count = |name, work: &dyn Fn(), there: &Path| {
         let before = own_process_calls();
-        run(&saved, request);
+        work();
         costs.push((name, own_process_calls() - before));
         assert_eq!(names(there).len() as u64, files, "{name}: {there:?}");
     };
 
     let (copied, synchronized) = (folder("copied"), folder("synchronized"));
-    count(COPY, copy(vec![set.clone()], &copied), &copied.join("set"));
+    let set_copied = copied.join("set");
+    let copy_set = || run(&saved, copy(vec![set.clone()], &copied));
+    count(COPY, &copy_set, &set_copied);
+    count(COPY_AGAIN, &copy_set, &set_copied);
+    let compared = |to: &Path, mirror| run(&saved, synchronize(&source, to, mirror));
+    let at_once = |to: &Path, mirror| common::synchronize(&saved, &source, to, mirror);
+    let write_extras = || {
+        for file in 0..files {
+            let extra = set_copied.join(format!("extra {file}.txt"));
+            fs::write(extra, b"extra").expect("write a file");
+        }
+    };
+    count(SYNCHRONIZE, &|| compared(&copied, false), &set_copied);
+    write_extras();
+    count(MIRROR, &|| compared(&copied, true), &set_copied);
+    let set_synchronized = synchronized.join("set");
     count(
-        COPY_AGAIN,
-        copy(vec![set.clone()], &copied),
-        &copied.join("set"),
+        SYNCHRONIZE_NEW,
+        &|| compared(&synchronized, false),
+        &set_synchronized,
     );
-    count(
-        SYNCHRONIZE,
-        synchronize(&source, &copied, false),
-        &copied.join("set"),
-    );
-    for file in 0..files {
-        let extra = copied.join(format!(r"set\extra {file}.txt"));
-        fs::write(extra, b"extra").expect("write a file");
-    }
-    count(
-        MIRROR,
-        synchronize(&source, &copied, true),
-        &copied.join("set"),
-    );
-    let request = synchronize(&source, &synchronized, false);
-    count(SYNCHRONIZE_NEW, request, &synchronized.join("set"));
+    count(AT_ONCE, &|| at_once(&copied, false), &set_copied);
+    write_extras();
+    count(AT_ONCE_MIRROR, &|| at_once(&copied, true), &set_copied);
+    let new = folder("synchronized at once");
+    count(AT_ONCE_NEW, &|| at_once(&new, false), &new.join("set"));
 
     write(&[b'b'; 400], hour);
-    count(
-        REPLACE,
-        copy(vec![set.clone()], &copied),
-        &copied.join("set"),
-    );
+    count(REPLACE, &copy_set, &set_copied);
     let replaced = fs::metadata(copied.join(r"set\file 0.txt")).expect("the file is there");
     assert_eq!(replaced.len(), 400, "{REPLACE}: the old file stayed");
 
     let moved = folder("moved");
-    let request = move_to(vec![synchronized.join("set")], &moved);
-    count(MOVE_FOLDER, request, &moved.join("set"));
+    let set_moved = moved.join("set");
+    let move_folder = || run(&saved, move_to(vec![set_synchronized.clone()], &moved));
+    count(MOVE_FOLDER, &move_folder, &set_moved);
     let selected = folder("selected");
     // Windows renames the same files to the same place first: on some versions
     // the calls of its function depend on the folders, from 9 to 51 a file.
-    let set_moved = moved.join("set");
     let files_moved = names(&set_moved);
     let before = own_process_calls();
     rename_into(&files_moved, &selected);
     let windows_rename = own_process_calls() - before;
     rename_into(&names(&selected), &set_moved);
-    let request = move_to(files_moved, &selected);
-    count(MOVE_FILES, request, &selected);
+    let move_files = || run(&saved, move_to(files_moved.clone(), &selected));
+    count(MOVE_FILES, &move_files, &selected);
     if let Some(away) = over_the_network(&folder("away")) {
-        count(
-            MOVE_AWAY,
-            move_to(vec![set.clone()], &away),
-            &away.join("set"),
-        );
+        let move_away = || run(&saved, move_to(vec![set.clone()], &away));
+        count(MOVE_AWAY, &move_away, &away.join("set"));
         assert!(!set.exists(), "{MOVE_AWAY}: the source stayed");
     }
     let before = own_process_calls();

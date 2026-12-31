@@ -59,10 +59,8 @@ impl Location {
     /// known of it but the path.
     #[cfg(windows)]
     pub(crate) fn unread(path: &std::path::Path) -> Location {
-        use std::os::windows::ffi::OsStrExt;
-
-        let path: Vec<u16> = path.as_os_str().encode_wide().collect();
-        let mut volume = crate::receive::volume_root(&crate::receive::verbatim(&path));
+        let path = crate::identity::units(path);
+        let mut volume = crate::receive::volume_root(&gozler_winfs::verbatim(&path));
         // [`Location::new`] adds the backslash.
         volume.pop();
         Location::new(&path, &volume, Vec::new(), Access::Read)

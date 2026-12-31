@@ -33,14 +33,14 @@ use crate::operation::{CurrentFile, Listed, Reason};
 use crate::place::{Placed, place, remove_replaced};
 use crate::pool::{Lane, Later, wait_until};
 use crate::receive::plain;
-use crate::retry::{retry, retry_also};
+use crate::retry::{retry, retry_to_end};
 use crate::ring_plan::{
     Flow, OVERLAPPED_FROM, RingPlan, Space, clone_ranges, destination_unbuffered, round_up,
 };
 use crate::win32::{
     ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF,
-    ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_OPERATION_ABORTED, ERROR_REQUEST_ABORTED,
-    ERROR_SHARING_VIOLATION, ERROR_WRITE_FAULT, FILE_ATTRIBUTE_SPARSE_FILE, is_gone,
+    ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_REQUEST_ABORTED, ERROR_SHARING_VIOLATION,
+    ERROR_WRITE_FAULT, FILE_ATTRIBUTE_SPARSE_FILE, is_gone,
 };
 
 /// Every block's place in the buffer and every unbuffered read and write
@@ -379,6 +379,8 @@ impl Ring {
                 let made = Made {
                     path,
                     replaced: true,
+                    size,
+                    started: false,
                 };
                 Placed::Named {
                     written: (destination, true, made),
@@ -390,6 +392,8 @@ impl Ring {
                     let made = Made {
                         path: to.to_vec(),
                         replaced: existing == Existing::Replace,
+                        size,
+                        started: false,
                     };
                     if existing == Existing::Replace {
                         // As the Windows engine does: a source whose start
@@ -740,12 +744,9 @@ impl Ring {
         let is_lost = walk.copying.reach.loses(error);
         let is_closing = walk.copying.closing.load(Ordering::Relaxed);
         let stays = intact.is_some() || is_closing || (is_lost && !walk.cancelled());
-        // The cancel's `CancelSynchronousIo` may abort the delete once.
-        let never = AtomicBool::new(false);
-        let aborted = |code| code == ERROR_OPERATION_ABORTED;
         let delete = || walk.destination.delete_entry(&destination);
         if !stays
-            && let Err(error) = retry_also(&never, aborted, delete)
+            && let Err(error) = retry_to_end(|_| false, delete)
             && !is_lost
         {
             walk.add(Listed::new(plain(&made.path), Reason::CleanupFailed(error)));
@@ -817,12 +818,17 @@ impl Ring {
         } = job;
         drop((source, destination));
         let file = &handed.file;
-        let placed = match file.beside() {
-            Some(beside) => walk.swap(file, &beside),
-            None => Placed::Named {
+        let made = Made {
+            started: current.is_some(),
+            ..made
+        };
+        let placed = if file.beside().is_some() {
+            walk.swap(file, &made)
+        } else {
+            Placed::Named {
                 written: made,
                 cleared: None,
-            },
+            }
         };
         let reason = match placed {
             Placed::Named { written, .. } => {
@@ -1403,6 +1409,7 @@ impl Loop<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::identity::units;
 
     /// A resume keeps exactly the start of the destination that equals the
     /// source, in whole blocks, and the source's last block only when the
@@ -1450,10 +1457,6 @@ mod tests {
         let open = RingOpen {
             unbuffered: true,
             overlapped: true,
-        };
-        let units = |path: &std::path::Path| -> Vec<u16> {
-            use std::os::windows::ffi::OsStrExt;
-            path.as_os_str().encode_wide().collect()
         };
         for (case, source, destination, kept) in cases {
             let (from, to) = (scratch.path("source"), scratch.path("destination"));

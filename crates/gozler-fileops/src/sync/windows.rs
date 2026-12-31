@@ -3,7 +3,6 @@
 //! required output before it removes any preview-approved entry.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -12,13 +11,15 @@ use std::time::{Duration, Instant};
 use gozler_core::layout::FolderEntry;
 use gozler_core::proto::{TreeFolder, TreeRequest};
 use gozler_core::types::Frn;
-use gozler_winfs::{Access, AttributeTag, Entry, FileIdentity, Reparse, WinError, open_entry};
+use gozler_winfs::{
+    Access, AttributeTag, Entry, FileIdentity, Reparse, WinError, open_entry, verbatim,
+};
 
 use super::{Comparison, ComparisonEntry, SyncAction};
 use crate::conflicts::time_there;
 use crate::delete::{Disposition, remove};
 use crate::fit::{Claim, signed};
-use crate::identity::{BACKSLASH, Identity, PathTrie, folder_of, join, name_of};
+use crate::identity::{BACKSLASH, Identity, PathTrie, folder_of, join, name_of, units};
 use crate::io_threads::IoThreads;
 use crate::listing::{self, LISTING_WORDS, Listings};
 use crate::location::Location;
@@ -26,7 +27,7 @@ use crate::names::fold;
 use crate::operation::{self, Destination, End, Listed, Pause, Reason, Refusal, Request, Total};
 use crate::pool::{Lane, Pool};
 use crate::prepare::copy_end;
-use crate::receive::{can_be_one, plain, upward, verbatim};
+use crate::receive::{can_be_one, plain, upward};
 use crate::ring_plan::Layout;
 use crate::settings::SpeedSettings;
 use crate::totals::{Index, PATIENCE};
@@ -124,11 +125,16 @@ pub(crate) struct Review {
     passed: Total,
     /// In the order of [`deepest_first`], in which they are deleted.
     extras: Vec<Node>,
+    /// Mirror would delete entries and leaves them all, because the source
+    /// holds something that has no copy there. `extras` is then empty.
+    pub(crate) keeps_extras: bool,
     total: Total,
     totals: HashMap<Identity, Total>,
     /// What the destination's drive loses: the bytes copied less those of the
     /// files they replace.
     net: i64,
+    /// The bytes copied.
+    writes: u64,
 }
 
 struct Node {
@@ -177,7 +183,9 @@ struct Differences {
     source: Vec<Node>,
     works: Vec<bool>,
     extras: Vec<Node>,
+    keeps_extras: bool,
     net: i64,
+    writes: u64,
     /// [`idle`] of the source, by relative path.
     omitted: Vec<Vec<u16>>,
     passed: Total,
@@ -192,14 +200,6 @@ impl Review {
 
     pub(crate) fn deletes(&self) -> bool {
         !self.extras.is_empty()
-    }
-
-    /// Whether Mirror leaves the extras there because a file and a folder have
-    /// one name.
-    pub(crate) fn keeps_for_conflicts(&self) -> bool {
-        self.roots.mirror
-            && self.comparison.has_conflicts()
-            && !self.comparison.with_action(SyncAction::Keep).is_empty()
     }
 
     /// Whether Mirror would delete everything there because the source is
@@ -244,7 +244,7 @@ impl Review {
     pub(crate) fn claim(&self) -> Option<Claim> {
         let net = u64::try_from(self.net).ok().filter(|&net| net > 0)?;
         let Root { path, resolved, .. } = &self.roots.destination;
-        let shown: Vec<u16> = plain(path).as_os_str().encode_wide().collect();
+        let shown = units(&plain(path));
         Some(Claim {
             volume: resolved.volume().to_vec(),
             drive: Location::new(
@@ -256,6 +256,7 @@ impl Review {
             .name,
             folder: path.clone(),
             net,
+            writes: self.writes,
             gross: self.total.bytes,
         })
     }
@@ -402,6 +403,9 @@ impl Review {
         let disposition = Disposition::default();
         let ended = || stopped(cancel, pause).is_err();
         let mut listed = Vec::new();
+        // The folders that hold an extra that stayed. They stay for it, and
+        // the row of that extra says why.
+        let holding = Mutex::new(HashSet::<&[u16]>::new());
         // A folder goes after what stands in it, so the extras of one depth
         // go at once. Each one costs several round trips on a share.
         let same_depth = |one: &Node, other: &Node| depth(&one.path) == depth(&other.path);
@@ -435,8 +439,15 @@ impl Review {
                         if ended() {
                             return;
                         }
+                        if extra.is_tree() {
+                            let mut holding = holding.lock().expect("no helper panics");
+                            if holding.contains(extra.path.as_slice()) {
+                                holding.insert(folder);
+                                continue;
+                            }
+                        }
                         let path = plain(&join(&destination.path, &extra.path));
-                        let shown: Vec<u16> = path.as_os_str().encode_wide().collect();
+                        let shown = units(&path);
                         progress.start_file(&shown, None, 0);
                         let result = match &folders {
                             Err(code) => Err(*code),
@@ -458,6 +469,7 @@ impl Review {
                         }
                         progress.add_items(1);
                         if let Err(code) = result {
+                            holding.lock().expect("no helper panics").insert(folder);
                             let reason = if code == ERROR_FILE_INVALID
                                 || code == ERROR_REPARSE_POINT_ENCOUNTERED
                             {
@@ -489,7 +501,7 @@ impl Review {
 
 impl Root {
     fn open(path: &Path) -> Result<Self, u32> {
-        let path = verbatim(&path.as_os_str().encode_wide().collect::<Vec<_>>());
+        let path = verbatim(&units(path));
         let entry = open_entry(&path, Access::List, Reparse::Follow).map_err(|e| e.code)?;
         if entry.attribute_tag().map_err(|e| e.code)?.attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(ERROR_DIRECTORY);
@@ -640,8 +652,7 @@ impl Roots {
         source.threads = threads(from.class);
         destination.threads = threads(to.class);
         let end = |path: &Path, root: &Root, storage, access| {
-            let path: Vec<u16> = path.as_os_str().encode_wide().collect();
-            copy_end(&path, root.resolved.volume(), storage, access)
+            copy_end(&units(path), root.resolved.volume(), storage, access)
         };
         let target = end(destination_path, &destination, to, operation::Access::Write);
         let source_end = end(source_path, &source, from, operation::Access::Read);
@@ -823,7 +834,9 @@ impl Roots {
             source,
             works,
             extras,
+            keeps_extras,
             net,
+            writes,
             omitted,
             passed,
         } = differences;
@@ -841,9 +854,11 @@ impl Roots {
             omitted,
             passed,
             extras,
+            keeps_extras,
             total,
             totals,
             net,
+            writes,
         })
     }
 
@@ -852,15 +867,14 @@ impl Roots {
         [source, destination]: [Tree; 2],
         proceed: &impl Fn() -> Result<(), u32>,
     ) -> Result<Differences, u32> {
-        // An extra can be what such an entry now holds, under its old name,
-        // and is then the only copy that can be read.
-        let keeps_extras = (source.iter()).any(|(_, node)| node.contents == Contents::HidesFiles);
+        let hides_files = (source.iter()).any(|(_, node)| node.contents == Contents::HidesFiles);
         let mut entries = Vec::with_capacity(source.len() + destination.len());
         let mut required = Vec::with_capacity(source.len());
         // Whether the copy writes or lists each entry of `required`.
         let mut works = Vec::with_capacity(source.len());
         let mut extras = Vec::new();
         let mut net = 0i64;
+        let mut writes = 0u64;
         // By folded path.
         let mut unreadable = HashSet::new();
         let mut source = source.into_iter().peekable();
@@ -884,6 +898,7 @@ impl Roots {
                 if matches!(action, SyncAction::Add | SyncAction::Replace) {
                     let replaced = there.map_or(0, |there| there.size);
                     net = (net.saturating_add(signed(node.size))).saturating_sub(signed(replaced));
+                    writes = writes.saturating_add(node.size);
                 }
                 let path = String::from_utf16_lossy(&node.path);
                 entries.push(ComparisonEntry { path, action });
@@ -898,7 +913,7 @@ impl Roots {
             let is_hidden = !unreadable.is_empty()
                 && (key.iter().enumerate())
                     .any(|(at, &unit)| unit == BACKSLASH && unreadable.contains(&key[..at]));
-            let deletes = self.mirror && !keeps_extras && node.is_compared() && !is_hidden;
+            let deletes = self.mirror && node.is_compared() && !is_hidden;
             let path = String::from_utf16_lossy(&node.path);
             let action = if deletes {
                 extras.push(node);
@@ -908,12 +923,13 @@ impl Roots {
             };
             entries.push(ComparisonEntry { path, action });
         }
-        // An extra can be the only copy there of what a conflict keeps from
-        // being copied, and it can stand in the folder that conflicts.
-        if entries
-            .iter()
-            .any(|entry| entry.action == SyncAction::Conflict)
-        {
+        // An extra can be what an entry that hides files now holds, under its
+        // old name, and is then the only copy that can be read. It can also be
+        // the only copy there of what a conflict keeps from being copied, and
+        // stand in the folder that conflicts.
+        let is_conflict = |entry: &ComparisonEntry| entry.action == SyncAction::Conflict;
+        let keeps_extras = !extras.is_empty() && (hides_files || entries.iter().any(is_conflict));
+        if keeps_extras {
             extras.clear();
             for entry in &mut entries {
                 if entry.action == SyncAction::Delete {
@@ -928,7 +944,9 @@ impl Roots {
             source: required,
             works,
             extras,
+            keeps_extras,
             net,
+            writes,
             omitted,
             passed,
         })

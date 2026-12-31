@@ -165,7 +165,10 @@ pub(crate) struct Claim {
     pub(crate) folder: Vec<u16>,
     /// What the drive loses.
     pub(crate) net: u64,
-    /// The bytes of the same entries in the operation's total.
+    /// The bytes that it writes.
+    pub(crate) writes: u64,
+    /// The bytes of the same entries in the operation's total, which also
+    /// counts the files that it only passes.
     pub(crate) gross: u64,
 }
 
@@ -173,12 +176,14 @@ impl Claim {
     /// What the operation will still take once `gone` bytes of its total are
     /// written, being written or passed. The free space already lacks a file
     /// from its start, because both engines give it its full size at once.
+    /// `gone` does not tell the passed bytes from the written ones, so the
+    /// passed ones are taken to come first.
     pub(crate) fn still(&self, gone: u64) -> u64 {
-        if self.gross == 0 {
+        if self.writes == 0 {
             return 0;
         }
-        let left = self.gross.saturating_sub(gone);
-        let still = u128::from(self.net) * u128::from(left) / u128::from(self.gross);
+        let left = self.gross.saturating_sub(gone).min(self.writes);
+        let still = u128::from(self.net) * u128::from(left) / u128::from(self.writes);
         still as u64
     }
 }
@@ -238,19 +243,30 @@ mod tests {
     }
 
     /// Bytes that are written already are gone from the free space, so
-    /// counting them again would promise the next copy too little room.
+    /// counting them again would promise the next copy too little room. Those
+    /// that a synchronization passes are not written, so taking them for that
+    /// would promise too much.
     #[test]
     fn a_claim_shrinks_with_what_is_written() {
-        let claim = Claim {
+        let copy = Claim {
             volume: Vec::new(),
             drive: PathBuf::new(),
             folder: Vec::new(),
             net: 50,
+            writes: 100,
             gross: 100,
         };
         assert_eq!(
-            [0, 40, 100, 120].map(|gone| claim.still(gone)),
+            [0, 40, 100, 120].map(|gone| copy.still(gone)),
             [50, 30, 0, 0]
+        );
+        let synchronization = Claim {
+            gross: 1000,
+            ..copy
+        };
+        assert_eq!(
+            [0, 900, 950, 1000].map(|gone| synchronization.still(gone)),
+            [50, 50, 25, 0]
         );
     }
 }
