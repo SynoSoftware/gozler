@@ -62,6 +62,7 @@
 - Pressing Delete in the list of transfers could stop a copy that was already running.
 - After a power cut, **Continue** could have nothing to continue.
 - Moving a program while it was running left a copy in both folders.
+- The window could freeze while a drive or a mounted cloud folder didn't answer.
 - One disk that didn't answer could keep every drive out of the search.
 - After a change to a drive's top folder, such as new permissions, all its files could disappear from the search if you left out hidden or system files.
 - A file with a second name in a folder you left out could be missing from the search.

@@ -9,8 +9,9 @@ use gozler_client::CancelToken;
 use std::marker::PhantomData;
 use std::os::windows::io::AsRawHandle;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Instant;
 use windows::Win32::Foundation::HANDLE;
@@ -35,6 +36,23 @@ pub(crate) fn spawn<T: Send + 'static>(
 struct Running {
     cancel: CancelToken,
     thread: Arc<JoinHandle<()>>,
+    interrupt: Arc<Interrupt>,
+}
+
+/// Interrupts the native call of one input.
+#[derive(Default)]
+struct Interrupt {
+    /// A thread is about to interrupt it, so another press starts none.
+    asked: AtomicBool,
+    /// The input is done, so its thread can have the next one already.
+    over: Mutex<bool>,
+}
+
+impl Interrupt {
+    /// Waits for an interrupt under way, which must not reach the next input.
+    fn end(&self) {
+        *self.over.lock().expect("no interrupt panics") = true;
+    }
 }
 
 impl Running {
@@ -44,8 +62,20 @@ impl Running {
     }
 
     fn interrupt_io(&self) {
-        // SAFETY: the JoinHandle keeps this native thread handle valid.
-        let _ = unsafe { CancelSynchronousIo(HANDLE(self.thread.as_raw_handle())) };
+        if self.interrupt.asked.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (thread, interrupt) = (Arc::clone(&self.thread), Arc::clone(&self.interrupt));
+        // Some drivers cannot cancel a call, WinFsp's for example. This one
+        // then waits as long as the drive does, so the window never makes it.
+        spawn(move |_| {
+            let over = interrupt.over.lock().expect("no interrupt panics");
+            interrupt.asked.store(false, Ordering::Release);
+            if !*over {
+                // SAFETY: the JoinHandle keeps this native thread handle valid.
+                let _ = unsafe { CancelSynchronousIo(HANDLE(thread.as_raw_handle())) };
+            }
+        });
     }
 }
 
@@ -301,6 +331,7 @@ impl<I: Send + 'static, O: Send + 'static> Task<I, O> {
         self.active_items = (self.input_size)(&started.input);
         let cancel = CancelToken::default();
         let worker_cancel = cancel.clone();
+        let interrupt = Arc::<Interrupt>::default();
         let sender = self.sender.clone();
         let waker = self.waker.clone();
         let thread = match &mut self.execution {
@@ -328,10 +359,14 @@ impl<I: Send + 'static, O: Send + 'static> Task<I, O> {
             }
             Execution::Shell { run, thread } => {
                 let thread = thread.get_or_insert_with(|| shell::Thread::new(*run, sender, waker));
-                Some(thread.submit(started, worker_cancel))
+                Some(thread.submit(started, worker_cancel, Arc::clone(&interrupt)))
             }
         };
-        self.running = thread.map(|thread| Running { cancel, thread });
+        self.running = thread.map(|thread| Running {
+            cancel,
+            thread,
+            interrupt,
+        });
     }
 }
 

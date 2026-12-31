@@ -1,7 +1,7 @@
 //! A slot's retained shell apartment. Returning from URI activation does not
 //! establish that the handler has finished using its invoking apartment.
 
-use super::{Id, OffThread, OpenWaker, Started};
+use super::{Id, Interrupt, OffThread, OpenWaker, Started};
 use gozler_client::CancelToken;
 use std::os::windows::io::AsRawHandle;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ const INPUT: u32 = WM_APP + 1;
 struct Call<I> {
     started: Started<I>,
     cancel: CancelToken,
+    interrupt: Arc<Interrupt>,
 }
 
 pub(super) struct Thread<I> {
@@ -57,6 +58,7 @@ impl<I: Send + 'static> Thread<I> {
                 }
                 if let Ok(call) = calls.try_recv() {
                     let output = run(call.started.input, &session, worker, &call.cancel);
+                    call.interrupt.end();
                     super::deliver(&replies, &waker, call.started.id, output);
                     continue;
                 }
@@ -74,9 +76,18 @@ impl<I: Send + 'static> Thread<I> {
         }
     }
 
-    pub(super) fn submit(&self, started: Started<I>, cancel: CancelToken) -> Arc<JoinHandle<()>> {
+    pub(super) fn submit(
+        &self,
+        started: Started<I>,
+        cancel: CancelToken,
+        interrupt: Arc<Interrupt>,
+    ) -> Arc<JoinHandle<()>> {
         self.sender
-            .try_send(Call { started, cancel })
+            .try_send(Call {
+                started,
+                cancel,
+                interrupt,
+            })
             .unwrap_or_else(|_| panic!("only an admitted invocation reaches the shell apartment"));
         self.wake();
         Arc::clone(&self.thread)
