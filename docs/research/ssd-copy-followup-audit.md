@@ -19,7 +19,7 @@ flushed time of 14.17 s and `overlap-16` 12.46 s. Median Queue completion
 times, before the final flush phase, are 6.75 s and 5.59 s respectively.
 These are observations on this fixture, not an identified cause.
 
-The [harness](../../crates/gozler-fileops/benches/ssd_copy.rs),
+The harness, `crates/gozler-fileops/benches/ssd_copy.rs` as of commit f5497747,
 `sample` / `Order::Mixed`, supplies **two selected roots** in one operation:
 `[small-folder, large.bin]`. The large file is not hidden inside a subtree.
 Both roots enter `Work::Selected`, and the pool takes the last queued item

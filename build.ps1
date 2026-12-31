@@ -25,23 +25,22 @@ param(
     # would also build every library as a bench target.
     [string] $Bench,
     # With -Bench, compares the benches of this commit with the working
-    # tree's, such as -Against HEAD for the uncommitted changes. Compares
-    # criterion benches only, not ssd_copy, and records nothing in
-    # benches/results.csv.
+    # tree's, such as -Against HEAD for the uncommitted changes. Records
+    # nothing in benches/results.csv.
     [string] $Against,
     # Runs the ignored synthetic timing tests whose names contain this filter,
     # in an optimized build. A filter that is the name of a file in a crate's
     # tests folder, such as fake_drives, compiles only that file's program.
     [string] $Timing,
-    # Builds the release executables, which the probe measures, because the
-    # memory budget is measured on what ships.
+    # Builds the release executables, on which the memory budget is measured,
+    # because they are what ships.
     [switch] $Release,
     # With -Release, builds only this program, because most of a full release
     # build is the window, which a change to the command line can leave out.
     [ValidateSet('gozler', 'gozlerd', 'gozler-ui')]
     [string] $Only,
-    # With -Release, adds the window's pseudo-language qps-ploc, which the
-    # probe's screenshots use to show where a longer translation clips.
+    # With -Release, adds the window's pseudo-language qps-ploc, which shows
+    # where a longer translation clips.
     [switch] $Pseudo
 )
 
@@ -207,13 +206,9 @@ try {
         # The copy builds in a target folder of its own: built in the main
         # one, its crates take the working tree's file names, and cargo then
         # links the copy's crates into the working tree's next build.
-        # ssd_copy never runs here: it is no criterion bench, and a filter
-        # that names it would repeat its gigabytes of copies in every run.
         $sides = @{
-            new = @(Get-BenchExecutables $PSScriptRoot $targetDir |
-                    Where-Object name -ne 'ssd_copy')
-            base = @(Get-BenchExecutables $tree (Join-Path $compare 'target') |
-                    Where-Object name -ne 'ssd_copy')
+            new = @(Get-BenchExecutables $PSScriptRoot $targetDir)
+            base = @(Get-BenchExecutables $tree (Join-Path $compare 'target'))
         }
         # Copies, so a build that another session starts meanwhile can still
         # replace the executables it owns.

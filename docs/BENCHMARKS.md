@@ -117,6 +117,10 @@ What the rows decide:
 
 ### SSD overlap: small files beside one large file
 
+The program `ssd_copy`, which this section, "SSD follow-up" and "SSD early
+dispatch" used, was removed on 2026-12-30, because its questions are answered.
+Commit f5497747 is the last one that has it.
+
 Run on 2026-10-23 with `pwsh ./build.ps1 -Bench ssd_copy`, through the real
 Queue and device admission, on the working-tree engine. The machine has
 8 logical processors, Toshiba KXG50ZNV512G NVMe storage, Windows build
