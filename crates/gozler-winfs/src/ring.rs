@@ -12,7 +12,7 @@
 use core::ffi::c_void;
 use core::mem::{size_of, zeroed};
 use core::ptr;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
@@ -712,6 +712,8 @@ pub struct IoRing {
     capacity: usize,
     slots: Box<[Slot]>,
     busy: usize,
+    /// Set when the read or write that [`Self::run`] waits for ends.
+    done: OwnedHandle,
 }
 
 // SAFETY: the buffer and the slots belong to this value alone; the port and
@@ -728,6 +730,7 @@ impl IoRing {
             return Err(last_error("CreateIoCompletionPort"));
         }
         let port = Arc::new(Port(FileHandle(port)));
+        let done = event()?;
         let memory = map_pages(capacity);
         if memory.is_null() {
             return Err(last_error("VirtualAlloc"));
@@ -747,6 +750,7 @@ impl IoRing {
             capacity,
             slots,
             busy: 0,
+            done,
         })
     }
 
@@ -849,8 +853,8 @@ impl IoRing {
         Ok(slot)
     }
 
-    /// Reads synchronously from a file opened without `overlapped`; returns
-    /// the bytes read, fewer at the end of the file.
+    /// Reads into the buffer and waits for it; returns the bytes read, fewer
+    /// at the end of the file.
     pub fn read_sync(
         &mut self,
         file: &Entry,
@@ -858,34 +862,12 @@ impl IoRing {
         at: usize,
         len: usize,
     ) -> Result<usize, WinError> {
-        let data = self.range(at, len);
-        // SAFETY: as in `start`, and the call returns only when done.
-        unsafe {
-            let mut overlapped: OVERLAPPED = zeroed();
-            overlapped.Anonymous.Anonymous.Offset = offset as u32;
-            overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-            let mut read = 0u32;
-            if ReadFile(
-                file.0.as_handle(),
-                data,
-                len as u32,
-                &mut read,
-                &mut overlapped,
-            ) == 0
-            {
-                let error = last_error("ReadFile");
-                return if error.code == ERROR_HANDLE_EOF {
-                    Ok(0)
-                } else {
-                    Err(error)
-                };
-            }
-            Ok(read as usize)
-        }
+        let data = ptr::slice_from_raw_parts_mut(self.range(at, len), len);
+        self.run(file, offset, data, false)
     }
 
-    /// Writes synchronously to a file opened without `overlapped`; returns
-    /// the bytes written, which can be fewer than `len`.
+    /// Writes from the buffer and waits for it; returns the bytes written,
+    /// which can be fewer than `len`.
     pub fn write_sync(
         &mut self,
         file: &Entry,
@@ -893,25 +875,52 @@ impl IoRing {
         at: usize,
         len: usize,
     ) -> Result<usize, WinError> {
-        let data = self.range(at, len);
-        // SAFETY: as in `read_sync`.
-        unsafe {
+        let data = ptr::slice_from_raw_parts_mut(self.range(at, len), len);
+        self.run(file, offset, data, true)
+    }
+
+    /// Reads or writes `data`, a [`Self::range`] of the buffer, and waits
+    /// for it, whether the file is overlapped or not. The event's low bit
+    /// keeps the completion out of a port that the file is tied to.
+    fn run(
+        &mut self,
+        file: &Entry,
+        offset: u64,
+        data: *mut [u8],
+        write: bool,
+    ) -> Result<usize, WinError> {
+        let handle = file.0.as_handle();
+        let (bytes, len) = (data.cast::<u8>(), data.len() as u32);
+        let context = if write { "WriteFile" } else { "ReadFile" };
+        let mut moved = 0u32;
+        // SAFETY: `data` is a part of the buffer that no other operation
+        // uses, and both it and the OVERLAPPED stay in place until the
+        // operation ends: a call that leaves it pending is waited for.
+        let ended = unsafe {
             let mut overlapped: OVERLAPPED = zeroed();
             overlapped.Anonymous.Anonymous.Offset = offset as u32;
             overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
-            let mut written = 0u32;
-            if WriteFile(
-                file.0.as_handle(),
-                data,
-                len as u32,
-                &mut written,
-                &mut overlapped,
-            ) == 0
-            {
-                return Err(last_error("WriteFile"));
+            overlapped.hEvent = (self.done.as_raw_handle() as usize | 1) as HANDLE;
+            let ok = if write {
+                WriteFile(handle, bytes, len, &mut moved, &mut overlapped)
+            } else {
+                ReadFile(handle, bytes, len, &mut moved, &mut overlapped)
+            };
+            if ok == 0 && GetLastError() == ERROR_IO_PENDING {
+                GetOverlappedResult(handle, &overlapped, &mut moved, 1)
+            } else {
+                ok
             }
-            Ok(written as usize)
+        };
+        if ended == 0 {
+            let error = last_error(context);
+            return if !write && error.code == ERROR_HANDLE_EOF {
+                Ok(0)
+            } else {
+                Err(error)
+            };
         }
+        Ok(moved as usize)
     }
 
     /// Waits up to `timeout_ms` for an operation to end or for a waker;

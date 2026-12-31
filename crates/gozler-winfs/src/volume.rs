@@ -5,6 +5,9 @@
 //! into a `\\.\`-style device handle usable with the journal/MFT FSCTLs.
 
 use core::ptr;
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, GENERIC_READ, GetLastError, HANDLE,
@@ -55,18 +58,110 @@ pub struct VolumeInfo {
     /// `\\?\Volume{GUID}\` with the trailing backslash, exactly as returned.
     pub guid_path: String,
     /// Mount points, e.g. `["C:\\"]`; empty for a volume that has none, and
-    /// `None` when `GetVolumePathNamesForVolumeNameW` failed.
+    /// `None` when `GetVolumePathNamesForVolumeNameW` failed or the disk did
+    /// not answer.
     pub mounts: Option<Vec<String>>,
-    /// `GetDriveType == DRIVE_FIXED`.
+    /// `GetDriveType == DRIVE_FIXED`, or the disk did not answer.
     pub is_fixed: bool,
     /// The filesystem name, such as `"NTFS"`; `None` when
-    /// `GetVolumeInformationW` failed, as it does on a locked BitLocker volume.
+    /// `GetVolumeInformationW` failed, as it does on a locked BitLocker
+    /// volume, or the disk did not answer.
     pub filesystem: Option<String>,
+    /// `false` when the disk did not answer in time. The other fields then
+    /// hold what Windows said until then.
+    pub answered: bool,
 }
+
+/// How long [`enumerate_volumes`] waits for the disks to answer. A disk that
+/// sleeps can take some 15 s to spin up.
+const ANSWER_TIME: Duration = Duration::from_secs(20);
+
+/// The volumes whose answer a thread still waits for, as far as Windows
+/// described them.
+static LATE: Mutex<Vec<(VolumeInfo, JoinHandle<()>)>> = Mutex::new(Vec::new());
 
 /// Enumerates every volume via `FindFirstVolumeW`/`FindNextVolumeW`,
 /// classifying each. Ordering is not guaranteed by the OS.
+///
+/// A volume whose disk does not answer within 20 s is listed as not
+/// [`VolumeInfo::answered`], and so is one whose answer an earlier call still
+/// waits for, at once.
 pub fn enumerate_volumes() -> Result<Vec<VolumeInfo>, WinError> {
+    Ok(ask_each(volume_paths()?, ANSWER_TIME, classify_volume))
+}
+
+/// What `classify` says about each volume of `guid_paths`, each asked on its
+/// own thread, because a sick disk can hold the question for minutes.
+/// `classify` gives its second argument what it knows before each step that
+/// asks the disk.
+fn ask_each(
+    guid_paths: Vec<String>,
+    limit: Duration,
+    classify: impl Fn(&str, &dyn Fn(&VolumeInfo)) -> VolumeInfo + Clone + Send + 'static,
+) -> Vec<VolumeInfo> {
+    let deadline = Instant::now() + limit;
+    let late: Vec<Option<VolumeInfo>> = {
+        let mut late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
+        late.retain(|(_, thread)| !thread.is_finished());
+        guid_paths
+            .iter()
+            .map(|guid_path| {
+                (late
+                    .iter()
+                    .find(|(volume, _)| volume.guid_path == *guid_path))
+                .map(|(volume, _)| volume.clone())
+            })
+            .collect()
+    };
+    let (sender, receiver) = mpsc::channel();
+    let mut asked: Vec<Option<JoinHandle<()>>> = Vec::new();
+    for (index, guid_path) in guid_paths.iter().enumerate() {
+        asked.push(late[index].is_none().then(|| {
+            let (guid_path, sender, classify) =
+                (guid_path.clone(), sender.clone(), classify.clone());
+            std::thread::spawn(move || {
+                // Nobody listens any more once the time is up.
+                let send = |volume| drop(sender.send((index, volume)));
+                let volume = classify(&guid_path, &|known| send(known.clone()));
+                send(volume);
+            })
+        }));
+    }
+    // The loop below ends early once every thread has answered.
+    drop(sender);
+    let mut volumes: Vec<VolumeInfo> = (guid_paths.into_iter().zip(late))
+        .map(|(guid_path, late)| late.unwrap_or_else(|| VolumeInfo::unknown(guid_path)))
+        .collect();
+    while let Ok((index, answer)) =
+        receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        volumes[index] = answer;
+    }
+    let mut late = LATE.lock().unwrap_or_else(PoisonError::into_inner);
+    for (volume, thread) in volumes.iter().zip(asked) {
+        if !volume.answered {
+            late.extend(thread.map(|thread| (volume.clone(), thread)));
+        }
+    }
+    volumes
+}
+
+impl VolumeInfo {
+    /// The volume at `guid_path` before Windows said anything about it.
+    fn unknown(guid_path: String) -> VolumeInfo {
+        VolumeInfo {
+            guid_path,
+            mounts: None,
+            is_fixed: true,
+            filesystem: None,
+            answered: false,
+        }
+    }
+}
+
+/// The GUID path of every volume, which the mount manager answers without
+/// asking a disk.
+fn volume_paths() -> Result<Vec<String>, WinError> {
     let mut buf = [0u16; 260];
     // SAFETY: `buf` provides 260 wide slots; we pass that as the capacity.
     let find = unsafe { FindFirstVolumeW(buf.as_mut_ptr(), buf.len() as u32) };
@@ -74,10 +169,10 @@ pub fn enumerate_volumes() -> Result<Vec<VolumeInfo>, WinError> {
         return Err(last_error("FindFirstVolumeW"));
     }
 
-    let mut volumes = Vec::new();
+    let mut paths = Vec::new();
     let mut error: Option<WinError> = None;
     loop {
-        volumes.push(classify_volume(&buf));
+        paths.push(from_wide_nul(&buf));
 
         // SAFETY: `find` is a live volume-search handle; `buf` is writable for
         // its capacity.
@@ -95,19 +190,25 @@ pub fn enumerate_volumes() -> Result<Vec<VolumeInfo>, WinError> {
 
     match error {
         Some(e) => Err(e),
-        None => Ok(volumes),
+        None => Ok(paths),
     }
 }
 
-/// Classifies a single volume from its NUL-terminated GUID path buffer. All
-/// probing calls are best-effort: a failed one leaves its field empty.
-fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
-    let guid_path = from_wide_nul(guid_wide);
+/// Classifies the volume at `guid_path`. All probing calls are best-effort:
+/// a failed one leaves its field empty. The mount manager knows the mounts, so
+/// they come first, and `known` gets them before the calls that a sick disk
+/// can hold.
+fn classify_volume(guid_path: &str, known: &dyn Fn(&VolumeInfo)) -> VolumeInfo {
+    let guid_wide = to_wide_nul(guid_path);
     let guid_ptr = guid_wide.as_ptr();
+    let mut volume = VolumeInfo::unknown(guid_path.to_owned());
+    volume.mounts = query_mount_points(guid_ptr);
+    known(&volume);
 
     // SAFETY: `guid_ptr` points to the NUL-terminated volume GUID path.
     let drive_type = unsafe { GetDriveTypeW(guid_ptr) };
-    let is_fixed = drive_type == DRIVE_FIXED;
+    volume.is_fixed = drive_type == DRIVE_FIXED;
+    known(&volume);
 
     let mut fs_name = [0u16; 16];
     // SAFETY: `guid_ptr` is NUL-terminated; the filesystem-name buffer holds
@@ -124,16 +225,9 @@ fn classify_volume(guid_wide: &[u16]) -> VolumeInfo {
             fs_name.len() as u32,
         )
     };
-    let filesystem = (ok != 0).then(|| from_wide_nul(&fs_name));
-
-    let mounts = query_mount_points(guid_ptr);
-
-    VolumeInfo {
-        guid_path,
-        mounts,
-        is_fixed,
-        filesystem,
-    }
+    volume.filesystem = (ok != 0).then(|| from_wide_nul(&fs_name));
+    volume.answered = true;
+    volume
 }
 
 /// Resolves a volume's mount points (drive letters + mounted folders). The API
@@ -245,7 +339,40 @@ pub fn volume_total_bytes(guid_path: &str) -> Result<u64, WinError> {
 
 #[cfg(test)]
 mod tests {
-    use super::split_multi_sz;
+    use super::{VolumeInfo, ask_each, split_multi_sz};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// A disk that does not answer would otherwise keep the service from
+    /// starting, and every healthy drive with it.
+    #[test]
+    fn a_volume_that_never_answers_leaves_the_others_listed() {
+        let hang = Arc::new(Mutex::new(()));
+        let held = hang.lock().expect("no other holder");
+        let classify = {
+            let hang = Arc::clone(&hang);
+            move |guid_path: &str, known: &dyn Fn(&VolumeInfo)| {
+                let mut volume = VolumeInfo::unknown(guid_path.to_owned());
+                volume.mounts = Some(vec![r"D:\".to_owned()]);
+                known(&volume);
+                if guid_path == "hangs" {
+                    let _turn = hang.lock();
+                }
+                volume.filesystem = Some("NTFS".to_owned());
+                volume.answered = true;
+                volume
+            }
+        };
+        let paths = ["hangs", "answers"].map(str::to_owned).to_vec();
+        let listed = ask_each(paths, Duration::from_secs(1), classify);
+        drop(held);
+        let filesystems: Vec<_> = (listed.iter())
+            .map(|volume| (volume.guid_path.as_str(), volume.filesystem.as_deref()))
+            .collect();
+        assert_eq!(filesystems, [("hangs", None), ("answers", Some("NTFS"))]);
+        assert!(!listed[0].answered);
+        assert_eq!(listed[0].mounts, Some(vec![r"D:\".to_owned()]));
+    }
 
     #[test]
     fn split_multi_sz_parses_double_null_list() {

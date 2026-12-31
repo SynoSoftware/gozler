@@ -22,10 +22,10 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::GetProcessId;
 
-use super::{ClientPipe, milliseconds};
+use super::ClientPipe;
 use crate::error::{WinError, last_error};
 use crate::pipe_sd::administrators_pipe_security;
-use crate::util::to_wide_nul;
+use crate::util::{milliseconds, to_wide_nul};
 
 /// The only instance of a new pipe, which nobody has opened yet.
 pub struct Listener {

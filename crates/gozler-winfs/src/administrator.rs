@@ -103,11 +103,11 @@ pub fn has_ended(process: BorrowedHandle<'_>) -> bool {
 /// therefore keeps leading to it.
 #[derive(Debug)]
 pub struct HeldFolder {
-    /// Shares no delete, which a rename and a delete need. Windows renames no
-    /// folder either while something below it is open.
-    _folder: Held,
-    /// Windows turns only an empty folder into a link, so this keeps it from
-    /// being empty. `None` on a drive that nobody can write to.
+    /// A file in the folder, open to delete it and without sharing that, so
+    /// nobody else can remove it. The folder is then never empty, and Windows
+    /// deletes only an empty folder and turns only an empty one into a link.
+    /// Windows also renames no folder above an open file. `None` on a
+    /// write-protected drive, where nobody can rename anything.
     _file: Option<Held>,
 }
 
@@ -174,8 +174,6 @@ impl HeldFolder {
     /// Fails with `ERROR_UNTRUSTED_MOUNT_POINT` when the path leads through a
     /// link or is not spelled as Windows spells it, such as with a short name.
     pub fn new(path: &[u16]) -> Result<HeldFolder, WinError> {
-        let flags = FILE_FLAG_BACKUP_SEMANTICS;
-        let folder = Held::open(path, FILE_READ_ATTRIBUTES, OPEN_EXISTING, flags)?;
         let mut name = path.to_vec();
         if name.last() != Some(&u16::from(b'\\')) {
             name.push(u16::from(b'\\'));
@@ -187,10 +185,13 @@ impl HeldFolder {
             Err(error) if error.code == ERROR_WRITE_PROTECT => None,
             Err(error) => return Err(error),
         };
-        // Checked after both are open: from then on nothing can change.
+        // Checked once the file is open: from then on nothing can change.
         let is_there = match &file {
             Some(file) => file.is_at(&name)?,
-            None => folder.is_at(path)?,
+            None => {
+                let flags = FILE_FLAG_BACKUP_SEMANTICS;
+                Held::open(path, FILE_READ_ATTRIBUTES, OPEN_EXISTING, flags)?.is_at(path)?
+            }
         };
         if !is_there {
             return Err(WinError {
@@ -198,10 +199,7 @@ impl HeldFolder {
                 context: "hold a folder",
             });
         }
-        Ok(HeldFolder {
-            _folder: folder,
-            _file: file,
-        })
+        Ok(HeldFolder { _file: file })
     }
 }
 

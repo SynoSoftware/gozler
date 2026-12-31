@@ -24,7 +24,7 @@ use crate::error::{WinError, last_error};
 use crate::holders::program_path;
 use crate::links::final_path;
 use crate::processes::open_process;
-use crate::util::{from_wide_nul, to_wide_nul};
+use crate::util::{from_wide_nul, milliseconds, to_wide_nul};
 
 /// The largest version resource read of a program, in bytes.
 const MOST_VERSION: u32 = 1 << 20;
@@ -188,9 +188,8 @@ pub fn end_program(process: u32, image: &[u16], wait: Duration) -> Result<(), Wi
     // SAFETY: `handle` is open with PROCESS_TERMINATE.
     let ok = unsafe { TerminateProcess(handle.as_raw_handle(), ENDED) };
     let refused = (ok == 0).then(|| last_error("TerminateProcess"));
-    let wait = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
     // SAFETY: `handle` is open with PROCESS_SYNCHRONIZE.
-    match unsafe { WaitForSingleObject(handle.as_raw_handle(), wait) } {
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), milliseconds(wait)) } {
         WAIT_OBJECT_0 => Ok(()),
         _ => Err(refused.unwrap_or(WinError {
             code: WAIT_TIMEOUT,

@@ -184,6 +184,14 @@ pub fn fold_path(path: &[u16]) -> Vec<u16> {
         .collect()
 }
 
+/// Whether the NT path `path` is on a network share. Opening one makes this
+/// process sign in to a server.
+#[must_use]
+pub fn is_on_a_share(path: &[u16]) -> bool {
+    let shares: Vec<u16> = r"\Device\Mup\".encode_utf16().collect();
+    fold_path(path).starts_with(&fold_path(&shares))
+}
+
 /// A handle whose name did not come in time, and the thread that waits for
 /// it. Later searches leave the handle out while that thread waits, so a
 /// service that searches often leaves one thread behind for each such
@@ -752,6 +760,15 @@ mod tests {
             .chain(path.as_os_str().encode_wide())
             .collect();
         open_entry(&path, Access::Inspect, Reparse::Open).expect("the entry opens")
+    }
+
+    /// The service leaves out the files that this finds. One it misses makes
+    /// the service, as SYSTEM, sign in to a server that a client chose.
+    #[test]
+    fn a_path_on_a_share_is_known_in_any_case() {
+        let on_a_share = |path: &str| is_on_a_share(&path.encode_utf16().collect::<Vec<_>>());
+        assert!(on_a_share(r"\device\MUP\server\share\a.exe"));
+        assert!(!on_a_share(r"\Device\HarddiskVolume3\a.exe"));
     }
 
     /// Ends the program when the test ends, also when it fails.

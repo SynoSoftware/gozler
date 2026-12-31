@@ -1,10 +1,15 @@
 //! Each running process's write counter, for the wear alarm's limit on what
-//! one program writes, and this process's count of I/O calls, for the tests
-//! that limit them.
+//! one program writes, and the count of I/O calls of this process or of
+//! another program, for the tests that limit or show them.
 
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::ptr;
 
 use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION,
+    JobObjectBasicAndIoAccountingInformation, QueryInformationJobObject,
+};
 use windows_sys::Win32::System::ProcessStatus::K32EnumProcesses;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess,
@@ -12,6 +17,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::error::{WinError, last_error};
+use crate::util::ticks;
 
 /// The most process ids one listing reads: 256 KiB of ids.
 const MOST_PROCESSES: usize = 1 << 16;
@@ -88,7 +94,63 @@ pub fn own_process_calls() -> u64 {
     // is never closed.
     let process = unsafe { BorrowedHandle::borrow_raw(GetCurrentProcess()) };
     let counters = io_counters(process).expect("this process can always be queried");
+    calls(&counters)
+}
+
+fn calls(counters: &IO_COUNTERS) -> u64 {
     counters.ReadOperationCount + counters.WriteOperationCount + counters.OtherOperationCount
+}
+
+/// A Windows job that counts the I/O calls of a process and of the programs
+/// that it starts, also once they have ended.
+pub struct Job(OwnedHandle);
+
+impl Job {
+    /// Puts `process`, which must still run, in a new job.
+    ///
+    /// # Errors
+    ///
+    /// Windows made no job, or did not let the process into it.
+    pub fn of(process: BorrowedHandle<'_>) -> Result<Job, WinError> {
+        // SAFETY: the job gets no name and the default security, for which
+        // both pointers are null; a null return is checked below.
+        let raw = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+        if raw.is_null() {
+            return Err(last_error("CreateJobObjectW"));
+        }
+        // SAFETY: `raw` is a job handle that this call opened and owns; the
+        // `OwnedHandle` closes it once.
+        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+        // SAFETY: both handles are open for the call.
+        if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+            return Err(last_error("AssignProcessToJobObject"));
+        }
+        Ok(Job(job))
+    }
+
+    /// The calls so far, counted as [`own_process_calls`] counts them.
+    ///
+    /// # Errors
+    ///
+    /// The job's counters could not be read.
+    pub fn calls(&self) -> Result<u64, WinError> {
+        let mut counters = JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION::default();
+        // SAFETY: the job's handle is open, and `counters` is a live local of
+        // the given size with the layout of this information class.
+        let read = unsafe {
+            QueryInformationJobObject(
+                self.0.as_raw_handle(),
+                JobObjectBasicAndIoAccountingInformation,
+                (&raw mut counters).cast(),
+                size_of_val(&counters) as u32,
+                ptr::null_mut(),
+            )
+        };
+        if read == 0 {
+            return Err(last_error("QueryInformationJobObject"));
+        }
+        Ok(calls(&counters.IoInfo))
+    }
 }
 
 /// The I/O counters of `process`, whose handle needs
@@ -125,10 +187,9 @@ fn read(id: u32, image: &mut [u16]) -> Option<ProcessWrites> {
     if read == 0 {
         return None;
     }
-    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
     Some(ProcessWrites {
         id,
-        created: created as i64,
+        created: ticks(created) as i64,
         image: String::from_utf16_lossy(&image[..length as usize]),
         written: counters.WriteTransferCount,
     })

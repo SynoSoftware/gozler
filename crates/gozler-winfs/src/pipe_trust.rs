@@ -20,18 +20,10 @@ use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
-use windows_sys::Win32::Security::{
-    CreateWellKnownSid, EqualSid, OWNER_SECURITY_INFORMATION, WELL_KNOWN_SID_TYPE,
-    WinBuiltinAdministratorsSid, WinLocalSystemSid,
-};
+use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
 
-use crate::error::{WinError, last_error};
-
-/// Maximum size of a SID, in bytes (`SECURITY_MAX_SID_SIZE`).
-const MAX_SID_SIZE: usize = 68;
-
-/// The well-known owners a legitimately-elevated daemon pipe can have.
-const TRUSTED_OWNERS: [WELL_KNOWN_SID_TYPE; 2] = [WinLocalSystemSid, WinBuiltinAdministratorsSid];
+use crate::caller::Sid;
+use crate::error::WinError;
 
 /// Returns `Ok(true)` if the pipe referenced by `handle` is owned by Local
 /// System or the built-in Administrators group: it was created by an
@@ -43,8 +35,7 @@ const TRUSTED_OWNERS: [WELL_KNOWN_SID_TYPE; 2] = [WinLocalSystemSid, WinBuiltinA
 /// keeps the handle valid for the duration of the call.
 ///
 /// # Errors
-/// Returns [`WinError`] if the owner SID cannot be read (`GetSecurityInfo`) or a
-/// reference well-known SID cannot be constructed (`CreateWellKnownSid`). Fail
+/// Returns [`WinError`] if the owner SID cannot be read (`GetSecurityInfo`). Fail
 /// closed: callers should treat an error as "not trusted".
 pub fn pipe_server_is_trusted(handle: BorrowedHandle<'_>) -> Result<bool, WinError> {
     let mut owner: *mut c_void = ptr::null_mut();
@@ -75,10 +66,11 @@ pub fn pipe_server_is_trusted(handle: BorrowedHandle<'_>) -> Result<bool, WinErr
 
     // `owner` aliases into `security_descriptor`, so evaluate trust before the
     // free, then free exactly once. Never free `owner` separately.
-    let verdict = if owner.is_null() {
-        Ok(false)
-    } else {
-        owner_is_trusted(owner)
+    let is_trusted = !owner.is_null() && {
+        // SAFETY: GetSecurityInfo gave `owner` as a valid SID inside
+        // `security_descriptor`, which is still allocated.
+        let owner = unsafe { Sid::copy_from(owner) };
+        [&Sid::SYSTEM[..], &Sid::ADMINISTRATORS[..]].contains(&owner.as_bytes())
     };
 
     if !security_descriptor.is_null() {
@@ -89,30 +81,7 @@ pub fn pipe_server_is_trusted(handle: BorrowedHandle<'_>) -> Result<bool, WinErr
         }
     }
 
-    verdict
-}
-
-/// Is `owner` equal to any of the [`TRUSTED_OWNERS`] well-known SIDs?
-fn owner_is_trusted(owner: *mut c_void) -> Result<bool, WinError> {
-    for &kind in &TRUSTED_OWNERS {
-        let mut sid = [0u8; MAX_SID_SIZE];
-        let mut len = MAX_SID_SIZE as u32;
-        // SAFETY: `sid` is a MAX_SID_SIZE buffer and `len` names its capacity;
-        // CreateWellKnownSid writes at most `len` bytes and updates `len`. These
-        // well-known SIDs need no domain SID (null).
-        let ok =
-            unsafe { CreateWellKnownSid(kind, ptr::null_mut(), sid.as_mut_ptr().cast(), &mut len) };
-        if ok == 0 {
-            return Err(last_error("CreateWellKnownSid"));
-        }
-        // SAFETY: both arguments are valid SIDs: `owner` from GetSecurityInfo
-        // and `sid` just constructed. EqualSid only reads them.
-        let equal = unsafe { EqualSid(owner, sid.as_mut_ptr().cast()) };
-        if equal != 0 {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    Ok(is_trusted)
 }
 
 #[cfg(test)]

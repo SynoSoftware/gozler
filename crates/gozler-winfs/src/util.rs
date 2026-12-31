@@ -1,5 +1,5 @@
-//! Small helpers for the Win32 boundary: UTF-16 <-> Rust strings, and the
-//! event of an overlapped call.
+//! Small helpers for the Win32 boundary: UTF-16 <-> Rust strings, times, and
+//! the event of an overlapped call.
 //!
 //! NTFS names are handled as bytes by `gozler-core`, so lossy decoding here
 //! only touches short, well-formed system strings (volume GUID paths,
@@ -7,10 +7,22 @@
 
 use core::ptr;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
+use std::time::Duration;
 
-use windows_sys::Win32::System::Threading::CreateEventW;
+use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::System::Threading::{CreateEventW, INFINITE};
 
 use crate::error::{WinError, last_error};
+
+/// `wait` as a timeout for a Win32 wait, which never reads as `INFINITE`.
+pub(crate) fn milliseconds(wait: Duration) -> u32 {
+    u32::try_from(wait.as_millis()).map_or(INFINITE - 1, |wait| wait.min(INFINITE - 1))
+}
+
+/// `time` as one number of 100 ns units.
+pub(crate) fn ticks(time: FILETIME) -> u64 {
+    (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+}
 
 /// A new manual-reset event, not set, for an overlapped call or a signal.
 pub(crate) fn event() -> Result<OwnedHandle, WinError> {

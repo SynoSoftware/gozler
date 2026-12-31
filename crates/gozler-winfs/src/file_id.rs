@@ -25,18 +25,20 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ExtendedFileIdType, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_INFO,
-    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
-    OpenFileById, READ_CONTROL,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileIdExtdDirectoryInfo, GetFileInformationByHandleEx, OPEN_EXISTING, OpenFileById,
+    READ_CONTROL,
+};
+use windows_sys::Win32::System::SystemServices::{
+    IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK,
 };
 
-use crate::entry::info;
+use crate::entry::{Access, Reparse, info, open_entry};
 use crate::error::{WinError, last_error};
 use crate::ioctl::{
     FSCTL_GET_REPARSE_POINT, FSCTL_READ_FILE_USN_DATA, ReadFileUsnData, control, ioctl_in_bytes,
 };
-use crate::util::to_wide_nul;
 use crate::volume::VolumeHandle;
 
 /// The largest descriptor read, so a bad answer cannot make the daemon
@@ -117,31 +119,9 @@ pub(crate) fn open_by_id(
 /// [`VolumeInfo::guid_path`](crate::VolumeInfo::guid_path) holds it). NTFS
 /// gives record 5; ReFS gives its own.
 pub fn root_folder_id(guid_path: &str) -> Result<u128, WinError> {
-    path_file_id(&to_wide_nul(guid_path))
-}
-
-/// The file ID of the file or folder at `path`, a NUL-terminated UTF-16 path.
-fn path_file_id(path: &[u16]) -> Result<u128, WinError> {
-    assert_eq!(path.last(), Some(&0), "path is NUL-terminated");
-    // SAFETY: `path` is a NUL-terminated path; no security attributes and no
-    // template handle are supplied.
-    let handle = unsafe {
-        CreateFileW(
-            path.as_ptr(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(last_error("CreateFileW (path_file_id)"));
-    }
-    let file = FileHandle(handle);
-    let info: FILE_ID_INFO = info(file.as_handle())?;
-    Ok(u128::from_le_bytes(info.FileId.Identifier))
+    let path: Vec<u16> = guid_path.encode_utf16().collect();
+    let root = open_entry(&path, Access::Inspect, Reparse::Follow)?;
+    Ok(root.identity()?.file_id)
 }
 
 /// A folder opened for listing and, when that was granted, for reading its
@@ -286,7 +266,10 @@ pub fn read_reparse_point(volume: &VolumeHandle, id: u128) -> Result<Option<Vec<
     // Reading a cloud placeholder's reparse data may invoke its filter.
     // Inspect the tag first and ask only folder links for their data.
     let tag: FILE_ATTRIBUTE_TAG_INFO = info(file.as_handle())?;
-    if !matches!(tag.ReparseTag, 0xA000_0003 | 0xA000_000C) {
+    if !matches!(
+        tag.ReparseTag,
+        IO_REPARSE_TAG_MOUNT_POINT | IO_REPARSE_TAG_SYMLINK
+    ) {
         return Ok(None);
     }
     reparse_data(file.as_handle())

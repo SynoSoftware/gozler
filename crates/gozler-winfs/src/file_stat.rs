@@ -12,6 +12,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::error::{WinError, last_error};
 use crate::file_id::{is_being_deleted, open_by_id};
+use crate::util::ticks;
 use crate::volume::VolumeHandle;
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -44,7 +45,7 @@ pub fn stat_file(volume: &VolumeHandle, id: u128) -> Result<Option<FileStat>, Wi
         Err(error) => return Err(error),
     };
     // SAFETY: `info` is a plain struct the call fills, and `file` is live.
-    // The size/mtime arithmetic below stays in safe code.
+    // The size arithmetic below stays in safe code.
     let info = unsafe {
         let mut info: BY_HANDLE_FILE_INFORMATION = zeroed();
         if GetFileInformationByHandle(file.as_handle(), &mut info) == 0 {
@@ -54,15 +55,11 @@ pub fn stat_file(volume: &VolumeHandle, id: u128) -> Result<Option<FileStat>, Wi
     };
 
     let size = ((info.nFileSizeHigh as u64) << 32) | info.nFileSizeLow as u64;
-    let mtime_ft = ((info.ftLastWriteTime.dwHighDateTime as i64) << 32)
-        | info.ftLastWriteTime.dwLowDateTime as i64;
-    let created_ft = ((info.ftCreationTime.dwHighDateTime as i64) << 32)
-        | info.ftCreationTime.dwLowDateTime as i64;
     let is_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     Ok(Some(FileStat {
         size,
-        mtime_ft,
-        created_ft,
+        mtime_ft: ticks(info.ftLastWriteTime) as i64,
+        created_ft: ticks(info.ftCreationTime) as i64,
         is_dir,
     }))
 }

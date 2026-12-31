@@ -14,6 +14,7 @@ use windows_sys::Win32::System::WindowsProgramming::{
 };
 
 use crate::error::{WinError, last_error};
+use crate::util::ticks;
 
 /// How long the system has been awake since it booted: monotonic, and
 /// excluding sleep and hibernation (`QueryUnbiasedInterruptTime`). A wall
@@ -41,7 +42,7 @@ pub fn system_time() -> i64 {
     // SAFETY: plain FFI writing one FILETIME through a valid pointer; it
     // cannot fail.
     unsafe { GetSystemTimeAsFileTime(&mut time) };
-    (i64::from(time.dwHighDateTime) << 32) | i64::from(time.dwLowDateTime)
+    ticks(time) as i64
 }
 
 /// CPU cycles the calling thread has run (`QueryThreadCycleTime`). Unlike a
@@ -91,8 +92,6 @@ pub fn processor_time() -> ProcessorTime {
     // SAFETY: plain FFI writing three FILETIMEs through valid pointers.
     let read = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
     assert_ne!(read, 0, "Windows always tells its processor times");
-    let ticks =
-        |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
     // The kernel time includes the idle time.
     let total = ticks(kernel) + ticks(user);
     ProcessorTime {

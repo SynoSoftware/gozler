@@ -50,7 +50,7 @@ pub fn pool_tags() -> Result<Vec<u8>, WinError> {
         // `returned` then says how large the table is now.
         if status == STATUS_INFO_LENGTH_MISMATCH {
             let wanted = (returned as usize).saturating_add(SLACK_BYTES);
-            bytes = wanted.max(bytes * 2);
+            bytes = (wanted.max(bytes * 2)).next_multiple_of(size_of::<u64>());
             if bytes > MOST_BYTES {
                 return Err(status_error(
                     status,

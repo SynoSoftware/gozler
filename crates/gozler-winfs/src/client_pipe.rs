@@ -23,10 +23,9 @@ use windows_sys::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, GetOverlappedResultEx, OVERLAPPED,
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
-use windows_sys::Win32::System::Threading::INFINITE;
 
 use crate::error::{WinError, last_error};
-use crate::util::{event, to_wide_nul};
+use crate::util::{event, milliseconds, to_wide_nul};
 
 /// An open end of a named pipe: a client's, or the one that a [`Listener`]
 /// gives.
@@ -61,11 +60,6 @@ pub fn wait_for_pipe(name: &str, wait: Duration) -> bool {
     let name = to_wide_nul(name);
     // SAFETY: `name` is NUL-terminated and outlives the call.
     unsafe { WaitNamedPipeW(name.as_ptr(), milliseconds(wait)) != 0 }
-}
-
-/// `wait` as a timeout for a Win32 wait, which never reads as `INFINITE`.
-fn milliseconds(wait: Duration) -> u32 {
-    u32::try_from(wait.as_millis()).unwrap_or(INFINITE - 1)
 }
 
 impl ClientPipe {

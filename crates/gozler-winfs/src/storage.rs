@@ -34,7 +34,7 @@ use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
 use crate::error::{WinError, last_error};
 use crate::file_id::FileHandle;
 use crate::ioctl::{ioctl_in_bytes, ioctl_in_place, ioctl_out};
-use crate::util::{nul, text_at};
+use crate::util::{nul, text_at, to_wide_nul};
 
 /// What a volume's storage says about itself. Each field is `None` when the
 /// storage does not answer its query, as a virtual or remote disk may not.
@@ -263,10 +263,7 @@ fn query(property: STORAGE_PROPERTY_ID) -> STORAGE_PROPERTY_QUERY {
 
 /// `\\.\PhysicalDrive{disk}`, NUL-terminated.
 fn disk_path(disk: u32) -> Vec<u16> {
-    format!(r"\\.\PhysicalDrive{disk}")
-        .encode_utf16()
-        .chain(Some(0))
-        .collect()
+    to_wide_nul(&format!(r"\\.\PhysicalDrive{disk}"))
 }
 
 /// The most bytes of a device descriptor that [`disk_descriptor`] reads:

@@ -50,6 +50,9 @@ impl Sid {
     /// The binary form of `S-1-5-18`, the operating system's own account.
     pub const SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
 
+    /// The binary form of `S-1-5-32-544`, the built-in Administrators group.
+    pub(crate) const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+
     /// The SID whose binary form is all of `bytes`, or `None` when `bytes`
     /// is not exactly one valid SID.
     pub fn from_bytes(bytes: &[u8]) -> Option<Sid> {
@@ -76,7 +79,7 @@ impl Sid {
     /// # Safety
     ///
     /// `sid` points to a valid SID that stays alive for the call.
-    unsafe fn copy_from(sid: PSID) -> Sid {
+    pub(crate) unsafe fn copy_from(sid: PSID) -> Sid {
         // SAFETY: the caller guarantees a valid SID, so GetLengthSid gives
         // its length, and that many bytes are readable at `sid`.
         unsafe {

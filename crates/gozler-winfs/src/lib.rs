@@ -125,7 +125,7 @@ pub use pages::{PAGE_BYTES, PAGES_ALIGN, decommit_tail, map_pages, unmap_pages};
 #[cfg(windows)]
 pub use time_zone::local_time_zone;
 #[cfg(windows)]
-pub use working_set::{SelfMemory, pin_working_set, self_memory};
+pub use working_set::{SelfMemory, self_memory};
 
 #[cfg(windows)]
 pub use elevation::{
@@ -165,7 +165,7 @@ pub use storage::{
 
 #[cfg(windows)]
 pub use entry::{
-    Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, hold_entry, open_entry,
+    Access, AttributeTag, Entry, EntryStat, FileIdentity, Reparse, hold_entry, open_entry, verbatim,
 };
 
 #[cfg(windows)]
@@ -201,11 +201,11 @@ pub use pool::pool_tags;
 #[cfg(windows)]
 pub use holders::{
     Also, Asked, MappedFile, OpenHandle, OpenHandles, Wanted, close_handle, fold_path, handles_to,
-    mapped_files, open_handles, program_path, still_open,
+    is_on_a_share, mapped_files, open_handles, program_path, still_open,
 };
 
 #[cfg(windows)]
-pub use processes::{ProcessWrites, own_process_calls, process_writes};
+pub use processes::{Job, ProcessWrites, own_process_calls, process_writes};
 
 #[cfg(windows)]
 pub use programs::{ProgramFacts, end_program, program_facts};

@@ -60,7 +60,7 @@ pub fn self_memory() -> Result<SelfMemory, WinError> {
 /// non-fatal: the index still works, it just becomes trimmable again. Setting
 /// a large hard minimum can be refused (`ERROR_INVALID_PARAMETER`) when it
 /// exceeds what the system can spare.
-pub fn pin_working_set(minimum: u64) -> Result<(), WinError> {
+pub(crate) fn pin_working_set(minimum: u64) -> Result<(), WinError> {
     let floor = usize::try_from(minimum).unwrap_or(usize::MAX);
     // `dwMaximumWorkingSetSize` must still be greater than the minimum for
     // the call to be accepted (equal is rejected with

@@ -29,7 +29,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::error::{WinError, last_error};
-use crate::util::{event, nul};
+use crate::util::{event, milliseconds, nul};
 
 /// A signal that a watching thread waits for beside the changes, so that
 /// another thread can stop it at once; once set, it stays set.
@@ -156,9 +156,8 @@ impl FolderWatch {
             self.arm()?;
         }
         let waits = [self.done.as_raw_handle(), stop.0.as_raw_handle()];
-        let quiet = u32::try_from(quiet.as_millis()).unwrap_or(INFINITE - 1);
         // SAFETY: two live event handles.
-        let waited = unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, quiet) };
+        let waited = unsafe { WaitForMultipleObjects(2, waits.as_ptr(), 0, milliseconds(quiet)) };
         if waited == WAIT_TIMEOUT {
             return Ok(WatchEvent::Quiet);
         }

@@ -160,6 +160,21 @@ unsafe impl Send for Entry {}
 // walk lists a folder on one thread while others open its entries.
 unsafe impl Sync for Entry {}
 
+/// `path` with the prefix that lets Windows take it longer than `MAX_PATH`.
+/// The prefix also turns off Windows' rewriting of the path, so a name that
+/// ends with a dot or a space reaches the file system as it is; a path that
+/// is not a full path then fails to open.
+pub fn verbatim(path: &[u16]) -> Vec<u16> {
+    let units = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+    if path.starts_with(&units(r"\\?\")) {
+        path.to_vec()
+    } else if let Some(share) = path.strip_prefix(&units(r"\\")[..]) {
+        [&units(r"\\?\UNC\")[..], share].concat()
+    } else {
+        [&units(r"\\?\")[..], path].concat()
+    }
+}
+
 /// Opens the entry at `path`, a full path with the `\\?\` or `\\?\UNC\`
 /// prefix and without a NUL.
 pub fn open_entry(path: &[u16], access: Access, reparse: Reparse) -> Result<Entry, WinError> {
@@ -167,7 +182,9 @@ pub fn open_entry(path: &[u16], access: Access, reparse: Reparse) -> Result<Entr
 }
 
 /// Opens the entry at `path` itself, as [`open_entry`] does, so that nobody can
-/// rename, replace or delete it until the handle closes. Fails with
+/// rename, replace or delete it until the handle closes. It holds only with an
+/// `access` that reads, writes or deletes: Windows does not check the sharing
+/// of a handle opened with [`Access::Inspect`]. Fails with
 /// `ERROR_SHARING_VIOLATION` when another handle already may.
 pub fn hold_entry(path: &[u16], access: Access) -> Result<Entry, WinError> {
     open(

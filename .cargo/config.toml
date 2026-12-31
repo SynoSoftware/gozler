@@ -3,9 +3,10 @@
 # surfaces as an opaque SCM start failure rather than a useful error.
 #
 # CAVEAT: cargo takes rustflags from the FIRST matching source only, and the
-# RUSTFLAGS env var outranks these target entries. Any job that exports RUSTFLAGS
-# (CI's MSRV job does, for `-D warnings`) silently builds WITHOUT crt-static.
-# That is harmless today because CI ships no binaries; a future release job must
-# either leave RUSTFLAGS unset or carry `-C target-feature=+crt-static` itself.
+# RUSTFLAGS env var outranks these target entries, so a job that exports it
+# silently builds WITHOUT crt-static. Only CI's minimum-version job exports it,
+# and that job ships nothing. `build.ps1` clears it, so the released programs
+# have the static runtime. A job that builds a program without `build.ps1` must
+# leave it unset.
 [target.'cfg(all(target_family = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]
