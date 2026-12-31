@@ -10,12 +10,8 @@ use crate::wtf8::{CodePoints, encode_code_point};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::ops::Range;
 
-pub(super) struct Target {
-    pub(super) raw: String,
-}
-
 pub(super) struct LinkPaths {
-    pub(super) targets: Vec<Target>,
+    pub(super) targets: Vec<String>,
     seeds: Vec<(usize, Vec<u8>)>,
     edges: Vec<Vec<(usize, Vec<u8>)>>,
 }
@@ -36,9 +32,7 @@ impl LinkPaths {
             let path = fold_accents(link.target.as_bytes());
             let next = targets.len();
             let number = *numbers.entry(path.clone()).or_insert_with(|| {
-                targets.push(Target {
-                    raw: link.target.clone(),
-                });
+                targets.push(link.target.clone());
                 next
             });
             seeds.push((number, form(&link.link)));
@@ -47,7 +41,7 @@ impl LinkPaths {
         // Descent between nested targets carries the ancestor's states too,
         // allowing the scan to consult only its nearest target.
         for (number, target) in targets.iter().enumerate() {
-            let path = form(&target.raw);
+            let path = form(target);
             if let Some((above, at)) = nearest(&numbers, &path, false) {
                 edges[above].push((number, path[at..].to_vec()));
             }
@@ -342,7 +336,7 @@ mod tests {
             .targets
             .iter()
             .enumerate()
-            .map(|(number, target)| (fold_accents(target.raw.as_bytes()), number))
+            .map(|(number, target)| (fold_accents(target.as_bytes()), number))
             .collect();
         matcher.matches(&path, &mut buf)
             || nearest(&numbers, &path, true)

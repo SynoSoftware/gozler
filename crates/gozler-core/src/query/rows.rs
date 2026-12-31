@@ -1081,9 +1081,16 @@ pub struct HeldVolume<I> {
     /// [`VolumePhase::is_complete`](crate::types::VolumePhase::is_complete)
     /// says.
     pub complete: bool,
-    /// The size and date pass failed or stopped, so some sizes and dates are
-    /// unknown.
+    /// The last build could not read all of the volume, so some names, sizes
+    /// and dates are missing.
     pub metadata_pending: bool,
+}
+
+impl<I: Deref<Target = VolumeIndex>> HeldVolume<I> {
+    /// Whether what the index does not hold is not on the volume either.
+    pub(super) fn holds_every_entry(&self) -> bool {
+        self.complete && !self.metadata_pending && self.index.include_rules().is_none()
+    }
 }
 
 /// A volume that [`ResultRows::search`] and [`search_totals`] read.
@@ -1316,11 +1323,8 @@ impl<V: IndexedVolume> ResultRows<V> {
         let per_volume_limit = spec.limit.map(|limit| spec.offset.saturating_add(limit));
         let linked = query.linked(scopes);
         let (targets, not_indexed) = targets(volumes, linked.as_deref())?;
-        let (found, mut coverage, not_in_index) = run_held(
-            targets,
-            query.scope_case(),
-            viewer,
-            |index, mount_prefix, scope, seen_by| {
+        let (found, mut coverage, not_in_index) =
+            run_held(targets, viewer, |index, mount_prefix, scope, seen_by| {
                 find_matches(
                     index,
                     mount_prefix,
@@ -1332,8 +1336,7 @@ impl<V: IndexedVolume> ResultRows<V> {
                     seen_by,
                     stop,
                 )
-            },
-        );
+            });
         let mut sums = spec.sums.then(MatchSums::default);
         let mut volumes = Vec::with_capacity(found.len());
         let mut answers = Vec::with_capacity(found.len());
@@ -1462,8 +1465,8 @@ impl<V: IndexedVolume> ResultRows<V> {
         self.coverage.volumes_incomplete || self.reply.index_changed()
     }
 
-    /// Whether the size and date pass failed or stopped on a volume searched,
-    /// so some sizes and dates are unknown.
+    /// Whether the last build could not read all of a volume searched, so
+    /// some names, sizes and dates are missing.
     pub fn metadata_pending(&self) -> bool {
         self.coverage.metadata_pending
     }
@@ -1500,19 +1503,15 @@ pub fn search_totals<V: IndexedVolume>(
     let linked = query.linked(scopes);
     if let Some(scope) = linked.as_deref()
         && query.matches_every_entry()
-        && let Some(stored) = stored_totals(&volumes, scope, query.scope_case())?
+        && let Some(stored) = stored_totals(&volumes, scope)?
     {
         return Ok(stored);
     }
     let (targets, not_indexed) = targets(volumes, linked.as_deref())?;
-    let (per_volume, mut coverage, not_in_index) = run_held(
-        targets,
-        query.scope_case(),
-        viewer,
-        |index, mount_prefix, scope, seen_by| {
+    let (per_volume, mut coverage, not_in_index) =
+        run_held(targets, viewer, |index, mount_prefix, scope, seen_by| {
             run_totals(index, mount_prefix, query, scope, seen_by, stop)
-        },
-    );
+        });
     let mut totals = Totals::default();
     for (_, _, volume) in per_volume {
         let volume = volume?;
@@ -1542,7 +1541,6 @@ pub fn search_totals<V: IndexedVolume>(
 fn stored_totals<V: IndexedVolume>(
     volumes: &[V],
     scope: &LinkedScope,
-    match_case: bool,
 ) -> Result<Option<SearchTotals>, TotalsError> {
     let mounts: Vec<VolumeMounts> = volumes.iter().map(IndexedVolume::mounts).collect();
     let (real_reads, not_indexed) = route(&mounts, scope)?;
@@ -1570,12 +1568,12 @@ fn stored_totals<V: IndexedVolume>(
         coverage.metadata_pending |= held.metadata_pending;
         let index: &VolumeIndex = &held.index;
         if let Some(real) = real {
-            real.resolve(index, match_case, &mut not_in_index);
+            real.resolve(index, &mut not_in_index);
         }
         // A volume's root is never a row, so a link to it adds no folder.
         let mut entries: Vec<(EntryIdx, bool)> = Vec::new();
         for (reached, rest) in below {
-            if let Some(entry) = resolve_scope(index, rest.as_bytes(), match_case) {
+            if let Some(entry) = resolve_scope(index, rest.as_bytes()) {
                 entries.push((entry, reached.linked && entry != index.root()));
             }
         }
@@ -1613,7 +1611,7 @@ struct Coverage {
     /// A volume searched is indexing, rescanning or offline, or its index
     /// changed during the search.
     volumes_incomplete: bool,
-    /// The size and date pass failed or stopped on a volume searched.
+    /// The last build could not read all of a volume searched.
     metadata_pending: bool,
     /// The writes of a volume searched cover only part of the last hour.
     writes_partial: bool,
@@ -1647,18 +1645,16 @@ struct Read<'s> {
 }
 
 impl<'s> Read<'s> {
-    /// The entries of its folders that `index`, the volume's, holds, found
-    /// as a search with `match_case` finds them; the real path of each other
-    /// folder goes to `not_in_index`.
+    /// The entries of its folders that `index`, the volume's, holds; the
+    /// real path of each other folder goes to `not_in_index`.
     fn resolve(
         &self,
         index: &VolumeIndex,
-        match_case: bool,
         not_in_index: &mut Vec<&'s str>,
     ) -> SmallVec<[EntryIdx; 1]> {
         let mut roots = SmallVec::new();
         for &(real, rest) in &self.folders {
-            match resolve_scope(index, rest.as_bytes(), match_case) {
+            match resolve_scope(index, rest.as_bytes()) {
                 Some(entry) => roots.push(entry),
                 None => not_in_index.push(real),
             }
@@ -1768,7 +1764,6 @@ fn targets<'s, V: IndexedVolume>(
 #[allow(clippy::type_complexity)]
 fn run_held<'s, V: IndexedVolume, T>(
     targets: Vec<(V, Read<'s>)>,
-    match_case: bool,
     viewer: Viewer<'_>,
     mut run: impl FnMut(&VolumeIndex, &str, &[EntryIdx], &SeenBy) -> T,
 ) -> (Vec<(V, SeenBy, T)>, Coverage, Vec<&'s str>) {
@@ -1781,7 +1776,7 @@ fn run_held<'s, V: IndexedVolume, T>(
         coverage.metadata_pending |= held.metadata_pending;
         let index: &VolumeIndex = &held.index;
         coverage.writes_partial |= index.writes().is_part_of_hour();
-        let mut roots = read.resolve(index, match_case, &mut not_in_index);
+        let mut roots = read.resolve(index, &mut not_in_index);
         if !read.whole && roots.is_empty() {
             continue;
         }
@@ -2839,7 +2834,7 @@ mod tests {
                 (files, folders, size),
                 "{scope}"
             );
-            let folder = resolve_scope(&index, &scope.as_bytes()[3..], false);
+            let folder = resolve_scope(&index, &scope.as_bytes()[3..]);
             let scanned = run_totals(
                 &index,
                 r"C:\",

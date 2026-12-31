@@ -439,7 +439,9 @@ impl Test {
     /// Whether the test matches case, and the test itself: a term's own
     /// `case:` or `nocase:` decides, or else `query_case`, the query's. The
     /// parser writes at most one [`Test::Cased`] around a test, but a request
-    /// can nest them; the outermost wins, as it does in a query's text.
+    /// can nest them; the outermost wins, as it does in a query's text. A
+    /// test that names a folder never matches case, because Windows finds
+    /// the folder however its name is typed.
     pub(crate) fn cased(&self, query_case: bool) -> (bool, &Test) {
         let mut own = None;
         let mut inner = self;
@@ -447,7 +449,8 @@ impl Test {
             own = own.or(Some(*match_case));
             inner = test.as_ref();
         }
-        (own.unwrap_or(query_case), inner)
+        let names_folder = matches!(inner, Test::Parent(_) | Test::Folders(_));
+        (!names_folder && own.unwrap_or(query_case), inner)
     }
 
     /// The test without a term's own `case:` or `nocase:` around it.
@@ -473,7 +476,6 @@ impl Test {
                 | Test::NameRegex(_)
                 | Test::PathRegex(_)
                 | Test::Ordered { .. }
-                | Test::Parent(_)
                 | Test::Child(_)
                 | Test::Related { .. }
                 | Test::AncestorName(_)
@@ -484,25 +486,6 @@ impl Test {
 }
 
 impl ParsedQuery {
-    /// Whether a term tests the size or a date, so an answer from a volume
-    /// whose sizes and dates could not be read may leave files out.
-    pub fn tests_size_or_date(&self) -> bool {
-        self.clauses.iter().flat_map(|c| &c.terms).any(|t| {
-            matches!(
-                t.test,
-                Test::Size(_)
-                    | Test::DateModified(_)
-                    | Test::DateCreated(_)
-                    | Test::DateChanged(_)
-                    | Test::Unknown(_)
-                    | Test::DescendantCount { .. }
-                    | Test::ChildSize { .. }
-                    | Test::ChildDateModified { .. }
-                    | Test::TotalChildSize(_)
-            )
-        })
-    }
-
     /// Whether a term tests the writes or the Written, which a volume whose
     /// writes cover only part of the last hour can leave matches out of.
     pub fn tests_writes(&self) -> bool {
@@ -641,6 +624,10 @@ pub enum Malformed {
     /// A `!` with no term after it.
     #[error("query: ! needs a term after it")]
     NotWithoutTerm,
+    /// A group in `<` and `>` as the value of a function that takes none;
+    /// carries the function as typed, such as `ext:`.
+    #[error("query: {0} takes no group; write it before each term, as in <{0}a|{0}b>")]
+    GroupAsValue(String),
     /// A `|` without a term on each side.
     #[error("query: | needs a term on each side")]
     OrWithoutTerms,
@@ -709,8 +696,8 @@ enum Function {
     Regex,
     Attributes,
     Kind(Kind),
-    /// Handled by [`case_directive`] before the other functions; a `case:`
-    /// value it does not accept is searched as text.
+    /// Handled by [`case_directive`] before the other functions; with a value
+    /// it does not accept, `case:` is a modifier ([`modifiers`]).
     Case,
     /// A type macro: the files with one of these extensions, separated by
     /// `;`.
@@ -779,11 +766,11 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
         function: Function::Type(
             "7z;ace;arj;bz2;cab;gz;gzip;jar;r00;r01;r02;r03;r04;r05;r06;r07;r08;\
              r09;r10;r11;r12;r13;r14;r15;r16;r17;r18;r19;r20;r21;r22;r23;r24;r25;\
-             r26;r27;r28;r29;rar;tar;tgz;z;zip",
+             r26;r27;r28;r29;rar;tar;tgz;z;zip;xz;zst;iso",
         ),
         example: "",
-        help: "Archives, by Everything 1.5's list of extensions such as zip, 7z and rar; \
-               takes a value as `audio:` does",
+        help: "Archives, by Everything 1.5's list of extensions such as zip, 7z and rar, \
+               and also xz, zst and iso; takes a value as `audio:` does",
     },
     SearchFunction {
         names: &["doc"],
@@ -800,9 +787,9 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
     },
     SearchFunction {
         names: &["exe"],
-        function: Function::Type("bat;cmd;exe;msi;msp;msu;ps1;scr;vbs"),
+        function: Function::Type("bat;cmd;com;exe;msi;msp;msu;ps1;scr;vbs"),
         example: "",
-        help: "Programs and installers: bat, cmd, exe, msi, msp, msu, ps1, scr and vbs; \
+        help: "Programs and installers: bat, cmd, com, exe, msi, msp, msu, ps1, scr and vbs; \
                takes a value as `audio:` does",
     },
     SearchFunction {
@@ -846,7 +833,8 @@ pub(crate) const SEARCH_FUNCTIONS: &[SearchFunction] = &[
                `Nminutes`, `Nhours` or `Nh`, `Ndays` or `Nd`, `lastNdays`, `Nweeks` or `Nw`, \
                `Nmonths` or `Nyears`, or a calendar period such as `thisday`, `thisweek`, \
                `lastmonth`, `prev2weeks` or `next3days`. Also accepts `<`, `<=`, `>`, `>=`, \
-               ranges such as `2026-01-01..2026-03-31` and lists such as `2020;2024`; \
+               ranges such as `2026-01-01..2026-03-31` or `30days..7days`, which is 30 to 7 \
+               days ago, and lists such as `2020;2024`; \
                `<7days` is newer than 7 days, `<2026` before 2026. `dm:!today` finds the known \
                dates that are not today, and `unknown` files and folders whose date is \
                unknown. `lastweek` is the previous calendar week; see `gozler --diff`",
@@ -1360,8 +1348,7 @@ pub fn parse_query(input: &str) -> Result<ParsedQuery, QueryError> {
 
 /// Parses a query string into a [`ParsedQuery`], read as `options` say. A
 /// `case:` directive in the query overrides [`ParseOptions::match_case`], so
-/// [`ParsedQuery::match_case`] is the one value that both matching and the
-/// `-path` scope lookup follow.
+/// [`ParsedQuery::match_case`] is the one value that matching follows.
 ///
 /// Each group of terms joined by `|` is a clause, so the groups are AND-ed.
 /// A later `ext:`, `size:`, `file:` or `folder:` that stands alone, without
@@ -1554,8 +1541,7 @@ fn any_of(alternatives: Vec<Vec<Clause>>) -> Result<Vec<Clause>, QueryError> {
 
 /// What one term of the query stands for.
 enum Operand {
-    /// A test that is a clause of its own: a name, path, date or attribute
-    /// test.
+    /// A test that is a clause of its own: a name, path or attribute test.
     Text(Test),
     /// `file:` or `folder:`, and the text after it.
     Kind(Kind, Option<Term>),
@@ -1633,6 +1619,16 @@ fn own_not(value: &str) -> (bool, &str) {
     match value.strip_prefix('!') {
         Some(rest) => (true, rest),
         None => (false, value),
+    }
+}
+
+/// [`own_not`] for a value that is text. A `!` with nothing after it is
+/// refused: with no text to negate, the term would test only the kind or the
+/// type.
+fn negated_text(value: &str) -> Result<(bool, &str), QueryError> {
+    match own_not(value) {
+        (true, "") => Err(QueryError::Malformed(Malformed::NotWithoutTerm)),
+        parts => Ok(parts),
     }
 }
 
@@ -1830,12 +1826,12 @@ fn bare_operand(word: &Word, options: &ParseOptions, mods: Mods) -> Result<Opera
                 });
             }
             Some(Function::Kind(kind)) => {
-                let (negated, value) = own_not(value);
+                let (negated, value) = negated_text(value)?;
                 let test = text_test(value, false, &value_options, value_match)?;
                 return Ok(Operand::Kind(kind, test.map(|test| Term { negated, test })));
             }
             Some(Function::Type(extensions)) => {
-                let (negated, value) = own_not(value);
+                let (negated, value) = negated_text(value)?;
                 let extensions =
                     Test::Extension(extensions.split(';').map(str::to_owned).collect());
                 let text = text_test(value, false, &value_options, value_match)?;
@@ -1905,10 +1901,15 @@ fn bare_operand(word: &Word, options: &ParseOptions, mods: Mods) -> Result<Opera
                             return Ok(Test::PathWildcard(format!(r"{pattern}\*")));
                         }
                         let folder = parent_folder(folder, options.working_dir)?;
-                        Ok(Test::PathStart(format!(
-                            "{}\\",
-                            folder.trim_end_matches('\\')
-                        )))
+                        // The start names a folder, which never matches case
+                        // ([`Test::cased`]).
+                        Ok(Test::Cased {
+                            match_case: false,
+                            test: Box::new(Test::PathStart(format!(
+                                "{}\\",
+                                folder.trim_end_matches('\\')
+                            ))),
+                        })
                     })
                     .collect::<Result<Vec<_>, QueryError>>()?;
                 if folders.is_empty() {
@@ -2588,7 +2589,51 @@ enum Lexeme {
     Close(usize),
 }
 
+/// What the word before a `<` makes of the group that starts there.
+enum GroupValue {
+    /// Nothing: the word is a term of its own.
+    Apart,
+    /// Its value: `file:<a|b>` is the files that match the group. `negated`
+    /// is the value's own `!`.
+    Taken { negated: bool },
+    /// Its value, which the function cannot take.
+    Refused,
+}
+
 impl Word {
+    fn group_value(&self) -> GroupValue {
+        let (mods, start) = modifiers(self);
+        if self.quote_at.is_some() || case_directive(&self.text).is_some() {
+            return GroupValue::Apart;
+        }
+        if start > 0 && self.text.len() == start {
+            // A `?mod:` holds for every term after it, a group's included.
+            return if self.text.starts_with('?') {
+                GroupValue::Apart
+            } else {
+                GroupValue::Refused
+            };
+        }
+        let Some((name, value @ ("" | "!"))) = function_parts(self) else {
+            return GroupValue::Apart;
+        };
+        match function_named(name) {
+            // A modifier in front would not reach the group, but a `?mod:`
+            // does.
+            Some(Function::Kind(_) | Function::Type(_))
+                if mods.is_empty() || self.text.starts_with('?') =>
+            {
+                GroupValue::Taken {
+                    negated: value == "!",
+                }
+            }
+            // `empty:` takes no value, and an unknown function has an error
+            // of its own.
+            Some(Function::Empty) | None => GroupValue::Apart,
+            Some(_) => GroupValue::Refused,
+        }
+    }
+
     /// Whether the word so far is a `regex:` term, whose `|` and `!` belong
     /// to the expression, as in es, where `|` is the regex alternation.
     fn is_regex(&self) -> bool {
@@ -2607,6 +2652,20 @@ impl Word {
         function_parts(self).is_some_and(|(name, value)| {
             matches!(value, "" | "!") && function_named(name).is_some_and(Function::compares)
         })
+    }
+
+    /// Whether a `<` or `>` here, with `rest` after it, starts a comparison:
+    /// the value's first, or the next one of a `;` list, as in
+    /// `size:<1kb;>1gb`. In `<size:1kb;>` nothing follows it, so it closes the
+    /// group.
+    fn takes_comparison(&self, rest: &str) -> bool {
+        let is_followed =
+            rest.starts_with(|c: char| !c.is_whitespace() && !matches!(c, '<' | '>' | '|'));
+        self.starts_comparison()
+            || is_followed
+                && function_parts(self).is_some_and(|(name, value)| {
+                    value.ends_with(';') && function_named(name).is_some_and(Function::compares)
+                })
     }
 }
 
@@ -2641,6 +2700,9 @@ fn lex(input: &str) -> Result<Vec<Lexeme>, QueryError> {
     let mut in_quotes = false;
     // The byte at which a value group's closing `>` lies.
     let mut group_end = None;
+    // For each open group, whether it is a function's value, which is one
+    // group together with the function, so `!` and `|` apply to both.
+    let mut taken = Vec::new();
     for (column, (at, ch)) in (1..).zip(input.char_indices()) {
         if in_quotes {
             if ch == '"' {
@@ -2709,13 +2771,36 @@ fn lex(input: &str) -> Result<Vec<Lexeme>, QueryError> {
             '!' => {
                 return Err(QueryError::Malformed(Malformed::MisplacedNot));
             }
-            '<' | '>' if !word.as_ref().is_some_and(Word::starts_comparison) => {
+            '<' if !(word.as_ref()).is_some_and(|word| word.takes_comparison(&input[at + 1..])) => {
+                let value = word.as_ref().map_or(GroupValue::Apart, Word::group_value);
+                let mut word = word.take();
+                if let (GroupValue::Taken { negated: true } | GroupValue::Refused, Some(word)) =
+                    (&value, &mut word)
+                    && word.text.ends_with('!')
+                {
+                    word.text.pop();
+                }
+                match value {
+                    GroupValue::Apart => lexemes.extend(word.map(Lexeme::Word)),
+                    GroupValue::Taken { negated } => {
+                        lexemes.push(Lexeme::Open(column));
+                        lexemes.extend(word.map(Lexeme::Word));
+                        lexemes.extend(negated.then_some(Lexeme::Not));
+                    }
+                    GroupValue::Refused => {
+                        let function = word.unwrap_or_default().text;
+                        return Err(QueryError::Malformed(Malformed::GroupAsValue(function)));
+                    }
+                }
+                lexemes.push(Lexeme::Open(column));
+                taken.push(matches!(value, GroupValue::Taken { .. }));
+            }
+            '>' if !(word.as_ref()).is_some_and(|word| word.takes_comparison(&input[at + 1..])) => {
                 lexemes.extend(word.take().map(Lexeme::Word));
-                lexemes.push(if ch == '<' {
-                    Lexeme::Open(column)
-                } else {
-                    Lexeme::Close(column)
-                });
+                lexemes.push(Lexeme::Close(column));
+                if taken.pop() == Some(true) {
+                    lexemes.push(Lexeme::Close(column));
+                }
             }
             c if c.is_whitespace() => lexemes.extend(word.take().map(Lexeme::Word)),
             c => {
@@ -3131,6 +3216,7 @@ mod tests {
     fn an_operator_without_its_term_is_refused() {
         for query in [
             "a|", "|a", "a||b", "!", "a !", "!|a", "a!b", "!case:", "a|path:", "ext:!pdf",
+            "file:!", "file:! a", "audio:!",
         ] {
             assert!(
                 matches!(
@@ -3145,6 +3231,47 @@ mod tests {
                 "{query}"
             );
         }
+    }
+
+    /// A group after a function was a term of its own, so `ext:<pdf|doc>`
+    /// found the files without an extension, and `file:!<a|b>` those with a
+    /// or b (reported defect).
+    #[test]
+    fn a_group_after_a_function_is_its_value_or_is_refused() {
+        for (query, same) in [
+            ("file:<a|b>", "<file: a|b>"),
+            ("file:!<a|b>", "<file: !a !b>"),
+            ("x|file:<a|b>", "x|<file: a|b>"),
+            ("file:<a|b>|x", "<file: a|b>|x"),
+            ("!file:<a|b>", "!<file: a|b>"),
+            ("<audio:<a|b> c>", "audio: a|b c"),
+            ("?prefix:<a|b>", "<prefix:a|prefix:b>"),
+            ("?prefix:file:<a|b>", "?prefix: <file: a|b>"),
+            ("ext: <a|b>", "ext: a|b"),
+            ("<a ext:>", "a ext:"),
+        ] {
+            assert_eq!(parse_query(query), parse_query(same), "{query}");
+            assert!(parse_query(query).is_ok(), "{query}");
+        }
+        for (query, function) in [
+            ("ext:<pdf|doc>", "ext:"),
+            ("child:<a|b>", "child:"),
+            ("stem:!<a|b>", "stem:"),
+            ("prefix:<a|b>", "prefix:"),
+            ("case:file:<a|b>", "case:file:"),
+        ] {
+            assert_eq!(
+                parse_query(query),
+                Err(QueryError::Malformed(Malformed::GroupAsValue(
+                    function.to_owned()
+                ))),
+                "{query}"
+            );
+        }
+        assert_eq!(
+            parse_query("a file:<b"),
+            Err(QueryError::Malformed(Malformed::Grouping { column: 8 }))
+        );
     }
 
     #[test]
@@ -3164,6 +3291,7 @@ mod tests {
         assert_eq!(parse_query("!<a b>"), parse_query("!a|!b"));
         assert_eq!(parse_query("!<a|b>"), parse_query("!a !b"));
         assert_eq!(parse_query("<size:<1kb>"), parse_query("size:<1kb"));
+        assert_eq!(parse_query("<size:1kb;>"), parse_query("size:1kb;"));
         assert_eq!(parse_query(r#"<regex:"^a$">"#), parse_query("regex:^a$"));
         assert_eq!(parse_query("<regex:^a$ >"), parse_query("regex:^a$"));
         assert_eq!(
@@ -3520,8 +3648,9 @@ mod tests {
     }
 
     /// A value's own `!` negates what `file:`, `folder:`, `size:` and `dm:`
-    /// test, as in Everything 1.5; in any other value it is text, and a `!`
-    /// inside a term is still refused.
+    /// test, as in Everything 1.5; in the value of `stem:` and of the
+    /// functions of related entries it is text, and after any other function
+    /// or inside a term it is refused.
     #[test]
     fn a_value_s_own_not_negates_its_test() {
         assert_eq!(
@@ -3557,19 +3686,24 @@ mod tests {
 
     /// The functions that map onto tests gozler already has: `endwith:` is a
     /// wildcard, `ancestor:` a start of the full path for each folder, one
-    /// of which must pass, and `diacritics:` adds a plain name term that the
-    /// name scan can find. A count function alone means any count but 0,
-    /// and its `<` is a comparison, not a group.
+    /// of which must pass whatever its case, and `diacritics:` adds a plain
+    /// name term that the name scan can find. A count function alone means
+    /// any count but 0, and its `<` is a comparison, not a group.
     #[test]
     fn new_functions_map_onto_their_tests() {
         assert_eq!(tests("endwith:.txt"), [Test::NameWildcard("*.txt".into())]);
-        assert_eq!(
-            clauses(r"ancestor:C:\w;C:\x\"),
-            [vec![
-                term(false, Test::PathStart(r"C:\w\".into())),
-                term(false, Test::PathStart(r"C:\x\".into()))
-            ]]
-        );
+        let below = |folder: &str| {
+            term(
+                false,
+                Test::Cased {
+                    match_case: false,
+                    test: Box::new(Test::PathStart(folder.into())),
+                },
+            )
+        };
+        let either = [vec![below(r"C:\w\"), below(r"C:\x\")]];
+        assert_eq!(clauses(r"ancestor:C:\w;C:\x\"), either);
+        assert_eq!(clauses(r"case:ancestor:C:\w;C:\x\"), either);
         assert_eq!(tests("stem:"), [Test::Stem("?*".into())]);
         assert_eq!(
             tests("diacritics:café"),
@@ -3639,6 +3773,7 @@ mod tests {
             clauses("size:!1kb;2kb"),
             [vec![term(true, kb(1024))], vec![term(true, kb(2048))]]
         );
+        assert_eq!(clauses("size:<1kb;>1gb"), clauses("size:<<1kb|>1gb>"));
         assert_eq!(
             clauses("<size:<1kb|ext:pdf>"),
             [vec![

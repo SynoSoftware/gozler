@@ -15,13 +15,11 @@ pub enum ExitCode {
     Internal = 1,
     /// A volume in scope is not ready (indexing, rescanning, offline or
     /// failed), the search on a volume stopped at its time limit, one of
-    /// several `-path` folders was left out, or the
-    /// query tests or totals sizes or dates, or the limit cut a list sorted
-    /// by one, on a volume whose size and date pass failed or stopped, or it
-    /// tests writes where they cover only part of the last hour, so the
-    /// answer may be incomplete;
-    /// the results that exist are printed. For `--status`, any volume that is
-    /// not ready or whose size and date pass failed or stopped.
+    /// several `-path` folders was left out, the last build of the index
+    /// could not read all of a volume in scope, or the query tests writes
+    /// where they cover only part of the last hour, so the answer may be
+    /// incomplete; the results that exist are printed. For `--status`, any
+    /// volume that is not ready or that the last build could not read all of.
     Incomplete = 2,
     /// The pipe server is not the trusted daemon.
     Untrusted = 3,

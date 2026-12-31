@@ -6,12 +6,10 @@
 //! wildcard matches a whole name without regard to case, as a search's
 //! name wildcard does, but tells accents apart, which a search ignores.
 
+use super::engine::REGEX_SIZE_LIMIT;
 use super::wildcard::{CodePointBuf, Wildcard};
 use crate::fold::{fold, fold_into};
 use regex::bytes::{Regex, RegexBuilder};
-
-/// The largest compiled regular expression of a mask, as a query's.
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 /// The names that one of its masks matches and none of the masks it leaves
 /// out. `*.*` matches every name, also one without a dot, as it does in
@@ -51,6 +49,13 @@ pub struct MaskScratch {
     code_points: CodePointBuf,
 }
 
+impl MaskScratch {
+    fn fold(&mut self, name: &[u8]) {
+        self.folded.clear();
+        fold_into(name, &mut self.folded);
+    }
+}
+
 impl NameMask {
     /// The mask that `text` writes. A text with only masks to leave out,
     /// such as `|*.bak`, matches every other name.
@@ -80,7 +85,7 @@ impl NameMask {
 
     /// Whether the mask matches `name`, in WTF-8.
     pub fn matches(&self, name: &[u8], scratch: &mut MaskScratch) -> bool {
-        self.fold(name, scratch);
+        scratch.fold(name);
         any(&self.includes, name, scratch) && !any(&self.excludes, name, scratch)
     }
 
@@ -90,18 +95,13 @@ impl NameMask {
         if self.related.is_empty() {
             return false;
         }
-        self.fold(name, scratch);
+        scratch.fold(name);
         any(&self.related, name, scratch) && !any(&self.excludes, name, scratch)
     }
 
     /// Whether the mask names, after `>`, names that go with a matched name.
     pub fn has_related(&self) -> bool {
         !self.related.is_empty()
-    }
-
-    fn fold(&self, name: &[u8], scratch: &mut MaskScratch) {
-        scratch.folded.clear();
-        fold_into(name, &mut scratch.folded);
     }
 }
 

@@ -69,12 +69,9 @@ impl<'a, V: IndexedVolume> TreePages<'a, V> {
         let volume = self.side.volume;
         let held = volume.read();
         let index: &VolumeIndex = &held.index;
-        let holds_every_entry = held.complete
-            && !held.metadata_pending
-            && index.include_rules().is_none()
-            && index.instance() == self.proven;
+        let holds_every_entry = held.holds_every_entry() && index.instance() == self.proven;
         let top =
-            (index.head_of(self.top)).filter(|&top| holds_every_entry && has_full_path(index, top));
+            (index.head_of(self.top)).filter(|&top| holds_every_entry && index.has_full_path(top));
         if let Some(top) = top {
             let seen_by = self.side.seen_by(index);
             let mut listed = 0;
@@ -109,10 +106,6 @@ impl<'a, V: IndexedVolume> TreePages<'a, V> {
         self.is_over = self.folders.is_empty() || limit.is_over();
         Some(page.finish(!self.is_over))
     }
-}
-
-fn has_full_path(index: &VolumeIndex, idx: EntryIdx) -> bool {
-    idx == index.root() || index.depth(idx).is_some()
 }
 
 /// Whether the viewer may list `folder`, and a listing of it on the disk shows

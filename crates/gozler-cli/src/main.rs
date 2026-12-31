@@ -121,7 +121,6 @@ mod win {
     use gozler_core::proto::{DaemonStatus, PIPE_NAME, ProtoError, typed_parts};
     use gozler_core::query::QueryStart;
     use gozler_core::scope::Coverage;
-    use gozler_core::types::VolumePhase;
     use gozler_core::winpath::is_drive_relative;
     use std::io::Write;
     use std::time::{Duration, Instant};
@@ -171,12 +170,7 @@ mod win {
             building: status
                 .volumes
                 .iter()
-                .filter(|v| {
-                    matches!(
-                        v.phase,
-                        VolumePhase::Bootstrapping | VolumePhase::Rescanning
-                    )
-                })
+                .filter(|v| v.phase.is_indexing())
                 .count(),
             entries: status.volumes.iter().map(|v| v.entries).sum(),
             size: totals.size,
@@ -280,7 +274,7 @@ mod win {
             wait_for_scope(&mut connection, &scopes, timeout)?;
         }
 
-        let mut answer = Answer::new(&plan, &request.query);
+        let mut answer = Answer::new(&request.query);
         answer.folders_missing = folders_missing.to_vec();
         // The request goes to the daemon; a skipped part is named as typed.
         let query = request.query.clone();
@@ -424,7 +418,7 @@ mod win {
             }
             let complete = reached.iter().all(|&scope| {
                 let effective = links.search_scope(scope);
-                Coverage::of(&status.volumes, effective.as_deref(), false)
+                Coverage::of(&status.volumes, effective.as_deref())
                     .incomplete()
                     .is_none()
             });
@@ -463,15 +457,16 @@ mod win {
     /// The ways a volume of `status` is not complete, each as the warning
     /// `--status` writes for it.
     fn status_warnings(status: &DaemonStatus) -> Vec<&'static str> {
-        // Every volume, and unknown sizes and dates whatever a search reads,
-        // because the report is about the index, not one search.
-        let every_volume = Coverage::of(&status.volumes, None, true);
+        let every_volume = Coverage::of(&status.volumes, None);
         let mut warnings = Vec::new();
         if every_volume.incomplete().is_some() {
             warnings.push("some volumes are not ready; the report above shows which");
         }
-        if every_volume.sizes_or_dates_unknown().is_some() {
-            warnings.push("some volumes have unknown sizes and dates");
+        if every_volume.partly_read().is_some() {
+            warnings.push(
+                "some volumes could not be read completely, so some of their names, sizes and \
+                 dates are missing; the report above shows which",
+            );
         }
         warnings
     }
@@ -505,8 +500,8 @@ mod win {
         }
 
         /// `--status` warns, and so exits 2, when a volume is not complete (a
-        /// snapshot is) or its size and date pass did not finish, so a script
-        /// can tell that results or sizes and dates are missing.
+        /// snapshot is) or its last build could not read all of it, so a
+        /// script can tell that names, sizes and dates are missing.
         #[test]
         fn status_warns_for_each_way_a_volume_is_incomplete() {
             let warnings = |volumes| {

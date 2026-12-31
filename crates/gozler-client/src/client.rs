@@ -4,6 +4,7 @@
 use std::os::windows::io::AsHandle;
 use std::time::{Duration, Instant};
 
+use gozler_core::escompat::SERVICE_PROGRAM;
 use gozler_core::include::IndexSettings;
 use gozler_core::proto::{
     CompareEntry, CompareRequest, Compared, DaemonStatus, Disk, FrameDecoder, Holders,
@@ -62,7 +63,9 @@ fn missing_pipe() -> ClientError {
         Ok(ServiceState::Disabled) => NotRunning::Disabled,
         Ok(ServiceState::NotInstalled) => match std::env::current_exe() {
             Ok(exe) => NotRunning::NotInstalled {
-                gozlerd_beside: exe.with_file_name("gozlerd.exe").is_file(),
+                gozlerd_beside: exe
+                    .with_file_name(format!("{SERVICE_PROGRAM}.exe"))
+                    .is_file(),
                 folder: exe
                     .parent()
                     .expect("the path of an executable names its folder")

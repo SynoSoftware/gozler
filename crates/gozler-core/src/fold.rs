@@ -1,5 +1,5 @@
 //! Case folding for case-insensitive matching, in three forms: [`fold`],
-//! which keeps accents, for telling names apart as Windows does,
+//! which keeps accents, for matching without regard to case,
 //! [`fold_accents`], which also drops them, for search, and
 //! [`fold_name_into`], for whether a file replaces the one of its name.
 //!

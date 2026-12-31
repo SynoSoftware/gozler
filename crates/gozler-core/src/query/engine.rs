@@ -30,13 +30,13 @@ use super::paths::{
 use super::related::{Memo, NameTest as RelatedName, Related, Relation as RelatedTest};
 use super::rows::VolumeRows;
 use super::slots::Slots;
-use super::through::{LinkPaths, Target as LinkTarget, Through};
+use super::through::{LinkPaths, Through};
 use super::wildcard::{CodePointBuf, OneName, Wildcard};
 use crate::attributes::PackedAttributes;
 use crate::fold::fold_accents;
 use crate::index::repeats::RepeatTest;
 use crate::index::store::{ChangeMark, ChangeTime, NameId, NamePair};
-use crate::index::volume::SubtreeWalk;
+use crate::index::volume::{MAX_PATH_HOPS, SubtreeWalk};
 use crate::index::writes::{Low, Values, Written};
 use crate::index::{EntryView, SeenBy, VolumeIndex};
 use crate::links::{Links, Reached};
@@ -99,13 +99,11 @@ pub(super) fn sums_of(
     matches: impl Iterator<Item = EntryIdx>,
     matches_folder: impl Fn(EntryIdx) -> bool,
 ) -> MatchSums {
-    // A loop in the parent links, which a move can make until the next
-    // journal record breaks it, never reaches the root; the walk stops after
-    // more folders than a Windows path can hold.
-    const MAX_DEPTH: usize = 1 << 15;
+    // A loop in the parent links never reaches the root, so the walk stops at
+    // the depth past which an entry has no full path.
     let held = |folder: EntryIdx| {
         let mut parent = index.entry(folder).parent();
-        for _ in 0..MAX_DEPTH {
+        for _ in 0..MAX_PATH_HOPS {
             if parent == crate::types::NIL || parent == index.root() {
                 return false;
             }
@@ -224,7 +222,7 @@ pub(crate) const MAX_QUERY_RELATED: usize = 8;
 /// The largest compiled automaton of one regular expression, a tenth of the
 /// `regex` crate's default: it still fits `\w{20}`, and a pattern past it is
 /// refused as malformed.
-const REGEX_SIZE_LIMIT: usize = 1 << 20;
+pub(super) const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
 /// The lazy DFA cache of one regular expression; past it, the crate clears
 /// the cache or falls back to a slower engine, never fails.
@@ -244,8 +242,6 @@ pub struct CompiledQuery {
     /// Whether the scan reads names and full paths as stored: the query's
     /// `case:`, or a term's own `case:` on a test that reads them.
     match_case: bool,
-    /// The query's `case:`, which the scope folders follow.
-    scope_case: bool,
     /// Every clause, cheapest first. The clauses from `component_clauses` on
     /// read the entry's [`ComponentBits`] and those from `path_clauses` on
     /// the full path, so both run after the scope check, and the path
@@ -286,7 +282,7 @@ pub struct CompiledQuery {
     every_entry: bool,
     /// The scope folders the query was compiled for ([`Self::with_links`]).
     scope: Option<LinkedScope>,
-    link_targets: Vec<LinkTarget>,
+    link_targets: Vec<String>,
 }
 
 /// The scope folders of a search, as [`CompiledQuery::with_links`]
@@ -423,19 +419,14 @@ pub(super) enum Check {
     Written(SizeRange),
     /// Folded whatever the query's case, as es compares extensions.
     Extension(Vec<Vec<u8>>),
-    /// The folder's full path, without a trailing separator, which the full
-    /// path of the folder that holds the entry must equal.
+    /// The folder's full path, folded whatever the query's case
+    /// ([`Test::cased`]), without a trailing separator, which the full path
+    /// of the folder that holds the entry must equal.
     Parent(Vec<u8>),
-    /// Each folder's full path, folded whatever the query's case because
-    /// Windows compares folder names ignoring it, without a trailing
-    /// separator, and whether it is left out. A map, so an entry costs one
-    /// lookup per folder above it, however many folders the test names.
-    /// `fold_path` is set when the query matches case, so the entry's full
-    /// path arrives unfolded.
-    Folders {
-        folders: FxHashMap<Vec<u8>, bool>,
-        fold_path: bool,
-    },
+    /// Each folder's full path, as for [`Check::Parent`], and whether it is
+    /// left out. A map, so an entry costs one lookup per folder above it,
+    /// however many folders the test names.
+    Folders(FxHashMap<Vec<u8>, bool>),
     Text(Target, Matcher),
     /// A path text test that one component of the full path decides, read
     /// as this bit of the entry's [`ComponentBits`]; its matcher is in
@@ -478,9 +469,9 @@ pub(super) enum Check {
     },
     /// The sum of the sizes of the visible files directly in a folder.
     TotalChildSize(SizeRange),
-    /// A term's own `nocase:` in a scan that reads names as stored: the
-    /// check reads the index's folded name, and the full path folded here
-    /// when `path` says it reads it.
+    /// A test that ignores case in a scan that reads names as stored, for a
+    /// term's own `nocase:` or a folder: the check reads the index's folded
+    /// name, and the full path folded here when `path` says it reads it.
     Folded {
         check: Box<Check>,
         path: bool,
@@ -566,10 +557,10 @@ impl CompiledQuery {
             return Err(QueryError::TooManyRelated(related));
         }
 
-        let scope_case = parsed.match_case;
-        let match_case = scope_case
+        let query_case = parsed.match_case;
+        let match_case = query_case
             || (parsed.clauses.iter().flat_map(|clause| &clause.terms)).any(|term| {
-                let (match_case, test) = term.test.cased(scope_case);
+                let (match_case, test) = term.test.cased(query_case);
                 match_case && reads_scan_form(test)
             });
         let mut clauses = parsed
@@ -582,7 +573,7 @@ impl CompiledQuery {
                     .map(|term| {
                         Ok(CompiledTerm {
                             negated: term.negated,
-                            check: compile(&term.test, scope_case, match_case)?,
+                            check: compile(&term.test, query_case, match_case)?,
                             through: None,
                         })
                     })
@@ -723,7 +714,6 @@ impl CompiledQuery {
             };
         Ok(Self {
             match_case,
-            scope_case,
             clauses,
             component_clauses,
             path_clauses,
@@ -789,11 +779,8 @@ impl CompiledQuery {
                     .map(|below| {
                         Ok(CompiledTerm {
                             negated: false,
-                            check: compile(
-                                &Test::PathStart(below),
-                                query.scope_case,
-                                query.match_case,
-                            )?,
+                            // A folder never matches case ([`Test::cased`]).
+                            check: compile(&Test::PathStart(below), false, query.match_case)?,
                             through: None,
                         })
                     })
@@ -849,12 +836,6 @@ impl CompiledQuery {
     /// ([`VolumeIndex::contents`]).
     pub(super) fn matches_every_entry(&self) -> bool {
         self.every_entry
-    }
-
-    /// Whether the query's `case:` matches case, which its scope folder
-    /// follows too.
-    pub(super) fn scope_case(&self) -> bool {
-        self.scope_case
     }
 
     /// The bits of the [`Check::Component`] terms that `text`, one path
@@ -937,7 +918,7 @@ impl CompiledQuery {
                 Check::Text(Target::Path, _)
                 | Check::Component(_)
                 | Check::Parent(_)
-                | Check::Folders { .. }
+                | Check::Folders(_)
                 | Check::Depth(_)
                 | Check::Repeats { .. }
                 | Check::Length {
@@ -1094,6 +1075,29 @@ impl CompiledClause {
                 .iter()
                 .any(|term| term.finder.needle() == finder.needle())
         })
+    }
+
+    /// The folder, as [`Check::Parent`] holds it, of a clause that is one
+    /// positive `parent:`, so every match is directly in it.
+    fn only_parent(&self) -> Option<&[u8]> {
+        let [
+            CompiledTerm {
+                negated: false,
+                check,
+                ..
+            },
+        ] = self.terms.as_slice()
+        else {
+            return None;
+        };
+        let check = match check {
+            Check::Folded { check, .. } => check.as_ref(),
+            check => check,
+        };
+        match check {
+            Check::Parent(folder) => Some(folder),
+            _ => None,
+        }
     }
 
     fn passes_in_name(&self, name: &[u8], code_points: &mut CodePointBuf) -> bool {
@@ -1402,7 +1406,6 @@ impl<'a> Subject<'a> {
 struct Scratch {
     code_points: CodePointBuf,
     extension: Vec<u8>,
-    folded_path: Vec<u8>,
     /// Allocated at the first [`Check::Repeats`], so other scans pay nothing.
     repeats: Option<RepeatTest>,
     /// The answers of the scan's [`Check::Related`] tests; empty, with no
@@ -1436,22 +1439,18 @@ fn reads_scan_form(test: &Test) -> bool {
             | Test::PathRegex(_)
             | Test::Ordered { .. }
             | Test::Parent(_)
+            | Test::Folders(_)
     )
 }
 
 /// Compiles a term's `test` for a scan that reads names and full paths as
-/// stored when `form_case` is set, and folded otherwise. The test's own
-/// `case:` or `nocase:` ([`Test::Cased`]) decides whether it matches case,
-/// or else `match_case`, the query's. [`CompiledQuery::new`] reads them as
-/// stored whenever a test that reads them matches case, so a test that
-/// ignores case where the scan reads them as stored reads them folded
-/// ([`Check::Folded`]).
+/// stored when `form_case` is set, and folded otherwise. [`Test::cased`]
+/// decides whether the test matches case, from `match_case`, the query's.
+/// [`CompiledQuery::new`] reads them as stored whenever a test that reads
+/// them matches case, so a test that ignores case where the scan reads them
+/// as stored reads them folded ([`Check::Folded`]).
 fn compile(test: &Test, match_case: bool, form_case: bool) -> Result<Check, QueryError> {
     let (case, test) = test.cased(match_case);
-    // `--leave-out` folds the full path itself when it arrives as stored.
-    if matches!(test, Test::Folders(_)) {
-        return Check::new(test, form_case);
-    }
     if case == form_case || !reads_scan_form(test) {
         return Check::new(test, case);
     }
@@ -1479,10 +1478,8 @@ impl Check {
             }
         };
         let finder = |s: &str| memmem::Finder::new(&text(s)).into_owned();
-        // A term that starts with a character that is not a letter or digit,
-        // such as `.dll`, starts its own word, so it matches wherever it is.
         let word_start = |s: &str| {
-            if is_word(s.chars().next().map(u32::from)) {
+            if starts_with_word(s) {
                 Matcher::WordStart(finder(s))
             } else {
                 Matcher::Contains(finder(s))
@@ -1544,9 +1541,7 @@ impl Check {
                 Matcher::Ordered {
                     terms: (terms.iter().enumerate())
                         .map(|(at, term)| {
-                            let finder = finder(term);
-                            let starts_word =
-                                is_word(crate::wtf8::CodePoints::new(finder.needle()).next());
+                            let starts_word = starts_with_word(term);
                             let term_match = match term_match {
                                 TermMatch::NameStart if at == 0 => TermMatch::NameStart,
                                 TermMatch::WordStart | TermMatch::NameStart if starts_word => {
@@ -1555,7 +1550,10 @@ impl Check {
                                 TermMatch::WordStart | TermMatch::NameStart => TermMatch::Anywhere,
                                 other => *other,
                             };
-                            OrderedTerm { finder, term_match }
+                            OrderedTerm {
+                                finder: finder(term),
+                                term_match,
+                            }
                         })
                         .collect(),
                     term_match: *term_match,
@@ -1569,8 +1567,8 @@ impl Check {
             Test::Parent(s) => Check::Parent(text(s.trim_end_matches(['\\', '/']))),
             // Of two choices of one folder, the later wins, as the later of
             // two options does.
-            Test::Folders(folders) => Check::Folders {
-                folders: folders
+            Test::Folders(folders) => Check::Folders(
+                folders
                     .iter()
                     .map(|folder| {
                         // Full paths hold `\`; only the command line turns
@@ -1580,8 +1578,7 @@ impl Check {
                         (fold_accents(path.as_bytes()), folder.left_out)
                     })
                     .collect(),
-                fold_path: match_case,
-            },
+            ),
             Test::Size(range) => Check::Size(*range),
             Test::Unknown(field) => Check::Unknown(*field),
             Test::Length { target, range } => Check::Length {
@@ -1704,7 +1701,7 @@ impl Check {
             // A folder's first answer walks what it holds or what is above
             // it.
             Check::Related(_) => 7,
-            Check::Parent(_) | Check::Folders { .. } => 2,
+            Check::Parent(_) | Check::Folders(_) => 2,
             Check::Text(_, matcher) => match matcher {
                 Matcher::Contains(_)
                 | Matcher::WholeWord(_)
@@ -1742,7 +1739,7 @@ impl Check {
             self,
             Check::Text(Target::Path, _)
                 | Check::Parent(_)
-                | Check::Folders { .. }
+                | Check::Folders(_)
                 | Check::Length {
                     target: LengthTarget::FullPath,
                     ..
@@ -1813,7 +1810,7 @@ impl Check {
             | Check::Writes(_)
             | Check::Written(_)
             | Check::ChildCount { .. }
-            | Check::Folders { .. }
+            | Check::Folders(_)
             | Check::Related(_)
             | Check::DescendantCount { .. }
             | Check::Stem { .. }
@@ -1974,15 +1971,10 @@ impl Check {
                 scratch.cased_path = folded;
                 return passes;
             }
-            Check::Folders { folders, fold_path } => {
-                let mut path = subject
+            Check::Folders(folders) => {
+                let path = subject
                     .path
                     .expect("path clauses run after the path is set");
-                if *fold_path {
-                    scratch.folded_path.clear();
-                    crate::fold::fold_accents_into(path, &mut scratch.folded_path);
-                    path = scratch.folded_path.as_slice();
-                }
                 // The entry's own path, then each folder above it, nearest
                 // first; the root's is the mount prefix without its
                 // separator, as `C:` is.
@@ -2270,13 +2262,7 @@ impl Matcher {
     /// [`super::through`] splits; `None` for a wildcard and a regular
     /// expression.
     pub(super) fn literal(&self) -> Option<&[u8]> {
-        match self {
-            Matcher::Contains(finder) | Matcher::WholeWord(finder) | Matcher::WordStart(finder) => {
-                Some(finder.needle())
-            }
-            Matcher::Start(start) => Some(start),
-            Matcher::Wildcard(_) | Matcher::Regex { .. } | Matcher::Ordered { .. } => None,
-        }
+        self.exact_literal().map(|(text, _)| text)
     }
 
     /// Appends to `parts` each part of `text` that this matcher matches, as
@@ -2362,6 +2348,13 @@ fn contains_at_word_start(finder: &memmem::Finder, text: &[u8]) -> bool {
 pub(super) fn is_word(cp: Option<u32>) -> bool {
     cp.and_then(char::from_u32)
         .is_some_and(char::is_alphanumeric)
+}
+
+/// Whether `term`, as typed, starts with a letter or digit, so a word-start
+/// match of it needs the start of a word. A term that does not, such as
+/// `.dll`, starts its own word, so it matches wherever it is.
+fn starts_with_word(term: &str) -> bool {
+    is_word(term.chars().next().map(u32::from))
 }
 
 /// Where a needle occurs in a text. A test reads only the characters beside
@@ -2503,7 +2496,7 @@ impl MatchedParts {
                 .targets
                 .iter()
                 .enumerate()
-                .map(|(number, target)| (fold_accents(target.raw.as_bytes()), number))
+                .map(|(number, target)| (fold_accents(target.as_bytes()), number))
                 .collect();
         }
         Ok(parts)
@@ -3249,6 +3242,22 @@ fn visit_candidates<const READS_PATH: bool>(
     };
     scan.scope = scope.into();
 
+    // A lone `parent:` matches only what is directly in its folder, so the
+    // walk visits those entries alone, as it does above for the scope folder.
+    if scope.is_empty()
+        && let Some(folder) = query.clauses.iter().find_map(CompiledClause::only_parent)
+        && let Some(folders) = folders_named(index, mount_prefix, folder)
+    {
+        for folder in folders {
+            for idx in index.children(folder) {
+                if !index.is_synthetic(idx) && !scan.visit::<READS_PATH>(idx, &[]) {
+                    return;
+                }
+            }
+        }
+        return;
+    }
+
     // The empty search over an index with no orphan matches every entry but
     // the root and lost+found, so a page of it sorted by name is the
     // entries of the first names in the order of their keys, and no entry
@@ -3829,8 +3838,8 @@ struct Scan<'q, 'i> {
     folders: FolderCopy,
     /// The table `folders` copies into.
     folder_names: ResultNames,
-    /// The entries below lost+found, found at the first entry that
-    /// [`Self::is_orphan`] asks about.
+    /// The entries below lost+found or in or below a loop of folders, found
+    /// at the first entry that [`Self::is_orphan`] asks about.
     orphans: Option<Slots>,
     scope_memo: FxHashMap<EntryIdx, bool>,
     scratch: Scratch,
@@ -4019,8 +4028,7 @@ impl NamePass<'_> {
                             .ok()
                     })
                     .collect();
-                let own = self.test(chunks, count, limit, passes);
-                limit.absorb(own);
+                self.test(chunks, count, limit, passes);
                 for helper in started {
                     let reached = helper.join().expect("a name test does not panic");
                     limit.absorb(reached);
@@ -4094,8 +4102,8 @@ impl<'q, 'i> Scan<'q, 'i> {
                 .iter()
                 .enumerate()
                 .filter_map(|(number, target)| {
-                    let below = crate::links::below(&target.raw, root)?;
-                    resolve_scope(index, below.as_bytes(), false).map(|folder| (folder, number))
+                    let below = crate::links::below(target, root)?;
+                    resolve_scope(index, below.as_bytes()).map(|folder| (folder, number))
                 })
                 .collect();
             paths.set_targets(targets);
@@ -4145,9 +4153,9 @@ impl<'q, 'i> Scan<'q, 'i> {
 
     /// Visits the candidates of the query below the folders of `scope`, or
     /// of the whole volume mounted at `mount_prefix` when it holds none,
-    /// with the folders walked unconditionally
-    /// up to `walk_floor` entries ([`SUBTREE_WALK_MAX`]). Once the request is
-    /// stopped or the scan passes its time limit, it tests no more entries.
+    /// with the folders walked unconditionally up to `walk_floor` entries
+    /// ([`SUBTREE_WALK_MAX`]). Once the request is stopped or the scan passes
+    /// its time limit, it tests no more entries.
     fn run(&mut self, mount_prefix: &str, scope: &[EntryIdx], walk_floor: usize) {
         if self.component_bits.is_some() || self.query_paths.is_some() {
             visit_candidates::<true>(self, mount_prefix, scope, walk_floor);
@@ -4213,13 +4221,12 @@ impl<'q, 'i> Scan<'q, 'i> {
         {
             return false;
         }
-        self.query.clauses.iter().any(|clause| {
-            matches!(
-                clause.terms.as_slice(),
-                [CompiledTerm { negated: false, check: Check::Parent(parent), .. }]
-                    if *parent == self.path
-            )
-        })
+        let folded = if self.query.match_case {
+            Cow::Owned(fold_accents(&self.path))
+        } else {
+            Cow::Borrowed(&self.path)
+        };
+        (self.query.clauses.iter()).any(|clause| clause.only_parent() == Some(folded.as_slice()))
     }
 
     /// Keeps entry `idx` as a candidate if it passes every clause. Returns
@@ -4537,9 +4544,8 @@ impl<'q, 'i> Scan<'q, 'i> {
         // while the same query without `-n` prints the real matches. A
         // query that reads the path skips this: `ComponentBits::entry_bits`
         // and `DirPaths::full_path_into` below refuse every entry with no
-        // full path. An entry whose parents loop, or are more than
-        // `MAX_PATH_HOPS`, is not below lost+found, and counts as on an
-        // index with no orphan; its page leaves it out.
+        // full path. An entry more than `MAX_PATH_HOPS` deep is no orphan, so
+        // it counts, and its page leaves it out.
         if self.component_bits.is_none() && self.query_paths.is_none() && self.is_orphan(idx) {
             return None;
         }
@@ -4742,7 +4748,7 @@ pub(super) fn in_scope(
         }
         chain.push(cur);
         cur = index.entry(cur).parent();
-        if chain.len() > 4096 {
+        if chain.len() > MAX_PATH_HOPS {
             break false; // cycle guard
         }
     };
@@ -5061,47 +5067,41 @@ impl OrderFields for Ranked<'_> {
 }
 
 /// Resolves a scope folder path (WTF-8, no volume prefix) to its entry,
-/// walking components from the volume root: case-insensitively via the folded
-/// directory index, or case-sensitively against raw names when `match_case`. Returns `None`
-/// if any component is missing.
-pub fn resolve_scope(index: &VolumeIndex, path: &[u8], match_case: bool) -> Option<EntryIdx> {
-    let components: Vec<&[u8]> = path
-        .split(|&b| b == b'\\' || b == b'/')
-        .filter(|c| !c.is_empty())
-        .collect();
-    if components.is_empty() {
-        return Some(index.root());
-    }
+/// walking components from the volume root by [`VolumeIndex::child_dir`],
+/// which ignores case and accents and prefers the typed spelling. Returns
+/// `None` if any component is missing.
+pub fn resolve_scope(index: &VolumeIndex, path: &[u8]) -> Option<EntryIdx> {
+    path.split(|&b| b == b'\\' || b == b'/')
+        .filter(|component| !component.is_empty())
+        .try_fold(index.root(), |folder, component| {
+            index.child_dir(folder, component)
+        })
+}
 
-    // Common case: walk the persistent directory index, O(components). It is
-    // keyed by folded name, so it serves case-insensitive scopes directly with
-    // no per-query scan of the volume.
-    if !match_case {
-        let mut cur = index.root();
-        for comp in components {
-            cur = index.child_dir(cur, comp)?;
+/// The folders of `index`, mounted at `mount_prefix`, whose folded full path
+/// is `folder`, as [`Check::Parent`] holds it: several when only case or
+/// accents tell them apart. A folder whose stored name holds a separator,
+/// which only a program that writes to the disk past Windows can give it, is
+/// not found. `None` for a volume mounted nowhere, whose root has no name.
+fn folders_named(index: &VolumeIndex, mount_prefix: &str, folder: &[u8]) -> Option<Vec<EntryIdx>> {
+    let root = fold_accents(root_name(mount_prefix));
+    if root.is_empty() {
+        return None;
+    }
+    let mut folders = Vec::new();
+    if let Some(below) = folder.strip_prefix(root.as_slice()) {
+        if below.is_empty() {
+            folders.push(index.root());
+        } else if let Some(below) = below.strip_prefix(b"\\") {
+            folders.push(index.root());
+            for component in below.split(|&b| b == b'\\') {
+                folders = (folders.iter())
+                    .flat_map(|&parent| index.child_dirs(parent, component))
+                    .collect();
+            }
         }
-        return Some(cur);
     }
-
-    // Case-sensitive scopes are rare (the persistent index is folded), so we do
-    // not build a whole-volume raw-name map (one key Vec per directory) per
-    // query. Walk each component through its folder's child chain, comparing
-    // raw names directly (no allocation), stopping at the first matching
-    // sibling. Each folder on the path is read once, so a whole path costs at
-    // most one pass over the volume, however many components it has. NOTE: do
-    // not reuse the folded `child_dir` walk with a post-hoc raw-name check:
-    // `dir_children` keeps a single entry per (parent, folded name), so it
-    // cannot represent case-variant siblings and would miss a legitimately
-    // case-matching sibling that folding collapsed.
-    let mut cur = index.root();
-    for comp in components {
-        cur = index.children(cur).find(|&idx| {
-            let e = index.entry(idx);
-            !index.is_synthetic(idx) && e.is_dir() && e.name() == comp
-        })?;
-    }
-    Some(cur)
+    Some(folders)
 }
 
 #[cfg(all(test, windows))]
@@ -5243,9 +5243,10 @@ mod tests {
     }
 
     /// A search ignores accents in names, in the query, in a regular
-    /// expression and in a `-path` folder, and of two folders that only accents tell apart, the one
-    /// spelled as typed is the scope. One fold left keeping accents where
-    /// the index drops them would find no accented name at all.
+    /// expression and in a `-path` folder, and of two folders that only case
+    /// or accents tell apart, the one spelled as typed is the scope. One fold
+    /// left keeping accents where the index drops them would find no accented
+    /// name at all. `parent:` names both folders.
     #[test]
     fn a_search_ignores_accents_and_a_scope_prefers_the_typed_spelling() {
         let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
@@ -5254,10 +5255,14 @@ mod tests {
             enum_rec(frn(101), frn(100), "Résumé.pdf", false),
             enum_rec(frn(102), NTFS_ROOT_FRN, "Cafe", true),
             enum_rec(frn(103), frn(102), "resume.txt", false),
+            enum_rec(frn(104), NTFS_ROOT_FRN, "Docs", true),
+            enum_rec(frn(105), frn(104), "upper.md", false),
+            enum_rec(frn(106), NTFS_ROOT_FRN, "docs", true),
+            enum_rec(frn(107), frn(106), "lower.md", false),
         ] {
             idx.insert_enum(&r);
         }
-        for query in ["résume", r"regex:^r.sumé\."] {
+        for query in ["résume", r"regex:^r.sumé\.", r"parent:C:\Cafe"] {
             let mut found = paths_under(&idx, r"C:\", query, None);
             found.sort();
             assert_eq!(
@@ -5274,6 +5279,13 @@ mod tests {
             paths_under(&idx, r"C:\", "resume", Some(r"C:\cafe")),
             [r"C:\Cafe\resume.txt"]
         );
+        for (scope, file) in [
+            (r"C:\Docs", r"C:\Docs\upper.md"),
+            (r"C:\docs", r"C:\docs\lower.md"),
+        ] {
+            assert_eq!(paths_under(&idx, r"C:\", ".md", Some(scope)), [file]);
+        }
+        assert!(paths_under(&idx, r"C:\", r"parent:D:\Cafe", None).is_empty());
     }
 
     proptest! {
@@ -5361,28 +5373,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A case-sensitive scope follows the exact names down the child chains:
-    /// a sibling that differs only by case is another folder, which the
-    /// folded folder index cannot tell apart, and a file is no folder.
-    #[test]
-    fn a_case_sensitive_scope_takes_the_exact_names() {
-        let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
-        for r in [
-            enum_rec(frn(100), NTFS_ROOT_FRN, "Docs", true),
-            enum_rec(frn(101), NTFS_ROOT_FRN, "docs", true),
-            enum_rec(frn(102), frn(100), "Sub", true),
-            enum_rec(frn(103), frn(101), "sub", true),
-            enum_rec(frn(104), frn(101), "file", false),
-        ] {
-            idx.insert_enum(&r);
-        }
-        let exact = |path: &[u8]| resolve_scope(&idx, path, true);
-        assert_eq!(exact(b"Docs"), idx.head_of(frn(100)));
-        assert_eq!(exact(br"docs/sub"), idx.head_of(frn(103)));
-        assert_eq!(exact(br"Docs\sub"), None);
-        assert_eq!(exact(br"docs\file"), None);
     }
 
     /// An orphan: a real file whose parent was never seen, so the parent is a
@@ -5589,7 +5579,7 @@ mod tests {
                 false,
             ));
         }
-        let repo = resolve_scope(&idx, b"repo", false).expect("repo exists");
+        let repo = resolve_scope(&idx, b"repo").expect("repo exists");
         let found = |query: &CompiledQuery, scope: Option<&str>| {
             let sort = SortSpec::default_for(SortKey::Path);
             let out = run_query(&idx, r"C:\", query, scope, sort, None);
@@ -6021,7 +6011,7 @@ mod tests {
             ]
         );
 
-        let docs = resolve_scope(&idx, b"docs", false).unwrap();
+        let docs = resolve_scope(&idx, b"docs").unwrap();
         let totals = run_totals(
             &idx,
             "",
@@ -6167,9 +6157,10 @@ mod tests {
     }
 
     /// A wildcard with a separator matches the whole full path, on every scan
-    /// path: the path candidate walk, the folded-arena scan (a name term drives it), and
-    /// the scoped subtree walk. The wildcard's literal `\docs\` is in no name,
-    /// so feeding it to the arena prefilter would find nothing.
+    /// path: the path candidate walk, the folded-arena scan (a name term
+    /// drives it), and the scoped subtree walk. The wildcard's literal
+    /// `\docs\` is in no name, so feeding it to the arena prefilter would
+    /// find nothing.
     #[test]
     fn a_wildcard_with_a_separator_matches_the_full_path() {
         let idx = docs_index();
@@ -6241,10 +6232,10 @@ mod tests {
         );
     }
 
-    /// `parent:` finds the entries directly in a folder, on the full scan,
-    /// the folded-arena scan, the walk of the scope's children and the
-    /// scoped walk, in either case form. A trailing separator, a root's
-    /// included, is ignored.
+    /// `parent:` finds the entries directly in a folder, on the walk of its
+    /// children, the walk of the scope's children and the scoped walk, in
+    /// either case form. A trailing separator, a root's included, is
+    /// ignored.
     #[test]
     fn parent_finds_the_entries_directly_in_a_folder() {
         let idx = docs_index();
@@ -6281,11 +6272,17 @@ mod tests {
             paths_under(&idx, r"C:\", r"parent:C:\", None),
             [r"C:\docs", r"C:\repo"]
         );
+        // A folder is found whatever its case, also with Match case.
+        for scope in [None, Some(r"C:\repo")] {
+            assert_eq!(
+                paths_under(&idx, r"C:\", r"parent:C:\Repo case:", scope),
+                repo
+            );
+        }
         assert_eq!(
-            paths_under(&idx, r"C:\", r"parent:C:\repo case:", None),
-            repo
+            paths_under(&idx, r"C:\", r"case: ancestor:c:\repo\SRC", None),
+            [r"C:\repo\src\main.cs", r"C:\repo\src\readme.md"]
         );
-        assert!(paths_under(&idx, r"C:\", r"parent:C:\Repo case:", None).is_empty());
     }
 
     /// A scope that holds a link out of it reads every volume, but `parent:`
@@ -6408,7 +6405,7 @@ mod tests {
     /// and punctuation end a word, as in Everything, and a letter outside
     /// ASCII does not. An occurrence inside a longer word does not hide a
     /// later one that overlaps it. The name term drives the folded-arena
-    /// scan, and the path term the full scan.
+    /// scan, and the path term the path candidate walk.
     #[test]
     fn a_whole_word_has_no_letter_or_digit_beside_it() {
         let idx = flat_index(&[
@@ -6433,8 +6430,8 @@ mod tests {
     /// not a letter or digit, a term that starts with such a character, as
     /// `.txt` does, starts its own word, and `startwith:` matches only at
     /// the start of the name; with `-p`, both read the full path, which
-    /// starts with `C:`.
-    /// The name terms drive the folded-arena scan, and `-case` the full scan.
+    /// starts with `C:`. The name terms drive the folded-arena scan, with and
+    /// without `-case`.
     #[test]
     fn word_start_and_name_start_read_where_the_name_or_a_word_starts() {
         let mut idx = VolumeIndex::new(NTFS_ROOT_FRN);
@@ -7035,11 +7032,12 @@ mod tests {
     }
 
     /// The evaluator reads what the parser writes for `!` and `|`: a clause
-    /// passes when any of its terms does, and a negated term
-    /// when its test fails, except that a size test of an unknown size fails
-    /// either way. Only a clause of one positive name term may drive the
-    /// folded-arena scan: `guide|main` driven by `guide` would never reach
-    /// `main.cs`, and `!readme` driven by `readme` would find nothing.
+    /// passes when any of its terms does, and a negated term when its test
+    /// fails, except that a size test of an unknown size fails either way.
+    /// Only a clause whose every term gives a literal may drive the
+    /// folded-arena scan, with all of them: `guide|main` driven by `guide`
+    /// would never reach `main.cs`, and `!readme` driven by `readme` would
+    /// find nothing.
     #[test]
     fn clauses_are_ors_of_possibly_negated_terms() {
         let idx = docs_index();
@@ -7290,7 +7288,7 @@ mod tests {
                     compiled => compiled.expect("under the term cap, with valid regexes"),
                 };
                 let page = run_query(&idx, r"C:\", &query, scoped.then_some(r"C:\repo"), SortSpec::default(), None);
-                let scope = scoped.then(|| resolve_scope(&idx, b"repo", false).expect("repo exists"));
+                let scope = scoped.then(|| resolve_scope(&idx, b"repo").expect("repo exists"));
                 let totals = run_totals(&idx, r"C:\", &query, scope.as_slice(), &SeenBy::Everything, &AtomicBool::new(false)).expect("no size is known").totals;
                 prop_assert_eq!(totals.count(), page.total);
             }
@@ -7312,7 +7310,7 @@ mod tests {
                     Err(QueryError::TooManyRegexes(_)) => return Ok(()),
                     compiled => compiled.expect("under the term cap, with valid regexes"),
                 };
-                let folder = |path: &[u8]| resolve_scope(&idx, path, false).expect("the folder exists");
+                let folder = |path: &[u8]| resolve_scope(&idx, path).expect("the folder exists");
                 let never = AtomicBool::new(false);
                 for scope in [vec![folder(b"repo")], vec![folder(b"docs"), folder(br"repo\src")]] {
                     let found = |floor| {
@@ -7513,6 +7511,28 @@ mod tests {
         (paths, reply.total())
     }
 
+    /// The matches of a search of all of one volume mounted nowhere, as a
+    /// user who sees every file finds them.
+    fn matches_of(
+        index: &VolumeIndex,
+        query: &CompiledQuery,
+        sort: SortSpec,
+        limit: Option<u32>,
+    ) -> OrderedMatches {
+        find_matches(
+            index,
+            "",
+            query,
+            &[],
+            sort,
+            limit,
+            false,
+            &SeenBy::Everything,
+            &AtomicBool::new(false),
+        )
+        .order()
+    }
+
     /// The rows of one volume's `answer`, read as one page.
     fn read_all(answer: VolumeRows, index: &mut VolumeIndex) -> (Vec<String>, u64) {
         let mut reply = Reply::new(vec![(answer, SeenBy::Everything)], 0, None);
@@ -7687,20 +7707,7 @@ mod tests {
     fn matches_from_an_index_that_changed_make_no_rows() {
         let mut idx = sample_index();
         let parsed = compiled("");
-        let matches = |idx: &VolumeIndex| {
-            find_matches(
-                idx,
-                "",
-                &parsed,
-                &[],
-                SortSpec::default(),
-                None,
-                false,
-                &SeenBy::Everything,
-                &AtomicBool::new(false),
-            )
-            .order()
-        };
+        let matches = |idx: &VolumeIndex| matches_of(idx, &parsed, SortSpec::default(), None);
         let kept = matches(&idx);
         idx.optimize_storage();
         assert!(kept.read_rows(&idx).is_ok(), "no entry moved");
@@ -7724,18 +7731,7 @@ mod tests {
             (1, &["photo.JPG"][..]),
         ] {
             let mut idx = sample_index();
-            let ordered = find_matches(
-                &idx,
-                "",
-                &parsed,
-                &[],
-                sort,
-                Some(limit),
-                false,
-                &SeenBy::Everything,
-                &AtomicBool::new(false),
-            )
-            .order();
+            let ordered = matches_of(&idx, &parsed, sort, Some(limit));
             idx.apply_batch(&Batch::of(&[delete(frn(103))]));
             let answer = ordered
                 .read_rows(&idx)
@@ -7753,19 +7749,7 @@ mod tests {
     fn a_slot_reused_between_the_locks_is_left_out() {
         let mut idx = sample_index();
         let parsed = compiled("");
-        let sort = SortSpec::default();
-        let ordered = find_matches(
-            &idx,
-            "",
-            &parsed,
-            &[],
-            sort,
-            None,
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order();
+        let ordered = matches_of(&idx, &parsed, SortSpec::default(), None);
         let notes = idx.head_of(frn(103));
         idx.apply_batch(&Batch::of(&[delete(frn(103))]));
         idx.apply_batch(&Batch::of(&[enum_rec(
@@ -7790,18 +7774,7 @@ mod tests {
     fn more_reused_slots_than_the_index_keeps_make_no_rows() {
         let mut idx = sample_index();
         let parsed = compiled("");
-        let ordered = find_matches(
-            &idx,
-            "",
-            &parsed,
-            &[],
-            SortSpec::default(),
-            None,
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order();
+        let ordered = matches_of(&idx, &parsed, SortSpec::default(), None);
         let mut last = frn(103);
         for i in 0..=crate::index::store::SLOTS_KEPT as u64 {
             let next = frn(1000 + i);
@@ -7824,18 +7797,8 @@ mod tests {
     fn an_entry_removed_past_the_note_of_changes_still_leaves_the_total() {
         let mut idx = sample_index();
         let parsed = compiled("");
-        let ordered = find_matches(
-            &idx,
-            "",
-            &parsed,
-            &[],
-            SortSpec::default_for(SortKey::Size),
-            Some(1),
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order();
+        let sort = SortSpec::default_for(SortKey::Size);
+        let ordered = matches_of(&idx, &parsed, sort, Some(1));
         for i in 0..=crate::index::store::SLOTS_KEPT {
             let name = if i % 2 == 0 { "a.PDF" } else { "Report.PDF" };
             idx.apply_batch(&Batch::of(&[rename(frn(102), frn(101), name, false)]));
@@ -7871,21 +7834,9 @@ mod tests {
     fn rows_deleted_or_without_a_path_at_their_page_are_left_out() {
         let mut idx = docs_tree();
         let parsed = compiled("");
-        let sort = SortSpec::default();
-        let answer = find_matches(
-            &idx,
-            "",
-            &parsed,
-            &[],
-            sort,
-            None,
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order()
-        .read_rows(&idx)
-        .expect("nothing changed");
+        let answer = matches_of(&idx, &parsed, SortSpec::default(), None)
+            .read_rows(&idx)
+            .expect("nothing changed");
         idx.apply_batch(&Batch::of(&[
             delete(frn(101)),
             // A folder whose parent the index does not know sits under
@@ -7908,7 +7859,7 @@ mod tests {
         let mut idx = docs_tree();
         let parsed = compiled("");
         let sort = SortSpec::default();
-        let docs = resolve_scope(&idx, b"docs", false).expect("docs exists");
+        let docs = resolve_scope(&idx, b"docs").expect("docs exists");
         let answer = find_matches(
             &idx,
             "",
@@ -7943,21 +7894,9 @@ mod tests {
     fn a_row_renamed_before_its_page_shows_its_new_name() {
         let mut idx = sample_index();
         let parsed = compiled("photo");
-        let sort = SortSpec::default();
-        let answer = find_matches(
-            &idx,
-            "",
-            &parsed,
-            &[],
-            sort,
-            None,
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order()
-        .read_rows(&idx)
-        .expect("nothing changed");
+        let answer = matches_of(&idx, &parsed, SortSpec::default(), None)
+            .read_rows(&idx)
+            .expect("nothing changed");
         idx.apply_batch(&Batch::of(&[rename(
             frn(104),
             NTFS_ROOT_FRN,
@@ -8069,21 +8008,9 @@ mod tests {
     fn rows_of_an_index_that_changed_after_they_were_made_are_not_sent() {
         let mut idx = sample_index();
         let parsed = compiled("");
-        let sort = SortSpec::default();
-        let answer = find_matches(
-            &idx,
-            "",
-            &parsed,
-            &[],
-            sort,
-            None,
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order()
-        .read_rows(&idx)
-        .expect("nothing changed");
+        let answer = matches_of(&idx, &parsed, SortSpec::default(), None)
+            .read_rows(&idx)
+            .expect("nothing changed");
         idx.apply_batch(&Batch::of(&[delete(frn(103))]));
         idx.optimize_storage();
         let mut reply = Reply::new(vec![(answer, SeenBy::Everything)], 0, None);
@@ -8194,20 +8121,9 @@ mod tests {
     fn an_offset_is_skipped_a_page_of_rows_at_a_time() {
         let idx = docs_tree();
         let parsed = compiled("txt");
-        let answer = find_matches(
-            &idx,
-            "",
-            &parsed,
-            &[],
-            SortSpec::default(),
-            None,
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order()
-        .read_rows(&idx)
-        .expect("nothing changed");
+        let answer = matches_of(&idx, &parsed, SortSpec::default(), None)
+            .read_rows(&idx)
+            .expect("nothing changed");
         let mut reply = Reply::new(vec![(answer, SeenBy::Everything)], 3, None);
         let mut pages: Vec<Vec<String>> = Vec::new();
         loop {
@@ -8582,18 +8498,7 @@ mod tests {
     fn the_empty_search_by_name_counts_only_its_matches_that_still_live() {
         let mut idx = sample_index();
         idx.rank_names();
-        let ordered = find_matches(
-            &idx,
-            "",
-            &compiled(""),
-            &[],
-            SortSpec::default(),
-            Some(2),
-            false,
-            &SeenBy::Everything,
-            &AtomicBool::new(false),
-        )
-        .order();
+        let ordered = matches_of(&idx, &compiled(""), SortSpec::default(), Some(2));
         idx.apply_batch(&Batch::of(&[enum_rec(
             frn(300),
             NTFS_ROOT_FRN,

@@ -9,7 +9,8 @@
 //! today and `<=today` up to the end of today. A comparison of a duration
 //! compares ages, as Everything 1.5 does: `<7days` is newer than 7 days and
 //! `>7days` older. A range `lower..upper` runs from the start of `lower` to
-//! the end of `upper`.
+//! the end of `upper`; a duration as `upper` ends it that long ago, so
+//! `30days..7days` is 30 to 7 days ago.
 //!
 //! The client resolves with its own clock and time zone, and the bounds
 //! travel as UTC, so the daemon never needs the client's time zone.
@@ -78,7 +79,7 @@ struct Period {
     start: Timestamp,
     end: Timestamp,
     /// The period is a duration that ends at the query start, so a
-    /// comparison reads it as an age.
+    /// comparison and the end of a range read it as an age.
     age: bool,
 }
 
@@ -110,12 +111,16 @@ pub(crate) fn date_range(
         }
         return Ok(DateRange {
             min: lower.map_or(i64::MIN, |p| from(p.start)),
-            max: upper.map_or(i64::MAX, |p| before(p.end)),
+            max: match upper {
+                Some(p) if p.age => from(p.start),
+                Some(p) => before(p.end),
+                None => i64::MAX,
+            },
         });
     }
 
     // Two-character operators before their one-character prefixes.
-    for op in [">=", "<=", ">", "<", "="] {
+    for op in [">=", "<=", ">", "<"] {
         if let Some(rest) = value.strip_prefix(op) {
             let p = period(rest, start, field)?;
             if p.age {
@@ -133,14 +138,10 @@ pub(crate) fn date_range(
                         min: i64::MIN,
                         max: at.saturating_sub(1),
                     },
-                    ">=" => DateRange {
+                    // The only remaining op, `>=`.
+                    _ => DateRange {
                         min: i64::MIN,
                         max: at,
-                    },
-                    // The only remaining op, `=`, reads the duration alone.
-                    _ => DateRange {
-                        min: at,
-                        max: before(p.end),
                     },
                 });
             }
@@ -157,19 +158,15 @@ pub(crate) fn date_range(
                     min: i64::MIN,
                     max: before(p.end),
                 },
-                "<" => DateRange {
+                // The only remaining op, `<`.
+                _ => DateRange {
                     min: i64::MIN,
                     max: before(p.start),
-                },
-                // The only remaining op.
-                _ => DateRange {
-                    min: from(p.start),
-                    max: before(p.end),
                 },
             });
         }
     }
-    let p = period(value, start, field)?;
+    let p = period(value.strip_prefix('=').unwrap_or(value), start, field)?;
     Ok(DateRange {
         min: from(p.start),
         max: before(p.end),
@@ -694,6 +691,16 @@ mod tests {
             range("<lastweek", &start).max,
             ft("2026-10-05T00:00:00Z") - 1
         );
+    }
+
+    /// A duration that ends a range ends it that long ago. Read as a period up
+    /// to now, it would let the last 7 days through.
+    #[test]
+    fn a_duration_ends_a_range_that_long_ago() {
+        let start = start("2026-10-18T12:00:00Z", TimeZone::UTC);
+        let month_to_week = range("30days..7days", &start);
+        assert!(month_to_week.contains(ft("2026-10-08T12:00:00Z")));
+        assert!(!month_to_week.contains(ft("2026-10-17T12:00:00Z")));
     }
 
     /// A duration's unit may be singular or short, as Everything 1.5 reads

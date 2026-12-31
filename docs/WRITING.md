@@ -4,7 +4,7 @@ This document says how gozler's words read: the help text in
 `gozler_core::escompat::help` and in the help column of its tables, the
 `gozler: ` lines on stderr, the meaning of each exit code, and the release notes
 in `docs/WHATS-NEW.md`. The "Command line" and "Exit codes" sections of
-`DESIGN.md` say what the help contains, how it is split into two screens and
+`DESIGN.md` say what the help contains, how it is split into three screens and
 which failure exits with which code.
 
 ## The direction
@@ -131,7 +131,7 @@ tone.
 
 ## Color
 
-The overview and both help screens color text by its color token,
+The overview and the three help screens color text by its color token,
 `gozler_core::output::style::ColorToken`, never by a color chosen for one line.
 One meaning then has one color everywhere, and a new screen picks a meaning,
 not a color.

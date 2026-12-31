@@ -476,9 +476,7 @@ const NOTES: &[(&str, &[(Reader, &str)])] = &[
             (
                 Reader::CommandLine,
                 "Files whose size or date Windows did not report add nothing to the size \
-                 totals. When reading the sizes and dates of a volume in scope failed, a search \
-                 that uses them warns and exits 2. A single file without a size or date adds \
-                 nothing to the totals, with no warning.",
+                 totals, with no warning.",
             ),
             (
                 Reader::Both,
@@ -545,8 +543,13 @@ const NOTES: &[(&str, &[(Reader, &str)])] = &[
                  `-parent-path` and `-get-folder-size` name several folders, a folder that \
                  does not exist, is on no indexed volume or is not in the index is left \
                  out: the search covers the others, warns on stderr and exits 2. \
-                 `--status` exits 2 \
-                 when any volume is not ready or some of its sizes and dates are unknown. \
+                 A search with `writes:` or `written:` also exits 2 until the service has \
+                 counted writes for an hour, and so does a search with a part that an older \
+                 service cannot read. When the last build of the index could not read all of a \
+                 volume, some names, sizes and dates are missing, and every search that \
+                 reaches the volume exits 2 until Rebuild all in Settings > Index reads it \
+                 again. `--status` exits 2 \
+                 when any volume is not ready or could not be read completely. \
                  With both `--status` and `--server-version`, the last report wins.",
             ),
             (

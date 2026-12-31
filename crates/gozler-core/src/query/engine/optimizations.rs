@@ -98,7 +98,7 @@ impl Volume {
 
     /// The first top folder, which holds half the files.
     fn big_folder(&self) -> EntryIdx {
-        resolve_scope(&self.index, top_folder(0).as_bytes(), false).expect("the volume has it")
+        resolve_scope(&self.index, top_folder(0).as_bytes()).expect("the volume has it")
     }
 
     /// The first bin folder, which holds [`FILES_PER_FOLDER`] files.
@@ -110,7 +110,7 @@ impl Volume {
             group_folder(0),
             bin_folder(0)
         );
-        resolve_scope(&self.index, path.as_bytes(), false).expect("the volume has it")
+        resolve_scope(&self.index, path.as_bytes()).expect("the volume has it")
     }
 }
 

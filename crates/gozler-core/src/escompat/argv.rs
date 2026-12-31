@@ -12,7 +12,8 @@
 //!   /downloads to search for \downloads"), except a token that starts with
 //!   `/a` or `/o`: the attribute and sort families own every such token, and
 //!   refuse one they do not support with exit 4, because as search text it
-//!   would match nothing.
+//!   would match nothing. `-ad` is the same as `/ad`, but a `-` token that a
+//!   family refuses, such as `-all`, is an unknown switch.
 //! - A token consisting solely of dashes (`-`, `--`, `---`, ...) is search
 //!   text, never a switch (es `es_is_literal_switch`).
 //! - Other `--`-prefixed tokens are gozler's native namespace, matched exactly
@@ -566,7 +567,7 @@ pub(super) const SWITCHES: &[Switch] = &[
             action: SwitchAction::MatchCase,
         },
         group: Group::Search,
-        help: "Match case",
+        help: "Match case; a folder's name after `-path` ignores it",
     },
     Switch {
         spelling: Spelling::Es {
@@ -600,7 +601,7 @@ pub(super) const SWITCHES: &[Switch] = &[
         },
         group: Group::Search,
         help: "Require each attribute letter; put `-` before a letter to exclude it, \
-               as in `/ad` for folders and `/a-d` for files",
+               as in `/ad` for folders and `/a-d` for files; `-ad` is the same as `/ad`",
     },
     Switch {
         spelling: Spelling::Es {
@@ -1064,7 +1065,12 @@ pub fn parse_argv(args: &[String]) -> Result<Command, EsFatal> {
         let action = if let Some(native) = token.strip_prefix("--") {
             match_native(native).ok_or_else(|| EsFatal::unknown_switch(token))?
         } else if let Some(name) = token.strip_prefix('-') {
-            match_switch(name).ok_or_else(|| EsFatal::unknown_switch(token))?
+            match match_switch(name) {
+                None | Some(SwitchAction::Refused(_)) => {
+                    return Err(EsFatal::unknown_switch(token));
+                }
+                Some(action) => action,
+            }
         } else if let Some(name) = token.strip_prefix('/') {
             match match_switch(name) {
                 Some(action) => action,
@@ -1173,24 +1179,27 @@ fn parse_attribute_switch(name: &str) -> Option<SwitchAction> {
          lists the letters",
     );
     let mut chars = name.strip_prefix('a')?.chars();
-    let (mut required, mut excluded) = (String::new(), String::new());
+    let (mut wanted, mut unwanted) = (String::new(), String::new());
     while let Some(next) = chars.next() {
         match next {
-            '-' => excluded.extend(chars.next()),
-            letter => required.push(letter),
+            '-' => unwanted.extend(chars.next()),
+            letter => wanted.push(letter),
         }
     }
     let (Ok(required), Ok(excluded)) = (
-        Attributes::from_letters(&required),
-        Attributes::from_letters(&excluded),
+        Attributes::from_letters(&wanted),
+        Attributes::from_letters(&unwanted),
     ) else {
         return Some(NOT_ATTRIBUTES);
     };
-    // Nothing to test, a `-` without its letter, or a letter both wanted
-    // and left out.
+    let repeats = |typed: &str, set: Attributes| typed.len() != set.letters().len();
+    // Nothing to test, a `-` without its letter, a letter both wanted and
+    // left out, or a letter given twice, as in the misspelled option `-all`.
     if (required.is_empty() && excluded.is_empty())
         || name.ends_with('-')
         || required.without(excluded) != required
+        || repeats(&wanted, required)
+        || repeats(&unwanted, excluded)
     {
         return Some(NOT_ATTRIBUTES);
     }
@@ -1562,9 +1571,16 @@ mod tests {
 
     #[test]
     fn unknown_dash_switch_is_exit_6_with_token() {
-        let err = fatal(&["-zzz"]);
-        assert_eq!(err.exit_code, ExitCode::UnknownSwitch);
-        assert!(err.message.contains("-zzz"), "message was: {}", err.message);
+        // The attribute and sort families would read the last two.
+        for unknown in ["-zzz", "-all", "-offset"] {
+            let err = fatal(&[unknown]);
+            assert_eq!(err.exit_code, ExitCode::UnknownSwitch, "{unknown}");
+            assert!(
+                err.message.contains(unknown),
+                "message was: {}",
+                err.message
+            );
+        }
     }
 
     #[test]
@@ -1581,6 +1597,7 @@ mod tests {
     #[test]
     fn attribute_switches_become_attribute_functions_or_exit_4() {
         assert_eq!(plan(&["/a-d", "report"]).query, "file: report");
+        assert_eq!(plan(&["-a-d", "report"]).query, "file: report");
         assert_eq!(plan(&["report", "/aD"]).query, "folder: report");
         assert_eq!(plan(&["foo|", "/ad"]).query, "folder: foo|");
         assert_eq!(
@@ -1589,7 +1606,7 @@ mod tests {
         );
         assert_eq!(plan(&["/a-h-s"]).query, "!attrib:H !attrib:S");
         assert_eq!(plan(&["/a-hs"]).query, "attrib:S !attrib:H");
-        for refused in ["/a", "/ad-d", "/a1", "/a-", "/ah-", "/a--h", "/ab"] {
+        for refused in ["/a", "/ad-d", "/a1", "/a-", "/ah-", "/a--h", "/ab", "/all"] {
             assert_eq!(
                 fatal(&[refused]).exit_code,
                 ExitCode::InvalidInput,

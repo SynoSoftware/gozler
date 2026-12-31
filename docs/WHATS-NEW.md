@@ -53,6 +53,7 @@
 - Moving a program while it was running left a copy in both folders.
 - Setup could ask you again and again to close a program that you couldn't see.
 - Tables in dialogs, such as **Multi-Rename**, cut off texts beside empty space.
+- A search such as `dm:30days..7days`, for what changed 30 to 7 days ago, also found the files of the last 7 days.
 
 [Full changelog](https://github.com/SynoSoftware/gozler/compare/v0.6.4...v0.6.5)
 

@@ -102,7 +102,7 @@ fn volume_row(v: &VolumeStatus, tz: &TimeZone) -> [String; 6] {
         memory,
         // When the changes made during a build, or while the service cannot
         // read them, outgrow the journal, the volume is built again.
-        (v.journal_max_bytes).map_or_else(none, |max| format!("{} MiB", max / (1024 * 1024))),
+        (v.journal_max_bytes).map_or_else(none, column_bytes),
         (v.writes).map_or_else(none, |writes| minute(writes.counted_since, tz)),
     ]
 }
@@ -120,8 +120,10 @@ fn notes(v: &VolumeStatus) -> Vec<(&'static str, String)> {
     }
     if v.metadata_pending {
         notes.push((
-            "Sizes, dates",
-            "some unknown: the size and date pass did not finish".to_owned(),
+            "Partly read",
+            "some names, sizes and dates are missing; Rebuild all in Settings > Index reads \
+             the volume again"
+                .to_owned(),
         ));
     }
     if let Some(writes) = &v.writes {
@@ -259,15 +261,24 @@ fn column_bytes(n: u64) -> String {
     }
 }
 
-/// A byte count in the largest decimal unit that keeps it at least 1:
-/// `950 B`, `4.2 KB`, `192.0 MB`, `1.3 GB`.
+/// A byte count in the smallest 1,024-based unit that prints it below
+/// 1,000: `950 B`, `4.2 KB`, `192.0 MB`, `1.3 GB`. A count beyond that is
+/// in TB.
 pub fn bytes(n: u64) -> String {
-    match n {
-        0..1_000 => format!("{n} B"),
-        1_000..1_000_000 => format!("{:.1} KB", n as f64 / 1e3),
-        1_000_000..1_000_000_000 => format!("{:.1} MB", n as f64 / 1e6),
-        _ => format!("{:.1} GB", n as f64 / 1e9),
+    if n < 1_000 {
+        return format!("{n} B");
     }
+    let mut value = n as f64 / 1024.0;
+    let mut unit = "KB";
+    for larger in ["MB", "GB", "TB"] {
+        // One decimal would print 999.95 as 1000.0.
+        if value < 999.95 {
+            break;
+        }
+        value /= 1024.0;
+        unit = larger;
+    }
+    format!("{value:.1} {unit}")
 }
 
 #[cfg(test)]
@@ -363,7 +374,7 @@ mod tests {
 
 Volume  State           Entries  Index memory  Journal  Writes counted since
 C:\     indexing 54%  1,346,173             -        -  -
-V:\     live            335,561       39.2 MB   64 MiB  2026-12-18 22:51
+V:\     live            335,561       37.4 MB  64.0 MB  2026-12-18 22:51
 X:\     failed                0          0 B         -  -
 
 V:\
@@ -375,11 +386,11 @@ V:\
 X:\
   Failed        the device is not ready
 
-Memory                 212.4 MB
-  Indexes              175.9 MB   all locked in RAM
+Memory                 202.6 MB
+  Indexes              167.8 MB   all locked in RAM
   Result snapshots         0 B
-  Other allocator       33.6 MB
-  Outside allocator      2.9 MB
+  Other allocator       32.0 MB
+  Outside allocator      2.8 MB
 "
         );
     }

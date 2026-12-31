@@ -214,7 +214,7 @@ impl TableWriter {
                 EsColumn::Files => count_cell(item.counts.map(|c| c.files), plain),
                 EsColumn::Folders => count_cell(item.counts.map(|c| c.folders), plain),
                 EsColumn::Writes => count_cell(item.writes.map(|w| w.writes), plain),
-                EsColumn::Written => match written(item) {
+                EsColumn::Written => match item.writes.map(|w| w.written_bytes()) {
                     Some(Written::Exact(bytes)) if plain => grouped(bytes).into(),
                     Some(Written::AtLeast(bytes)) if plain => {
                         format!(">={}", grouped(bytes)).into()
@@ -253,7 +253,8 @@ impl TableWriter {
                     // Written is the least.
                     if column == EsColumn::Written && !plain {
                         out.extend_from_slice(separator(self.format).as_bytes());
-                        if matches!(written(item), Some(Written::AtLeast(_))) {
+                        let written = item.writes.map(|w| w.written_bytes());
+                        if matches!(written, Some(Written::AtLeast(_))) {
                             out.push(b'1');
                         }
                     }
@@ -344,12 +345,6 @@ fn separator(format: Format) -> &'static str {
 /// The header of the CSV and TSV column after Written, which holds `1` when
 /// the Written is the least the writes put on the disk.
 const WRITTEN_AT_LEAST: &str = "Written At Least";
-
-/// The Written of `item`; `None` when its writes are unknown or were not
-/// asked for.
-fn written(item: &ResultItem) -> Option<Written> {
-    item.writes.map(|w| Written::of(w.written, w.marks))
-}
 
 /// es's header name for a column.
 fn column_name(column: EsColumn) -> &'static str {

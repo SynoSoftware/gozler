@@ -392,7 +392,7 @@ impl<V: IndexedVolume> Comparison<'_, V> {
         let volume = self.from.volume;
         let held = volume.read();
         let index: &VolumeIndex = &held.index;
-        self.current &= index.include_rules().is_none() && held.complete;
+        self.current &= held.holds_every_entry();
         let seen_by = self.from.seen_by(index);
         let mut name = Vec::new();
         for (entry, number) in request.entries.iter().zip(0u32..) {
@@ -416,7 +416,7 @@ impl<V: IndexedVolume> Comparison<'_, V> {
         let volume = self.from.volume;
         let held = volume.read();
         let index: &VolumeIndex = &held.index;
-        self.current &= index.include_rules().is_none() && held.complete;
+        self.current &= held.holds_every_entry();
         let seen_by = self.from.seen_by(index);
         let mut listed = 0;
         while listed < HOLD_ENTRIES
@@ -463,8 +463,8 @@ impl<V: IndexedVolume> Comparison<'_, V> {
         let volume = into.volume;
         let held = volume.read();
         let index: &VolumeIndex = &held.index;
-        self.current &= held.complete;
-        let absent = if index.include_rules().is_none() && held.complete {
+        self.current &= held.complete && !held.metadata_pending;
+        let absent = if held.holds_every_entry() {
             Met::Nothing
         } else {
             Met::Unknown
@@ -517,9 +517,8 @@ impl<V: IndexedVolume> Comparison<'_, V> {
 /// in no loop of folders, so the walk below it ends.
 fn shows(index: &VolumeIndex, head: EntryIdx, seen_by: &SeenBy) -> bool {
     let next = |&link: &EntryIdx| Some(index.entry(link).next_link()).filter(|&link| link != NIL);
-    core::iter::successors(Some(head), next).any(|link| {
-        index.is_seen(link, seen_by) && (link == index.root() || index.depth(link).is_some())
-    })
+    core::iter::successors(Some(head), next)
+        .any(|link| index.is_seen(link, seen_by) && index.has_full_path(link))
 }
 
 #[cfg(test)]

@@ -698,7 +698,14 @@ fn rows() -> Vec<(&'static [&'static str], Printed)> {
                 r"E:\ is not on an indexed volume; the service indexes fixed NTFS and ReFS volumes",
             ),
         ),
-        (&["-case", "-path", r"C:\Repo", "testing"], prints(&[])),
+        // Match case is for the text; a folder is found whatever its case.
+        (
+            &["-case", "-path", r"C:\Repo", "testing"],
+            prints(&[
+                r"C:\repo\docs\testing.md",
+                r"C:\repo\docs\agents\testing.md",
+            ]),
+        ),
         // Sort and limit.
         (
             &["-sort-path", "*.md"],
@@ -867,7 +874,7 @@ const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
 struct Volume {
     index: VolumeIndex,
     mounts: [String; 1],
-    /// The size and date pass failed or stopped.
+    /// The last build could not read all of the volume.
     metadata_pending: bool,
 }
 
@@ -1081,7 +1088,7 @@ fn print(volumes: &[Volume], args: &[&str]) -> Printed {
         Ok(search) => search,
         Err(e) => return Printed::QueryError(e.to_string()),
     };
-    let mut printed = Answer::new(&plan, &search.query);
+    let mut printed = Answer::new(&search.query);
     let replies = match answer(volumes, &search) {
         Ok(replies) => replies,
         Err(message) => return Printed::QueryError(message),
@@ -1213,42 +1220,34 @@ fn a_total_too_large_for_64_bits_is_refused() {
     ));
 }
 
-/// A size or date test never matches a file whose size or date is unknown,
-/// and a size total adds nothing for it, so when the size and date pass
-/// failed or stopped on a volume in scope, such a query warns and exits 2,
-/// where its answer would otherwise look complete. A query that reads no
-/// size or date, a count included, is unaffected.
+/// A build that could not read all of a volume leaves out names as well as
+/// sizes and dates, so every search that reaches the volume warns and exits
+/// 2, also one for names alone, whose answer would otherwise look complete.
+/// A search that stays on another volume is unaffected.
 #[test]
-fn a_size_or_date_query_on_a_volume_with_unknown_sizes_exits_2() {
-    let unknown_sizes = Volume {
+fn a_search_that_reaches_a_partly_read_volume_exits_2() {
+    let partly_read = Volume {
         metadata_pending: true,
         ..volume(r"C:\", C_DRIVE)
     };
-    let volumes = [unknown_sizes, volume(r"D:\", D_DRIVE)];
-    let warning = "results may be incomplete: some sizes and dates on a volume in scope are \
-                   unknown, so size and date tests and size totals leave those files out, and a \
-                   cut list sorted by size or date may miss them";
+    let volumes = [partly_read, volume(r"D:\", D_DRIVE)];
+    let warning = "results may be incomplete: the last build of the index could not read all of \
+                   a volume in scope, so some names, sizes and dates are missing; Rebuild all in \
+                   Settings > Index reads it again";
     let outcome = |args: &[&str]| match print(&volumes, args) {
         Printed::Paths { warnings, exit, .. } => (warnings, exit),
         other => panic!("{args:?}: {other:?}"),
     };
     for args in [
-        &["size:>1kb", "-n", "all"][..],
-        &["dm:today"],
-        &["-get-total-size"],
+        &["report", "-n", "all"][..],
+        &["size:>1kb", "-n", "all"],
+        &["-get-result-count"],
     ] {
         assert_eq!(outcome(args), (vec![warning.to_string()], 2), "{args:?}");
     }
-    for args in [&["report"][..], &["-get-result-count"]] {
-        assert_eq!(outcome(args), (vec![], 0), "{args:?}");
-    }
-    // Rows that show sizes are all there, so they warn that some sizes are
-    // missing and still exit 0, which a script reads as a complete answer.
-    let sizes_short = "some sizes are unknown: those files on a volume in scope show no size, \
-                       and a folder's size counts only the files whose size is known";
     assert_eq!(
-        outcome(&["report", "-size", "-n", "all"]),
-        (vec![sizes_short.to_string()], 0)
+        outcome(&["-path", r"D:\", "-get-result-count"]),
+        (vec![], 0)
     );
 }
 

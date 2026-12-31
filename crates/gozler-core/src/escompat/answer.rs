@@ -1,13 +1,10 @@
 //! What a finished search tells its caller beyond the rows: the warnings
 //! gozler writes to stderr and the code it exits with.
 
-use super::{CLI_PROGRAM, Count, EsPlan, ExitCode};
-use crate::output::ResultFormat;
+use super::{CLI_PROGRAM, ExitCode};
 use crate::output::table::grouped;
 use crate::proto::{QueryResults, QueryTotals};
 use crate::query::{FoldersLeftOut, ParsedQuery};
-use crate::scope::leaves_matches_out;
-use crate::types::{EsColumn, SortKey};
 use std::fmt;
 
 /// What the pages of one result set say beyond their rows.
@@ -29,14 +26,8 @@ pub struct Answer {
     /// A volume in scope is not ready (indexing, rescanning, offline or
     /// failed), or the search on it stopped at its time limit.
     pub volumes_incomplete: bool,
-    /// The query tests the size or the date modified, or totals the size.
-    pub reads_size_or_date: bool,
-    /// The rows show sizes, in a Size column or JSON, or are sorted by size.
-    pub shows_sizes: bool,
-    /// The rows are sorted by size or date modified.
-    pub sorts_by_size_or_date: bool,
-    /// The size and date pass failed or stopped on a volume in scope, so
-    /// some sizes and dates are unknown.
+    /// The last build of the index could not read all of a volume in scope,
+    /// so some names, sizes and dates are missing.
     pub metadata_pending: bool,
     /// The query tests the writes or the Written.
     pub tests_writes: bool,
@@ -48,8 +39,8 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// The answer to `query`, parsed for `plan`, before any reply arrives.
-    pub fn new(plan: &EsPlan, query: &ParsedQuery) -> Self {
+    /// The answer to `query` before any reply arrives.
+    pub fn new(query: &ParsedQuery) -> Self {
         Answer {
             skipped: Vec::new(),
             folders_missing: Vec::new(),
@@ -57,12 +48,6 @@ impl Answer {
             total: 0,
             shown: 0,
             volumes_incomplete: false,
-            reads_size_or_date: query.tests_size_or_date() || plan.count == Some(Count::TotalSize),
-            shows_sizes: plan.count.is_none()
-                && (plan.columns.contains(&EsColumn::Size)
-                    || plan.result_format() == ResultFormat::Json
-                    || plan.sort.key == SortKey::Size),
-            sorts_by_size_or_date: matches!(plan.sort.key, SortKey::Size | SortKey::DateModified),
             metadata_pending: false,
             tests_writes: query.tests_writes(),
             writes_partial: false,
@@ -116,14 +101,8 @@ impl Answer {
         if self.volumes_incomplete {
             warnings.push(Warning::Incomplete);
         }
-        // Unknown values sort last, so the rows of a cut list may be the
-        // wrong ones.
-        let reads =
-            self.reads_size_or_date || (self.sorts_by_size_or_date && self.shown < self.total);
-        if leaves_matches_out(self.metadata_pending, reads) {
-            warnings.push(Warning::SizesOrDatesUnknown);
-        } else if self.metadata_pending && self.shows_sizes {
-            warnings.push(Warning::SizesShort);
+        if self.metadata_pending {
+            warnings.push(Warning::PartlyRead);
         }
         if self.writes_partial && self.tests_writes {
             warnings.push(Warning::WritesPartial);
@@ -177,13 +156,9 @@ pub enum Warning {
     /// A volume in scope is not ready (indexing, rescanning, offline or
     /// failed), or the search on it stopped at its time limit.
     Incomplete,
-    /// The query tests or totals sizes or dates, or the limit cut a list
-    /// sorted by one, and some of them on a volume in scope are unknown.
-    SizesOrDatesUnknown,
-    /// The rows show sizes, and some of them on a volume in scope are
-    /// unknown, so a folder's size counts only the files whose size is
-    /// known. The rows are all there, so the exit code stays 0.
-    SizesShort,
+    /// The last build of the index could not read all of a volume in scope,
+    /// so some names, sizes and dates are missing.
+    PartlyRead,
     /// The query tests the writes, and those of a volume in scope cover only
     /// part of the last hour, so a write before that is missing.
     WritesPartial,
@@ -201,10 +176,10 @@ impl Warning {
             Warning::Skipped(_)
             | Warning::FoldersSkipped(_)
             | Warning::Incomplete
-            | Warning::SizesOrDatesUnknown
+            | Warning::PartlyRead
             | Warning::WritesPartial => ExitCode::Incomplete,
             Warning::Truncated { .. } => ExitCode::Truncated,
-            Warning::SizesShort | Warning::NoMatchForAllWords => ExitCode::Complete,
+            Warning::NoMatchForAllWords => ExitCode::Complete,
         }
     }
 }
@@ -227,18 +202,14 @@ impl fmt::Display for Warning {
                  on it stopped at its time limit; {CLI_PROGRAM} --status shows a volume that \
                  is not ready"
             ),
-            Warning::SizesOrDatesUnknown => f.write_str(
-                "results may be incomplete: some sizes and dates on a volume in scope are \
-                 unknown, so size and date tests and size totals leave those files out, and a \
-                 cut list sorted by size or date may miss them",
+            Warning::PartlyRead => f.write_str(
+                "results may be incomplete: the last build of the index could not read all of \
+                 a volume in scope, so some names, sizes and dates are missing; Rebuild all in \
+                 Settings > Index reads it again",
             ),
             Warning::WritesPartial => f.write_str(
                 "results may be incomplete: the writes of a volume in scope cover only part of \
                  the last hour, so write tests leave out files written before that",
-            ),
-            Warning::SizesShort => f.write_str(
-                "some sizes are unknown: those files on a volume in scope show no size, and \
-                 a folder's size counts only the files whose size is known",
             ),
             Warning::Truncated { shown, total } => write!(
                 f,
@@ -265,9 +236,6 @@ mod tests {
             total,
             shown,
             volumes_incomplete,
-            reads_size_or_date: false,
-            shows_sizes: false,
-            sorts_by_size_or_date: false,
             metadata_pending: false,
             tests_writes: false,
             writes_partial: false,

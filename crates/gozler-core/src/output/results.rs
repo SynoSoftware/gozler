@@ -129,8 +129,7 @@ struct JsonWritten {
 
 impl JsonWritten {
     fn of(item: &ResultItem) -> Option<JsonWritten> {
-        let writes = item.writes?;
-        let written = Written::of(writes.written, writes.marks);
+        let written = item.writes?.written_bytes();
         Some(JsonWritten {
             written: written.known(),
             written_at_least: matches!(written, Written::AtLeast(_)),

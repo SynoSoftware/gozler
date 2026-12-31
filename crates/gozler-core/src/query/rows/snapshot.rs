@@ -285,7 +285,8 @@ impl ResultSnapshot {
         self.coverage.volumes_incomplete
     }
 
-    /// Whether some sizes and dates were unknown when it was made.
+    /// Whether a volume searched was only partly read when it was made, as
+    /// [`ResultRows::metadata_pending`] says.
     pub fn metadata_pending(&self) -> bool {
         self.coverage.metadata_pending
     }
@@ -303,18 +304,17 @@ impl ResultSnapshot {
 
     /// Whether the index of one of `volumes`, every volume the search was
     /// given, in its order, now holds a scope folder that it did not hold
-    /// when the search ran, found as `query`, the search's, finds its
-    /// folders: a new search would then find rows below it, which these
-    /// rows and their updates never hold. Each such folder costs one lookup
-    /// under its volume's read lock.
-    pub fn missing_found<V: IndexedVolume>(&self, volumes: &[V], query: &CompiledQuery) -> bool {
+    /// when the search ran: a new search would then find rows below it,
+    /// which these rows and their updates never hold. Each such folder costs
+    /// one lookup under its volume's read lock.
+    pub fn missing_found<V: IndexedVolume>(&self, volumes: &[V]) -> bool {
         self.missing.iter().any(|real| {
             let mounts = volumes.iter().map(IndexedVolume::mounts);
             let Scope::Folder { volume, folder } = Scope::of(Some(real.as_str()), mounts) else {
                 return false;
             };
             let held = volumes[volume].read();
-            resolve_scope(&held.index, folder.as_bytes(), query.scope_case()).is_some()
+            resolve_scope(&held.index, folder.as_bytes()).is_some()
         })
     }
 
