@@ -8,6 +8,7 @@
 
 use super::commands::{Mark, MenuNode};
 use super::glyph::Glyph;
+use super::panel::folder_key;
 use super::text::Strings;
 use gozler_core::proto::ResultItem;
 use std::path::PathBuf;
@@ -215,9 +216,9 @@ pub(crate) fn folder_item(path: &[u16]) -> ResultItem {
     }
 }
 
-/// `path` as Windows compares it: in lower case, without a last backslash.
+/// `path` as Windows compares it: in capitals, without a last backslash.
 fn fold(path: &str) -> String {
-    path.trim_end_matches('\\').to_lowercase()
+    String::from_utf8(folder_key(path)).expect("folding text gives text")
 }
 
 /// Whether the folded `folder` is the folded `path` or inside it.
@@ -232,7 +233,7 @@ fn parent(path: &str) -> Option<&str> {
 }
 
 /// The part of a folded path that names its volume: the drive, such as
-/// `c:`, or the share, such as `server\share`. A folder that another volume
+/// `C:`, or the share, such as `SERVER\SHARE`. A folder that another volume
 /// is mounted on counts as its parent's volume, which only makes the
 /// default a move where it would be a copy.
 fn root(path: &str) -> &str {

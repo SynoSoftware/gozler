@@ -4,8 +4,8 @@
 use crate::core::commands::CommandId;
 use crate::core::open::Entries;
 use crate::core::panel::{
-    Calculated, Calculation, Counted, Counting, Finding, Found, Selected, Selecting, Side, decoded,
-    listed_paths, listing,
+    Calculated, Calculation, Counted, Counting, Finding, Found, Selected, Selecting, Side,
+    listed_paths, listing, names_text,
 };
 use crate::core::work::{Id, Replacement, Retirement, Waiting};
 use crate::win::clipboard::{self, Contents};
@@ -56,9 +56,14 @@ pub(in crate::app) struct Load {
     pub(in crate::app) source: Source,
     /// The panel's folder, whose entry a line that is only a name names.
     pub(in crate::app) folder: String,
+    /// The Go that showed `folder`, so the names select nothing once the
+    /// panel went elsewhere.
+    pub(in crate::app) navigation: u64,
 }
 
 pub(in crate::app) struct Loaded {
+    /// [`Load::navigation`].
+    pub(in crate::app) navigation: u64,
     /// The command that loads, which titles its messages.
     pub(in crate::app) command: CommandId,
     pub(in crate::app) paths: Result<Arc<[PathBuf]>, LoadFailure>,
@@ -75,9 +80,10 @@ pub(in crate::app) enum LoadFailure {
     ClipboardBusy,
 }
 
-/// The largest file Load selection reads: far more than the names of any
-/// folder take, and little enough to allocate.
-const LIST_LIMIT: u64 = 64 << 20;
+/// The largest file that Load selection from file… and Multi-Rename's Load
+/// names from file… read: far more than the names of any folder take, and
+/// little enough to allocate.
+pub(super) const LIST_LIMIT: u64 = 64 << 20;
 
 pub(in crate::app) struct Work {
     calculations: [Task<Calculation, Calculated>; 2],
@@ -378,7 +384,7 @@ fn load(input: Load, worker: &OffThread, _cancel: &CancelToken) -> Loaded {
     };
     let paths = match input.source {
         Source::File(file) => match super::shell::read_capped(&file, LIST_LIMIT) {
-            Ok(bytes) => listed(&decoded(&bytes), LoadFailure::NoNamesInFile(file)),
+            Ok(bytes) => listed(&names_text(&bytes), LoadFailure::NoNamesInFile(file)),
             Err(error) => Err(LoadFailure::Unreadable(file, error)),
         },
         Source::Clipboard => match clipboard::read(worker) {
@@ -388,5 +394,9 @@ fn load(input: Load, worker: &OffThread, _cancel: &CancelToken) -> Loaded {
             Contents::Busy => Err(LoadFailure::ClipboardBusy),
         },
     };
-    Loaded { command, paths }
+    Loaded {
+        navigation: input.navigation,
+        command,
+        paths,
+    }
 }

@@ -2,8 +2,9 @@
 //! brackets, read once for every key the person types and then evaluated
 //! for each row (DESIGN.md: Multi-Rename, "The mask").
 
-use super::{Case, Context, Counter, Digits, LONGEST_NAME};
+use super::{Case, Context, Counter, Digits};
 use crate::core::text::Numbers;
+use crate::core::typed::LONGEST_NAME;
 use gozler_core::output::filetime_to_unix_ms;
 use jiff::{Span, Timestamp, Zoned};
 use unicode_normalization::UnicodeNormalization;
@@ -435,8 +436,8 @@ fn width_of(value: i64) -> usize {
     value.unsigned_abs().to_string().len()
 }
 
-/// The letters `index` steps after `start`, as `aa`, `ab` … `az`, `ba`, in
-/// the case of `start`'s first letter, never fewer than `start` has.
+/// The letters that follow `start` by `steps`, as `aa`, `ab` … `az`, `ba`,
+/// in the case of `start`'s first letter, never fewer than `start` has.
 fn letters(start: &str, steps: i64) -> String {
     let upper = start.starts_with(|c: char| c.is_ascii_uppercase());
     let first = start.bytes().fold(0i64, |sum, letter| {

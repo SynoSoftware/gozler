@@ -25,8 +25,10 @@ use super::model::Column;
 use super::query::{self, Filters, Matching};
 use super::search_list::{Deselect, SearchList};
 use super::selection::{Change, DragEntry, Kinds, Matches, RowSelection, wide_path};
+use super::settings::{or_default, readable};
+use super::typed::unquoted;
 use super::work::{self, Pass, Retirement};
-use gozler_core::fold::fold;
+use gozler_core::fold::{fold, fold_name_into};
 use gozler_core::proto::ResultItem;
 use gozler_core::query::QueryStart;
 use gozler_core::types::{SortDir, SortKey, SortSpec};
@@ -52,9 +54,11 @@ pub(crate) use counting::{Counted, Counting};
 use filter::Filter;
 use quick::Quick;
 pub(crate) use quick::{Finding, Found, QuickAction};
-use rows::{FolderRows, Name, name_hash, name_key, same_name};
+use rows::{FolderRows, Name, name_hash, name_key};
 pub(crate) use rows::{Given, give_sizes, sort_listing};
-pub(crate) use selecting::{Matcher, Paths, Selected, Selecting, decoded, listed_paths, listing};
+pub(crate) use selecting::{
+    Matcher, Paths, Selected, Selecting, listed_paths, listing, names_text,
+};
 pub(crate) use tabs::TabId;
 use tabs::{Tab, Tabs};
 use trail::Trail;
@@ -257,12 +261,6 @@ impl Entry {
             hash: self.hash,
             raw: self.name.clone(),
         }
-    }
-
-    /// Whether its name is `name`, without regard to case, as NTFS compares
-    /// names; [`Panel::row_of`] looks for the exact name first.
-    fn is(&self, name: &Name) -> bool {
-        self.hash == name.hash && same_name(&self.name, &name.raw)
     }
 }
 
@@ -581,19 +579,12 @@ fn hidden_columns<'de, D: serde::Deserializer<'de>>(
 }
 
 /// The columns that `ui.json` names and `kind` accepts, in the list's
-/// order, without a name this version does not know, so a file from a
-/// newer version keeps the panel's other settings.
+/// order.
 fn named_columns<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
     kind: fn(PanelColumn) -> bool,
 ) -> Result<Vec<PanelColumn>, D::Error> {
-    let named = match serde_json::Value::deserialize(deserializer)? {
-        serde_json::Value::Array(names) => names,
-        _ => Vec::new(),
-    };
-    let named: Vec<PanelColumn> = (named.into_iter())
-        .filter_map(|name| serde_json::from_value(name).ok())
-        .collect();
+    let named: Vec<PanelColumn> = readable(deserializer)?;
     Ok((PanelColumn::ALL.into_iter())
         .filter(|column| kind(*column) && named.contains(column))
         .collect())
@@ -840,7 +831,7 @@ impl Totals {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedTab {
     pub(crate) folder: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub(crate) sort: SortSpec,
 }
 
@@ -848,12 +839,20 @@ pub(crate) struct SavedTab {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedPanel {
     /// `None` until the panel first shows a folder.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) folder: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub(crate) sort: SortSpec,
     /// The folders the panel showed last, newest first.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub(crate) history: Vec<String>,
     /// The columns of [`PanelColumn::CHOSEN`] that the person chose.
     #[serde(
@@ -871,9 +870,17 @@ pub(crate) struct SavedPanel {
     )]
     pub(crate) hidden: Vec<PanelColumn>,
     /// The tabs left and right of the shown one.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "readable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub(crate) tabs_before: Vec<SavedTab>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "readable",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub(crate) tabs_after: Vec<SavedTab>,
 }
 
@@ -901,8 +908,8 @@ pub(crate) struct Panel {
     drive_folders: HashMap<Vec<u8>, String>,
     read: Option<Read>,
     sizes_asked: Option<SizesAsked>,
-    /// gozlerd answered a sizes request since the list was emptied, so a
-    /// folder without a size is unknown, not yet asked.
+    /// gozlerd answered a sizes request since the panel opened the folder,
+    /// so a folder without a size is unknown, not yet asked.
     sized: bool,
     free: Option<u64>,
     /// The quick search box's text while it is open.
@@ -967,11 +974,23 @@ enum CalculationState {
     AwaitingSelection(Box<Calculated>),
 }
 
+/// The panel's counts. Until a large selection is counted, those of the
+/// selection before it, so the status line never loses the size meanwhile.
 #[derive(Debug)]
 enum CountState {
-    Needed,
-    Running,
+    Needed(Counts),
+    Running(Counts),
     Ready(Counts),
+}
+
+impl CountState {
+    fn counts(&self) -> Counts {
+        match *self {
+            CountState::Needed(counts)
+            | CountState::Running(counts)
+            | CountState::Ready(counts) => counts,
+        }
+    }
 }
 
 /// The names that an operation of this window creates in the shown folder
@@ -980,7 +999,8 @@ enum CountState {
 /// end shows some of them.
 #[derive(Clone, Debug)]
 struct Awaited {
-    names: Vec<Name>,
+    /// Shared, because each calculation gets a copy of the wait.
+    names: Arc<[Name]>,
     /// The name the focus goes to; without one, the focus stays.
     focus: Option<Name>,
     /// The renamed entries were selected, so their new names are too.
@@ -998,7 +1018,8 @@ struct Awaited {
 
 impl Awaited {
     fn items(&self) -> usize {
-        self.origin.as_ref().map_or(0, |(rows, _)| rows.items())
+        let origin = self.origin.as_ref().map_or(0, |(rows, _)| rows.items());
+        origin.saturating_add(self.names.len())
     }
 }
 
@@ -1103,6 +1124,12 @@ impl Panel {
             Reached::Asked => &read.path,
             Reached::Opened(folder) | Reached::Listed(folder) => folder,
         })
+    }
+
+    /// Whether the rows are those of the folder that the path box names, so
+    /// a command can write into it: not while a Go reads.
+    pub(crate) fn lists_folder(&self) -> bool {
+        matches!(self.view, View::Folder) && self.going_to().is_none()
     }
 
     /// Whether a Go's listing came and its rows are being worked out, so a
@@ -1243,7 +1270,7 @@ impl Panel {
 
     pub(crate) fn can_go(&self, way: Way) -> bool {
         way == Way::Back && self.search().is_some()
-            || !self.trail.beyond(self.trail_at(), way).is_empty()
+            || self.trail.next(self.trail_at(), way).is_some()
     }
 
     /// The tabs from the left, each with its folder.
@@ -1333,6 +1360,21 @@ impl Panel {
         }
     }
 
+    /// Makes `folder`, which the panel's Go opened, the shown one before its
+    /// listing comes. The caller then empties the list.
+    fn enter_opened(&mut self, folder: String) {
+        if let Some(Read {
+            kind: ReadKind::Go { route, .. },
+            ..
+        }) = &mut self.read
+        {
+            let route = std::mem::replace(route, Route::Stay);
+            self.arrive(route, &folder);
+        }
+        self.folder = folder;
+        self.free = None;
+    }
+
     /// The panel's search, while it is a search panel.
     pub(crate) fn search(&self) -> Option<&PanelSearch> {
         match &self.view {
@@ -1366,7 +1408,7 @@ impl Panel {
     pub(crate) fn count(&self) -> u64 {
         match &self.view {
             View::Folder => self.up_rows() + self.shown_len() as u64,
-            View::Search(search) => search.list.results().count(),
+            View::Search(search) => search.list.results().total(),
             View::Reading | View::Cancelled | View::NotReady { .. } => 0,
         }
     }
@@ -1404,11 +1446,11 @@ impl Panel {
         path
     }
 
-    fn row_of(&self, name: &Name, near: Option<(u64, u64)>) -> Option<u64> {
+    fn row_of(&self, name: &Name) -> Option<u64> {
         if !matches!(self.view, View::Folder) {
             return None;
         }
-        self.rows.row_of(name, near, self.up_rows())
+        self.rows.row_of(name, self.up_rows())
     }
 
     /// Whether an entry is selected.
@@ -1448,24 +1490,18 @@ impl Panel {
         if !matches!(self.view, View::Folder) {
             return None;
         }
-        let row = self.row_of(&name, None)?;
+        let row = self.row_of(&name)?;
         self.entry(row).map(Entry::display_name)
     }
 
     /// What the status line counts: from the kept totals while every entry
     /// shows and none is selected, so it costs nothing in a large folder.
-    /// Until gozlerd first answers the sizes asked for the folder, a sum
-    /// that lacks some has none, because it would call each folder unknown
-    /// for the moment the reply takes.
+    /// While a large selection is counted, the last count shows. Until
+    /// gozlerd first answers the sizes asked for the folder, a sum that
+    /// lacks some has none, because it would call each folder unknown for
+    /// the moment the reply takes.
     pub(crate) fn counts(&self) -> Counts {
-        let mut counts = match self.counted {
-            CountState::Ready(counts) => counts,
-            _ => Counts {
-                items: self.shown_len() as u64,
-                selected: self.has_selection().then(|| self.selected_rows()),
-                size: None,
-            },
-        };
+        let mut counts = self.counted.counts();
         let waits = self.sizes_asked.is_some() && !self.sized;
         counts.size = counts.size.filter(|size| size.unknown == 0 || !waits);
         counts
@@ -1482,7 +1518,7 @@ impl Panel {
         let input = Counting::new(self);
         self.counted = match work::pass(input.cost(), input, Counting::run) {
             Pass::Ready(answer) => CountState::Ready(answer.counts),
-            Pass::Deferred(_) => CountState::Needed,
+            Pass::Deferred(_) => CountState::Needed(self.counted.counts()),
         };
     }
 
@@ -1727,6 +1763,7 @@ impl Panel {
         }
         if answer.is_other() {
             self.filter = None;
+            self.sized = false;
         }
         let old = std::mem::replace(&mut self.rows, Arc::new(rows));
         let items = old.items();
@@ -1735,7 +1772,6 @@ impl Panel {
         if matches!(update.kind, UpdatedKind::Listed { .. }) {
             self.folder.clone_from(&answer.folder);
             self.set_view(View::Folder);
-            self.sized = false;
             update.read_again |= self.read.take().is_some_and(|read| read.lost);
             self.saved = None;
             self.omitted_end = None;
@@ -1771,10 +1807,12 @@ pub(crate) fn header_sort(shown: SortSpec, key: SortKey) -> SortSpec {
     }
 }
 
-/// A folder's path in its folded form, without a trailing `\`, so two
+/// A folder's path as Windows compares names, without a trailing `\`, so two
 /// spellings of one folder compare equal.
-fn folder_key(folder: &str) -> Vec<u8> {
-    fold(folder.trim_end_matches('\\').as_bytes())
+pub(super) fn folder_key(folder: &str) -> Vec<u8> {
+    let mut key = Vec::new();
+    fold_name_into(folder.trim_end_matches('\\').as_bytes(), &mut key);
+    key
 }
 
 fn same_filter(a: Option<&Arc<Filter>>, b: Option<&Arc<Filter>>) -> bool {
@@ -1873,7 +1911,7 @@ pub(crate) fn join(folder: &str, name: &str) -> String {
 
 /// `folder` as raw UTF-16 with a `\` at its end, so an entry's raw name
 /// makes the entry's path.
-fn wide_folder(folder: &str) -> Vec<u16> {
+pub(super) fn wide_folder(folder: &str) -> Vec<u16> {
     let mut path: Vec<u16> = folder.encode_utf16().collect();
     if path.last() != Some(&u16::from(b'\\')) {
         path.push(u16::from(b'\\'));
@@ -1881,8 +1919,8 @@ fn wide_folder(folder: &str) -> Vec<u16> {
     path
 }
 
-/// `name` without its extension, which only a file has; a name that starts
-/// with its only dot has none.
+/// `name` without its extension, which only a file has, as Keep both's
+/// numbering splits it; a name that starts with its only dot has none.
 pub(crate) fn stem(name: &str, is_folder: bool) -> &str {
     match name.rfind('.') {
         Some(dot) if dot > 0 && !is_folder => &name[..dot],
@@ -1897,15 +1935,16 @@ pub(crate) fn last_name(path: &str) -> &str {
         .map_or(path, |(_, name)| name)
 }
 
-/// What the person typed in the path box, as a full path: environment
-/// variables expanded ([`expand`]), and a relative path joined to `folder`
+/// What the person typed in the path box, as a full path: the quotes around
+/// it dropped ([`unquoted`]), environment variables expanded
+/// ([`expand`]), and a relative path joined to `folder`
 /// (DESIGN.md: A panel). `None` for an empty text.
 pub(crate) fn typed_path(
     typed: &str,
     folder: &str,
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let typed = typed.trim();
+    let typed = unquoted(typed.trim());
     if typed.is_empty() {
         return None;
     }
@@ -2111,9 +2150,9 @@ impl Panels {
         let panel = self.panel_mut(side);
         if matches!(panel.view, View::Folder)
             && !panel.rows_pending()
-            && matches!(panel.counted, CountState::Needed)
+            && let CountState::Needed(shown) = panel.counted
         {
-            panel.counted = CountState::Running;
+            panel.counted = CountState::Running(shown);
             Some(Counting::new(panel))
         } else {
             None
@@ -2396,7 +2435,7 @@ impl Panels {
         if way == Way::Back && panel.search().is_some() && panel.going_to().is_none() {
             return self.leave_search(side);
         }
-        let at = *panel.trail.beyond(panel.trail_at(), way).first()?;
+        let at = panel.trail.next(panel.trail_at(), way)?;
         self.go_stop(side, at)
     }
 
@@ -2607,10 +2646,16 @@ impl Panels {
     /// Commander: the panel `to` shows the row's folder, the parent folder
     /// for `..`, with the folder it came from focused, or for a file the
     /// folder that holds it, with the file focused; with no row, `side`'s
-    /// folder. `None` when `to` already
-    /// shows that folder, so a file in the same panel keeps its selection.
+    /// folder. `None` while `side` goes to another folder, and when `to`
+    /// already shows that folder or goes to it, so a file in the same panel
+    /// keeps its selection.
     pub(crate) fn show_in(&mut self, side: Side, row: Option<u64>, to: Side) -> Option<ReadAsk> {
         let panel = self.panel(side);
+        // The rows still shown while a Go reads belong to the folder it
+        // leaves.
+        if panel.going_to().is_some() {
+            return None;
+        }
         let (path, focus) = match row.and_then(|row| self.row(side, row)) {
             None => (panel.folder.clone(), None),
             Some(Row::Up) => (
@@ -2622,7 +2667,8 @@ impl Panels {
             Some(Row::Result(item)) => result_place(item),
         };
         let target = self.panel(to);
-        if path.is_empty() || target.search().is_none() && same_folder(&path, &target.folder) {
+        let shown = target.going_to().unwrap_or(&target.folder);
+        if path.is_empty() || target.search().is_none() && same_folder(&path, shown) {
             return None;
         }
         Some(self.go(to, path, focus))
@@ -2672,10 +2718,11 @@ impl Panels {
         self.panel_mut(side).search_mut()
     }
 
-    /// Makes `side` a search panel of its folder, with no text yet
-    /// (DESIGN.md: Search in a panel). The folder's rows, its kept operations
-    /// and its reading go; the focused name stays for the way back. Returns
-    /// whether it was not a search panel.
+    /// Makes `side` a search panel of its folder, or of the one that its Go
+    /// opened, with no text yet (DESIGN.md: Search in a panel); a folder that
+    /// the Go only asked for may not exist. The folder's rows, its kept
+    /// operations and its reading go; the focused name stays for the way
+    /// back. Returns whether it was not a search panel.
     pub(crate) fn enter_search(&mut self, side: Side) -> bool {
         if self.panel(side).search().is_some() {
             return false;
@@ -2684,9 +2731,24 @@ impl Panels {
         let generation = self.moment;
         let panel = self.panel_mut(side);
         panel.navigation = generation;
-        let back = (panel.focused)
-            .and_then(|row| panel.entry(row))
-            .map(|entry| entry.name.clone());
+        let opened = match &panel.read {
+            Some(Read {
+                kind: ReadKind::Go { .. },
+                reached: Reached::Opened(folder) | Reached::Listed(folder),
+                ..
+            }) => Some(folder.clone()),
+            _ => None,
+        };
+        let back = match opened {
+            Some(folder) => {
+                panel.enter_opened(folder);
+                // The focused name is of the folder that the panel left.
+                None
+            }
+            None => (panel.focused)
+                .and_then(|row| panel.entry(row))
+                .map(|entry| entry.name.clone()),
+        };
         if panel.folder.is_empty() {
             // Before the first listing: the folder being read.
             if let Some(path) =
@@ -2777,18 +2839,9 @@ impl Panels {
             else {
                 return ReadChange::Stale;
             };
-            if let Some(Read {
-                kind: ReadKind::Go { route, .. },
-                ..
-            }) = &mut panel.read
-            {
-                let route = std::mem::replace(route, Route::Stay);
-                panel.arrive(route, &folder);
-            }
-            panel.folder = folder;
+            panel.enter_opened(folder);
             panel.set_view(View::Reading);
             panel.clear();
-            panel.free = None;
             ReadChange::Cleared
         })
     }
@@ -3204,7 +3257,7 @@ impl Panels {
             return panel.focused;
         }
         let name = path.strip_prefix(panel.wide_path_of(&[]).as_slice())?;
-        panel.row_of(&Name::of(name.iter().copied().collect()), None)
+        panel.row_of(&Name::of(name.iter().copied().collect()))
     }
 
     /// Whether `row` of `side` can be selected: a folder panel's entry,
@@ -3248,7 +3301,7 @@ impl Panels {
         self.wait_for(
             side,
             Awaited {
-                names: vec![name.clone()],
+                names: Arc::from([name.clone()]),
                 focus: Some(name),
                 select,
                 from,
@@ -3588,22 +3641,25 @@ impl Panels {
         // Only an answer for the whole folder tells which folders gozlerd
         // has no size for.
         panel.sized |= names.is_none();
-        let unchanged = names.as_deref().is_some_and(|names| match &outcome {
-            // While rows are worked out, the shown ones are not the newest.
-            Outcome::Rows(chunk) => {
-                !panel.is_calculating() && !panel.rows.sizes_change(&chunk.rows, names)
+        // A failure says nothing about the sizes, so the shown ones stay.
+        let rows = match outcome {
+            Outcome::Rows(chunk) => chunk.rows,
+            failed => {
+                let items = failed.items();
+                panel.retired.push(failed, items);
+                return true;
             }
-            _ => true,
-        });
+        };
+        // While rows are worked out, the shown ones are not the newest.
+        let unchanged = names
+            .as_deref()
+            .is_some_and(|names| !panel.is_calculating() && !panel.rows.sizes_change(&rows, names));
         if unchanged {
-            let items = outcome.items();
-            panel.retired.push(outcome, items);
+            let items = rows.len();
+            panel.retired.push(rows, items);
             return true;
         }
-        let sizes = RowChange::Sizes {
-            outcome: Box::new(outcome),
-            names,
-        };
+        let sizes = RowChange::Sizes { rows, names };
         if let Some(update) = panel.submit(sizes, &taken) {
             panel.ready_update = Some(update);
         }
@@ -3651,11 +3707,11 @@ impl Panels {
 /// What `ui.json` saves of the panels.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SavedPanels {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub(crate) left: SavedPanel,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub(crate) right: SavedPanel,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub(crate) active: Side,
 }
 
@@ -3785,8 +3841,8 @@ pub(crate) mod tests {
     }
 
     /// A saved selection is the file that Total Commander reads, and loads
-    /// back; a list that Total Commander's Unicode save or Copy as path
-    /// wrote loads too.
+    /// back; a list that Total Commander's Unicode save, Notepad's UTF-16
+    /// BE or Copy as path wrote loads too.
     #[test]
     fn a_saved_selection_loads_back_and_other_programs_lists_load() {
         let (folder, elsewhere) = if cfg!(windows) {
@@ -3800,21 +3856,23 @@ pub(crate) mod tests {
         ];
         let saved = listing(&paths, true);
         assert_eq!(saved, b"\xEF\xBB\xBFa.jpg\r\nb c.jpg\r\n");
-        assert_eq!(listed_paths(&decoded(&saved), folder), paths);
-        let unicode: Vec<u8> = (b"\xFF\xFE".iter().copied())
-            .chain(
-                format!("\"{elsewhere}\"  \r\n\r\nd.txt")
-                    .encode_utf16()
-                    .flat_map(u16::to_le_bytes),
-            )
-            .collect();
-        assert_eq!(
-            listed_paths(&decoded(&unicode), folder),
-            [
-                PathBuf::from(elsewhere),
-                PathBuf::from(folder).join("d.txt")
-            ]
-        );
+        assert_eq!(listed_paths(&names_text(&saved), folder), paths);
+        let list = format!("\"{elsewhere}\"  \r\n\r\nd.txt");
+        // The mark is U+FEFF in the file's byte order.
+        let units: Vec<u16> = format!("\u{FEFF}{list}").encode_utf16().collect();
+        let files: [Vec<u8>; 2] = [
+            units.iter().flat_map(|unit| unit.to_le_bytes()).collect(),
+            units.iter().flat_map(|unit| unit.to_be_bytes()).collect(),
+        ];
+        for unicode in files {
+            assert_eq!(
+                listed_paths(&names_text(&unicode), folder),
+                [
+                    PathBuf::from(elsewhere),
+                    PathBuf::from(folder).join("d.txt")
+                ]
+            );
+        }
     }
 
     #[test]
@@ -4150,6 +4208,27 @@ pub(crate) mod tests {
         assert_eq!(right(1).as_deref(), Some(r"C:\f\sub"));
         assert_eq!(right(2).as_deref(), Some(r"C:\f"));
         assert_eq!(panels.show_in(Side::Left, Some(2), Side::Left), None);
+    }
+
+    /// The path box of a panel that goes to `E:\slow` names that folder, so
+    /// `Ctrl+Right` on the folder it still shows must bring it back.
+    #[test]
+    fn ctrl_arrow_reaches_a_folder_that_the_panel_is_leaving() {
+        let mut panels = showing(r"C:\f", vec![folder("sub")]);
+        let ask = panels
+            .show_in(Side::Left, Some(1), Side::Right)
+            .expect("the right panel shows no folder yet");
+        let listed = ReadEvent::Listed {
+            generation: ask.generation,
+            folder: ask.path,
+            entries: Vec::new(),
+            focus: None,
+        };
+        panels.accept_read(Side::Right, listed, None);
+        assert_eq!(panels.show_in(Side::Left, Some(1), Side::Right), None);
+        panels.go(Side::Right, r"E:\slow".to_owned(), None);
+        let ask = panels.show_in(Side::Left, Some(1), Side::Right);
+        assert_eq!(ask.map(|ask| ask.path).as_deref(), Some(r"C:\f\sub"));
     }
 
     /// An ended delete hides its rows until a listing that started after
@@ -4566,7 +4645,8 @@ pub(crate) mod tests {
     /// A batch of changes keeps a replaced folder's size until gozlerd
     /// gives it again, and the selection on its names, because the merge
     /// takes the entries out and puts them back. The status line's sum,
-    /// which the panel keeps as entries come and go, follows.
+    /// which the panel keeps as entries come and go, follows. A renamed
+    /// folder keeps its size, which the rename does not change.
     #[test]
     fn a_batch_keeps_sizes_and_the_selection() {
         let mut panels = showing(r"C:\d", vec![folder("Photos"), file("a", 5, 0)]);
@@ -4606,6 +4686,50 @@ pub(crate) mod tests {
         panels.set_selected(Side::Left, Vec::new().into());
         let size = panels.panel(Side::Left).counts().size;
         assert_eq!(size.map(|size| size.bytes), Some(46));
+
+        let renamed = FolderChange::Renamed {
+            from: wide("Photos"),
+            to: folder("Pictures"),
+        };
+        panels.apply_changes(Side::Left, vec![renamed], None);
+        assert_eq!(names(&panels, Side::Left), ["..", "Pictures", "b", "c"]);
+        assert_eq!(folder_sizes(&panels), [Some(40), None, None]);
+    }
+
+    /// A delete that takes rows above the focus while a change is worked out
+    /// moves the rows by more than the change does, and the focus still goes
+    /// to the entry after the one that went.
+    #[test]
+    fn the_focus_goes_to_the_next_entry_when_a_delete_joins_a_change() {
+        let entries = (0..1_100)
+            .map(|i| file(&format!("item {i:04}"), 1, 0))
+            .collect();
+        let mut panels = showing(r"C:\f", entries);
+        // `item 0009`.
+        let focused = Some(10);
+        panels.set_focused(Side::Left, focused);
+        let change = FolderChange::Added(file("new", 1, 0));
+        assert!(
+            panels
+                .apply_changes(Side::Left, vec![change], focused)
+                .is_none()
+        );
+        let mut taken = Taken::default();
+        for i in 5..10 {
+            let path = format!(r"C:\f\item {i:04}");
+            taken.insert(OperationId::for_tests(1), Path::new(&path), false);
+        }
+        panels.set_taken(Arc::new(taken), [focused, None]);
+        let update = loop {
+            let input = panels
+                .take_calculation(Side::Left)
+                .expect("a large change defers");
+            if let Some(update) = panels.accept_calculation(Side::Left, input.run()) {
+                break update;
+            }
+        };
+        let row = update.place.focused.expect("the focus shows");
+        assert_eq!(names(&panels, Side::Left)[row as usize], "item 0010");
     }
 
     /// An editor that saves through a temporary name and keeps a backup
@@ -5241,7 +5365,8 @@ pub(crate) mod tests {
     }
 
     /// The path box expands environment variables, joins a relative path to
-    /// the panel's folder, and leaves a `%` that names nothing as typed.
+    /// the panel's folder, leaves a `%` that names nothing as typed, and
+    /// takes what Copy path wrote.
     #[test]
     fn a_typed_path_is_a_full_path() {
         let var = |name: &str| {
@@ -5258,6 +5383,10 @@ pub(crate) mod tests {
         assert_eq!(
             typed_path(r"100%\a", r"D:\", var).as_deref(),
             Some(r"D:\100%\a")
+        );
+        assert_eq!(
+            typed_path(r#" "D:\My photos" "#, r"D:\x", var).as_deref(),
+            Some(r"D:\My photos")
         );
         assert_eq!(typed_path("  ", r"D:\", var), None);
     }
@@ -5530,7 +5659,7 @@ pub(crate) mod tests {
     /// Until a folder's first sizes arrive, its status line shows no sum,
     /// which would flash "(5 bytes, 1 unknown)" on each move into a folder
     /// with a subfolder (#114); once they did, a later ask, as after a
-    /// change, keeps the sum.
+    /// change or a new listing of the folder, keeps the sum.
     #[test]
     fn the_first_size_wait_ends_only_on_its_reply_or_its_own_expiry() {
         let mut panels = showing(r"C:\d", vec![folder("Photos"), file("a", 5, 0)]);
@@ -5551,6 +5680,49 @@ pub(crate) mod tests {
         panels.ask_sizes(Side::Left, Generation(8));
         let size = panels.panel(Side::Left).counts().size;
         assert_eq!(size.map(|size| size.unknown), Some(1));
+        let ask = panels.read_again(Side::Left).expect("a folder shows");
+        let entries = vec![folder("Photos"), file("a", 5, 0)];
+        complete(&mut panels, &ask, r"C:\d", entries);
+        panels.ask_sizes(Side::Left, Generation(9));
+        let size = panels.panel(Side::Left).counts().size;
+        assert_eq!(size.map(|size| size.unknown), Some(1));
+    }
+
+    /// While the service restarts, as during an update, each request for the
+    /// sizes fails, which says nothing about the sizes that show.
+    #[test]
+    fn a_failed_request_keeps_the_known_sizes() {
+        let mut panels = showing(r"C:\d", vec![folder("Photos")]);
+        give_sizes(&mut panels, &[(r"C:\d\Photos", 40)]);
+        panels.ask_sizes(Side::Left, Generation(8));
+        let failed = Outcome::Failed(crate::core::fetch::DaemonFailure::NotReady);
+        assert!(panels.accept_sizes(Side::Left, Generation(8), failed));
+        assert_eq!(folder_sizes(&panels), [Some(40)]);
+    }
+
+    /// A large selection is counted on a thread; without a size until then,
+    /// the status line would blink with each row that the person adds.
+    #[test]
+    fn the_last_count_shows_until_a_large_selection_is_counted() {
+        let entries = (0..1_100)
+            .map(|i| file(&format!("item {i:04}"), 1, 0))
+            .collect();
+        let mut panels = showing(r"C:\d", entries);
+        let shown = |panels: &Panels| {
+            let counts = panels.panel(Side::Left).counts();
+            (counts.selected, counts.size.map(|size| size.bytes))
+        };
+        let count = |panels: &mut Panels| {
+            let input = panels.take_count(Side::Left).expect("a large count defers");
+            assert!(panels.accept_count(Side::Left, input.run()));
+        };
+        panels.set_selected(Side::Left, vec![1..1_051].into());
+        count(&mut panels);
+        assert_eq!(shown(&panels), (Some(1_050), Some(1_050)));
+        panels.set_selected(Side::Left, vec![1..1_052].into());
+        assert_eq!(shown(&panels), (Some(1_050), Some(1_050)));
+        count(&mut panels);
+        assert_eq!(shown(&panels), (Some(1_051), Some(1_051)));
     }
 
     /// The status line sums the known sizes of the counted entries, and

@@ -8,7 +8,7 @@ use crate::core::captions::DialogItem;
 use crate::core::file_operations::page::Step;
 use crate::core::file_operations::{self, QueueAction};
 use crate::core::ids::{ControlId as C, DialogId};
-use crate::core::layout::{Dpi, Px, Rect, Size};
+use crate::core::layout::{Px, Size};
 use crate::core::panel::Side;
 use crate::core::settings::Mode;
 use crate::core::synchronize::{self, Listing, Preview};
@@ -16,7 +16,7 @@ use crate::core::text::Strings;
 use crate::core::typed::{self, Refusal};
 use crate::core::work;
 use crate::win::controls::{CheckBox, Edit, ListColumn, ListView};
-use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
+use crate::win::dialog::{self, Anchor, DialogEnd, DialogMessage, DialogProc, Opened, Resizing};
 use crate::win::{self, Hwnd};
 use gozler_fileops::{End, OperationId, Request, State, SyncAction};
 use std::cell::{Cell, OnceCell, RefCell};
@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const POLL: usize = 1;
+const POLL_MS: u32 = 200;
 
 /// Action and Path.
 const COLUMNS: usize = 2;
@@ -95,8 +96,7 @@ impl MainWindow {
             preview: RefCell::default(),
             started: Cell::new(None),
             list: OnceCell::new(),
-            layout: OnceCell::new(),
-            dpi: Cell::new(hwnd.dpi()),
+            resizing: OnceCell::new(),
         };
         self.open_dialog(hwnd, DialogId::Synchronize, &state);
         state.clear();
@@ -120,15 +120,7 @@ struct Synchronize<'a> {
     started: Cell<Option<Instant>>,
     listing: Cell<Listing>,
     list: OnceCell<ListView>,
-    layout: OnceCell<Layout>,
-    dpi: Cell<Dpi>,
-}
-
-struct Layout {
-    dpi: Dpi,
-    client: Size,
-    minimum: Size,
-    controls: Vec<(u16, Hwnd, Rect)>,
+    resizing: OnceCell<Resizing>,
 }
 
 impl Synchronize<'_> {
@@ -200,6 +192,19 @@ impl Synchronize<'_> {
     fn enable(&self, dialog: Hwnd) {
         let slow = self.running_for().is_some_and(|ran| ran >= work::SLOW);
         let committing = slow && matches!(*self.preview.borrow(), Preview::Committing { .. });
+        let next = if committing {
+            DialogItem::Cancel.id()
+        } else {
+            C::SyncSource.id()
+        };
+        let set_enabled = |id: u16, enabled: bool| {
+            if let Some(control) = dialog::item(dialog, id)
+                && let Some(next) = dialog::item(dialog, next)
+            {
+                dialog::set_enabled(control, enabled, next);
+            }
+        };
+        // The source box is first, because the focus can go to it.
         for id in [
             C::SyncSource,
             C::SyncDestination,
@@ -207,20 +212,17 @@ impl Synchronize<'_> {
             C::SyncDestinationBrowse,
             C::SyncMirror,
         ] {
-            if let Some(control) = dialog::item(dialog, id.id()) {
-                control.set_enabled(!committing);
-            }
+            set_enabled(id.id(), !committing);
         }
-        let filled = !Self::text(dialog, C::SyncSource).trim().is_empty()
-            && !Self::text(dialog, C::SyncDestination).trim().is_empty();
-        if let Some(compare) = dialog::item(dialog, C::SyncCompare.id()) {
-            compare.set_enabled(filled && !committing);
-        }
+        let filled = [C::SyncSource, C::SyncDestination]
+            .into_iter()
+            .all(|id| !typed::unquoted(Self::text(dialog, id).trim()).is_empty());
+        set_enabled(C::SyncCompare.id(), filled && !committing);
         let ready = match &*self.preview.borrow() {
             Preview::Comparing { shown: Some(_), .. } | Preview::Committing { .. } => !slow,
             preview => preview.can_commit(),
         };
-        dialog::set_ok_enabled(dialog, ready);
+        set_enabled(DialogItem::Ok.id(), ready);
     }
 
     fn sort(&self, column: usize) {
@@ -250,11 +252,12 @@ impl Synchronize<'_> {
         known: &RefCell<String>,
     ) -> Result<Option<PathBuf>, Refusal> {
         let text = Self::text(dialog, id);
+        let text = typed::unquoted(&text);
         let exact = text.starts_with(r"\\?\") || text == *known.borrow();
         if !text.is_empty() && exact {
             return Ok(Some(text.into()));
         }
-        let typed = typed::destination(&text, &self.folder, "", None, |name| {
+        let typed = typed::destination(text, &self.folder, "", None, |name| {
             std::env::var(name).ok()
         })?;
         Ok(typed.map(|folder| folder.path()))
@@ -308,7 +311,7 @@ impl Synchronize<'_> {
             if !replaces || self.started.get().is_none() {
                 self.started.set(Some(Instant::now()));
             }
-            dialog.set_timer(POLL, 200);
+            dialog.set_timer(POLL, POLL_MS);
             self.poll(dialog);
         } else {
             if let Some(shown) = shown {
@@ -462,7 +465,7 @@ impl DialogProc for Synchronize<'_> {
             self.started.set(Some(Instant::now()));
             // The queue ignores it for one whose comparison is there already.
             self.operations.step(Step::Continue(id));
-            dialog.set_timer(POLL, 200);
+            dialog.set_timer(POLL, POLL_MS);
             self.poll(dialog);
         }
         Opened {
@@ -573,7 +576,7 @@ impl DialogProc for Synchronize<'_> {
                     self.started.set(Some(Instant::now()));
                     self.operations.synchronize(id);
                     self.enable(dialog);
-                    dialog.set_timer(POLL, 200);
+                    dialog.set_timer(POLL, POLL_MS);
                 }
                 true
             }
@@ -605,97 +608,59 @@ impl DialogProc for Synchronize<'_> {
     }
 
     fn buttons_sized(&self, dialog: Hwnd, _width: Px) {
+        let wider = Anchor {
+            wider: true,
+            ..Anchor::default()
+        };
+        let browse = Anchor {
+            right: true,
+            ..Anchor::default()
+        };
+        let list = Anchor {
+            taller: true,
+            ..wider
+        };
+        let text = Anchor {
+            down: true,
+            ..wider
+        };
+        let button = Anchor {
+            down: true,
+            ..browse
+        };
         let controls = [
-            C::SyncSourceLabel,
-            C::SyncSource,
-            C::SyncSourceBrowse,
-            C::SyncDestinationLabel,
-            C::SyncDestination,
-            C::SyncDestinationBrowse,
-            C::SyncDirection,
-            C::SyncMirror,
-            C::SyncCompare,
-            C::SyncList,
-            C::SyncSummary,
-            C::SyncHint,
-        ]
-        .into_iter()
-        .map(C::id)
-        .chain([DialogItem::Ok.id(), DialogItem::Cancel.id()])
-        .filter_map(|id| {
-            dialog::item(dialog, id).map(|control| (id, control, control.rect_in(dialog)))
-        })
-        .collect();
+            (C::SyncSourceLabel.id(), wider),
+            (C::SyncSource.id(), wider),
+            (C::SyncSourceBrowse.id(), browse),
+            (C::SyncDestinationLabel.id(), wider),
+            (C::SyncDestination.id(), wider),
+            (C::SyncDestinationBrowse.id(), browse),
+            (C::SyncDirection.id(), wider),
+            (C::SyncMirror.id(), wider),
+            (C::SyncCompare.id(), Anchor::default()),
+            (C::SyncList.id(), list),
+            (C::SyncSummary.id(), text),
+            (C::SyncHint.id(), text),
+            (DialogItem::Ok.id(), button),
+            (DialogItem::Cancel.id(), button),
+        ];
         let rect = dialog.rect_in(dialog.parent());
-        let _ = self.layout.set(Layout {
-            dpi: dialog.dpi(),
-            client: dialog.client_size(),
-            minimum: Size {
-                width: rect.width,
-                height: rect.height,
-            },
-            controls,
-        });
+        let minimum = Size {
+            width: rect.width,
+            height: rect.height,
+        };
+        let _ = (self.resizing).set(Resizing::new(dialog, minimum, &controls));
         self.resized(dialog);
     }
 
     fn minimum_size(&self) -> Option<Size> {
-        let layout = self.layout.get()?;
-        Some(Size {
-            width: layout.minimum.width.rescale(layout.dpi, self.dpi.get()),
-            height: layout.minimum.height.rescale(layout.dpi, self.dpi.get()),
-        })
+        self.resizing.get().map(Resizing::minimum_size)
     }
 
     fn resized(&self, dialog: Hwnd) {
-        let Some(layout) = self.layout.get() else {
-            return;
-        };
-        let dpi = dialog.dpi();
-        self.dpi.set(dpi);
-        let scale = |px: Px| px.rescale(layout.dpi, dpi);
-        let size = dialog.client_size();
-        let dx = size.width - scale(layout.client.width);
-        let dy = size.height - scale(layout.client.height);
-        let moves = layout
-            .controls
-            .iter()
-            .map(|&(id, control, rect)| {
-                let mut rect = Rect {
-                    x: scale(rect.x),
-                    y: scale(rect.y),
-                    width: scale(rect.width),
-                    height: scale(rect.height),
-                };
-                if [
-                    C::SyncSourceBrowse.id(),
-                    C::SyncDestinationBrowse.id(),
-                    DialogItem::Ok.id(),
-                    DialogItem::Cancel.id(),
-                ]
-                .contains(&id)
-                {
-                    rect.x = rect.x + dx;
-                } else if id != C::SyncCompare.id() {
-                    rect.width = rect.width + dx;
-                }
-                if id == C::SyncList.id() {
-                    rect.height = rect.height + dy;
-                }
-                if [
-                    C::SyncSummary.id(),
-                    C::SyncHint.id(),
-                    DialogItem::Ok.id(),
-                    DialogItem::Cancel.id(),
-                ]
-                .contains(&id)
-                {
-                    rect.y = rect.y + dy;
-                }
-                (control, rect)
-            })
-            .collect::<Vec<_>>();
-        win::move_children(&moves);
+        if let Some(resizing) = self.resizing.get() {
+            resizing.resized(dialog);
+        }
     }
 }
 

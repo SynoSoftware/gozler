@@ -1,6 +1,6 @@
 use super::{
-    Button, ButtonIcon, ControlEvent, ControlId, Focus, Hwnd, MainWindow, Tooltip, WindowCaptions,
-    commands,
+    Button, ButtonIcon, ControlEvent, ControlId, Focus, Hwnd, List, MainWindow, Tooltip,
+    WindowCaptions, commands,
 };
 use std::cell::Cell;
 
@@ -22,6 +22,8 @@ pub(super) struct KeyBar {
     pub(super) buttons: [Button; 6],
     pub(super) tips: Tooltip,
     alt: Cell<bool>,
+    /// The list and the Alt state that the buttons were last set for.
+    shown: Cell<Option<(List, bool)>>,
 }
 
 impl KeyBar {
@@ -32,6 +34,7 @@ impl KeyBar {
             buttons: [a?, b?, c?, d?, e?, f?],
             tips: Tooltip::create_areas(parent, KEY_TIPS.len())?,
             alt: Cell::new(false),
+            shown: Cell::new(None),
         })
     }
 
@@ -85,8 +88,20 @@ impl KeyBar {
         true
     }
     /// Enables each key bar button as its command is, on the active panel's
-    /// state (DESIGN.md: The key bar).
+    /// state (DESIGN.md: The key bar). While that panel reads or works out its
+    /// rows, the buttons keep their state until the work is slow, so moving
+    /// through folders never dims them.
     pub(super) fn update_key_bar(&self, window: &MainWindow) {
+        let set_for = (window.model.borrow().active_list(), self.alt.get());
+        if let (List::Panel(side), _) = set_for
+            && self.shown.get() == Some(set_for)
+            && window.model.borrow().panels().panel(side).rows_pending()
+            && !window.controls().panels.reading_slow(window, side)
+            && window.slow_list_work(List::Panel(side)).is_none()
+        {
+            return;
+        }
+        self.shown.set(Some(set_for));
         let enabled: Vec<bool> = {
             let model = window.model.borrow();
             let state = window.state(&model, Focus::Panel, model.active_list());

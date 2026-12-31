@@ -1,6 +1,7 @@
 //! The folders that the person marked with `Ctrl+D` (DESIGN.md: Favorites).
 
 use super::panel::{last_name, same_folder};
+use super::settings::readable;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,7 +15,7 @@ pub(crate) struct Favorite {
 /// does not answer.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub(crate) struct Favorites(Vec<Favorite>);
+pub(crate) struct Favorites(#[serde(deserialize_with = "readable")] Vec<Favorite>);
 
 impl Favorites {
     pub(crate) fn as_slice(&self) -> &[Favorite] {

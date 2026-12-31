@@ -7,7 +7,7 @@ use super::fetch::List;
 use super::glyph::Glyph;
 use super::ids::ControlId;
 use super::model::{Column, Model};
-use super::panel::{PanelColumn, Side, View, Way};
+use super::panel::{PanelColumn, Side, Way};
 use super::query::{SORT_DIRECTIONS, SORT_KEYS, sort_direction_label, sort_key_label};
 use super::selection::{Change, Kinds, KindsChoice, Matches, Movement, Rule};
 use super::selection::{OPEN_LIMIT, Selection};
@@ -506,22 +506,8 @@ impl CommandId {
             ),
             C::Commander => ("command.commander", &[], always, None, None, Both),
             // `Num +` and `Num -` in a panel's list (control_key).
-            C::SelectFiles => (
-                "command.select_files",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectFiles => (
-                "command.unselect_files",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
+            C::SelectFiles => selecting("command.select_files", lists_folder),
+            C::UnselectFiles => selecting("command.unselect_files", lists_folder),
             // `Esc` in a panel's list and `Num -` in Search's (control_key).
             C::ClearSelection => (
                 "command.clear_selection",
@@ -599,267 +585,62 @@ impl CommandId {
             C::NewFolder => (
                 "command.new_folder",
                 &[],
-                |s| {
-                    operations_available(s)
-                        && matches!(s.list, List::Panel(side) if matches!(s.model.panels().panel(side).view(), View::Folder))
-                },
+                |s| operations_available(s) && lists_folder(s),
                 None,
                 Some(G::NewFolder),
                 COMMANDER,
             ),
             // The keys of these are keys of a panel's list (PANEL_KEYS).
-            C::RestoreSelection => (
-                "command.restore_selection",
-                &[],
-                |s| {
-                    lists_folder(s)
-                        && panel_of(s).is_some_and(|side| s.model.panels().remembers(side))
-                },
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SaveSelection => (
-                "command.save_selection",
-                &[],
-                |s| lists_folder(s) && chosen(s) > 0,
-                None,
-                None,
-                COMMANDER,
-            ),
+            C::RestoreSelection => selecting("command.restore_selection", |s| {
+                lists_folder(s) && panel_of(s).is_some_and(|side| s.model.panels().remembers(side))
+            }),
+            C::SaveSelection => selecting("command.save_selection", |s| {
+                lists_folder(s) && chosen(s) > 0
+            }),
             // A search panel's selection is saved as full paths.
-            C::SaveSelectionToFile => (
-                "command.save_selection_to_file",
-                &[],
-                |s| panel_of(s).is_some() && chosen(s) > 0,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::LoadSelectionFromFile => (
-                "command.load_selection_from_file",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::LoadSelectionFromClipboard => (
-                "command.load_selection_from_clipboard",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::InvertSelection => (
-                "command.invert_selection",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectSameExtension => (
-                "command.select_same_extension",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectSameExtension => (
-                "command.unselect_same_extension",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectOnlyFiles => (
-                "command.select_only_files",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectOnlyFolders => (
-                "command.select_only_folders",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectFilesAndFolders => (
-                "command.select_files_and_folders",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectOnlyFiles => (
-                "command.unselect_only_files",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectOnlyFolders => (
-                "command.unselect_only_folders",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectByExtension => (
-                "command.select_by_extension",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectByExtension => (
-                "command.unselect_by_extension",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectAllFiles => (
-                "command.select_all_files",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectAllFolders => (
-                "command.select_all_folders",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectAllFiles => (
-                "command.unselect_all_files",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectAllFolders => (
-                "command.unselect_all_folders",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::InvertOnlyFiles => (
-                "command.invert_only_files",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::InvertOnlyFolders => (
-                "command.invert_only_folders",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::InvertFilesAndFolders => (
-                "command.invert_files_and_folders",
-                &[],
-                lists_folder,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectSameName => (
-                "command.select_same_name",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectSameName => (
-                "command.unselect_same_name",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectSameNameAndExtension => (
-                "command.select_same_name_and_extension",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectSameNameAndExtension => (
-                "command.unselect_same_name_and_extension",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectSameFolder => (
-                "command.select_same_folder",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectSameFolder => (
-                "command.unselect_same_folder",
-                &[],
-                focused_entry,
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::SelectAndMoveDown => (
-                "command.select_and_move_down",
-                &[],
-                |s| panel_of(s).is_some(),
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::UnselectAndMoveDown => (
-                "command.unselect_and_move_down",
-                &[],
-                |s| panel_of(s).is_some(),
-                None,
-                None,
-                COMMANDER,
-            ),
-            C::ToggleAndMoveDown => (
-                "command.toggle_and_move_down",
-                &[],
-                |s| panel_of(s).is_some(),
-                None,
-                None,
-                COMMANDER,
-            ),
+            C::SaveSelectionToFile => selecting("command.save_selection_to_file", |s| {
+                panel_of(s).is_some() && chosen(s) > 0
+            }),
+            C::LoadSelectionFromFile => selecting("command.load_selection_from_file", lists_folder),
+            C::LoadSelectionFromClipboard => {
+                selecting("command.load_selection_from_clipboard", lists_folder)
+            }
+            C::InvertSelection => selecting("command.invert_selection", lists_folder),
+            C::SelectSameExtension => selecting("command.select_same_extension", focused_entry),
+            C::UnselectSameExtension => selecting("command.unselect_same_extension", focused_entry),
+            C::SelectOnlyFiles => selecting("command.select_only_files", lists_folder),
+            C::SelectOnlyFolders => selecting("command.select_only_folders", lists_folder),
+            C::SelectFilesAndFolders => selecting("command.select_files_and_folders", lists_folder),
+            C::UnselectOnlyFiles => selecting("command.unselect_only_files", lists_folder),
+            C::UnselectOnlyFolders => selecting("command.unselect_only_folders", lists_folder),
+            C::SelectByExtension => selecting("command.select_by_extension", focused_entry),
+            C::UnselectByExtension => selecting("command.unselect_by_extension", focused_entry),
+            C::SelectAllFiles => selecting("command.select_all_files", lists_folder),
+            C::SelectAllFolders => selecting("command.select_all_folders", lists_folder),
+            C::UnselectAllFiles => selecting("command.unselect_all_files", lists_folder),
+            C::UnselectAllFolders => selecting("command.unselect_all_folders", lists_folder),
+            C::InvertOnlyFiles => selecting("command.invert_only_files", lists_folder),
+            C::InvertOnlyFolders => selecting("command.invert_only_folders", lists_folder),
+            C::InvertFilesAndFolders => selecting("command.invert_files_and_folders", lists_folder),
+            C::SelectSameName => selecting("command.select_same_name", focused_entry),
+            C::UnselectSameName => selecting("command.unselect_same_name", focused_entry),
+            C::SelectSameNameAndExtension => {
+                selecting("command.select_same_name_and_extension", focused_entry)
+            }
+            C::UnselectSameNameAndExtension => {
+                selecting("command.unselect_same_name_and_extension", focused_entry)
+            }
+            C::SelectSameFolder => selecting("command.select_same_folder", focused_entry),
+            C::UnselectSameFolder => selecting("command.unselect_same_folder", focused_entry),
+            C::SelectAndMoveDown => {
+                selecting("command.select_and_move_down", |s| panel_of(s).is_some())
+            }
+            C::UnselectAndMoveDown => {
+                selecting("command.unselect_and_move_down", |s| panel_of(s).is_some())
+            }
+            C::ToggleAndMoveDown => {
+                selecting("command.toggle_and_move_down", |s| panel_of(s).is_some())
+            }
         };
         Command {
             label,
@@ -920,6 +701,23 @@ impl CommandId {
 
 type Enabled = fn(&State) -> bool;
 type Checked = Option<fn(&State) -> bool>;
+
+/// The values that [`CommandId::row`] names for a selection command of a
+/// panel: only its label and its rule differ from the others'.
+fn selecting(
+    label: &'static str,
+    enabled: Enabled,
+) -> (
+    &'static str,
+    &'static [Keystroke],
+    Enabled,
+    Checked,
+    Option<Glyph>,
+    Modes,
+) {
+    let commander = Modes::Only(Mode::Commander);
+    (label, &[], enabled, None, None, commander)
+}
 
 /// One row of the command table.
 #[derive(Clone, Copy)]
@@ -1042,8 +840,7 @@ fn panel_of(state: &State) -> Option<Side> {
 /// look at every entry's name or kind, which only a panel that lists a
 /// folder holds (DESIGN.md: Selecting entries).
 fn lists_folder(state: &State) -> bool {
-    panel_of(state)
-        .is_some_and(|side| matches!(state.model.panels().panel(side).view(), View::Folder))
+    panel_of(state).is_some_and(|side| state.model.panels().panel(side).lists_folder())
 }
 
 /// The commands that select by the focused entry's extension, name or
@@ -2925,6 +2722,7 @@ mod tests {
     use crate::core::model::{Effect, ExportFormat};
     use crate::core::results::{Fix, ListButton};
     use crate::core::text::{Strings, access_key};
+    use crate::core::{compare_window, viewer_window};
     use std::collections::HashSet;
 
     /// `WM_COMMAND` carries only the ID, so two items with one ID, or an ID
@@ -3103,8 +2901,29 @@ mod tests {
                 );
             }
         }
+        // Other code pages has entries without a letter, so a missing one
+        // passes here.
+        fn assert_distinct(tag: &str, menu: &[MenuNode]) {
+            let mut keys = HashSet::new();
+            for node in menu {
+                let text = match node {
+                    MenuNode::Item { text, .. } => text,
+                    MenuNode::Submenu { text, children, .. } => {
+                        assert_distinct(tag, children);
+                        text
+                    }
+                    MenuNode::Separator | MenuNode::BarIcon { .. } => continue,
+                };
+                assert!(
+                    access_key(text).is_none_or(|k| keys.insert(k)),
+                    "{tag}: {text} has an access key that its menu already uses"
+                );
+            }
+        }
         for language in LANGUAGES {
             let strings = Strings::load(language);
+            assert_distinct(language.tag, &viewer_window::menu_bar(&strings));
+            assert_distinct(language.tag, &compare_window::context_menu(&strings));
             let mut bar_keys = HashSet::new();
             let mut commander_keys = HashSet::new();
             assert_unique(
@@ -3370,8 +3189,10 @@ mod tests {
     }
 
     /// A search panel keeps the folder it searched, so Paste there would put
-    /// files in a folder that the person does not see; and `Ctrl+V` in a
-    /// text box pastes text (DESIGN.md: Copy).
+    /// files in a folder that the person does not see. While the panel goes
+    /// to another folder, Paste would put cut files in the folder that the
+    /// person left; and `Ctrl+V` in a text box pastes text (DESIGN.md:
+    /// Copy).
     #[test]
     fn paste_writes_only_into_a_folder_that_the_panel_shows() {
         use crate::core::model::{Instance, tests::model_for};
@@ -3394,6 +3215,12 @@ mod tests {
             text_selected: false,
         };
         assert!(!pastes(&model, path_box));
+        model.panels_mut().go(Side::Left, r"C:\g".to_owned(), None);
+        assert!(!pastes(&model, Focus::Panel));
+        assert!(!enabled(&model, CommandId::NewFolder));
+        list(model.panels_mut(), r"C:\g", vec![file("b.txt", 1, 0)]);
+        assert!(pastes(&model, Focus::Panel));
+        assert!(enabled(&model, CommandId::NewFolder));
         assert!(model.panels_mut().enter_search(Side::Left));
         assert!(!pastes(&model, Focus::Panel));
     }

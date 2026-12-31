@@ -5,12 +5,11 @@
 use super::calculation::End;
 use super::filter::{Filter, Scratch};
 use super::{
-    Awaited, Entry, FolderChange, Indexed, Outcome, Place, Row, Totals, changes_sizes, ends_in,
-    last_name,
+    Awaited, Entry, FolderChange, Indexed, Place, Row, Totals, changes_sizes, ends_in, last_name,
+    wide_folder,
 };
 use crate::core::selection::push_rows;
 use gozler_core::fold::fold_into;
-use gozler_core::index::writes::Written;
 use gozler_core::query::order::unknown_last;
 use gozler_core::types::{SortDir, SortKey, SortSpec};
 use gozler_core::wtf8;
@@ -39,7 +38,7 @@ pub(super) fn name_hash(key: &[u8]) -> u64 {
 
 /// Whether `a` and `b` are the same name without regard to case; folds
 /// them only when they differ as written.
-pub(super) fn same_name(a: &[u16], b: &[u16]) -> bool {
+fn same_name(a: &[u16], b: &[u16]) -> bool {
     a == b || name_key(a) == name_key(b)
 }
 
@@ -265,18 +264,16 @@ impl FolderRows {
         }
     }
 
-    /// Gives the entries gozlerd's answer `outcome`: every entry, or only
-    /// the entries `names` when the request asked for them alone, so the
-    /// others keep their values. A failed answer for `names` never comes
-    /// here ([`super::Panels::accept_sizes`]), so a live refresh that fails
-    /// keeps the values shown.
-    pub(super) fn apply_sizes(&mut self, outcome: &Outcome, names: Option<&HashSet<Box<[u16]>>>) {
-        let entries = match outcome {
-            Outcome::Rows(chunk) => chunk.rows.as_ref(),
-            _ => &[],
-        };
+    /// Gives the entries gozlerd's answer `rows`: every entry, or only the
+    /// entries `names` when the request asked for them alone, so the others
+    /// keep their values.
+    pub(super) fn apply_sizes(
+        &mut self,
+        rows: &[gozler_core::proto::ResultItem],
+        names: Option<&HashSet<Box<[u16]>>>,
+    ) {
         match names {
-            None => give_indexed_sizes(&mut self.entries, entries),
+            None => give_indexed_sizes(&mut self.entries, rows),
             Some(names) => {
                 let mut asked: Vec<Entry> = Vec::new();
                 let mut at = Vec::new();
@@ -286,7 +283,7 @@ impl FolderRows {
                         at.push(i);
                     }
                 }
-                give_indexed_sizes(&mut asked, entries);
+                give_indexed_sizes(&mut asked, rows);
                 for (i, entry) in at.into_iter().zip(asked) {
                     self.entries[i] = entry;
                 }
@@ -411,40 +408,27 @@ impl FolderRows {
 
     /// The row that holds `name`: the one with exactly that name, else one
     /// whose name differs only in case, because a case-sensitive folder can
-    /// hold both. `near` limits the search to a row and how far from it the
-    /// name's row may have moved; `None` uses the prepared name indexes.
-    pub(super) fn row_of(&self, name: &Name, near: Option<(u64, u64)>, up: u64) -> Option<u64> {
-        let Some((row, reach)) = near else {
-            if let Some(row) = self.row_named(name, up) {
-                return Some(row);
-            }
-            let key = name_key(&name.raw);
-            let mut folding = Folding::default();
-            let compare = |at: u32, folding: &mut Folding| {
-                let entry = &self.entries[at as usize];
-                entry
-                    .hash
-                    .cmp(&name.hash)
-                    .then_with(|| folding.of(&entry.name).cmp(&key))
-            };
-            let at = self
-                .folded_names
-                .partition_point(|&at| compare(at, &mut folding).is_lt());
-            let &at = self.folded_names.get(at)?;
-            return compare(at, &mut folding)
-                .is_eq()
-                .then(|| self.shown_row(at, up));
+    /// hold both.
+    pub(super) fn row_of(&self, name: &Name, up: u64) -> Option<u64> {
+        if let Some(row) = self.row_named(name, up) {
+            return Some(row);
+        }
+        let key = name_key(&name.raw);
+        let mut folding = Folding::default();
+        let compare = |at: u32, folding: &mut Folding| {
+            let entry = &self.entries[at as usize];
+            entry
+                .hash
+                .cmp(&name.hash)
+                .then_with(|| folding.of(&entry.name).cmp(&key))
         };
-        let all = up..self.count(up);
-        let rows = row.saturating_sub(reach).max(all.start)..(row + reach + 1).min(all.end);
-        let exact = |row: &u64| {
-            self.entry(*row, up)
-                .is_some_and(|e| e.hash == name.hash && e.name == name.raw)
-        };
-        rows.clone().find(exact).or_else(|| {
-            rows.into_iter()
-                .find(|row| self.entry(*row, up).is_some_and(|e| e.is(name)))
-        })
+        let at = self
+            .folded_names
+            .partition_point(|&at| compare(at, &mut folding).is_lt());
+        let &at = self.folded_names.get(at)?;
+        compare(at, &mut folding)
+            .is_eq()
+            .then(|| self.shown_row(at, up))
     }
 
     /// Keeps the stored names: a refresh or a replacement of that name
@@ -487,22 +471,29 @@ impl FolderRows {
     }
 
     /// The rows of what `remembered` holds, now, which the list then shows.
-    /// `reach` is how far a row may have moved, when the change says.
-    pub(super) fn place_of(&self, remembered: Remembered, reach: Option<u64>, up: u64) -> Place {
+    /// `changed` holds the names that the change added, wrote or gave.
+    pub(super) fn place_of(
+        &self,
+        remembered: Remembered,
+        changed: &[Box<[u16]>],
+        up: u64,
+    ) -> Place {
         let count = self.count(up);
         let focused = match remembered.focused {
             None => None,
             Some(Focus::Up) => (count > 0).then_some(0),
-            Some(Focus::Entry { name, after, row }) => {
-                // A row moves at most `reach`, so a name of the rows after
-                // it that is not near is gone. The focused name may be a
-                // rename's new name, which can land anywhere.
-                let near = reach.map(|reach| (row, reach));
-                self.row_of(&name, near, up)
-                    .or_else(|| near.and_then(|_| self.row_of(&name, None, up)))
-                    .or_else(|| after.iter().find_map(|name| self.row_of(name, near, up)))
-                    .or_else(|| count.checked_sub(1).map(|last| row.min(last)))
-            }
+            Some(Focus::Entry { name, after, row }) => self
+                .row_of(&name, up)
+                .or_else(|| {
+                    // A changed entry can sort to a place far away, so it
+                    // is no neighbour while another one shows.
+                    let changed: HashSet<&[u16]> = changed.iter().map(|name| &**name).collect();
+                    (after.iter())
+                        .filter(|name| !changed.contains(&*name.raw))
+                        .find_map(|name| self.row_of(name, up))
+                })
+                .or_else(|| after.iter().find_map(|name| self.row_of(name, up)))
+                .or_else(|| count.checked_sub(1).map(|last| row.min(last))),
         };
         let selected = if !remembered.selected.is_empty() {
             let selected: Vec<u64> = (0..self.shown_len())
@@ -607,10 +598,7 @@ impl FolderRows {
                 }));
             }
             let hashes = &self.taken_hashes.as_ref().expect("filled above").hashes;
-            let mut path = wide;
-            if path.last() != Some(&u16::from(b'\\')) {
-                path.push(u16::from(b'\\'));
-            }
+            let mut path = wide_folder(folder);
             let base = path.len();
             let mut shown = Vec::new();
             for (i, entry) in self.entries.iter().enumerate() {
@@ -641,17 +629,20 @@ impl FolderRows {
     /// beside a new `makefile`. A name that went or changed takes the entry
     /// with exactly that name, else one whose name differs only in case; a
     /// changed entry keeps its stored name. A replaced folder keeps its
-    /// size until gozlerd gives it again, and a replaced entry stays
-    /// selected. The selection keeps its names, so a renamed entry is not
-    /// selected: an editor that saves through a temporary name and keeps a
-    /// backup would otherwise leave two entries selected where the person
-    /// selected one, and the next Delete would take both. Returns whether a
-    /// change named a short name (8.3) that no entry has, which only a new
-    /// listing can place.
+    /// size until gozlerd gives it again, a renamed folder keeps its values
+    /// under its new name, and a replaced entry stays selected. The selection
+    /// keeps its names, so a renamed entry is not selected: an editor that
+    /// saves through a temporary name and keeps a backup would otherwise
+    /// leave two entries selected where the person selected one, and the
+    /// next Delete would take both. Returns whether a change named a short
+    /// name (8.3) that no entry has, which only a new listing can place.
     pub(super) fn merge(&mut self, changes: Vec<FolderChange>) -> bool {
         // The last state of each changed name, as Windows reported it.
         let mut last: HashMap<Box<[u16]>, Now> = HashMap::new();
-        let mut gone_short = Vec::new();
+        // Each renamed entry's new name and the name it had before the
+        // batch, also after several renames, as when two names are swapped.
+        let mut renamed: HashMap<Box<[u16]>, Box<[u16]>> = HashMap::new();
+        let mut short_names = Vec::new();
         for change in changes {
             match change {
                 FolderChange::Added(entry) => {
@@ -662,20 +653,30 @@ impl FolderRows {
                     // A name added in this batch is still the stored one.
                     let now = match last.get(&name) {
                         Some(Now::Added(_)) => Now::Added(entry),
-                        _ => Now::Modified(entry),
+                        // A file that could not be opened has the name that
+                        // the watch reported.
+                        _ => {
+                            if is_short_name(&name) {
+                                short_names.push(name.clone());
+                            }
+                            Now::Modified(entry)
+                        }
                     };
                     last.insert(name, now);
                 }
                 FolderChange::Gone(name) => {
                     if is_short_name(&name) {
-                        gone_short.push(name.clone());
+                        short_names.push(name.clone());
                     }
+                    renamed.remove(&name);
                     last.insert(name, Now::Gone);
                 }
                 FolderChange::Renamed { from, to } => {
                     if is_short_name(&from) {
-                        gone_short.push(from.clone());
+                        short_names.push(from.clone());
                     }
+                    let first = renamed.remove(&from).unwrap_or_else(|| from.clone());
+                    renamed.insert(to.name.clone(), first);
                     last.insert(from, Now::Gone);
                     last.insert(to.name.clone(), Now::Added(to));
                 }
@@ -728,13 +729,17 @@ impl FolderRows {
         }
         drop(unmatched);
         replaced.extend(folded);
-        let unplaced_short = gone_short.iter().any(|name| !replaced.contains_key(name));
+        let unplaced_short = short_names.iter().any(|name| !replaced.contains_key(name));
         let mut added: Vec<(Vec<u8>, Entry)> = last
             .into_iter()
             .filter_map(|(name, now)| {
                 let mut entry = match now {
                     Now::Gone => return None,
                     Now::Added(entry) => entry,
+                    // The new listing shows it under its own name.
+                    Now::Modified(_) if is_short_name(&name) && !replaced.contains_key(&name) => {
+                        return None;
+                    }
                     Now::Modified(mut entry) => {
                         if let Some(stored_name) = stored.remove(&name) {
                             entry.name = stored_name;
@@ -742,7 +747,13 @@ impl FolderRows {
                         entry
                     }
                 };
-                if let Some(given) = replaced.get(&name) {
+                let given = match renamed.get(&name) {
+                    Some(first) if entry.is_folder() => replaced.get(first),
+                    // A save through a temporary name keeps the values of
+                    // the file it replaces.
+                    _ => replaced.get(&name),
+                };
+                if let Some(given) = given {
                     entry.set_folder_size(given.size);
                     entry.indexed = given.indexed.map(Box::new);
                 }
@@ -890,11 +901,8 @@ fn compare(sort: SortSpec, a: &Entry, a_key: &[u8], b: &Entry, b_key: &[u8]) -> 
             // An entry with no known byte sorts last in either direction,
             // as in Search; the others by their known bytes.
             SortKey::Written => {
-                let written = |entry: &Entry| {
-                    entry
-                        .writes()
-                        .and_then(|w| Written::of(w.written, w.marks).known())
-                };
+                let written =
+                    |entry: &Entry| entry.writes().and_then(|w| w.written_bytes().known());
                 match (written(a), written(b)) {
                     (Some(a), Some(b)) => directed(a.cmp(&b)),
                     (a, b) => a.is_none().cmp(&b.is_none()),
@@ -911,7 +919,6 @@ fn extension_key<'k>(key: &'k [u8], entry: &Entry) -> &'k [u8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::fetch::Chunk;
     use crate::core::panel::{
         FILE_ATTRIBUTE_DIRECTORY, Panels, Side,
         tests::{file, names, showing},
@@ -949,19 +956,7 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(names(&rows), ["b", "a", "f"]);
-        let answer = Outcome::Rows(Chunk {
-            start: 0,
-            rows: Arc::from([]),
-            total: 0,
-            volumes_incomplete: false,
-            metadata_pending: false,
-            writes_partial: false,
-            sums: None,
-            skipped: Vec::new(),
-            rest_follows: false,
-            made: None,
-        });
-        rows.apply_sizes(&answer, None);
+        rows.apply_sizes(&[], None);
         assert_eq!(names(&rows), ["a", "b", "f"]);
         assert_eq!(
             rows.shown_totals(),
@@ -994,7 +989,7 @@ mod tests {
         let mut rows = FolderRows::empty(sort);
         rows.replace_listing(entries.into(), sort);
 
-        rows.apply_sizes(&Outcome::Rows(answer), Some(&names));
+        rows.apply_sizes(&answer.rows, Some(&names));
 
         assert_eq!(rows.entries()[0].folder_size(), Some(13));
         assert_eq!(rows.entries()[1].folder_size(), Some(7));

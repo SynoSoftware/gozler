@@ -5,13 +5,13 @@
 //! after setup acknowledges the source's lifetime. A source can make its files
 //! only after the drop, so preview data cannot replace that final read.
 
-use super::Hwnd;
+use super::{Hwnd, thread_windows};
 use crate::core::drop_target::{DropEffect, DropKeys, SourceEffects};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, POINTL};
+use windows::Win32::Foundation::{HWND, POINT, POINTL};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
 use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget, IDropTarget_Impl,
@@ -20,10 +20,8 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::SystemServices::{
     MK_CONTROL, MK_RBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDropTargetHelper};
-use windows::Win32::UI::WindowsAndMessaging::EnumThreadWindows;
-use windows::core::{AgileReference, BOOL, IUnknown, Interface, Ref, implement};
+use windows::core::{AgileReference, IUnknown, Interface, Ref, implement};
 
 /// What the window does with files dragged over it.
 pub(crate) trait DropHandler {
@@ -113,25 +111,9 @@ impl Target {
 /// disabling the window that owns it: the main window, the Settings
 /// dialog or the File operations window.
 fn modal_dialog_open() -> bool {
-    unsafe extern "system" fn disabled(window: HWND, found: LPARAM) -> BOOL {
-        let shown = Hwnd(window).is_visible() && !Hwnd(window).is_enabled();
-        if shown {
-            // SAFETY: `found` points to the caller's local, which outlives
-            // the enumeration.
-            unsafe { *(found.0 as *mut bool) = true };
-        }
-        BOOL::from(!shown)
-    }
-    let mut found = false;
-    // SAFETY: the callback writes only `found`, which outlives the call.
-    let _ = unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(disabled),
-            LPARAM(std::ptr::from_mut(&mut found) as isize),
-        )
-    };
-    found
+    thread_windows()
+        .into_iter()
+        .any(|window| window.is_visible() && !window.is_enabled())
 }
 
 fn ole_effect(effect: Option<DropEffect>) -> DROPEFFECT {

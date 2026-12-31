@@ -3,7 +3,7 @@ use super::find::is_running;
 use crate::app::work::elevated::run_copy;
 use crate::app::work::shell::read_capped;
 use crate::core::startup::UNLOCK_ARGUMENT;
-use crate::core::unlock::{ACCESS_DENIED, Order, Refusal, Way};
+use crate::core::unlock::{ACCESS_DENIED, FILE_NOT_FOUND, Order, Refusal, SHARING_VIOLATION, Way};
 use crate::win::shell::{Session, refused};
 use crate::win::{Hwnd, programs};
 use gozler_client::CancelToken;
@@ -30,10 +30,8 @@ const AFTER_WINDOWS: Duration = Duration::from_secs(5);
 const END_WAIT: Duration = Duration::from_secs(5);
 const STOP_WAIT: Duration = Duration::from_secs(30);
 
-const FILE_NOT_FOUND: u32 = 2;
 const INVALID_HANDLE: u32 = 6;
 const INVALID_DATA: u32 = 13;
-const SHARING_VIOLATION: u32 = 32;
 /// `ERROR_CANCELLED`, with which the administrator copy says that the person
 /// kept a program open.
 const CANCELLED: u32 = 1223;
@@ -186,16 +184,20 @@ fn unlock(order: &Order) -> Result<(), WinError> {
             handles.extend((file.handles.iter()).map(|&value| (value, file.path.clone())));
             continue;
         }
-        let found = gozler_winfs::handles_to(id, &file.path)?;
-        // It holds the file in a way that has no handle, such as a loaded
-        // library, which only its end frees.
-        if found.is_empty() {
-            result = Err(WinError {
-                code: SHARING_VIOLATION,
-                context: "unlock (no handle)",
-            });
+        match gozler_winfs::handles_to(id, &file.path) {
+            // It holds the file in a way that has no handle, such as a loaded
+            // library, which only its end frees.
+            Ok(found) if found.is_empty() => {
+                result = result.and(Err(WinError {
+                    code: SHARING_VIOLATION,
+                    context: "unlock (no handle)",
+                }));
+            }
+            Ok(found) => {
+                handles.extend((found.into_iter()).map(|handle| (handle.value, handle.path)));
+            }
+            Err(error) => result = result.and(Err(error)),
         }
-        handles.extend((found.into_iter()).map(|handle| (handle.value, handle.path)));
     }
     for (value, path) in handles {
         match gozler_winfs::close_handle(id, value, &path) {

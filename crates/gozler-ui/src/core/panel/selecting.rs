@@ -283,17 +283,29 @@ pub(crate) fn listing(paths: &[PathBuf], names: bool) -> Vec<u8> {
     text
 }
 
-/// The text of a file that Load selection from file… reads: UTF-16 after
-/// its byte-order mark, as Total Commander's Unicode save writes it, and
-/// otherwise UTF-8, with or without one.
-pub(crate) fn decoded(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
-        let (pairs, _) = rest.as_chunks::<2>();
-        let units: Vec<u16> = pairs.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
-        return String::from_utf16_lossy(&units);
+/// The text of a file of names, which Load selection from file… and
+/// Multi-Rename's Load names from file… read, as Windows programs write
+/// one: UTF-16 after its byte-order mark, little- or big-endian, or else
+/// UTF-8, with or without its mark. Bytes that are not text become
+/// U+FFFD, so one bad line never hides the others.
+pub(crate) fn names_text(bytes: &[u8]) -> String {
+    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| unit(pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        _ => {
+            let text = bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes);
+            String::from_utf8_lossy(text).into_owned()
+        }
     }
-    let bytes = bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes);
-    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// The entries that the lines of `text` name: a name is an entry of
@@ -302,12 +314,7 @@ pub(crate) fn decoded(bytes: &[u8]) -> String {
 /// and so are spaces at its end, which no name on Windows has.
 pub(crate) fn listed_paths(text: &str, folder: &str) -> Vec<PathBuf> {
     (text.lines())
-        .map(|line| {
-            let line = line.trim_end();
-            (line.strip_prefix('"'))
-                .and_then(|quoted| quoted.strip_suffix('"'))
-                .unwrap_or(line)
-        })
+        .map(|line| unquoted(line.trim_end()))
         .filter(|line| !line.is_empty())
         .map(|line| Path::new(folder).join(line))
         .collect()

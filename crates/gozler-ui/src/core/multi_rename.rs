@@ -11,10 +11,11 @@
 pub(crate) mod mask;
 mod replace;
 
+use super::panel;
 use super::text::Numbers;
-use super::typed::{self, Refusal};
+use super::typed::{self, LONGEST_NAME, Refusal};
 use gozler_fileops::names::{fold, numbered_name};
-use gozler_fileops::{Rename, Renamed};
+use gozler_fileops::{Outcome as Batch, Rename, Renamed};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use mask::{CounterAt, Mask, MaskError, Missing, Output};
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// The words that English title rules keep lowercase, except as a name's
 /// first or last word.
@@ -31,9 +32,6 @@ const SMALL_WORDS: [&str; 20] = [
     "a", "an", "the", "at", "by", "for", "in", "of", "on", "to", "from", "up", "and", "as", "but",
     "or", "nor", "yet", "so", "vs",
 ];
-
-/// The longest name Windows takes, in UTF-16 units.
-pub(crate) const LONGEST_NAME: usize = 255;
 
 /// The dialog's fields: everything that makes the new names, as a saved
 /// rename holds them.
@@ -201,7 +199,7 @@ impl Row {
                         .or_insert_with_key(|folder| Arc::from(folder.as_slice())),
                 );
                 let name = String::from_utf16_lossy(&entry.path[name_at..]);
-                let dot = extension_dot(&name, entry.is_folder);
+                let dot = panel::stem(&name, entry.is_folder).len();
                 Row {
                     name_key: fold(&entry.path[name_at..]).into(),
                     name_at,
@@ -239,7 +237,7 @@ impl Row {
         ReadName {
             folders,
             name,
-            dot: extension_dot(name, self.entry.is_folder),
+            dot: panel::stem(name, self.entry.is_folder).len(),
         }
     }
 
@@ -313,15 +311,6 @@ impl<'a> ReadName<'a> {
     /// The extension without its dot, which `[E]` inserts.
     pub(crate) fn extension(&self) -> &'a str {
         self.name.get(self.dot + 1..).unwrap_or_default()
-    }
-}
-
-/// Where a name's extension starts: its last dot, but not a leading one,
-/// and none for a folder, as Keep both's numbering splits it.
-fn extension_dot(name: &str, is_folder: bool) -> usize {
-    match name.rfind('.') {
-        Some(dot) if dot > 0 && !is_folder => dot,
-        _ => name.len(),
     }
 }
 
@@ -425,28 +414,6 @@ impl Rule {
         };
         let cased = with_case(&replaced, self.case, row.entry.is_folder);
         Ok(format!("{}{cased}", read.folders))
-    }
-}
-
-/// The text of a file of names for Edit names, as Windows programs write
-/// one: UTF-16 after its byte-order mark, little- or big-endian, or else
-/// UTF-8, with or without its mark. Bytes that are not text become
-/// U+FFFD, so one bad line never hides the others.
-pub(crate) fn names_text(bytes: &[u8]) -> String {
-    let utf16 = |bytes: &[u8], unit: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| unit(pair))
-            .collect();
-        String::from_utf16_lossy(&units)
-    };
-    match bytes {
-        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
-        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -626,10 +593,31 @@ pub(crate) struct Context<'a> {
 
 /// The names of the folder that a folder panel shows, which the preview
 /// numbers against; the engine numbers in every other folder.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Known {
-    folder: Box<[u16]>,
-    names: HashSet<Box<[u16]>>,
+    folder: Arc<[u16]>,
+    names: InUse,
+}
+
+#[derive(Debug)]
+enum InUse {
+    /// The names that the panel's listing holds.
+    Listed(HashSet<Box<[u16]>>),
+    /// What `batch` left of the names `before` it.
+    After {
+        before: Arc<Known>,
+        batch: Arc<Batch>,
+        /// Worked out at the first question, which the work owner asks for a
+        /// long batch ([`Known::unread`]).
+        change: OnceLock<Change>,
+    },
+}
+
+/// What a batch did to the names of the folder.
+#[derive(Debug, Default)]
+struct Change {
+    freed: HashSet<Box<[u16]>>,
+    taken: HashSet<Box<[u16]>>,
 }
 
 impl Known {
@@ -638,8 +626,81 @@ impl Known {
         let folder: Vec<u16> = folder.trim_end_matches('\\').encode_utf16().collect();
         Known {
             folder: fold(&folder).into(),
-            names: names.map(|name| fold(name).into()).collect(),
+            names: InUse::Listed(names.map(|name| fold(name).into()).collect()),
         }
+    }
+
+    /// The names after `batch`.
+    pub(crate) fn after(before: Arc<Known>, batch: Arc<Batch>) -> Known {
+        Known {
+            folder: Arc::clone(&before.folder),
+            names: InUse::After {
+                before,
+                batch,
+                change: OnceLock::new(),
+            },
+        }
+    }
+
+    /// How many renamed entries the first question goes through.
+    pub(crate) fn unread(&self) -> usize {
+        match &self.names {
+            InUse::Listed(_) => 0,
+            InUse::After {
+                before,
+                batch,
+                change,
+            } => {
+                let own = change.get().map_or(batch.renamed.len(), |_| 0);
+                own + before.unread()
+            }
+        }
+    }
+
+    /// Whether an entry of the folder has `name`, given as Windows compares
+    /// names. A name that a batch both freed and took is in use, because a
+    /// swap gives one entry the old name of another.
+    fn contains(&self, name: &[u16]) -> bool {
+        match &self.names {
+            InUse::Listed(names) => names.contains(name),
+            InUse::After {
+                before,
+                batch,
+                change,
+            } => {
+                let change = change.get_or_init(|| self.change(&batch.renamed));
+                change.taken.contains(name)
+                    || (!change.freed.contains(name) && before.contains(name))
+            }
+        }
+    }
+
+    fn change(&self, renamed: &[Renamed]) -> Change {
+        let mut change = Change::default();
+        for each in renamed {
+            if let Some(name) = self.below(&each.from) {
+                change.freed.insert(name.into());
+            }
+            if let Some(mut name) = self.below(&each.to) {
+                // An entry below a folder shows that the folder exists,
+                // which the batch may have created.
+                if let Some(end) = name.iter().position(|&unit| unit == u16::from(b'\\')) {
+                    name.truncate(end);
+                }
+                change.taken.insert(name.into());
+            }
+        }
+        change
+    }
+
+    /// `path` from this folder on, as Windows compares names; `None` for a
+    /// path elsewhere.
+    fn below(&self, path: &Path) -> Option<Vec<u16>> {
+        let path = fold(&units(path.as_os_str()));
+        let below = path
+            .strip_prefix(&*self.folder)?
+            .strip_prefix(&[u16::from(b'\\')])?;
+        Some(below.to_vec())
     }
 }
 
@@ -647,7 +708,11 @@ impl Known {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
     /// The new name, relative to its folder; it may hold `\` and `..`.
-    New { name: String, numbered: bool },
+    New {
+        name: String,
+        /// For a numbered name, the name before its numbering.
+        asked: Option<String>,
+    },
     /// The rule gives the name it has.
     NoChange,
     /// It keeps its name, because the rule cannot give it one.
@@ -670,6 +735,17 @@ impl Outcome {
         match self {
             Outcome::New { name, .. } | Outcome::Failed(Failed { name, .. }) => Some(name),
             Outcome::NoChange | Outcome::Kept(_) => None,
+        }
+    }
+
+    /// The name Rename asks the engine for, if the row gets one: a numbered
+    /// row's before its numbering, because the engine numbers it again.
+    pub(crate) fn asked(&self) -> Option<&str> {
+        match self {
+            Outcome::New {
+                asked: Some(asked), ..
+            } => Some(asked),
+            outcome => outcome.renames(),
         }
     }
 }
@@ -717,9 +793,9 @@ impl Counts {
         };
         for outcome in outcomes {
             match outcome {
-                Outcome::New { numbered, .. } => {
+                Outcome::New { asked, .. } => {
                     counts.renamed += 1;
-                    counts.numbered += usize::from(*numbered);
+                    counts.numbered += usize::from(asked.is_some());
                 }
                 Outcome::Failed(_) => counts.renamed += 1,
                 Outcome::Kept(_) => counts.kept += 1,
@@ -770,6 +846,11 @@ impl Source<'_> {
             (Err(Missing::Modified), None) => return Outcome::Kept(Problem::NoDateModified),
             (Err(Missing::Clipboard), None) => return Outcome::Kept(Problem::NoClipboardText),
         };
+        // Before the checks, which refuse or trim a name on disk such as
+        // `aux.h`.
+        if made == row.name {
+            return Outcome::NoChange;
+        }
         let name = match (checked(&made, || row.folders().1), &row.step) {
             (Err(_), Some(step)) => checked(step, || row.folders().1),
             (name, _) => name,
@@ -777,10 +858,7 @@ impl Source<'_> {
         match name {
             Err(invalid) => Outcome::Kept(Problem::Invalid(invalid)),
             Ok(name) if name == row.name => Outcome::NoChange,
-            Ok(name) => Outcome::New {
-                name,
-                numbered: false,
-            },
+            Ok(name) => Outcome::New { name, asked: None },
         }
     }
 }
@@ -863,8 +941,7 @@ fn number(
         claimed.contains(key)
             || held.contains(key)
             || (!given_up.contains(key)
-                && known
-                    .is_some_and(|known| *known.folder == *key.0 && known.names.contains(&key.1)))
+                && known.is_some_and(|known| *known.folder == *key.0 && known.contains(&key.1)))
     };
     // A failed row keeps the name it had.
     for (row, outcome) in rows.iter().zip(outcomes.iter()) {
@@ -880,7 +957,7 @@ fn number(
         if cancelled() {
             return None;
         }
-        let Outcome::New { name, numbered } = outcome else {
+        let Outcome::New { name, asked } = outcome else {
             continue;
         };
         let key = target(row, name);
@@ -909,8 +986,7 @@ fn number(
         if candidate == row.name {
             *outcome = Outcome::NoChange;
         } else {
-            *name = candidate;
-            *numbered = true;
+            *asked = Some(std::mem::replace(name, candidate));
         }
     }
     Some(())
@@ -950,7 +1026,7 @@ fn with_case(name: &str, case: Case, is_folder: bool) -> String {
         Case::Lower | Case::Upper => cased(name, |_| case),
         Case::FirstLetter | Case::EachWord | Case::Title => {
             let last = name.rfind('\\').map_or(0, |at| at + 1);
-            let dot = last + extension_dot(&name[last..], is_folder);
+            let dot = last + panel::stem(&name[last..], is_folder).len();
             let mut out = cased(&name[..dot], |_| case);
             out.push_str(&name[dot..]);
             out
@@ -1207,6 +1283,7 @@ fn cased(text: &str, case_at: impl Fn(usize) -> Case) -> String {
 mod tests {
     use super::*;
     use crate::core::text::tests::English;
+    use gozler_fileops::{End, Shortfalls};
 
     fn rows(paths: &[&str]) -> Vec<Row> {
         Row::of(
@@ -1252,14 +1329,15 @@ mod tests {
     fn new(name: &str) -> Outcome {
         Outcome::New {
             name: name.to_owned(),
-            numbered: false,
+            asked: None,
         }
     }
 
-    fn numbered(name: &str) -> Outcome {
+    /// `name`, because the rule made `asked`, which is in use.
+    fn numbered(name: &str, asked: &str) -> Outcome {
         Outcome::New {
             name: name.to_owned(),
-            numbered: true,
+            asked: Some(asked.to_owned()),
         }
     }
 
@@ -1287,10 +1365,11 @@ mod tests {
     }
 
     /// A folder's name has no extension, so `My.Folder` keeps its dot, and
-    /// a name the rule leaves as it is changes nothing.
+    /// a name the rule leaves as it is changes nothing, also one that no
+    /// new name can be, such as `aux.h`.
     #[test]
     fn a_folder_keeps_its_dots() {
-        let list = rows(&[r"C:\a\My.Folder\", r"C:\a\same.txt"]);
+        let list = rows(&[r"C:\a\My.Folder\", r"C:\a\same.txt", r"C:\a\aux.h"]);
         let fields = Fields {
             name: "[N]_x".into(),
             search: "same.txt_x".into(),
@@ -1301,7 +1380,7 @@ mod tests {
         assert_eq!(outcomes[0], new("My.Folder_x"));
         assert_eq!(
             names(&list[1..], &Fields::default(), None),
-            [Outcome::NoChange]
+            [Outcome::NoChange, Outcome::NoChange]
         );
     }
 
@@ -1351,9 +1430,15 @@ mod tests {
             names(&list, &same, Some(&known)),
             [
                 new("photo.txt"),
-                numbered("photo (3).txt"),
-                numbered("photo (4).txt")
+                numbered("photo (3).txt", "photo.txt"),
+                numbered("photo (4).txt", "photo.txt")
             ]
+        );
+        // The engine counts from the name asked for: from the numbered one
+        // it would make `photo (3) (2).txt`.
+        assert_eq!(
+            names(&list, &same, Some(&known))[1].asked(),
+            Some("photo.txt")
         );
         let swap = Fields {
             name: "[C3-1]".into(),
@@ -1370,6 +1455,32 @@ mod tests {
             ..Fields::default()
         };
         assert_eq!(names(&list[..1], &upper, None), [new("1.TXT")]);
+    }
+
+    /// After Start! the dialog names the rows that are left against the
+    /// folder as the batch left it: the name that a renamed file gave up is
+    /// free, and the one it got is in use.
+    #[test]
+    fn a_second_batch_is_numbered_against_the_names_after_the_first() {
+        let on_disk = ["a.txt", "b.txt"].map(|name| name.encode_utf16().collect::<Vec<u16>>());
+        let listed = Known::new(r"C:\p", on_disk.iter().map(Vec::as_slice));
+        let mut batch = Batch::new(End::Complete, 1, 0, Vec::new(), Shortfalls::default());
+        batch.renamed.push(Renamed {
+            entry: 0,
+            from: r"C:\p\a.txt".into(),
+            to: r"C:\p\c.txt".into(),
+        });
+        let known = Known::after(Arc::new(listed), Arc::new(batch));
+        let left = rows(&[r"C:\p\b.txt"]);
+        let to = |name: &str| Fields {
+            name: name.into(),
+            ..Fields::default()
+        };
+        assert_eq!(names(&left, &to("a"), Some(&known)), [new("a.txt")]);
+        assert_eq!(
+            names(&left, &to("c"), Some(&known)),
+            [numbered("c (2).txt", "c.txt")]
+        );
     }
 
     /// The Case list leaves the extension alone except for lowercase and
@@ -1714,18 +1825,6 @@ mod tests {
             third,
             [new(r"sorted\photo-1.jpg"), new(r"sorted\clip-2.mp4")]
         );
-    }
-
-    /// A names file that Notepad saved as Unicode is UTF-16 after its mark;
-    /// read as UTF-8, every name would hold NULs.
-    #[test]
-    fn a_names_file_in_utf16_reads_as_text() {
-        let utf16: Vec<u8> = [0xFF, 0xFE]
-            .into_iter()
-            .chain("a\r\nä".encode_utf16().flat_map(u16::to_le_bytes))
-            .collect();
-        assert_eq!(names_text(&utf16), "a\r\nä");
-        assert_eq!(names_text(b"\xEF\xBB\xBFb"), "b");
     }
 
     /// Ext. sorts by the extension, then by the name, so the files of one

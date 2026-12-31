@@ -13,7 +13,7 @@ use crate::core::commands::{Key, Keystroke, Mark, MenuNode};
 use crate::core::fetch::List;
 use crate::core::glyph::Glyph;
 use crate::core::ids::{ControlId as C, DialogId};
-use crate::core::layout::{Dpi, Px, Rect, Size};
+use crate::core::layout::{Px, Rect, Size, centred};
 use crate::core::multi_rename::{
     self, Case, Column, Context, Counter, Counts, Digits, Failed, Fields, Invalid, Known, Outcome,
     Problem, Row, Rule, RuleError, Source, mask::MaskError,
@@ -26,7 +26,7 @@ use crate::win::controls::{
     Button, CheckBox, ComboBox, DropDownList, ListColumn, ListView, Tooltip, UpDown,
     set_accessible_name,
 };
-use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
+use crate::win::dialog::{self, Anchor, DialogEnd, DialogMessage, DialogProc, Opened, Resizing};
 use crate::win::locale::WindowsNumbers;
 use crate::win::menu::Menu;
 use crate::win::wake::OpenWaker;
@@ -184,16 +184,15 @@ impl MainWindow {
             strings,
             sizes,
             zone: gozler_winfs::local_time_zone(),
-            known: known.map(Arc::new),
             opened,
             variables: Arc::new(variables),
             kept: RefCell::new(kept),
-            state: RefCell::new(Shown::new(rows, opened)),
+            state: RefCell::new(Shown::new(rows, known, opened)),
             work: RefCell::new(None),
             list: OnceCell::new(),
-            layout: OnceCell::new(),
-            dpi: Cell::new(hwnd.dpi()),
+            resizing: OnceCell::new(),
             status_width: Cell::new(Px(0)),
+            opened_size: Cell::new(None),
         };
         self.open_dialog(hwnd, DialogId::MultiRename, &state);
         let MultiRename {
@@ -263,7 +262,6 @@ struct MultiRename<'a> {
     numbers: WindowsNumbers,
     sizes: SizeFormat,
     zone: TimeZone,
-    known: Option<Arc<Known>>,
     /// When the dialog opened, which `[T2]` reads.
     opened: Timestamp,
     /// The environment variables, read once when the dialog opens, by
@@ -275,17 +273,21 @@ struct MultiRename<'a> {
     state: RefCell<Shown>,
     work: RefCell<Option<Work>>,
     list: OnceCell<ListView>,
-    layout: OnceCell<Layout>,
-    dpi: Cell<Dpi>,
+    resizing: OnceCell<Resizing>,
     /// The status text's width in the template, which the dialog keeps
     /// when the bottom row's buttons grow for a longer caption.
     status_width: Cell<Px>,
+    /// The size the dialog opened with.
+    opened_size: Cell<Option<DialogSize>>,
 }
 
 /// What the dialog shows.
 struct Shown {
     fields: Fields,
     list: multi_rename::List,
+    /// The names of a folder panel's folder, as this dialog's batches left
+    /// them.
+    known: Option<Arc<Known>>,
     names: Names,
     /// The names come from Edit names, not from the fields.
     edited: bool,
@@ -322,10 +324,11 @@ struct Shown {
 }
 
 impl Shown {
-    fn new(rows: Vec<Row>, opened: Timestamp) -> Shown {
+    fn new(rows: Vec<Row>, known: Option<Known>, opened: Timestamp) -> Shown {
         Shown {
             fields: Fields::default(),
             list: multi_rename::List::new(rows),
+            known: known.map(Arc::new),
             names: Names::Updating(Instant::now()),
             edited: false,
             dates: Dates::Unread,
@@ -553,6 +556,15 @@ fn sort_rows(sorting: Sorting, _cancel: &CancelToken) -> Vec<usize> {
     sorting.list.sorted(sorting.column, sorting.descending)
 }
 
+fn dialog_size(dialog: Hwnd) -> DialogSize {
+    let rect = dialog.screen_rect();
+    let dpi = dialog.dpi();
+    DialogSize {
+        width: rect.width.to_dip(dpi),
+        height: rect.height.to_dip(dpi),
+    }
+}
+
 fn name_rows(naming: Naming, cancel: &CancelToken) -> Option<Vec<Outcome>> {
     let source = match &naming.rule {
         Some(rule) => Source::Rule(rule),
@@ -579,14 +591,6 @@ fn read_clipboard(_: (), worker: &OffThread, _cancel: &CancelToken) -> Option<St
         clipboard::Contents::Text(text) => Some(text),
         _ => None,
     }
-}
-
-/// The places that a resize moves, as the dialog opened.
-struct Layout {
-    dpi: Dpi,
-    client: Size,
-    minimum: Size,
-    controls: Vec<(u16, Hwnd, Rect)>,
 }
 
 /// The list's columns, in their order.
@@ -962,7 +966,7 @@ impl MultiRename<'_> {
             let naming = Naming {
                 rows: state.list.shared_rows(),
                 rule,
-                known: self.known.clone(),
+                known: state.known.clone(),
                 zone: self.zone.clone(),
                 numbers: self.numbers.clone(),
                 opened: self.opened,
@@ -1306,25 +1310,26 @@ impl MultiRename<'_> {
         (self.strings).format("multi_rename.failed", &[&win::code_text(error)])
     }
 
-    /// Rename: one batch with the rows that get a new name, in the list's
-    /// order.
+    /// Rename: one batch with the rows that get a new name. The rows that
+    /// failed before go first, as the preview numbers them, and then the
+    /// others in the list's order.
     fn rename(&self, dialog: Hwnd) {
-        let (entries, submitted) = {
+        let (entries, submitted): (Vec<Rename>, Vec<usize>) = {
             let state = self.state.borrow();
             if !state.can_rename() {
                 return;
             }
-            let mut entries = Vec::new();
-            let mut submitted = Vec::new();
-            let rows = state.list.rows().iter().zip(state.list.outcomes());
-            for (index, (row, outcome)) in rows.enumerate() {
-                if let Some(name) = outcome.renames() {
-                    let path = PathBuf::from(OsString::from_wide(&row.entry.path));
-                    entries.push(Rename::new(path, PathBuf::from(name)));
-                    submitted.push(index);
-                }
-            }
-            (entries, submitted)
+            let (rows, outcomes) = (state.list.rows(), state.list.outcomes());
+            let mut asked: Vec<(usize, &str)> = (outcomes.iter().enumerate())
+                .filter_map(|(index, outcome)| Some((index, outcome.asked()?)))
+                .collect();
+            asked.sort_by_key(|&(index, _)| !matches!(outcomes[index], Outcome::Failed(_)));
+            (asked.into_iter())
+                .map(|(index, name)| {
+                    let path = PathBuf::from(OsString::from_wide(&rows[index].entry.path));
+                    (Rename::new(path, PathBuf::from(name)), index)
+                })
+                .unzip()
         };
         self.remember_texts(dialog);
         let request = Request::Rename {
@@ -1440,6 +1445,10 @@ impl MultiRename<'_> {
                     true
                 }
             };
+            if let Some(outcome) = outcome.filter(|_| !renamed.is_empty()) {
+                state.known = (state.known.take())
+                    .map(|known| Arc::new(Known::after(known, Arc::clone(outcome))));
+            }
             state.finished = Some(Finished {
                 undo,
                 done: renamed.len(),
@@ -1890,7 +1899,8 @@ impl MultiRename<'_> {
         self.show_saved(dialog);
     }
 
-    /// Delete…: removes the saved rename chosen last.
+    /// Delete…: removes the saved rename chosen last, or says to choose one
+    /// first.
     fn delete_saved(&self, dialog: Hwnd) {
         let chosen = self.state.borrow().chosen.clone();
         if let Some(name) = chosen {
@@ -1912,6 +1922,12 @@ impl MultiRename<'_> {
                     .retain(|saved| saved.name != name);
                 self.state.borrow_mut().chosen = None;
             }
+        } else {
+            dialog::info_box(
+                dialog,
+                self.strings.text("multi_rename.delete_none"),
+                self.strings.text("multi_rename.delete_title"),
+            );
         }
         self.show_saved(dialog);
     }
@@ -2216,7 +2232,9 @@ impl DialogProc for MultiRename<'_> {
             names: Task::pass(
                 delivery.clone(),
                 Replacement::Cancel,
-                |naming: &Naming| naming.rows.len(),
+                |naming: &Naming| {
+                    naming.rows.len() + naming.known.as_deref().map_or(0, Known::unread)
+                },
                 name_rows,
             ),
             sort: Task::pass(
@@ -2537,87 +2555,70 @@ impl DialogProc for MultiRename<'_> {
             taken = (self.status_width.get() - width).max(Px(0));
             win::move_children(&[(next, Rect { x, ..rect }), (status, Rect { width, ..text })]);
         }
+        let list = Anchor {
+            wider: true,
+            taller: true,
+            ..Anchor::default()
+        };
+        let status = Anchor {
+            wider: true,
+            down: true,
+            ..Anchor::default()
+        };
+        let button = Anchor {
+            right: true,
+            down: true,
+            ..Anchor::default()
+        };
         let controls = [
-            C::MultiRenameList,
-            C::MultiRenameStatus,
-            C::MultiRenameNextStep,
-            C::MultiRenameUndo,
-            C::MultiRenameResultList,
-        ]
-        .into_iter()
-        .map(C::id)
-        .chain([DialogItem::Ok.id(), DialogItem::Cancel.id()])
-        .filter_map(|id| dialog::item(dialog, id).map(|item| (id, item, item.rect_in(dialog))))
-        .collect();
+            (C::MultiRenameList.id(), list),
+            (C::MultiRenameStatus.id(), status),
+            (C::MultiRenameNextStep.id(), button),
+            (C::MultiRenameUndo.id(), button),
+            (C::MultiRenameResultList.id(), button),
+            (DialogItem::Ok.id(), button),
+            (DialogItem::Cancel.id(), button),
+        ];
         let outer = dialog.screen_rect();
-        let dpi = dialog.dpi();
         let minimum = Size {
             width: outer.width + taken,
             height: outer.height,
         };
-        let _ = self.layout.set(Layout {
-            dpi,
-            client: dialog.client_size(),
-            minimum,
-            controls,
-        });
+        let _ = (self.resizing).set(Resizing::new(dialog, minimum, &controls));
         let saved = self.kept.borrow().size;
-        let (width, height) = match saved {
-            Some(size) => (size.width.to_px(dpi), size.height.to_px(dpi)),
-            None => (outer.width, outer.height),
+        let mut size = Size {
+            width: outer.width,
+            height: outer.height,
         };
-        let (width, height) = (width.max(minimum.width), height.max(minimum.height));
-        if (width, height) != (outer.width, outer.height) {
-            dialog.set_rect(Rect {
-                x: outer.x - Px((width - outer.width).0 / 2),
-                y: outer.y - Px((height - outer.height).0 / 2),
-                width,
-                height,
-            });
+        if let Some(saved) = saved {
+            let dpi = dialog.dpi();
+            size.width = saved.width.to_px(dpi);
+            size.height = saved.height.to_px(dpi);
         }
+        // The size can be one from a larger monitor or of a maximized dialog.
+        let area = dialog.work_area();
+        if area != Rect::default() {
+            size.width = size.width.min(area.width);
+            size.height = size.height.min(area.height);
+        }
+        size.width = size.width.max(minimum.width);
+        size.height = size.height.max(minimum.height);
+        let place = centred(size, outer, area);
+        if place != outer {
+            dialog.set_rect(place);
+        }
+        self.opened_size.set(Some(dialog_size(dialog)));
         self.resized(dialog);
     }
 
     fn minimum_size(&self) -> Option<Size> {
-        let layout = self.layout.get()?;
-        Some(Size {
-            width: layout.minimum.width.rescale(layout.dpi, self.dpi.get()),
-            height: layout.minimum.height.rescale(layout.dpi, self.dpi.get()),
-        })
+        self.resizing.get().map(Resizing::minimum_size)
     }
 
     fn resized(&self, dialog: Hwnd) {
-        let Some(layout) = self.layout.get() else {
-            return;
-        };
-        let dpi = dialog.dpi();
-        self.dpi.set(dpi);
-        let scale = |px: Px| px.rescale(layout.dpi, dpi);
-        let size = dialog.client_size();
-        let dx = size.width - scale(layout.client.width);
-        let dy = size.height - scale(layout.client.height);
-        let moves: Vec<(Hwnd, Rect)> = (layout.controls.iter())
-            .map(|&(id, control, rect)| {
-                let mut rect = Rect {
-                    x: scale(rect.x),
-                    y: scale(rect.y),
-                    width: scale(rect.width),
-                    height: scale(rect.height),
-                };
-                if id == C::MultiRenameList.id() {
-                    rect.width = rect.width + dx;
-                    rect.height = rect.height + dy;
-                } else if id == C::MultiRenameStatus.id() {
-                    rect.width = rect.width + dx;
-                    rect.y = rect.y + dy;
-                } else {
-                    rect.x = rect.x + dx;
-                    rect.y = rect.y + dy;
-                }
-                (control, rect)
-            })
-            .collect();
-        win::move_children(&moves);
+        if let Some(resizing) = self.resizing.get() {
+            resizing.resized(dialog);
+        }
     }
 
     fn closed(&self, dialog: Hwnd) {
@@ -2633,12 +2634,12 @@ impl DialogProc for MultiRename<'_> {
         dialog.kill_timer(LOADED);
         let fields = Self::read_fields(dialog);
         self.state.borrow_mut().fields = fields;
-        let rect = dialog.screen_rect();
-        let dpi = dialog.dpi();
-        self.kept.borrow_mut().size = Some(DialogSize {
-            width: rect.width.to_dip(dpi),
-            height: rect.height.to_dip(dpi),
-        });
+        // The size the person chose on a larger monitor stays until they
+        // choose another.
+        let size = dialog_size(dialog);
+        if self.opened_size.get() != Some(size) {
+            self.kept.borrow_mut().size = Some(size);
+        }
         if let Some(mut work) = self.work.borrow_mut().take() {
             work.delivery.close();
             work.names.cancel();

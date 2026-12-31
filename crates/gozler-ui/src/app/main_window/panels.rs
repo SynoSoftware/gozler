@@ -28,7 +28,7 @@ use crate::core::panel::{
 };
 use crate::core::selection::{Change, Kinds, Matches, Rule, SELECTION_LIMIT};
 use crate::core::settings::Mode;
-use crate::core::work::Waiting;
+use crate::core::work::{Retirement, Waiting};
 use crate::win::controls::{
     Button, ComboBox, DropDownList, Edit, GlyphLabel, Label, ListColumn, ListView,
 };
@@ -71,7 +71,7 @@ const DRIVE_IDS: u16 = 0x900;
 /// (DESIGN.md: Search in a panel).
 pub(super) struct PanelControls {
     pub(super) changed: Cell<ListChanged>,
-    pub(super) typed: std::cell::RefCell<Option<String>>,
+    pub(super) typed: RefCell<Option<String>>,
     pub(super) tabs: Toolbar,
     pub(super) drive: Button,
     /// The path box, whose list holds the folders the panel showed
@@ -108,7 +108,7 @@ pub(super) struct PanelControls {
     columns: RefCell<Vec<PanelColumn>>,
     /// When the list's columns fill. A panel's header menu only chooses
     /// columns, so Auto fit stays on.
-    pub(super) column_sizing: std::cell::RefCell<ColumnSizing>,
+    pub(super) column_sizing: RefCell<ColumnSizing>,
 }
 
 impl PanelControls {
@@ -178,7 +178,7 @@ impl PanelControls {
         let (visited, path) = ComboBox::create(parent, path)?;
         let controls = PanelControls {
             changed: Cell::new(ListChanged::Nothing),
-            typed: std::cell::RefCell::new(None),
+            typed: RefCell::new(None),
             tabs,
             drive,
             visited,
@@ -202,7 +202,7 @@ impl PanelControls {
             // `show_panel_kind` inserts the panel's columns before the panels
             // start.
             columns: RefCell::new(Vec::new()),
-            column_sizing: std::cell::RefCell::new(ColumnSizing::new(true)),
+            column_sizing: RefCell::new(ColumnSizing::new(true)),
         };
         controls.list.focus_on_click()?;
         controls.list.ask_before_selecting()?;
@@ -370,7 +370,7 @@ impl Panels {
             return true;
         }
         if self.name_box(event.sender()).is_some() {
-            self.name_typed(window, hwnd, event.sender());
+            self.name_typed(window, event.sender());
         } else if let Some(side) = self.panel_search(event.sender()) {
             let search = self.panel(side).search;
             if search.changed(event) {
@@ -648,6 +648,13 @@ impl Panels {
         model.mode() == Mode::Commander && !model.panes().page
     }
 
+    /// Whether the reading of `side`'s folder is slow, so the panel says so
+    /// and offers Cancel.
+    pub(super) fn reading_slow(&self, window: &MainWindow, side: Side) -> bool {
+        let work = window.created().work.borrow();
+        work.folders.waiting(side, Instant::now()) == Some(Waiting::Slow)
+    }
+
     pub(super) fn show_panel_message(&self, window: &MainWindow, side: Side) {
         let placed = self.panel_layout(window, side);
         let mut moves = Vec::new();
@@ -664,13 +671,7 @@ impl Panels {
         moves: &mut Vec<(Hwnd, Rect)>,
         shown: &mut Vec<(Hwnd, bool)>,
     ) {
-        let folder_slow = window
-            .created()
-            .work
-            .borrow()
-            .folders
-            .waiting(side, Instant::now())
-            == Some(Waiting::Slow);
+        let folder_slow = self.reading_slow(window, side);
         let slow_request = window.slow_list_work(List::Panel(side));
         let slow = folder_slow || slow_request.is_some();
         let (message, button, choose_drive, key, caption, choose_caption) = {
@@ -732,14 +733,8 @@ impl Panels {
     }
 
     pub(super) fn panel_message_clicked(&self, window: &MainWindow, hwnd: Hwnd, side: Side) {
-        let (slow, generation) = {
-            let work = window.created().work.borrow();
-            (
-                work.folders.waiting(side, Instant::now()) == Some(Waiting::Slow),
-                work.folders.generation(side),
-            )
-        };
-        if slow {
+        if self.reading_slow(window, side) {
+            let generation = window.created().work.borrow().folders.generation(side);
             if let Some(generation) = generation {
                 self.cancel_read(window, hwnd, side, generation);
             }
@@ -1028,9 +1023,16 @@ impl Panels {
 
     /// `side` left its search, whose box is empty for the next one.
     pub(super) fn left_search(&self, window: &MainWindow, hwnd: Hwnd, side: Side) {
+        let c = self.panel(side);
+        // A hidden box would keep the focus but take no key.
+        if Hwnd::focused()
+            .is_some_and(|focused| focused == c.search.hwnd() || focused == c.look_in.hwnd())
+        {
+            c.list.hwnd().focus();
+        }
         self.end_search_work(window, hwnd, side);
         window.release_operations();
-        self.panel(side).search.hwnd().set_text("");
+        c.search.hwnd().set_text("");
     }
 
     pub(super) fn read(&self, window: &MainWindow, side: Side, ask: Option<ReadAsk>) {
@@ -1461,17 +1463,18 @@ impl Panels {
             win::dialog::error_box(Some(hwnd), &text, &title);
         }
         let c = self.panel(side);
-        // The File operations page, which covers the panel, keeps the focus.
-        let covered = window.model.borrow().page_shown();
+        // Search, or the File operations page, which covers the panel, keeps
+        // the focus.
+        let shows = self.panel_visible(window);
         match typed {
             Some(text) => {
-                if !covered {
+                if shows {
                     c.path.hwnd().focus();
                 }
                 c.path.hwnd().set_text(&text);
                 c.path.select_to_end();
             }
-            None if !covered => c.list.hwnd().focus(),
+            None if shows => c.list.hwnd().focus(),
             None => {}
         }
     }
@@ -1919,12 +1922,7 @@ impl Panels {
         let (path, focus) = if entry.is_folder {
             (path, None)
         } else {
-            let name = path
-                .rsplit('\\')
-                .next()
-                .unwrap_or(&path)
-                .encode_utf16()
-                .collect();
+            let name = panel::last_name(&path).encode_utf16().collect();
             (parent_of(&path), Some(name))
         };
         let side = window.model.borrow().panels().active();
@@ -2576,6 +2574,14 @@ impl Panels {
         side: Side,
         command: CommandId,
     ) {
+        let (folder, navigation) = {
+            let model = window.model.borrow();
+            let panels = model.panels();
+            (
+                panels.panel(side).folder().to_owned(),
+                panels.navigation(side),
+            )
+        };
         let source = if command == CommandId::LoadSelectionFromFile {
             let (title, text_files) = {
                 let model = window.model.borrow();
@@ -2592,14 +2598,11 @@ impl Panels {
         } else {
             Source::Clipboard
         };
-        let folder = window
-            .model
-            .borrow()
-            .panels()
-            .panel(side)
-            .folder()
-            .to_owned();
-        let load = Load { source, folder };
+        let load = Load {
+            source,
+            folder,
+            navigation,
+        };
         window.created().work.borrow_mut().panels.load(side, load);
     }
 
@@ -2612,6 +2615,14 @@ impl Panels {
         side: Side,
         loaded: Loaded,
     ) {
+        // The person went elsewhere, where the selection is another one.
+        if loaded.navigation != window.model.borrow().panels().navigation(side) {
+            let items = loaded.paths.as_ref().map_or(0, |paths| paths.len());
+            let mut retired = Retirement::default();
+            retired.push(loaded, items);
+            window.created().work.borrow_mut().retire(retired);
+            return;
+        }
         match loaded.paths {
             Ok(paths) => window.start_matching_selection(
                 side,

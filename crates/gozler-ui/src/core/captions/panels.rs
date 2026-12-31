@@ -1,5 +1,5 @@
 use super::search::query_error;
-use super::{failure_text, joined, size_with_unknown, too_many};
+use super::{failure_text, size_with_unknown, too_many};
 use crate::core::commands::{self, Key, Keystroke};
 use crate::core::dates::Dates;
 use crate::core::model::{Column, Model};
@@ -140,7 +140,7 @@ fn search_counts(
             let size = (search.list.chosen_size())
                 .map(|size| counted_size(strings, numbers, size.known, size.unknown))
                 .unwrap_or_default();
-            joined(strings, selected(files.len() as u64), size)
+            strings.join_parts([selected(files.len() as u64), size])
         }
     }
 }
@@ -212,7 +212,7 @@ fn panel_counts(
             counted_size(strings, numbers, known, size.unknown)
         })
         .unwrap_or_default();
-    joined(strings, count, size)
+    strings.join_parts([count, size])
 }
 
 /// The size of a panel's counted entries, `known` the sum of the known

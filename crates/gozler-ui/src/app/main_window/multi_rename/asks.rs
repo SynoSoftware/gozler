@@ -11,7 +11,7 @@ use crate::win::controls::{Balloon, CheckBox, Edit};
 use crate::win::dialog::{self, DialogEnd, DialogMessage, DialogProc, Opened};
 use crate::win::gdi::Font;
 use crate::win::locale::WindowsNumbers;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 
 /// The timer that shows the selection's placeholder, because an edit
 /// control says nothing when its selection changes.
@@ -109,7 +109,7 @@ pub(super) struct EditNames<'a> {
     numbers: &'a WindowsNumbers,
     text: String,
     rows: usize,
-    balloon: OnceCell<Balloon>,
+    balloon: Balloon,
     names: RefCell<Option<Vec<String>>>,
 }
 
@@ -125,7 +125,7 @@ impl<'a> EditNames<'a> {
             numbers,
             text,
             rows,
-            balloon: OnceCell::new(),
+            balloon: Balloon::default(),
             names: RefCell::new(None),
         }
     }
@@ -142,21 +142,20 @@ impl DialogProc for EditNames<'_> {
             text.allow_any_length();
             text.hwnd().set_text(&self.text);
         }
-        if let Ok(balloon) = Balloon::create(dialog) {
-            let _ = self.balloon.set(balloon);
-        }
         Opened {
             focus: C::EditNamesText.id(),
             fonts: Vec::new(),
         }
     }
 
+    fn balloon(&self) -> Option<&Balloon> {
+        Some(&self.balloon)
+    }
+
     fn message(&self, dialog: Hwnd, message: DialogMessage) -> bool {
         match message {
             DialogMessage::Edited { .. } => {
-                if let Some(balloon) = self.balloon.get() {
-                    balloon.hide();
-                }
+                self.balloon.hide();
                 true
             }
             DialogMessage::Command { id } if id == DialogItem::Ok.id() => {
@@ -174,13 +173,13 @@ impl DialogProc for EditNames<'_> {
                 if names.len() == self.rows {
                     *self.names.borrow_mut() = Some(names);
                     dialog::end(dialog, DialogEnd::Ok);
-                } else if let Some(balloon) = self.balloon.get() {
+                } else {
                     let count = |count: usize| self.numbers.integer(count as u64);
                     let message = self.strings.format(
                         "multi_rename.edit_count",
                         &[&count(names.len()), &count(self.rows)],
                     );
-                    balloon.show(text.hwnd(), &message);
+                    self.balloon.show(text.hwnd(), &message);
                 }
                 true
             }

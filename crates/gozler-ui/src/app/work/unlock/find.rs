@@ -1,13 +1,15 @@
 use super::{Answer, Search};
 use crate::core::text::name_of;
-use crate::core::unlock::{Asked, Cause, Found, Kind, Lock, Process, Program, Unchecked, Use};
-use crate::win::folder::verbatim_wide;
+use crate::core::unlock::{
+    Asked, Cause, FILE_NOT_FOUND, Found, Kind, Lock, Process, Program, Unchecked, Use,
+};
 use crate::win::programs;
 use crate::win::work::OffThread;
 use gozler_client::{CancelToken, Client, ClientError};
 use gozler_core::proto::{Holders, PIPE_NAME, ProtoError};
 use gozler_winfs::{
-    Access, Also, Entry, Reparse, RunningService, Wanted, WinError, fold_path, open_entry,
+    Access, Also, Entry, Reparse, RunningService, Wanted, WinError, fold_path, is_on_a_share,
+    open_entry, verbatim,
 };
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
@@ -36,7 +38,6 @@ const CURRENT_FOLDER: u32 = 0x0010_0020;
 /// `FILE_WRITE_DATA | FILE_APPEND_DATA`.
 const WRITES: u32 = 0x6;
 
-const FILE_NOT_FOUND: u32 = 2;
 const PATH_NOT_FOUND: u32 = 3;
 
 /// An item asked about, with the paths that it and what it holds start with.
@@ -119,16 +120,8 @@ impl Roots {
     }
 }
 
-fn is_on_a_share(device_path: &[u16]) -> bool {
-    fold_path(device_path).starts_with(&fold_path(&wide(r"\Device\Mup\")))
-}
-
-fn wide(text: &str) -> Vec<u16> {
-    text.encode_utf16().collect()
-}
-
 fn opened(path: &[u16]) -> Result<Entry, WinError> {
-    open_entry(&verbatim_wide(path), Access::Inspect, Reparse::Open)
+    open_entry(&verbatim(path), Access::Inspect, Reparse::Open)
 }
 
 /// `path` without the backslash that ends the path of a drive.

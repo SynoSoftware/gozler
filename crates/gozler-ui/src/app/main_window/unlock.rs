@@ -257,14 +257,9 @@ impl Unlock<'_> {
             (MAIN, quick || decides && can_press),
             (ControlId::UnlockChange.id(), quick || decides && can_change),
         ] {
-            let Some(button) = dialog::item(dialog, id) else {
-                continue;
-            };
-            // A disabled control would keep the focus and take no key.
-            if !enabled && Hwnd::focused() == Some(button) {
-                programs.hwnd().focus();
+            if let Some(button) = dialog::item(dialog, id) {
+                dialog::set_enabled(button, enabled, programs.hwnd());
             }
-            button.set_enabled(enabled);
         }
         if decides {
             let default = if is_safe { MAIN } else { DISMISS };

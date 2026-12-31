@@ -1,32 +1,13 @@
 //! Source setup and completion cross apartments through agile references only.
 
 use super::{DropData, DropEffect};
-use crate::win::{clipboard, wake, work::OffThread};
+use crate::win::{clipboard, shell::Apartment, wake, work::OffThread};
 use std::path::PathBuf;
 use windows::Win32::Foundation::{E_ABORT, E_FAIL, S_OK};
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, IBindCtx};
+use windows::Win32::System::Com::IBindCtx;
 use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
 use windows::Win32::UI::Shell::IDataObjectAsyncCapability;
 use windows::core::{AgileReference, HRESULT, Interface};
-
-struct Apartment;
-
-impl Apartment {
-    fn enter() -> Option<Self> {
-        // SAFETY: only a work-owner worker calls this; every success is balanced.
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }
-            .ok()
-            .ok()?;
-        Some(Self)
-    }
-}
-
-impl Drop for Apartment {
-    fn drop(&mut self) {
-        // SAFETY: all resolved interfaces are scoped inside this apartment guard.
-        unsafe { CoUninitialize() };
-    }
-}
 
 pub(crate) type CompletionSender = wake::CompletionSender<Completion>;
 
@@ -111,7 +92,10 @@ pub(super) fn read(data: DropData, _worker: &OffThread) -> Vec<PathBuf> {
             let Some(_apartment) = Apartment::enter() else {
                 return Vec::new();
             };
-            data.resolve()
+            // A local, so it is released before the apartment is left.
+            let reference = data;
+            reference
+                .resolve()
                 .map(|data| clipboard::files_of(&data, _worker))
                 .unwrap_or_default()
         }
@@ -166,18 +150,24 @@ impl Completion {
         let Some(_apartment) = Apartment::enter() else {
             return;
         };
-        if let Some(Ok(data)) = self.data.as_ref().map(AgileReference::resolve) {
+        // Locals, so the references are released before the apartment is left.
+        let Completion {
+            data,
+            operation,
+            performed,
+            result,
+        } = self;
+        if let Some(Ok(data)) = data.as_ref().map(AgileReference::resolve) {
             clipboard::set_effect(
                 &data,
                 clipboard::performed_drop_effect(),
-                self.performed.0,
+                performed.0,
                 _worker,
             );
         }
-        if let Ok(operation) = self.operation.resolve() {
+        if let Ok(operation) = operation.resolve() {
             // SAFETY: the resolved capability belongs to this apartment.
-            let _ =
-                unsafe { operation.EndOperation(self.result, None::<&IBindCtx>, self.performed.0) };
+            let _ = unsafe { operation.EndOperation(result, None::<&IBindCtx>, performed.0) };
         }
     }
 }

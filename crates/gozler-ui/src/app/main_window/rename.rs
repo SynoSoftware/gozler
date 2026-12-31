@@ -3,18 +3,17 @@
 //! while it is open the panel ignores the list's selection, and closing it
 //! gives the list the panel's selection back.
 
-use super::super::dialogs::{refusal_text, refuse_characters};
+use super::super::dialogs::{NameCharacters, refusal_text};
 use super::panels::Panels;
 use super::selection::{Origin, Scroll};
 use super::{MainWindow, ModalStep, Selected};
 use crate::core::fetch::List;
-use crate::core::multi_rename::LONGEST_NAME;
 use crate::core::panel::{self, Place, Side};
-use crate::core::typed;
-use crate::win::controls::{Balloon, Edit};
+use crate::core::typed::{self, LONGEST_NAME};
+use crate::win::controls::Edit;
 use crate::win::{self, Hwnd};
 use gozler_fileops::{InUse, Rename, Request};
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -23,7 +22,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct Renaming {
     open: RefCell<Option<NameBox>>,
-    balloon: OnceCell<Balloon>,
+    refused: NameCharacters,
 }
 
 struct NameBox {
@@ -121,32 +120,15 @@ impl Panels {
 
     /// The box's text changed: characters that no name holds go, as in New
     /// folder.
-    pub(super) fn name_typed(&self, window: &MainWindow, hwnd: Hwnd, control: Hwnd) {
+    pub(super) fn name_typed(&self, window: &MainWindow, control: Hwnd) {
         let edit = (self.renaming.open.borrow().as_ref())
             .and_then(|open| open.edit)
             .filter(|edit| edit.hwnd() == control);
         let Some(edit) = edit else { return };
-        if refuse_characters(edit) {
-            if self.renaming.balloon.get().is_none()
-                && let Ok(balloon) = Balloon::create(hwnd)
-            {
-                let _ = self.renaming.balloon.set(balloon);
-            }
-            if let Some(balloon) = self.renaming.balloon.get() {
-                let text = (window.model.borrow().strings())
-                    .text("name.characters")
-                    .to_owned();
-                balloon.show(control, &text);
-            }
-        } else {
-            self.hide_balloon();
-        }
-    }
-
-    fn hide_balloon(&self) {
-        if let Some(balloon) = self.renaming.balloon.get() {
-            balloon.hide();
-        }
+        let text = (window.model.borrow().strings())
+            .text("name.characters")
+            .to_owned();
+        self.renaming.refused.edited(edit, &text);
     }
 
     /// The list closes its box, with `typed` in it unless the person left the
@@ -258,7 +240,7 @@ impl Panels {
         }
         // While the box is still known, so the panel ignores it.
         self.panel(side).list.deselect_all();
-        self.hide_balloon();
+        self.renaming.refused.hide_balloon();
         self.renaming.open.take().map(|open| open.entry)
     }
 

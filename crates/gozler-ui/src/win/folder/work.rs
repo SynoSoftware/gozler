@@ -4,6 +4,7 @@ use super::{
     PanelEvent, ReadAsk, ReadEvent, Reading, Register, Registration, Side, Stop, reason, verbatim,
 };
 use crate::core::panel::{Entry, FolderChange, ReadFailure, give_sizes, join, sort_listing};
+use crate::win::os_error;
 use crate::win::work::OffThread;
 use gozler_client::CancelToken;
 use gozler_core::layout::{NotifyAction, walk_full_listing_buffer, walk_notify_buffer};
@@ -12,12 +13,20 @@ use gozler_winfs::{
     Access, FileIdentity, FolderWatch, Reparse, Signal, WatchEvent, WinError, open_entry,
     watch_folder,
 };
+use std::ffi::OsString;
+use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::MetadataExt;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    ERROR_ACCESS_DENIED, ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND,
+    ERROR_INVALID_DATA, ERROR_INVALID_DRIVE, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+    ERROR_NO_MEDIA_IN_DRIVE, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
+    WIN32_ERROR,
 };
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
 
 /// One listing page, and one watch's buffer: 64 KiB, the most a network
 /// share's watch takes.
@@ -38,16 +47,6 @@ const UNWATCHABLE: [u32; 3] = [
 /// How often a quiet watch checks that its folder's path still names the
 /// folder, because a rename of the folder itself shows only in its parent.
 const MOVED_CHECK: Duration = Duration::from_secs(2);
-
-const ERROR_FILE_NOT_FOUND: u32 = 2;
-const ERROR_PATH_NOT_FOUND: u32 = 3;
-const ERROR_ACCESS_DENIED: u32 = 5;
-const ERROR_INVALID_DRIVE: u32 = 15;
-const ERROR_NOT_READY: u32 = 21;
-const ERROR_DEV_NOT_EXIST: u32 = 55;
-const ERROR_NO_MEDIA_IN_DRIVE: u32 = 1112;
-const ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 
 pub(crate) fn read(reading: Reading, _worker: &OffThread, cancel: &CancelToken) -> Registration {
     let registration = Registration(Arc::clone(&reading.notification));
@@ -150,7 +149,7 @@ pub(crate) fn label(letter: char, worker: &OffThread, cancel: &CancelToken) -> O
 /// this PC's drives is `Other`, because running as administrator does not
 /// open it ([`super::on_this_pc`]).
 fn failure_of(error: &WinError, path: &str) -> ReadFailure {
-    match error.code {
+    match WIN32_ERROR(error.code) {
         ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_INVALID_DRIVE => ReadFailure::Missing,
         ERROR_NOT_READY
         | ERROR_DEV_NOT_EXIST
@@ -200,7 +199,7 @@ fn read_folder(
         match open_entry(&verbatim(&path), Access::Inspect, Reparse::Follow)
             .and_then(|entry| entry.attribute_tag())
         {
-            Ok(tag) if tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0 => {
+            Ok(tag) if tag.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0 => {
                 match open_entry(&verbatim(&path), Access::List, Reparse::Follow) {
                     Ok(folder) => break folder,
                     // Such as a folder saved by a window that ran as
@@ -226,7 +225,7 @@ fn read_folder(
             }
             Ok(_) => {
                 let error = WinError {
-                    code: ERROR_PATH_NOT_FOUND,
+                    code: ERROR_PATH_NOT_FOUND.0,
                     context: "a file's folder",
                 };
                 return failed(&error, &path);
@@ -283,7 +282,7 @@ fn read_folder(
                 ),
                 Err(_) => {
                     let error = WinError {
-                        code: 13,
+                        code: ERROR_INVALID_DATA.0,
                         context: "FILE_FULL_DIR_INFO",
                     };
                     return failed(&error, &path);
@@ -310,13 +309,58 @@ fn read_folder(
     Some((path, identity, watch?))
 }
 
-/// The entry `name` of `folder` as it is now, under its long name when a
-/// watch named it by its short (8.3) one; `None` when it is gone.
-fn stat(folder: &str, name: &[u16]) -> Option<Entry> {
-    let path = join(folder, &String::from_utf16_lossy(name));
-    let entry = open_entry(&verbatim(&path), Access::Inspect, Reparse::Open).ok()?;
-    let tag = entry.attribute_tag().ok()?;
-    let stat = entry.stat().ok()?;
+/// What the name that a watch reported is now.
+enum Found {
+    Entry(Entry),
+    Gone,
+    /// Windows did not say.
+    Unknown,
+}
+
+/// The entry `name` of `folder` as it is now. A file that Windows does not
+/// open, because its own permissions grant nothing or because Windows itself
+/// holds it, as it holds its page file, is still there.
+fn stat(folder: &str, name: &[u16]) -> Found {
+    let is_gone = |error: &io::Error| {
+        [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
+            .iter()
+            .any(|gone| error.raw_os_error() == Some(gone.0 as i32))
+    };
+    let path = verbatim(&join(folder, &String::from_utf16_lossy(name)));
+    let found = opened(&path, name).map_err(os_error).or_else(|error| {
+        if is_gone(&error) {
+            Err(error)
+        } else {
+            recorded(&path, name)
+        }
+    });
+    match found {
+        Ok(entry) => Found::Entry(entry),
+        Err(error) if is_gone(&error) => Found::Gone,
+        Err(_) => Found::Unknown,
+    }
+}
+
+/// The entry `name` at `path` as its folder records it, which needs no
+/// access to the entry: the standard library reads that record
+/// (`FindFirstFileExW`) when Windows refuses the open.
+fn recorded(path: &[u16], name: &[u16]) -> io::Result<Entry> {
+    let found = std::fs::symlink_metadata(OsString::from_wide(path))?;
+    let attributes = found.file_attributes();
+    let is_folder = attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    let size = if is_folder { 0 } else { found.file_size() };
+    let modified = found.last_write_time() as i64;
+    Ok(Entry::new(name.into(), attributes, size, modified)
+        .created(found.creation_time() as i64)
+        .linked(found.file_type().is_symlink()))
+}
+
+/// The entry `name` at `path`, under its long name when a watch named it by
+/// its short (8.3) one.
+fn opened(path: &[u16], name: &[u16]) -> Result<Entry, WinError> {
+    let entry = open_entry(path, Access::Inspect, Reparse::Open)?;
+    let tag = entry.attribute_tag()?;
+    let stat = entry.stat()?;
     // The long name when Windows gives the entry's path, else the name the
     // watch reported, so the entry never goes for want of its long name.
     let long = || {
@@ -329,13 +373,11 @@ fn stat(folder: &str, name: &[u16]) -> Option<Entry> {
         .then(long)
         .flatten()
         .unwrap_or_else(|| name.into());
-    let is_folder = tag.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    let is_folder = tag.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     let size = if is_folder { 0 } else { stat.size };
-    Some(
-        Entry::new(name, tag.attributes, size, stat.last_write)
-            .created(stat.created)
-            .linked(super::is_link_tag(tag.reparse_tag)),
-    )
+    Ok(Entry::new(name, tag.attributes, size, stat.last_write)
+        .created(stat.created)
+        .linked(super::is_link_tag(tag.reparse_tag)))
 }
 
 /// The changes a watch's buffer holds, read again from the disk by name.
@@ -345,8 +387,10 @@ fn changes(folder: &str, bytes: &[u8]) -> Option<Vec<FolderChange>> {
     for notified in walk_notify_buffer(bytes).ok()? {
         let name: Box<[u16]> = notified.name.into_boxed_slice();
         let now = |present: fn(Entry) -> FolderChange| match stat(folder, &name) {
-            Some(entry) => present(entry),
-            None => FolderChange::Gone(name.clone()),
+            Found::Entry(entry) => Some(present(entry)),
+            Found::Gone => Some(FolderChange::Gone(name.clone())),
+            // The row keeps what it shows.
+            Found::Unknown => None,
         };
         match notified.action {
             NotifyAction::Removed => changes.push(FolderChange::Gone(name)),
@@ -354,12 +398,16 @@ fn changes(folder: &str, bytes: &[u8]) -> Option<Vec<FolderChange>> {
                 changes.extend(renamed.replace(name).map(FolderChange::Gone));
             }
             NotifyAction::RenamedTo => match (renamed.take(), stat(folder, &name)) {
-                (Some(from), Some(to)) => changes.push(FolderChange::Renamed { from, to }),
-                (Some(from), None) => changes.push(FolderChange::Gone(from)),
-                (None, _) => changes.push(now(FolderChange::Added)),
+                (Some(from), Found::Entry(to)) => {
+                    changes.push(FolderChange::Renamed { from, to });
+                }
+                (Some(from), Found::Gone | Found::Unknown) => {
+                    changes.push(FolderChange::Gone(from));
+                }
+                (None, _) => changes.extend(now(FolderChange::Added)),
             },
-            NotifyAction::Added => changes.push(now(FolderChange::Added)),
-            NotifyAction::Modified => changes.push(now(FolderChange::Modified)),
+            NotifyAction::Added => changes.extend(now(FolderChange::Added)),
+            NotifyAction::Modified => changes.extend(now(FolderChange::Modified)),
         }
     }
     changes.extend(renamed.map(FolderChange::Gone));
@@ -427,4 +475,37 @@ fn moved(folder: &str, identity: Option<FileIdentity>) -> bool {
     open_entry(&verbatim(folder), Access::Inspect, Reparse::Follow)
         .and_then(|entry| entry.identity())
         .map_or(true, |now| now != identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    /// A changed file that nobody may open must keep its row in the panel. A
+    /// process with the backup privilege, as on GitHub, may open it anyway.
+    #[test]
+    fn a_file_that_grants_nothing_is_still_there() {
+        let folder = std::env::temp_dir().join(format!("gozler-denied-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("denied.txt");
+        std::fs::write(&file, b"12345").unwrap();
+        let denied = Command::new("icacls")
+            .arg(&file)
+            .arg("/inheritance:r")
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        let folder_path = folder.to_str().unwrap();
+        let name: Vec<u16> = "denied.txt".encode_utf16().collect();
+        let found = stat(folder_path, &name);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+
+        assert!(denied.success(), "the file still grants access");
+        let Found::Entry(entry) = found else {
+            panic!("a file that exists was not found");
+        };
+        assert_eq!((&*entry.name, entry.size), (&name[..], 5));
+    }
 }

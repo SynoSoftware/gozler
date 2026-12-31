@@ -43,7 +43,7 @@ pub(super) enum Change {
     Filter,
     /// gozlerd's answer for the entries `names`, or for the whole folder.
     Sizes {
-        outcome: Box<Outcome>,
+        rows: Arc<[ResultItem]>,
         names: Option<Arc<HashSet<Box<[u16]>>>>,
     },
     Ended,
@@ -55,7 +55,7 @@ impl Change {
         match self {
             Self::Listed { entries, .. } => entries.len(),
             Self::Watch(changes) => changes.len(),
-            Self::Sizes { outcome, .. } => outcome.items(),
+            Self::Sizes { rows, .. } => rows.len(),
             Self::Filter | Self::Ended | Self::Await => 0,
         }
     }
@@ -86,7 +86,6 @@ struct Mapping {
     read: Option<Read>,
     same: bool,
     focus: Option<Box<[u16]>>,
-    reach: Option<u64>,
     changed: Vec<Box<[u16]>>,
     read_again: bool,
     sizes: bool,
@@ -195,7 +194,6 @@ impl Calculation {
                     read: None,
                     same: true,
                     focus: None,
-                    reach: None,
                     changed: Vec::new(),
                     read_again: false,
                     sizes: false,
@@ -218,7 +216,6 @@ impl Calculation {
                     }
                     Change::Watch(changes) => {
                         mapping.kind = UpdatedKind::Watch;
-                        mapping.reach = Some(changes.len() as u64 + 1);
                         mapping.changed = changes
                             .iter()
                             .filter_map(|change| match change {
@@ -233,9 +230,9 @@ impl Calculation {
                         mapping.read_again = rows.merge(changes);
                     }
                     Change::Filter => {}
-                    Change::Sizes { outcome, names } => {
+                    Change::Sizes { rows: sized, names } => {
                         mapping.kind = UpdatedKind::Sizes;
-                        rows.apply_sizes(&outcome, names.as_deref());
+                        rows.apply_sizes(&sized, names.as_deref());
                     }
                     Change::Ended => mapping.kind = UpdatedKind::Ended,
                     Change::Await => mapping.kind = UpdatedKind::Await,
@@ -283,13 +280,13 @@ impl Calculation {
             _ => None,
         };
         let mut place = if mapping.same {
-            rows.place_of(remembered, mapping.reach, up)
+            rows.place_of(remembered, &mapping.changed, up)
         } else {
             Place {
                 focused: mapping
                     .focus
                     .as_ref()
-                    .and_then(|name| rows.row_of(&Name::of(name.clone()), None, up))
+                    .and_then(|name| rows.row_of(&Name::of(name.clone()), up))
                     .or_else(|| (rows.count(up) > 0).then_some(0)),
                 selected: Arc::default(),
             }
@@ -302,7 +299,7 @@ impl Calculation {
                 .anchor
                 .and_then(|row| match before.row(row, before_up)? {
                     Row::Up => (up != 0).then_some(0),
-                    Row::Entry(entry) => rows.row_of(&entry.name(), None, up),
+                    Row::Entry(entry) => rows.row_of(&entry.name(), up),
                     Row::Result(_) => None,
                 })
         } else {

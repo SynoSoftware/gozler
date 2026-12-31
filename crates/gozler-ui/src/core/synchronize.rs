@@ -148,16 +148,16 @@ pub(crate) fn summary(strings: &Strings, numbers: &dyn Numbers, comparison: &Com
         count(SyncAction::Conflict),
     ]
     .map(|count| numbers.integer(count));
-    let mut summary = strings.format(
+    let summary = strings.format(
         "sync.summary",
         &counts.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     let unreadable = count(SyncAction::Unreadable);
-    if unreadable > 0 {
+    let unreadable = (unreadable > 0).then(|| {
         let label = action(strings, SyncAction::Unreadable);
-        summary += &format!(" · {label} {}", numbers.integer(unreadable));
-    }
-    summary
+        format!("{label} {}", numbers.integer(unreadable))
+    });
+    strings.join_parts([summary].into_iter().chain(unreadable))
 }
 
 #[cfg(test)]

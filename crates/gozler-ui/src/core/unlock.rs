@@ -15,8 +15,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub(crate) const FILE_NOT_FOUND: u32 = 2;
 pub(crate) const ACCESS_DENIED: u32 = 5;
-const SHARING_VIOLATION: u32 = 32;
+pub(crate) const SHARING_VIOLATION: u32 = 32;
 const LOCK_VIOLATION: u32 = 33;
 const USER_MAPPED_FILE: u32 = 1224;
 
@@ -732,7 +733,7 @@ impl Proposal {
     /// in `row`. What only the end of its program frees goes with
     /// everything the program holds.
     pub(crate) fn tick_item(&mut self, row: usize, item: usize, ticked: bool) {
-        let Some(index) = self.shown_locks(row).take(MOST_NAMED).nth(item) else {
+        let Some(index) = self.shown_locks(row).nth(item) else {
             return;
         };
         let holder = &mut self.holders[row];
@@ -759,6 +760,7 @@ impl Proposal {
         (self.holders.get(row).into_iter())
             .flat_map(|holder| holder.holds.iter().enumerate())
             .filter_map(|(index, hold)| (*hold != Hold::Gone).then_some(index))
+            .take(MOST_NAMED)
     }
 
     /// What a press acts on. For a Retry, a program is left alone when each of its items stays in use by another one, because
@@ -1233,7 +1235,7 @@ impl Proposal {
             ],
             checked: None,
         });
-        (self.shown_locks(row).take(MOST_NAMED))
+        self.shown_locks(row)
             .map(|index| {
                 let lock = &holder.program.locks[index];
                 let icon = if lock.is_folder {

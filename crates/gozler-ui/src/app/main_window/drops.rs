@@ -93,12 +93,7 @@ impl MainWindow {
             return;
         };
         if scrolled {
-            self.controls()
-                .search
-                .list
-                .hwnd()
-                .parent()
-                .kill_timer(Timer::DropScroll.id());
+            self.hwnd().kill_timer(Timer::DropScroll.id());
         }
         self.redraw_drop_rows(row);
     }
@@ -220,7 +215,9 @@ impl DropHandler for MainWindow {
         {
             return drag.effect();
         }
-        let accepts = !self.modal_running.get() && self.file_operations.get().is_some();
+        let accepts = !self.modal_running.get()
+            && self.hwnd().is_enabled()
+            && self.file_operations.get().is_some();
         let list = List::ALL.into_iter().find(|list| {
             let control = self.list_control(*list);
             accepts && control.hwnd().is_visible() && control.hwnd().screen_rect().contains(point)
@@ -325,12 +322,7 @@ impl DropHandler for MainWindow {
         });
         self.created().work.borrow_mut().drops.leave();
         if scrolled {
-            self.controls()
-                .search
-                .list
-                .hwnd()
-                .parent()
-                .kill_timer(Timer::DropScroll.id());
+            self.hwnd().kill_timer(Timer::DropScroll.id());
         }
     }
 

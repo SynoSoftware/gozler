@@ -226,22 +226,9 @@ pub(crate) fn drives() -> Vec<char> {
         .collect()
 }
 
-/// `path` with the prefix that lets Windows take it longer than `MAX_PATH`.
+/// [`gozler_winfs::verbatim`] of a path held as text.
 pub(super) fn verbatim(path: &str) -> Vec<u16> {
-    verbatim_wide(&path.encode_utf16().collect::<Vec<u16>>())
-}
-
-/// [`verbatim`] of a path in UTF-16, which holds every name a folder can
-/// hold, also one that is not valid Unicode.
-pub(crate) fn verbatim_wide(path: &[u16]) -> Vec<u16> {
-    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
-    if path.starts_with(&wide(r"\\?\")) {
-        path.to_vec()
-    } else if let Some(share) = path.strip_prefix(&wide(r"\\")[..]) {
-        [&wide(r"\\?\UNC\")[..], share].concat()
-    } else {
-        [&wide(r"\\?\")[..], path].concat()
-    }
+    gozler_winfs::verbatim(&path.encode_utf16().collect::<Vec<u16>>())
 }
 
 /// Opens `folder` for listing as a panel does, so a check made before a
@@ -253,10 +240,14 @@ pub(crate) fn lists(folder: &[u16]) -> std::io::Result<()> {
 /// Whether the entry `path` names is a folder. Opens the link itself rather
 /// than its target, so it fails with `NotFound` only when the name is gone.
 pub(crate) fn is_folder(path: &[u16]) -> std::io::Result<bool> {
-    open_entry(&verbatim_wide(path), Access::Inspect, Reparse::Open)
-        .and_then(|entry| entry.attribute_tag())
-        .map(|tag| tag.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
-        .map_err(os_error)
+    open_entry(
+        &gozler_winfs::verbatim(path),
+        Access::Inspect,
+        Reparse::Open,
+    )
+    .and_then(|entry| entry.attribute_tag())
+    .map(|tag| tag.attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
+    .map_err(os_error)
 }
 
 /// Whether the reparse tag `tag` is a junction's or a symbolic link's,
@@ -269,7 +260,12 @@ pub(crate) fn is_link_tag(tag: u32) -> bool {
 /// The entry `path` names when it is a junction or a symbolic link, opened
 /// as the link itself.
 fn open_link(path: &[u16]) -> Option<gozler_winfs::Entry> {
-    let entry = open_entry(&verbatim_wide(path), Access::Inspect, Reparse::Open).ok()?;
+    let entry = open_entry(
+        &gozler_winfs::verbatim(path),
+        Access::Inspect,
+        Reparse::Open,
+    )
+    .ok()?;
     is_link_tag(entry.attribute_tag().ok()?.reparse_tag).then_some(entry)
 }
 
@@ -297,7 +293,7 @@ pub(crate) fn link_target(path: &[u16]) -> Option<String> {
 }
 
 fn open_wide(path: &[u16], access: Access, reparse: Reparse) -> std::io::Result<()> {
-    open_entry(&verbatim_wide(path), access, reparse)
+    open_entry(&gozler_winfs::verbatim(path), access, reparse)
         .map(drop)
         .map_err(os_error)
 }

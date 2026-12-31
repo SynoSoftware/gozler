@@ -253,6 +253,33 @@ fn show_in_commander_gives_the_destination_panel_keyboard_focus() {
         Some(fixture.to_string_lossy().as_ref())
     );
 
+    window.settings.open.set(Some(settings::OpenSettings {
+        dialog: hwnd,
+        follow_fix: false,
+        reply_posted: false,
+    }));
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    window.modal_steps.borrow_mut().extend([
+        ModalStep::ExportFailed {
+            path: fixture.join("results.csv"),
+            error: ExportError::Write((&denied).into()),
+        },
+        ModalStep::ConfirmSetup,
+    ]);
+    assert!(
+        matches!(window.next_modal_step(), Some(ModalStep::ConfirmSetup)),
+        "Settings' own question opens over Settings"
+    );
+    assert!(window.next_modal_step().is_none());
+    window.settings.open.set(None);
+    assert!(
+        matches!(
+            window.next_modal_step(),
+            Some(ModalStep::ExportFailed { .. })
+        ),
+        "the main window's message waits until Settings closes"
+    );
+
     let reveal = StartupRequest::Reveal(selected.to_string_lossy().into_owned());
     assert!(win::instance::hand_over(hwnd, 0, Some(&reveal)));
     until(&|| {
@@ -305,6 +332,22 @@ fn show_in_commander_gives_the_destination_panel_keyboard_focus() {
     assert!(
         window.reveal.borrow().is_none(),
         "editing a panel supersedes preflight even when the text returns"
+    );
+
+    panel_search.focus();
+    window
+        .controls()
+        .panels
+        .go_way(&window, searched_side, panel::Way::Back);
+    until(&|| {
+        let model = window.model.borrow();
+        let panel = model.panels().panel(searched_side);
+        matches!(panel.view(), panel::View::Folder) && !panel.rows_pending()
+    });
+    assert_eq!(
+        Hwnd::focused(),
+        Some(window.panel(searched_side).list.hwnd()),
+        "the search box that Back hides must not keep the focus"
     );
 
     window

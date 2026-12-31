@@ -170,11 +170,7 @@ impl EditFavorites {
             ),
         ] {
             if let Some(button) = dialog::item(dialog, button.id()) {
-                // A disabled button keeps the focus but takes no key.
-                if !enabled && Hwnd::focused() == Some(button) {
-                    list.focus();
-                }
-                button.set_enabled(enabled);
+                dialog::set_enabled(button, enabled, list.hwnd());
             }
         }
     }

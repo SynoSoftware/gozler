@@ -42,12 +42,11 @@ impl Trail {
         self.at
     }
 
-    /// The places of the stops that `way` goes to from `at`, the nearest
-    /// first.
-    pub(super) fn beyond(&self, at: usize, way: Way) -> Vec<usize> {
+    /// The place that `way` goes to from `at`.
+    pub(super) fn next(&self, at: usize, way: Way) -> Option<usize> {
         match way {
-            Way::Back => (0..at.min(self.stops.len())).rev().collect(),
-            Way::Forward => (at + 1..self.stops.len()).collect(),
+            Way::Back => at.min(self.stops.len()).checked_sub(1),
+            Way::Forward => Some(at + 1).filter(|at| *at < self.stops.len()),
         }
     }
 
